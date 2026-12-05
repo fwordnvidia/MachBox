@@ -10,6 +10,9 @@
 typedef struct { char *base, *end; } Span;
 extern Span TestReservePage(void *, size_t, unsigned);
 extern Span TestReserveAligned(void *, size_t, unsigned, unsigned, unsigned);
+extern Span TestReserveX20(void *, size_t);
+extern void TestReserveOutX21(void *, size_t, Span *);
+extern void *TestPlainMmapCaller(size_t);
 extern Span TestCallerRegisters(void *, size_t, unsigned);
 
 // Two span-returning helpers with the same calling conventions as the engine.
@@ -59,7 +62,63 @@ __asm__(".text\n.p2align 2\n.globl _TestReservePage\n_TestReservePage:\n"
         "ldp x29, x30, [sp, #16]\n"
         "ldp x20, x19, [sp], #32\n"
         "ret\n"
-        "1: brk #1\n");
+        "1: brk #1\n"
+        ".p2align 2\n.globl _TestReserveX20\n_TestReserveX20:\n"
+        "stp x20, x19, [sp, #-32]!\n"
+        "stp x29, x30, [sp, #16]\n"
+        "add x29, sp, #16\n"
+        "mov x20, x1\n"
+        "mov x0, #0\n"
+        "mov x1, x20\n"
+        "mov w2, #3\n"
+        "mov w3, #0x1002\n"
+        "mov w4, #-1\n"
+        "mov x5, #0\n"
+        "bl _ShimTestMmap\n"
+        "cmn x0, #1\n"
+        "b.eq 2f\n"
+        "add x1, x0, x20\n"
+        "2: ldp x29, x30, [sp, #16]\n"
+        "ldp x20, x19, [sp], #32\n"
+        "ret\n"
+        ".p2align 2\n.globl _TestReserveOutX21\n_TestReserveOutX21:\n"
+        "stp x22, x21, [sp, #-32]!\n"
+        "stp x29, x30, [sp, #16]\n"
+        "add x29, sp, #16\n"
+        "mov x21, x1\n"
+        "mov x22, x2\n"
+        "mov x0, #0\n"
+        "mov x1, x21\n"
+        "mov w2, #3\n"
+        "mov w3, #0x1002\n"
+        "mov w4, #-1\n"
+        "mov x5, #0\n"
+        "bl _ShimTestMmap\n"
+        "cmn x0, #1\n"
+        "b.ne 3f\n"
+        "stp x0, x21, [x22]\n"
+        "ldp x29, x30, [sp, #16]\n"
+        "ldp x22, x21, [sp], #32\n"
+        "ret\n"
+        "3: add x8, x0, x21\n"
+        "stp x0, x8, [x22]\n"
+        "ldp x29, x30, [sp, #16]\n"
+        "ldp x22, x21, [sp], #32\n"
+        "ret\n"
+        ".p2align 2\n.globl _TestPlainMmapCaller\n_TestPlainMmapCaller:\n"
+        "stp x20, x19, [sp, #-32]!\n"
+        "stp x29, x30, [sp, #16]\n"
+        "add x29, sp, #16\n"
+        "mov x1, x0\n"
+        "mov x0, #0\n"
+        "mov w2, #3\n"
+        "mov w3, #0x1002\n"
+        "mov w4, #-1\n"
+        "mov x5, #0\n"
+        "bl _ShimTestMmap\n"
+        "ldp x29, x30, [sp, #16]\n"
+        "ldp x20, x19, [sp], #32\n"
+        "ret\n");
 
 static size_t observedLength;
 static void *FailMmap(void *addr, size_t len, int prot, int flags, int fd, off_t off) {
@@ -107,6 +166,48 @@ int main(int argc, const char **argv) {
         plain[8 * gib - 1] = 42;
         assert(plain[8 * gib - 1] == 42);
         assert(munmap(plain, 8 * gib) == 0);
+
+        char *plainFn = TestPlainMmapCaller(8 * gib);
+        assert(plainFn != MAP_FAILED);
+        plainFn[8 * gib - 1] = 77;
+        assert(plainFn[8 * gib - 1] == 77);
+        assert(munmap(plainFn, 8 * gib) == 0);
+
+        // Additional callee-saved registers & out-pointer bounds (dynamic match).
+        Span spX20 = TestReserveX20(NULL, 16 * gib);
+        assert(spX20.base != MAP_FAILED);
+        assert((uintptr_t)spX20.end - (uintptr_t)spX20.base == (enabled ? 4 : 16) * gib);
+        assert(munmap(spX20.base, spX20.end - spX20.base) == 0);
+
+        Span spX21 = {0};
+        TestReserveOutX21(NULL, 16 * gib, &spX21);
+        assert(spX21.base != MAP_FAILED);
+        assert((uintptr_t)spX21.end - (uintptr_t)spX21.base == (enabled ? 4 : 16) * gib);
+        assert(munmap(spX21.base, spX21.end - spX21.base) == 0);
+
+        // Table-driven configuration overrides divisor=2 on TestReserveX20.
+        const uint32_t *fnWords = (const uint32_t *)TestReserveX20;
+        uintptr_t retOffset = 0;
+        for (size_t k = 0; k < 16; k++) {
+            if ((fnWords[k] & 0xFC000000) == 0x94000000) {
+                retOffset = ((uintptr_t)&fnWords[k + 1]) - (uintptr_t)_dyld_get_image_header(0);
+                break;
+            }
+        }
+        assert(retOffset > 0);
+        NSString *exeImg = @(_dyld_get_image_name(0)).lastPathComponent;
+        ShimReservationsConfigure(YES, @[@{
+            @"image": exeImg,
+            @"return_offset": @(retOffset),
+            @"len_reg": @(20),
+            @"min_size_gib": @(8),
+            @"divisor": @(2),
+        }]);
+        Span spTbl = TestReserveX20(NULL, 16 * gib);
+        assert(spTbl.base != MAP_FAILED);
+        assert((uintptr_t)spTbl.end - (uintptr_t)spTbl.base == 8 * gib);
+        assert(munmap(spTbl.base, spTbl.end - spTbl.base) == 0);
+        ShimReservationsConfigure(NO, nil);
 
         uint32_t instructions[21];
         memcpy(instructions, (const void *)TestReservePage, sizeof instructions);

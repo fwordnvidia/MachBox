@@ -17,7 +17,45 @@
 // the bundle. Any path containing a key (case-insensitive) is rewritten from that point to
 // <home>/<value>. Covers the libc file calls Mac games use.
 
+static NSDictionary<NSString *, NSString *> *gDynRedirects;
+static char gDynMacRoot[PATH_MAX];
+static char gDynExeName[NAME_MAX + 1];
+static char gDynAppParentTarget[PATH_MAX];
+static char gDynAppParent[PATH_MAX], gDynAppParentPriv[PATH_MAX];
+static size_t gDynAppParentLen, gDynAppParentPrivLen;
+
+__attribute__((visibility("default")))
+void ShimLibSystemConfigureGame(const char *macRoot, const char *exeName,
+                                NSDictionary<NSString *, NSString *> *redirects,
+                                const char *appParentRedirect) {
+    gDynMacRoot[0] = 0;
+    gDynExeName[0] = 0;
+    gDynAppParentTarget[0] = 0;
+    gDynAppParent[0] = 0;
+    gDynAppParentPriv[0] = 0;
+    gDynAppParentLen = 0;
+    gDynAppParentPrivLen = 0;
+    if (macRoot && macRoot[0]) strlcpy(gDynMacRoot, macRoot, sizeof gDynMacRoot);
+    if (exeName && exeName[0]) strlcpy(gDynExeName, exeName, sizeof gDynExeName);
+    gDynRedirects = redirects ? [redirects copy] : @{};
+    if (appParentRedirect && appParentRedirect[0] && gDynMacRoot[0]) {
+        strlcpy(gDynAppParentTarget, appParentRedirect, sizeof gDynAppParentTarget);
+        const char *slash = strrchr(gDynMacRoot, '/');
+        if (slash && slash > gDynMacRoot) {
+            size_t len = (size_t)(slash - gDynMacRoot);
+            if (len >= sizeof gDynAppParent) len = sizeof gDynAppParent - 1;
+            memcpy(gDynAppParent, gDynMacRoot, len);
+            gDynAppParent[len] = 0;
+            if (!strncmp(gDynAppParent, "/private/", 9)) strlcpy(gDynAppParentPriv, gDynAppParent + 8, sizeof gDynAppParentPriv);
+            else snprintf(gDynAppParentPriv, sizeof gDynAppParentPriv, "/private%s", gDynAppParent);
+            gDynAppParentLen = strlen(gDynAppParent);
+            gDynAppParentPrivLen = strlen(gDynAppParentPriv);
+        }
+    }
+}
+
 static NSDictionary<NSString *, NSString *> *Redirects(void) {
+    if (gDynRedirects) return gDynRedirects;
     static NSDictionary *r;
     static dispatch_once_t once;
     dispatch_once(&once, ^{ r = NSBundle.mainBundle.infoDictionary[@"SHIMPathRedirects"] ?: @{}; });
@@ -40,6 +78,16 @@ static const char *Redirect(const char *path, char *buf, size_t size) {
 // (Cyberpunk: archive/, engine/, r6/) see the iOS install folder there, which is read-only and
 // changes per install. Paths in the app's parent folder (other than the app) go to <home>/<value>.
 static const char *AppParentRedirect(const char *path, char *buf, size_t size) {
+    if (gDynAppParentTarget[0] && gDynAppParentLen && path) {
+        const char *rest = NULL;
+        if (!strncmp(path, gDynAppParent, gDynAppParentLen) && path[gDynAppParentLen] == '/') rest = path + gDynAppParentLen + 1;
+        else if (!strncmp(path, gDynAppParentPriv, gDynAppParentPrivLen) && path[gDynAppParentPrivLen] == '/') rest = path + gDynAppParentPrivLen + 1;
+        if (rest && strncmp(rest, "Mac/", 4) != 0 && strcmp(rest, "Mac") != 0) {
+            snprintf(buf, size, "%s/%s/%s", NSHomeDirectory().fileSystemRepresentation, gDynAppParentTarget, rest);
+            return buf;
+        }
+        return path;
+    }
     static char parent[PATH_MAX], privParent[PATH_MAX], app[NAME_MAX + 1];
     static size_t parentLen, privLen;
     static NSString *target;
@@ -68,10 +116,25 @@ static const char *RedirectOnly(const char *path, char *buf, size_t size) {
     const char *a = AppParentRedirect(path, buf, size);
     if (a != path) return a;
     if (!path || !Redirects().count) return path;
+    NSString *bestKey = nil;
+    const char *bestHit = NULL;
+    size_t bestRem = SIZE_MAX;
+    size_t bestKeyLen = 0;
     for (NSString *key in Redirects()) {
-        const char *hit = strcasestr(path, key.UTF8String);
+        const char *kutf = key.UTF8String;
+        size_t klen = strlen(kutf);
+        const char *hit = strcasestr(path, kutf);
         if (!hit) continue;
-        snprintf(buf, size, "%s/%s%s", NSHomeDirectory().fileSystemRepresentation, Redirects()[key].UTF8String, hit + key.length);
+        size_t rem = strlen(hit + klen);
+        if (!bestKey || rem < bestRem || (rem == bestRem && klen > bestKeyLen)) {
+            bestKey = key;
+            bestHit = hit;
+            bestRem = rem;
+            bestKeyLen = klen;
+        }
+    }
+    if (bestKey) {
+        snprintf(buf, size, "%s/%s%s", NSHomeDirectory().fileSystemRepresentation, Redirects()[bestKey].UTF8String, bestHit + bestKeyLen);
         return buf;
     }
     return path;
@@ -177,6 +240,15 @@ EXPORT int chdir(const char *path) {
     REAL(int, "chdir", const char *);
     char buf[PATH_MAX];
     const char *p = Redirect(path, buf, sizeof buf);
+    if (gDynMacRoot[0] && path) {
+        size_t len = strlen(path);
+        const char *sfx = "/MacContainer.app";
+        size_t slen = strlen(sfx);
+        if ((len >= slen && !strcmp(path + len - slen, sfx)) ||
+            (len >= slen + 1 && !strcmp(path + len - slen - 1, "/MacContainer.app/"))) {
+            p = gDynMacRoot;
+        }
+    }
     int r = real(p);
     NSLog(@"SHIM chdir \"%s\" (as %s) -> %d", path, p, r);
     return r;
@@ -185,6 +257,13 @@ EXPORT int chdir(const char *path) {
 // -[NSBundle executablePath] does (the real binary sits at the bundle root, see convert_app.py).
 EXPORT int _NSGetExecutablePath(char *out, uint32_t *size) {
     REAL(int, "_NSGetExecutablePath", char *, uint32_t *);
+    if (gDynMacRoot[0] && gDynExeName[0] && size) {
+        char dynPath[PATH_MAX];
+        snprintf(dynPath, sizeof dynPath, "%s/Contents/MacOS/%s", gDynMacRoot, gDynExeName);
+        if (strlen(dynPath) + 1 > *size) { *size = (uint32_t)strlen(dynPath) + 1; return -1; }
+        if (out) strlcpy(out, dynPath, *size);
+        return 0;
+    }
     char exe[PATH_MAX]; uint32_t n = sizeof exe;
     if (real(exe, &n) != 0) return real(out, size);
     NSString *root = NSBundle.mainBundle.infoDictionary[@"SHIMMacRoot"];
@@ -207,10 +286,50 @@ static BOOL ShimExistsDir(id self, SEL _cmd, NSString *path, BOOL *isDir) {
     return YES;
 }
 static BOOL ShimExists(id self, SEL _cmd, NSString *path) { return ShimExistsDir(self, _cmd, path, NULL); }
+static NSString *ShimRedirectPath(NSString *path) {
+    if (!path.length) return path;
+    char buf[PATH_MAX];
+    const char *orig = path.fileSystemRepresentation;
+    const char *rew = Redirect(orig, buf, sizeof buf);
+    return (rew && rew != orig) ? @(rew) : path;
+}
+static NSURL *ShimRedirectURL(NSURL *url) {
+    if (!url || !url.isFileURL) return url;
+    char buf[PATH_MAX];
+    const char *orig = url.path.fileSystemRepresentation;
+    const char *rew = Redirect(orig, buf, sizeof buf);
+    if (!rew || rew == orig) return url;
+    return [NSURL fileURLWithPath:@(rew) isDirectory:url.hasDirectoryPath];
+}
+static IMP gOrigContentsAtPath, gOrigContentsAtURL, gOrigEnumAtPath, gOrigEnumAtURL, gOrigAttrsAtPath;
+static id ShimContentsAtPath(id self, SEL _cmd, NSString *path, NSError **err) {
+    return ((id (*)(id, SEL, id, NSError **))gOrigContentsAtPath)(self, _cmd, ShimRedirectPath(path), err);
+}
+static id ShimContentsAtURL(id self, SEL _cmd, NSURL *url, NSArray *keys, NSDirectoryEnumerationOptions mask, NSError **err) {
+    return ((id (*)(id, SEL, id, id, NSDirectoryEnumerationOptions, NSError **))gOrigContentsAtURL)(self, _cmd, ShimRedirectURL(url), keys, mask, err);
+}
+static id ShimEnumAtPath(id self, SEL _cmd, NSString *path) {
+    return ((id (*)(id, SEL, id))gOrigEnumAtPath)(self, _cmd, ShimRedirectPath(path));
+}
+static id ShimEnumAtURL(id self, SEL _cmd, NSURL *url, NSArray *keys, NSDirectoryEnumerationOptions mask, id handler) {
+    return ((id (*)(id, SEL, id, id, NSDirectoryEnumerationOptions, id))gOrigEnumAtURL)(self, _cmd, ShimRedirectURL(url), keys, mask, handler);
+}
+static id ShimAttrsAtPath(id self, SEL _cmd, NSString *path, NSError **err) {
+    return ((id (*)(id, SEL, id, NSError **))gOrigAttrsAtPath)(self, _cmd, ShimRedirectPath(path), err);
+}
+static IMP SwapFM(SEL s, IMP imp) {
+    Method m = class_getInstanceMethod(NSFileManager.class, s);
+    return m ? method_setImplementation(m, imp) : NULL;
+}
 __attribute__((constructor)) static void HookChangeDir(void) {
     class_replaceMethod(NSFileManager.class, @selector(changeCurrentDirectoryPath:), (IMP)ShimChangeDir, "c@:@");
     class_replaceMethod(NSFileManager.class, @selector(fileExistsAtPath:), (IMP)ShimExists, "c@:@");
     class_replaceMethod(NSFileManager.class, @selector(fileExistsAtPath:isDirectory:), (IMP)ShimExistsDir, "c@:@^c");
+    gOrigContentsAtPath = SwapFM(@selector(contentsOfDirectoryAtPath:error:), (IMP)ShimContentsAtPath);
+    gOrigContentsAtURL = SwapFM(@selector(contentsOfDirectoryAtURL:includingPropertiesForKeys:options:error:), (IMP)ShimContentsAtURL);
+    gOrigEnumAtPath = SwapFM(@selector(enumeratorAtPath:), (IMP)ShimEnumAtPath);
+    gOrigEnumAtURL = SwapFM(@selector(enumeratorAtURL:includingPropertiesForKeys:options:errorHandler:), (IMP)ShimEnumAtURL);
+    gOrigAttrsAtPath = SwapFM(@selector(attributesOfItemAtPath:error:), (IMP)ShimAttrsAtPath);
 }
 EXPORT int rename(const char *a, const char *b) {
     REAL(int, "rename", const char *, const char *);

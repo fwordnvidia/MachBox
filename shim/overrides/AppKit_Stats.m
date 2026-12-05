@@ -8,19 +8,44 @@
 #import <mach/mach.h>
 #import <objc/runtime.h>
 #import <os/proc.h>
+#import <pthread.h>
 #import <stdatomic.h>
+
+typedef struct {
+    double fps;
+    double frameMs;
+    double cpuPercent;
+    double memMB;
+    double availMB;
+    double limitMB;
+    int threads;
+    int thermalState;
+    int controllers;
+} ShimStatsSnapshot;
+
+static pthread_mutex_t gStatsMu = PTHREAD_MUTEX_INITIALIZER;
+static ShimStatsSnapshot gLatestStats;
+
+__attribute__((visibility("default")))
+void ShimGetStatsSnapshot(ShimStatsSnapshot *outSnap) {
+    if (!outSnap) return;
+    pthread_mutex_lock(&gStatsMu);
+    *outSnap = gLatestStats;
+    pthread_mutex_unlock(&gStatsMu);
+}
 
 static atomic_uint gDrawables;
 static IMP gNextDrawable;
 
 static id ShimNextDrawable(id self, SEL _cmd) {
-    atomic_fetch_add(&gDrawables, 1);
     // Metal HUD follows a layer; games that swap or reconfigure layers lose it (Crimson Desert)
     static int hud = -1;
     if (hud < 0) hud = [NSBundle.mainBundle.infoDictionary[@"MetalHudEnabled"] boolValue];
     if (hud && !((CAMetalLayer *)self).developerHUDProperties)
         ((CAMetalLayer *)self).developerHUDProperties = @{@"mode": @"default"};
-    return ((id (*)(id, SEL))gNextDrawable)(self, _cmd);
+    id d = ((id (*)(id, SEL))gNextDrawable)(self, _cmd);
+    if (d) atomic_fetch_add(&gDrawables, 1);
+    return d;
 }
 
 static double CPUPercent(int *threadCount) {
@@ -56,17 +81,54 @@ __attribute__((constructor)) static void ShimStatsInit(void) {
     CFRunLoopAddObserver(CFRunLoopGetMain(), CFRunLoopObserverCreateWithHandler(NULL, kCFRunLoopBeforeSources, true, 0,
         ^(CFRunLoopObserverRef o, CFRunLoopActivity a) { atomic_fetch_add(&gLoops, 1); }), kCFRunLoopCommonModes);
     dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, dispatch_get_global_queue(QOS_CLASS_UTILITY, 0));
-    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC), NSEC_PER_SEC, NSEC_PER_SEC / 10);
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, NSEC_PER_SEC / 2), NSEC_PER_SEC / 2, NSEC_PER_SEC / 20);
+    __block CFAbsoluteTime lastTick = CFAbsoluteTimeGetCurrent();
+    __block unsigned logDrawables = 0;
+    __block unsigned logLoops = 0;
+    __block unsigned tickCount = 0;
     dispatch_source_set_event_handler(timer, ^{
         static const char *thermal[] = {"nominal", "fair", "serious", "critical"};
+        CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+        double dt = now - lastTick;
+        lastTick = now;
+
+        unsigned d = atomic_exchange(&gDrawables, 0);
+        unsigned loops = atomic_exchange(&gLoops, 0);
+        double fps = dt > 0.05 ? (double)d / dt : 0.0;
+        double frameMs = fps > 0.1 ? (1000.0 / fps) : 0.0;
+
         int threads = 0;
         double cpu = CPUPercent(&threads);
-        NSLog(@"SHIM STATS fps=%u cpu=%.0f mem=%.0f avail=%.0f threads=%d controllers=%lu loops=%u thermal=%s",
-              atomic_exchange(&gDrawables, 0), cpu, FootprintMB(), os_proc_available_memory() / 1048576.0, threads, (unsigned long)GCController.controllers.count, atomic_exchange(&gLoops, 0),
-              thermal[MIN(3, (int)NSProcessInfo.processInfo.thermalState)]);
+        double mem = FootprintMB();
+        double avail = os_proc_available_memory() / 1048576.0;
+        int th = (int)NSProcessInfo.processInfo.thermalState;
+        int ctrls = (int)GCController.controllers.count;
+
+        pthread_mutex_lock(&gStatsMu);
+        gLatestStats.fps = fps;
+        gLatestStats.frameMs = frameMs;
+        gLatestStats.cpuPercent = cpu;
+        gLatestStats.memMB = mem;
+        gLatestStats.availMB = avail;
+        gLatestStats.limitMB = (mem >= 0 && avail >= 0) ? (mem + avail) : 0.0;
+        gLatestStats.threads = threads;
+        gLatestStats.thermalState = th;
+        gLatestStats.controllers = ctrls;
+        pthread_mutex_unlock(&gStatsMu);
+
+        logDrawables += d;
+        logLoops += loops;
+        tickCount++;
+        if (tickCount % 2 == 0) {
+            NSLog(@"SHIM STATS fps=%u cpu=%.0f mem=%.0f avail=%.0f threads=%d controllers=%d loops=%u thermal=%s",
+                  logDrawables, cpu, mem, avail, threads, ctrls, logLoops,
+                  thermal[MIN(3, MAX(0, th))]);
+            logDrawables = 0;
+            logLoops = 0;
+        }
     });
     dispatch_resume(timer);
-    static dispatch_source_t keep;
+    static __unused dispatch_source_t keep;
     keep = timer;
 }
 

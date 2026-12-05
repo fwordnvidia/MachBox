@@ -46,7 +46,7 @@ for step in "$@"; do case $step in
     mkdir -p "$SHIM"
     xcrun -sdk iphoneos clang -fobjc-arc -target arm64-apple-ios17.0 -dynamiclib \
       -install_name @rpath/AppKitShim.framework/AppKitShim \
-      -framework UIKit -framework QuartzCore -framework CoreGraphics -framework Foundation ../shim/overrides/AppKit.m -o "$SHIM/AppKitShim"
+      -framework UIKit -framework QuartzCore -framework CoreGraphics -framework Foundation -framework GameController ../shim/overrides/AppKit.m -o "$SHIM/AppKitShim"
     plutil -create xml1 "$SHIM/Info.plist"
     plutil -insert CFBundleExecutable -string AppKitShim "$SHIM/Info.plist"
     plutil -insert CFBundleIdentifier -string $BID.appkitshim "$SHIM/Info.plist"

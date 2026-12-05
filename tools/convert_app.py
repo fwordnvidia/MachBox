@@ -218,6 +218,16 @@ def main():
     ap.add_argument("--entitlement", action="append", default=[], metavar="KEY",
                     help="extra boolean entitlement (needs a matching explicit-App-ID profile), e.g. "
                          "com.apple.developer.kernel.increased-memory-limit")
+    ap.add_argument("--no-increased-memory-limit", action="store_true",
+                    help="don't auto-enable com.apple.developer.kernel.increased-memory-limit even if allowed by profile")
+    ap.add_argument("--no-background-gate", action="store_true",
+                    help="don't pause Metal commits/drawables when backgrounded")
+    ap.add_argument("--no-memory-overflow", action="store_true",
+                    help="don't spill large anonymous mmap regions to unlinked MAP_SHARED files near memory limit")
+    ap.add_argument("--overflow-margin-mb", type=int, default=512,
+                    help="headroom in MiB before anonymous mmaps spill to file-backed MAP_SHARED (default 512)")
+    ap.add_argument("--no-input-overlay", action="store_true",
+                    help="don't attach the floating virtual gamepad / KB-mouse overlay")
     ap.add_argument("--redirect", action="append", default=[], metavar="PATH_PART=HOME_REL",
                     help="rewrite file paths containing PATH_PART to <home>/HOME_REL (e.g. /Resources/Packages=Documents/packages)")
     a = ap.parse_args()
@@ -372,6 +382,8 @@ def main():
     plist.update(CFBundleDisplayName=mac_plist.get("CFBundleDisplayName") or mac_plist.get("CFBundleName") or exe)
     plist.pop("SHIMShrinkReservations", None)
     plist.update(CFBundleExecutable=exe, CFBundleIdentifier=a.bundle_id, SHIMMacRoot=MAC_ROOT, SHIMBlockNetwork=not a.allow_network, SHIMBoundedReservations=a.bounded_reservations, MetalHudEnabled=not a.no_metal_hud, SHIMControllerReplay=not a.no_controller_replay,
+                 SHIMBackgroundGate=not a.no_background_gate, SHIMMemoryOverflow=not a.no_memory_overflow,
+                 SHIMOverflowMarginMB=a.overflow_margin_mb, SHIMInputOverlay=not a.no_input_overlay,
                  SHIMPathRedirects=dict(r.split("=", 1) for r in a.redirect))
     if os.environ.get("SHIM_NO_EARLY_METAL"):  # experiment: skip the shim's startup Metal device
         plist["SHIMNoEarlyMetal"] = True
@@ -383,10 +395,22 @@ def main():
         plist["SHIMReportedMemoryGB"] = a.report_memory_gb
     plistlib.dump(plist, open(os.path.join(out, "Info.plist"), "wb"))
     shutil.copy(a.profile, os.path.join(out, "embedded.mobileprovision"))
+    prof_res = subprocess.run(["security", "cms", "-D", "-i", a.profile], capture_output=True)
+    prof_ents = plistlib.loads(prof_res.stdout).get("Entitlements", {}) if prof_res.returncode == 0 else {}
     ent = os.path.join(TMP, "entitlements.plist")
     ents = plistlib.loads(open(os.path.join(SHIM_DIR, "entitlements.plist")).read()
                           .replace("TEAM", a.team).replace("BID", a.bundle_id).encode())
-    ents.update({k: True for k in a.entitlement})
+    iml_key = "com.apple.developer.kernel.increased-memory-limit"
+    if not a.no_increased_memory_limit:
+        if iml_key in prof_ents:
+            ents[iml_key] = True
+            print(f"auto-enabled {iml_key}")
+        else:
+            print(f"WARNING: profile lacks {iml_key}; signing without it (re-run make_profile.sh or add via GetMoreRam)")
+    for k in a.entitlement:
+        if prof_ents and k not in prof_ents:
+            print(f"WARNING: requested entitlement {k} is not in profile {a.profile}")
+        ents[k] = True
     plistlib.dump(ents, open(ent, "wb"))
     signed = [os.path.join(out, "Frameworks", f) for f in os.listdir(os.path.join(out, "Frameworks"))]
     for m in machos + signed:

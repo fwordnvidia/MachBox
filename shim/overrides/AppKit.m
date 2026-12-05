@@ -13,9 +13,47 @@
 
 @class NSWindow, NSView, NSViewController;
 
+extern BOOL ShimBgGateIsBlocked(void);
+extern double ShimEnhancerRenderScale(void);
+extern void ShimBgGateEnter(const char *reason);
+extern void ShimBgGateLeave(const char *reason);
+extern void ShimRefreshScreenSnapshotNow(void);
+extern void ShimRegisterExternalAccessoryOnVC(UIViewController *vc);
+extern void ShimSetActiveGameScreen(UIScreen *screen);
+
 __attribute__((visibility("default"))) id NSApp = nil;
+__attribute__((visibility("default"))) const double NSAppKitVersionNumber = 2487.0;
 __attribute__((visibility("default"))) NSString *const NSApplicationDidFinishLaunchingNotification = @"NSApplicationDidFinishLaunchingNotification";
 __attribute__((visibility("default"))) NSString *const NSApplicationWillFinishLaunchingNotification = @"NSApplicationWillFinishLaunchingNotification";
+__attribute__((visibility("default"))) NSString *const NSApplicationDidBecomeActiveNotification = @"NSApplicationDidBecomeActiveNotification";
+__attribute__((visibility("default"))) NSString *const NSApplicationWillResignActiveNotification = @"NSApplicationWillResignActiveNotification";
+__attribute__((visibility("default"))) NSString *const NSApplicationWillTerminateNotification = @"NSApplicationWillTerminateNotification";
+__attribute__((visibility("default"))) NSString *const NSBackingPropertyOldScaleFactorKey = @"NSBackingPropertyOldScaleFactorKey";
+__attribute__((visibility("default"))) NSString *const NSDeviceRGBColorSpace = @"NSDeviceRGBColorSpace";
+__attribute__((visibility("default"))) NSString *const NSEventTrackingRunLoopMode = @"NSEventTrackingRunLoopMode";
+__attribute__((visibility("default"))) NSString *const NSModalPanelRunLoopMode = @"NSModalPanelRunLoopMode";
+__attribute__((visibility("default"))) NSString *const NSFilenamesPboardType = @"NSFilenamesPboardType";
+__attribute__((visibility("default"))) NSString *const NSPasteboardTypeString = @"public.utf8-plain-text";
+__attribute__((visibility("default"))) NSString *const NSCalibratedRGBColorSpace = @"NSCalibratedRGBColorSpace";
+__attribute__((visibility("default"))) NSString *const NSWindowDidBecomeKeyNotification = @"NSWindowDidBecomeKeyNotification";
+__attribute__((visibility("default"))) NSString *const NSWindowDidBecomeMainNotification = @"NSWindowDidBecomeMainNotification";
+__attribute__((visibility("default"))) NSString *const NSWindowDidChangeBackingPropertiesNotification = @"NSWindowDidChangeBackingPropertiesNotification";
+__attribute__((visibility("default"))) NSString *const NSWindowDidChangeScreenNotification = @"NSWindowDidChangeScreenNotification";
+__attribute__((visibility("default"))) NSString *const NSWindowDidChangeScreenProfileNotification = @"NSWindowDidChangeScreenProfileNotification";
+__attribute__((visibility("default"))) NSString *const NSWindowDidDeminiaturizeNotification = @"NSWindowDidDeminiaturizeNotification";
+__attribute__((visibility("default"))) NSString *const NSWindowDidEndLiveResizeNotification = @"NSWindowDidEndLiveResizeNotification";
+__attribute__((visibility("default"))) NSString *const NSWindowDidEnterFullScreenNotification = @"NSWindowDidEnterFullScreenNotification";
+__attribute__((visibility("default"))) NSString *const NSWindowDidExitFullScreenNotification = @"NSWindowDidExitFullScreenNotification";
+__attribute__((visibility("default"))) NSString *const NSWindowDidExposeNotification = @"NSWindowDidExposeNotification";
+__attribute__((visibility("default"))) NSString *const NSWindowDidMiniaturizeNotification = @"NSWindowDidMiniaturizeNotification";
+__attribute__((visibility("default"))) NSString *const NSWindowDidMoveNotification = @"NSWindowDidMoveNotification";
+__attribute__((visibility("default"))) NSString *const NSWindowDidResignKeyNotification = @"NSWindowDidResignKeyNotification";
+__attribute__((visibility("default"))) NSString *const NSWindowDidResignMainNotification = @"NSWindowDidResignMainNotification";
+__attribute__((visibility("default"))) NSString *const NSWindowDidResizeNotification = @"NSWindowDidResizeNotification";
+__attribute__((visibility("default"))) NSString *const NSWindowWillCloseNotification = @"NSWindowWillCloseNotification";
+__attribute__((visibility("default"))) NSString *const NSWindowWillEnterFullScreenNotification = @"NSWindowWillEnterFullScreenNotification";
+__attribute__((visibility("default"))) NSString *const NSWindowWillExitFullScreenNotification = @"NSWindowWillExitFullScreenNotification";
+__attribute__((visibility("default"))) NSString *const NSWindowWillStartLiveResizeNotification = @"NSWindowWillStartLiveResizeNotification";
 
 static NSMutableArray<NSWindow *> *gWindows;
 static UIViewController *gRootVC;
@@ -24,8 +62,24 @@ static id ShimMissing(id self, SEL _cmd, ...) { return nil; }
 static id ShimMissingInit(id self, SEL _cmd, ...) { return self; }  // a nil init would drop the object
 
 static BOOL ShimResolve(Class cls, SEL sel, BOOL isClass) {
-    NSLog(@"SHIM MISSING %c[%@ %@]", isClass ? '+' : '-', NSStringFromClass(cls), NSStringFromSelector(sel));
-    BOOL init = !isClass && [NSStringFromSelector(sel) hasPrefix:@"init"];
+    NSString *name = NSStringFromSelector(sel);
+    if (sel == @selector(encodeWithOSLogCoder:options:maxLength:) ||
+        sel == @selector(_dynamicContextEvaluation:patternString:) ||
+        sel == @selector(_classShouldAlwaysRegisterSelectorNamed:) ||
+        sel == @selector(__NS_swiftOverlay_isInternalObservationHelper) ||
+        [name hasPrefix:@"keyPathsForValuesAffecting"] ||
+        [name hasPrefix:@"automaticallyNotifiesObserversOf"] ||
+        [name hasPrefix:@"insertObject:in"] ||
+        [name hasPrefix:@"removeObjectFrom"] ||
+        [name hasPrefix:@"replaceObjectIn"] ||
+        [name isEqualToString:@"getVisible"] ||
+        [name hasPrefix:@"insertVisible:"] ||
+        [name hasPrefix:@"removeVisible"] ||
+        [name hasPrefix:@"replaceVisible:"] ||
+        [name hasPrefix:@"addVisible"] ||
+        [name hasPrefix:@"intersectVisible:"]) return NO;
+    NSLog(@"SHIM MISSING %c[%@ %@]", isClass ? '+' : '-', NSStringFromClass(cls), name);
+    BOOL init = !isClass && [name hasPrefix:@"init"];
     class_addMethod(isClass ? object_getClass(cls) : cls, sel, (IMP)(init ? ShimMissingInit : ShimMissing), "@@:");
     return YES;
 }
@@ -37,7 +91,10 @@ static BOOL ShimResolve(Class cls, SEL sel, BOOL isClass) {
 // MARK: NSEvent
 
 typedef NS_ENUM(NSUInteger, NSEventType) {
-    NSEventTypeLeftMouseDown = 1, NSEventTypeLeftMouseUp = 2, NSEventTypeMouseMoved = 5, NSEventTypeLeftMouseDragged = 6,
+    NSEventTypeLeftMouseDown = 1, NSEventTypeLeftMouseUp = 2,
+    NSEventTypeRightMouseDown = 3, NSEventTypeRightMouseUp = 4,
+    NSEventTypeMouseMoved = 5, NSEventTypeLeftMouseDragged = 6,
+    NSEventTypeRightMouseDragged = 7,
     NSEventTypeKeyDown = 10, NSEventTypeKeyUp = 11, NSEventTypeFlagsChanged = 12, NSEventTypeScrollWheel = 22,
 };
 
@@ -57,6 +114,8 @@ typedef NS_ENUM(NSUInteger, NSEventType) {
 
 static NSMutableArray *gMonitors;  // {mask, handler}
 static NSUInteger gModifiers;
+static NSUInteger gStickyModifiers;
+static BOOL gRightClickMode;
 static CGPoint gMouse;
 
 @implementation NSEvent
@@ -154,7 +213,7 @@ SHIM_RESOLVE
 #define SHIM_FORWARD(sel) - (void)sel(NSEvent *)e { [self.nextResponder sel e]; }
 SHIM_FORWARD(mouseDown:) SHIM_FORWARD(mouseUp:) SHIM_FORWARD(mouseDragged:) SHIM_FORWARD(mouseMoved:)
 SHIM_FORWARD(scrollWheel:) SHIM_FORWARD(keyDown:) SHIM_FORWARD(keyUp:) SHIM_FORWARD(flagsChanged:)
-SHIM_FORWARD(rightMouseDown:) SHIM_FORWARD(rightMouseUp:)
+SHIM_FORWARD(rightMouseDown:) SHIM_FORWARD(rightMouseUp:) SHIM_FORWARD(rightMouseDragged:)
 - (BOOL)acceptsFirstResponder { return NO; }
 - (BOOL)becomeFirstResponder { return YES; }
 - (BOOL)resignFirstResponder { return YES; }
@@ -165,6 +224,13 @@ static void ShimDispatch(NSEvent *e);
 @interface ShimHostView : UIView
 @property (weak) NSView *nsView;
 @property BOOL pointerInside;
+@property BOOL mouseDownActive;
+@property BOOL mouseUpPending;
+@property NSInteger downButton;
+@property NSTimeInterval downTime;
+@property CGPoint downPoint;
+@property NSUInteger tapCount;
+@property NSUInteger pendingUpSeq;
 @end
 
 @interface NSView : NSResponder
@@ -177,6 +243,31 @@ static void ShimDispatch(NSEvent *e);
 @property (nonatomic, readonly) NSMutableArray<NSView *> *shimSubviews;
 @end
 
+static CGRect ShimLogicalScreenBounds(void) {
+    CGRect b = gRootVC ? gRootVC.view.bounds : CGRectMake(0, 0, 1376, 1032);
+    UIScreen *scr = gRootVC.view.window.windowScene.screen ?: UIScreen.mainScreen;
+    CGFloat ds = (scr && scr.nativeScale > 0.1) ? scr.nativeScale
+                 : (gRootVC ? gRootVC.view.traitCollection.displayScale : 2.0);
+    if (ds <= 0.1) ds = 2.0;
+    if (scr && scr.nativeBounds.size.width >= 64.0 && scr.nativeBounds.size.height >= 64.0) {
+        CGSize nb = scr.nativeBounds.size;
+        CGFloat natW = (b.size.width >= b.size.height) ? MAX(nb.width, nb.height) : MIN(nb.width, nb.height);
+        CGFloat natH = (b.size.width >= b.size.height) ? MIN(nb.width, nb.height) : MAX(nb.width, nb.height);
+        if (b.size.width * ds > natW + 1.0 || b.size.height * ds > natH + 1.0) {
+            CGFloat k = MIN(natW / (b.size.width * ds), natH / (b.size.height * ds));
+            b.size.width = floor(b.size.width * k + 0.5);
+            b.size.height = floor(b.size.height * k + 0.5);
+        }
+    }
+    double s = ShimEnhancerRenderScale();
+    if (s >= 0.99) return b;
+    size_t pw = ((size_t)llround(b.size.width * ds * s) + 2) & ~3ULL;
+    size_t ph = ((size_t)llround(b.size.height * ds * s) + 2) & ~3ULL;
+    if (pw < 256) pw = 256;
+    if (ph < 256) ph = 256;
+    return CGRectMake(0, 0, (CGFloat)pw / ds, (CGFloat)ph / ds);
+}
+
 @implementation NSView
 SHIM_RESOLVE
 - (instancetype)initWithFrame:(CGRect)frame {
@@ -188,11 +279,20 @@ SHIM_RESOLVE
     return self;
 }
 - (instancetype)init { return [self initWithFrame:CGRectZero]; }
+- (void)setFrame:(CGRect)frame {
+    _frame = frame;
+    BOOL isRootHost = gRootVC && (_hostView.superview == gRootVC.view || (!_superview && _window != nil));
+    CGRect hostFrame = isRootHost ? gRootVC.view.bounds : frame;
+    if (!CGRectEqualToRect(_hostView.frame, hostFrame)) _hostView.frame = hostFrame;
+    CGRect b = isRootHost ? gRootVC.view.bounds : CGRectMake(0, 0, frame.size.width, frame.size.height);
+    if (!CGRectEqualToRect(_layer.frame, b)) _layer.frame = b;
+}
 - (CGRect)bounds { return CGRectMake(0, 0, _frame.size.width, _frame.size.height); }
 - (void)setLayer:(CALayer *)layer {
     [_layer removeFromSuperlayer];
     _layer = layer;
-    layer.frame = _hostView.bounds;
+    BOOL isRootHost = gRootVC && (_hostView.superview == gRootVC.view || (!_superview && _window != nil));
+    layer.frame = isRootHost ? gRootVC.view.bounds : _hostView.bounds;
     if ([layer isKindOfClass:CAMetalLayer.class]) {
         layer.opaque = YES;  // lets iOS skip blending the game's frames
         // Metal HUD follows one layer; pin it to each layer that actually goes on screen.
@@ -246,6 +346,16 @@ SHIM_RESOLVE
 - (void)removeTrackingArea:(id)area {}
 - (NSArray *)trackingAreas { return @[]; }
 - (BOOL)isFlipped { return NO; }
+- (void)setWantsBestResolutionOpenGLSurface:(BOOL)flag {}
+- (void)setAcceptsTouchEvents:(BOOL)flag {}
+- (CGRect)convertRectToBacking:(CGRect)r {
+    CGFloat s = gRootVC ? gRootVC.view.traitCollection.displayScale : 2.0;
+    return CGRectMake(r.origin.x * s, r.origin.y * s, r.size.width * s, r.size.height * s);
+}
+- (CGRect)convertRectFromBacking:(CGRect)r {
+    CGFloat s = gRootVC ? gRootVC.view.traitCollection.displayScale : 2.0;
+    return s > 0 ? CGRectMake(r.origin.x / s, r.origin.y / s, r.size.width / s, r.size.height / s) : r;
+}
 @end
 
 @interface NSViewController : NSResponder
@@ -265,47 +375,129 @@ SHIM_RESOLVE
 - (void)loadView {}
 @end
 
+static void ShimNotify(NSWindow *w, NSString *name);
+static NSTimeInterval gLastTouchClickTime;
+static BOOL gTouchMouseDown;
+
+static const NSTimeInterval kShimMinClickHoldSeconds = 0.055;
+
 @implementation ShimHostView
+- (BOOL)canBecomeFirstResponder { return YES; }
+- (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    if (gRootVC) [gRootVC pressesBegan:presses withEvent:event];
+    else [super pressesBegan:presses withEvent:event];
+}
+- (void)pressesEnded:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    if (gRootVC) [gRootVC pressesEnded:presses withEvent:event];
+    else [super pressesEnded:presses withEvent:event];
+}
+- (void)pressesCancelled:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
+    if (gRootVC) [gRootVC pressesCancelled:presses withEvent:event];
+    else [super pressesCancelled:presses withEvent:event];
+}
 - (void)layoutSubviews {
     [super layoutSubviews];
-    self.nsView.frame = self.bounds;
+    CGRect logicalBounds = ShimLogicalScreenBounds();
+    BOOL resized = !CGSizeEqualToSize(self.nsView.frame.size, logicalBounds.size);
+    if (!CGRectEqualToRect(self.nsView.frame, logicalBounds)) self.nsView.frame = logicalBounds;
     for (CALayer *l in self.layer.sublayers) {
         l.frame = self.bounds;
         l.contentsScale = self.traitCollection.displayScale;
     }
+    if (resized && self.nsView.window && !self.nsView.superview)
+        ShimNotify(self.nsView.window, @"DidResize");
 }
 - (NSEvent *)eventOfType:(NSEventType)type at:(CGPoint)p {
     NSEvent *e = [NSEvent new];
     e.type = type;
-    e.locationInWindow = CGPointMake(p.x, self.bounds.size.height - p.y);  // AppKit origin is bottom-left
+    CGFloat hostW = self.bounds.size.width, hostH = self.bounds.size.height;
+    CGSize viewSize = self.nsView ? self.nsView.bounds.size : self.bounds.size;
+    CGFloat lx = (hostW > 0 && viewSize.width > 0) ? (p.x * (viewSize.width / hostW)) : p.x;
+    CGFloat ly = (hostH > 0 && viewSize.height > 0) ? ((hostH - p.y) * (viewSize.height / hostH)) : (hostH - p.y);
+    e.locationInWindow = CGPointMake(lx, ly);  // AppKit origin is bottom-left
     gMouse = e.locationInWindow;
     e.timestamp = NSProcessInfo.processInfo.systemUptime;
     e.window = self.nsView.window;
-    e.modifierFlags = gModifiers;
+    e.modifierFlags = gModifiers | gStickyModifiers;
     return e;
 }
-- (void)send:(SEL)sel type:(NSEventType)type touches:(NSSet<UITouch *> *)touches {
-    UITouch *t = touches.anyObject;
-    CGPoint p = [t locationInView:self];
-    if (type == NSEventTypeLeftMouseDown) {
-        if (!self.pointerInside) {  // Mac views learn the pointer is over them from their tracking area
-            self.pointerInside = YES;
-            NSEvent *enter = [self eventOfType:8 /* NSEventTypeMouseEntered */ at:p];
-            if ([self.nsView respondsToSelector:@selector(mouseEntered:)]) [self.nsView performSelector:@selector(mouseEntered:) withObject:enter];
-        }
-        ShimDispatch([self eventOfType:NSEventTypeMouseMoved at:p]);  // hover first
-    }
+- (void)dispatchMouseUpAt:(CGPoint)p button:(NSInteger)button tapCount:(NSUInteger)tapCount {
+    NSEventType type = (button == 1) ? NSEventTypeRightMouseUp : NSEventTypeLeftMouseUp;
     NSEvent *e = [self eventOfType:type at:p];
-    e.clickCount = MAX(1, t.tapCount);
+    e.clickCount = MAX(1, (NSInteger)tapCount);
+    e.buttonNumber = button;
+    _mouseDownActive = NO;
+    _mouseUpPending = NO;
+    gTouchMouseDown = NO;
     ShimDispatch(e);
 }
-- (void)touchesBegan:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e {
-    static int n; if (n++ < 3) NSLog(@"SHIM touch began (%d)", n);
-    [self send:@selector(mouseDown:) type:NSEventTypeLeftMouseDown touches:t];
+- (void)flushPendingMouseUpIfNeeded {
+    if (_mouseUpPending) {
+        _pendingUpSeq++;
+        [self dispatchMouseUpAt:_downPoint button:_downButton tapCount:_tapCount];
+    }
 }
-- (void)touchesMoved:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e { [self send:@selector(mouseDragged:) type:NSEventTypeLeftMouseDragged touches:t]; }
-- (void)touchesEnded:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e { [self send:@selector(mouseUp:) type:NSEventTypeLeftMouseUp touches:t]; }
-- (void)touchesCancelled:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e { [self send:@selector(mouseUp:) type:NSEventTypeLeftMouseUp touches:t]; }
+- (void)touchesBegan:(NSSet<UITouch *> *)t withEvent:(UIEvent *)ev {
+    static int n; if (n++ < 3) NSLog(@"SHIM touch began (%d)", n);
+    [self flushPendingMouseUpIfNeeded];
+    UITouch *touch = t.anyObject;
+    CGPoint p = [touch locationInView:self];
+    BOOL secondary = (ev && (ev.buttonMask & UIEventButtonMaskSecondary) != 0);
+    NSInteger button = (gRightClickMode || secondary) ? 1 : 0;
+    _downButton = button;
+    _downPoint = p;
+    _tapCount = MAX(1, (NSUInteger)touch.tapCount);
+    _downTime = CACurrentMediaTime();
+    _mouseDownActive = YES;
+    _mouseUpPending = NO;
+    _pendingUpSeq++;
+    gLastTouchClickTime = _downTime;
+    gTouchMouseDown = YES;
+
+    if (!self.pointerInside) {  // Mac views learn the pointer is over them from their tracking area
+        self.pointerInside = YES;
+        NSEvent *enter = [self eventOfType:8 /* NSEventTypeMouseEntered */ at:p];
+        if ([self.nsView respondsToSelector:@selector(mouseEntered:)]) [self.nsView performSelector:@selector(mouseEntered:) withObject:enter];
+    }
+    ShimDispatch([self eventOfType:NSEventTypeMouseMoved at:p]);  // hover first
+
+    NSEvent *e = [self eventOfType:(button == 1 ? NSEventTypeRightMouseDown : NSEventTypeLeftMouseDown) at:p];
+    e.clickCount = (NSInteger)_tapCount;
+    e.buttonNumber = button;
+    ShimDispatch(e);
+}
+- (void)touchesMoved:(NSSet<UITouch *> *)t withEvent:(UIEvent *)ev {
+    UITouch *touch = t.anyObject;
+    CGPoint p = [touch locationInView:self];
+    _downPoint = p;
+    NSEventType type = (_downButton == 1) ? NSEventTypeRightMouseDragged : NSEventTypeLeftMouseDragged;
+    NSEvent *e = [self eventOfType:type at:p];
+    e.clickCount = MAX(1, touch.tapCount);
+    e.buttonNumber = _downButton;
+    ShimDispatch(e);
+}
+- (void)finishTouches:(NSSet<UITouch *> *)t {
+    UITouch *touch = t.anyObject;
+    CGPoint p = touch ? [touch locationInView:self] : _downPoint;
+    _downPoint = p;
+    if (!_mouseDownActive && !_mouseUpPending) return;
+    NSTimeInterval elapsed = CACurrentMediaTime() - _downTime;
+    if (elapsed >= kShimMinClickHoldSeconds) {
+        [self dispatchMouseUpAt:p button:_downButton tapCount:_tapCount];
+        return;
+    }
+    _mouseUpPending = YES;
+    NSUInteger seq = ++_pendingUpSeq;
+    NSTimeInterval delay = kShimMinClickHoldSeconds - elapsed;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        ShimHostView *strongSelf = weakSelf;
+        if (!strongSelf || !strongSelf.mouseUpPending || strongSelf.pendingUpSeq != seq) return;
+        [strongSelf dispatchMouseUpAt:strongSelf.downPoint button:strongSelf.downButton tapCount:strongSelf.tapCount];
+    });
+}
+- (void)touchesEnded:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e { [self finishTouches:t]; }
+- (void)touchesCancelled:(NSSet<UITouch *> *)t withEvent:(UIEvent *)e { [self finishTouches:t]; }
 
 - (void)didMoveToWindow {
     [super didMoveToWindow];
@@ -353,27 +545,42 @@ typedef struct { CGFloat top, left, bottom, right; } NSEdgeInsets_;  // AppKit's
 @property (nonatomic) CGRect frame;
 @property (nonatomic) BOOL acceptsMouseMovedEvents;
 @property (nonatomic) NSUInteger collectionBehavior, styleMask;
+@property (nonatomic) NSInteger level;
+@property (nonatomic) BOOL miniaturized;
 @property (nonatomic, weak) id shimFirstResponder;
 @end
 
 static void ShimNotify(NSWindow *w, NSString *name) {
     SEL sel = NSSelectorFromString([NSString stringWithFormat:@"window%@:", name]);
     NSNotification *n = [NSNotification notificationWithName:[NSString stringWithFormat:@"NSWindow%@Notification", name] object:w];
-    if ([w.delegate respondsToSelector:sel]) ((void (*)(id, SEL, id))objc_msgSend)(w.delegate, sel, n);
+    id del = w.delegate;
+    if (del && class_getInstanceMethod(object_getClass(del), sel) != NULL)
+        ((void (*)(id, SEL, id))objc_msgSend)(del, sel, n);
     [NSNotificationCenter.defaultCenter postNotification:n];
 }
 
 static void ShimAttach(NSWindow *w) {
     if (!gRootVC || !w.contentView || ![gWindows containsObject:w]) return;
     UIView *v = w.contentView.hostView;
-    if (v.superview == gRootVC.view) return;
-    v.frame = gRootVC.view.bounds;
-    v.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-    [gRootVC.view addSubview:v];
-    w.frame = gRootVC.view.bounds;  // a Mac window becomes the whole screen
+    CGRect uikitBounds = gRootVC.view.bounds;
+    CGRect logicalBounds = ShimLogicalScreenBounds();
+    BOOL wasAttached = (v.superview == gRootVC.view);
+    if (!wasAttached) {
+        v.frame = uikitBounds;
+        v.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        [gRootVC.view addSubview:v];
+    }
+    w.frame = logicalBounds;  // a Mac window becomes the logical scaled screen
+    w.contentView.frame = logicalBounds;
+    if (w.contentView.layer) {
+        w.contentView.layer.frame = uikitBounds;
+        w.contentView.layer.contentsScale = gRootVC.view.traitCollection.displayScale;
+    }
+    if (wasAttached) return;
     ShimNotify(w, @"DidResize");
     ShimNotify(w, @"DidBecomeMain");
     ShimNotify(w, @"DidBecomeKey");
+    [NSNotificationCenter.defaultCenter postNotificationName:@"SHIMOverlayBringToFrontNotification" object:nil];
 }
 
 @implementation NSWindow
@@ -385,7 +592,12 @@ SHIM_RESOLVE
     }
     return self;
 }
-- (void)setContentView:(NSView *)v { _contentView = v; v.window = self; ShimAttach(self); }
+- (void)setContentView:(NSView *)v {
+    _contentView = v;
+    v.window = self;
+    if (gRootVC && v) v.frame = ShimLogicalScreenBounds();
+    ShimAttach(self);
+}
 - (void)setContentViewController:(NSViewController *)vc { _contentViewController = vc; self.contentView = vc.view; }
 - (instancetype)initWithContentRect:(CGRect)rect styleMask:(NSUInteger)style backing:(NSUInteger)backing defer:(BOOL)defer screen:(id)screen {
     return [self initWithContentRect:rect styleMask:style backing:backing defer:defer];
@@ -416,9 +628,34 @@ SHIM_RESOLVE
 - (CGFloat)titlebarHeight { return 0; }
 - (void)setFrame:(CGRect)frame display:(BOOL)display { if (!gRootVC) _frame = frame; }
 - (void)setFrame:(CGRect)frame display:(BOOL)display animate:(BOOL)animate { [self setFrame:frame display:display]; }
-- (void)setContentSize:(CGSize)size { if (!gRootVC) _frame.size = size; }
+- (void)setContentSize:(CGSize)size {
+    CGRect logicalBounds = ShimLogicalScreenBounds();
+    CGRect uikitBounds = gRootVC ? gRootVC.view.bounds : CGRectMake(0, 0, size.width, size.height);
+    CGSize target = gRootVC ? logicalBounds.size : size;
+    _frame.size = target;
+    if (_contentView) {
+        _contentView.frame = CGRectMake(0, 0, target.width, target.height);
+        if (_contentView.layer && gRootVC) {
+            _contentView.layer.frame = uikitBounds;
+            _contentView.layer.contentsScale = gRootVC.view.traitCollection.displayScale;
+        }
+    }
+    ShimNotify(self, @"DidResize");
+}
++ (CGRect)frameRectForContentRect:(CGRect)cRect styleMask:(NSUInteger)mask { return cRect; }
++ (CGRect)contentRectForFrameRect:(CGRect)fRect styleMask:(NSUInteger)mask { return fRect; }
 - (CGRect)contentRectForFrameRect:(CGRect)r { return r; }
 - (CGRect)frameRectForContentRect:(CGRect)r { return r; }
+- (id)standardWindowButton:(NSUInteger)b { return nil; }
+- (void)setOpaque:(BOOL)flag {}
+- (BOOL)isOpaque { return YES; }
+- (void)setRestorable:(BOOL)flag {}
+- (BOOL)isRestorable { return NO; }
+- (void)invalidateRestorableState {}
+- (BOOL)inLiveResize { return NO; }
+- (BOOL)isZoomed { return NO; }
+- (void)setReleasedWhenClosed:(BOOL)flag {}
+- (BOOL)isReleasedWhenClosed { return NO; }
 - (BOOL)isKeyWindow { return [gWindows containsObject:self]; }
 - (void)setDelegate:(id)d {
     _delegate = d;
@@ -440,6 +677,9 @@ SHIM_RESOLVE
         case NSEventTypeLeftMouseDown: sel = @selector(mouseDown:); break;
         case NSEventTypeLeftMouseUp: sel = @selector(mouseUp:); break;
         case NSEventTypeLeftMouseDragged: sel = @selector(mouseDragged:); break;
+        case NSEventTypeRightMouseDown: sel = @selector(rightMouseDown:); break;
+        case NSEventTypeRightMouseUp: sel = @selector(rightMouseUp:); break;
+        case NSEventTypeRightMouseDragged: sel = @selector(rightMouseDragged:); break;
         case NSEventTypeMouseMoved: sel = @selector(mouseMoved:); break;
         case NSEventTypeScrollWheel: sel = @selector(scrollWheel:); break;
         case NSEventTypeKeyDown: sel = @selector(keyDown:); break;
@@ -453,7 +693,26 @@ SHIM_RESOLVE
     ShimAttach(self);
 }
 - (void)orderFront:(id)sender { [self makeKeyAndOrderFront:sender]; }
-- (CGFloat)backingScaleFactor { return gRootVC ? gRootVC.view.traitCollection.displayScale : 2.0; }
+- (CGFloat)backingScaleFactor {
+    return gRootVC ? gRootVC.view.traitCollection.displayScale : 2.0;
+}
+- (CGRect)convertRectToBacking:(CGRect)r {
+    CGFloat s = [self backingScaleFactor];
+    return CGRectMake(r.origin.x * s, r.origin.y * s, r.size.width * s, r.size.height * s);
+}
+- (CGRect)convertRectFromBacking:(CGRect)r {
+    CGFloat s = [self backingScaleFactor];
+    return s > 0 ? CGRectMake(r.origin.x / s, r.origin.y / s, r.size.width / s, r.size.height / s) : r;
+}
+- (CGPoint)convertPointToBacking:(CGPoint)p { CGFloat s = [self backingScaleFactor]; return CGPointMake(p.x * s, p.y * s); }
+- (CGPoint)convertPointFromBacking:(CGPoint)p { CGFloat s = [self backingScaleFactor]; return s > 0 ? CGPointMake(p.x / s, p.y / s) : p; }
+- (NSInteger)windowNumber { return 1; }
+- (void)setVisible:(BOOL)v { [self setIsVisible:v]; }
+- (BOOL)visible { return [self isVisible]; }
+- (BOOL)isMiniaturized { return _miniaturized; }
+- (void)setOneShot:(BOOL)flag {}
+- (void)registerForDraggedTypes:(NSArray *)types {}
+- (CGPoint)mouseLocationOutsideOfEventStream { return gMouse; }
 - (void)close { [self orderOut:nil]; }
 - (void)orderOut:(id)sender { [self.contentView.hostView removeFromSuperview]; [gWindows removeObject:self]; }
 @end
@@ -462,19 +721,32 @@ SHIM_RESOLVE
 SHIM_RESOLVE
 + (instancetype)mainScreen { static NSScreen *s; if (!s) s = [NSScreen new]; return s; }
 + (NSArray *)screens { return @[[self mainScreen]]; }
-- (CGRect)frame { return gRootVC ? gRootVC.view.bounds : CGRectMake(0, 0, 1376, 1032); }
+- (CGRect)frame { return ShimLogicalScreenBounds(); }
 - (CGRect)visibleFrame { return [self frame]; }
 - (NSDictionary *)deviceDescription { return @{@"NSScreenNumber": @1, @"NSDeviceSize": [NSValue valueWithCGSize:[self frame].size]}; }
 - (NSString *)localizedName { return @"iPad"; }
-- (NSInteger)maximumFramesPerSecond { return UIScreen.mainScreen.maximumFramesPerSecond; }
+- (NSInteger)maximumFramesPerSecond {
+    UIScreen *s = gRootVC.view.window.windowScene.screen ?: UIScreen.mainScreen;
+    return s.maximumFramesPerSecond > 0 ? s.maximumFramesPerSecond : 60;
+}
 - (CGFloat)maximumExtendedDynamicRangeColorComponentValue { return 1.0; }
 - (CGFloat)maximumPotentialExtendedDynamicRangeColorComponentValue { return 1.0; }
-- (NSTimeInterval)minimumRefreshInterval { return 1.0 / UIScreen.mainScreen.maximumFramesPerSecond; }
+- (NSTimeInterval)minimumRefreshInterval { return 1.0 / MAX(24, [self maximumFramesPerSecond]); }
 - (NSTimeInterval)maximumRefreshInterval { return 1.0 / 24; }  // ProMotion lower bound
 - (NSTimeInterval)displayUpdateGranularity { return 0; }
 - (CGFloat)maximumReferenceExtendedDynamicRangeColorComponentValue { return 0; }
 - (NSEdgeInsets_)safeAreaInsets { return (NSEdgeInsets_){0, 0, 0, 0}; }
-- (CGFloat)backingScaleFactor { return gRootVC ? gRootVC.view.traitCollection.displayScale : 2.0; }
+- (CGFloat)backingScaleFactor {
+    return gRootVC ? gRootVC.view.traitCollection.displayScale : 2.0;
+}
+- (CGRect)convertRectToBacking:(CGRect)r {
+    CGFloat s = [self backingScaleFactor];
+    return CGRectMake(r.origin.x * s, r.origin.y * s, r.size.width * s, r.size.height * s);
+}
+- (CGRect)convertRectFromBacking:(CGRect)r {
+    CGFloat s = [self backingScaleFactor];
+    return s > 0 ? CGRectMake(r.origin.x / s, r.origin.y / s, r.size.width / s, r.size.height / s) : r;
+}
 @end
 
 // MARK: NSApplication
@@ -522,9 +794,11 @@ __asm__(".text\n.p2align 2\n.private_extern _ShimContextSwitch\n_ShimContextSwit
 static ShimContext gGameContext, gUIKitContext;
 static BOOL gPolling;                           // a game polls: input is queued, not dispatched
 static NSMutableArray<NSEvent *> *gEventQueue;
-static BOOL gUIKitStarted, gUIKitOnFiber;
+static BOOL gUIKitStarted, gUIKitOnFiber, gMacLaunchTriggered;
+static char gGuestImagePath[PATH_MAX];
 static NSEvent *gCurrentEvent;
 static NSUInteger gPresentationOptions;
+static void ShimRunMacLaunchSequence(void);
 
 static void ShimUIKitFiberMain(void) {
     UIApplicationMain(*_NSGetArgc(), *_NSGetArgv(), @"UIApplication", @"ShimAppDelegate");
@@ -585,7 +859,17 @@ SHIM_RESOLVE
 - (NSWindow *)keyWindow { return gWindows.lastObject; }
 - (NSWindow *)mainWindow { return gWindows.lastObject; }
 - (void)run {
-    if (gUIKitStarted) { for (;;) CFRunLoopRun(); }  // UIKit already up (game polled first)
+    if (gUIKitStarted) {
+        if (!gMacLaunchTriggered) {
+            CFRunLoopTimerRef t = CFRunLoopTimerCreateWithHandler(NULL, CFAbsoluteTimeGetCurrent(), 0, 0, 0,
+                                                                  ^(__unused CFRunLoopTimerRef timer) {
+                ShimRunMacLaunchSequence();
+            });
+            CFRunLoopAddTimer(CFRunLoopGetMain(), t, kCFRunLoopCommonModes);
+            CFRelease(t);
+        }
+        for (;;) CFRunLoopRun();  // UIKit already up (game polled first or container host)
+    }
     NSLog(@"SHIM -[NSApplication run] -> UIApplicationMain");
     UIApplicationMain(*_NSGetArgc(), *_NSGetArgv(), @"UIApplication", @"ShimAppDelegate");  // Info.plist NSPrincipalClass is the Mac app class
 }
@@ -609,10 +893,12 @@ SHIM_RESOLVE
 }
 - (NSEvent *)nextEventMatchingMask:(uint64_t)mask untilDate:(NSDate *)date inMode:(NSString *)mode dequeue:(BOOL)dequeue {
     if (!gUIKitStarted) ShimStartUIKitOnFiber();
+    if (!gPolling) { gPolling = YES; if (!gEventQueue) gEventQueue = [NSMutableArray new]; }
     NSEvent *e = ShimTakeEvent(mask, dequeue);
     NSTimeInterval wait = date ? date.timeIntervalSinceNow : 0;
-    while (!e) {  // let iOS deliver input (our touch/key handlers queue it), until an event or the date
-        CFRunLoopRunInMode(kCFRunLoopDefaultMode, MAX(0, MIN(wait, 0.25)), true);
+    while (!e || ShimBgGateIsBlocked()) {  // let iOS deliver input and suspend the frame loop cleanly when backgrounded
+        CFRunLoopRunInMode(kCFRunLoopDefaultMode, MAX(0, MIN(ShimBgGateIsBlocked() ? 0.05 : wait, 0.25)), true);
+        if (ShimBgGateIsBlocked()) continue;
         e = ShimTakeEvent(mask, dequeue);
         wait = date ? date.timeIntervalSinceNow : 0;
         if (wait <= 0) break;
@@ -632,7 +918,28 @@ SHIM_RESOLVE
 // The class in the main executable that adopts NSApplicationDelegate (matched by protocol name).
 static NSString *ExeDelegateClass(void) {
     unsigned n = 0;
-    const char **names = objc_copyClassNamesForImage(_dyld_get_image_name(0), &n);
+    const char *img = gGuestImagePath[0] ? gGuestImagePath : _dyld_get_image_name(0);
+    const char **names = objc_copyClassNamesForImage(img, &n);
+    if ((!names || n == 0) && gGuestImagePath[0]) {
+        free(names);
+        names = NULL;
+        n = 0;
+        const char *slash = strrchr(gGuestImagePath, '/');
+        size_t slen = slash ? strlen(slash) : 0;
+        uint32_t count = _dyld_image_count();
+        for (uint32_t k = 0; k < count; k++) {
+            const char *cand = _dyld_get_image_name(k);
+            if (!cand) continue;
+            size_t clen = strlen(cand);
+            if (!strcmp(cand, gGuestImagePath) || (slash && clen >= slen && !strcmp(cand + clen - slen, slash))) {
+                names = objc_copyClassNamesForImage(cand, &n);
+                if (names && n > 0) break;
+                free(names);
+                names = NULL;
+                n = 0;
+            }
+        }
+    }
     NSString *found = nil;
     for (unsigned i = 0; i < n && !found; i++) {
         unsigned pc = 0;
@@ -642,6 +949,25 @@ static NSString *ExeDelegateClass(void) {
         free(ps);
     }
     free(names);
+    if (!found) {
+        const char *bundlePath = NSBundle.mainBundle.bundlePath.fileSystemRepresentation;
+        size_t blen = bundlePath ? strlen(bundlePath) : 0;
+        uint32_t count = _dyld_image_count();
+        for (uint32_t k = 0; k < count && !found; k++) {
+            const char *cand = _dyld_get_image_name(k);
+            if (!cand || !blen || !strstr(cand, bundlePath)) continue;
+            unsigned cn = 0;
+            const char **cnames = objc_copyClassNamesForImage(cand, &cn);
+            for (unsigned i = 0; i < cn && !found; i++) {
+                unsigned pc = 0;
+                Protocol * __unsafe_unretained *ps = class_copyProtocolList(objc_getClass(cnames[i]), &pc);
+                for (unsigned j = 0; j < pc; j++)
+                    if (!strcmp(protocol_getName(ps[j]), "NSApplicationDelegate")) found = @(cnames[i]);
+                free(ps);
+            }
+            free(cnames);
+        }
+    }
     return found;
 }
 
@@ -680,7 +1006,7 @@ __attribute__((visibility("default"))) int NSApplicationMain(int argc, const cha
     NSString *delegateName = info[@"SHIMAppDelegate"] ?: NibDelegateClass(info[@"NSMainNibFile"]);
     static id delegate;  // nib top-level objects are retained by the nib owner; keep it alive
     delegate = [NSClassFromString(delegateName) new];
-    NSLog(@"SHIM NSApplicationMain principal=%@ delegate=%@ (%@)", principal, delegateName, delegate);
+    NSLog(@"SHIM NSApplicationMain principal=%@ delegate=%@ (%@)", NSStringFromClass(principal), delegateName, delegate);
     app.delegate = delegate;
     [app run];
     return 0;
@@ -701,10 +1027,27 @@ static int ShimMacKeyCode(long hid) {
     switch (hid) {
         case 40: return 36;  case 41: return 53;  case 42: return 51;  case 43: return 48;  case 44: return 49;
         case 45: return 27;  case 46: return 24;  case 47: return 33;  case 48: return 30;  case 49: return 42;
+        case 50: return 42;  // ISO # / ~
         case 51: return 41;  case 52: return 39;  case 53: return 50;  case 54: return 43;  case 55: return 47;
-        case 56: return 44;  case 57: return 57;  case 74: return 115; case 75: return 116; case 76: return 117;
+        case 56: return 44;  case 57: return 57;
+        case 70: return 105; // PrintScreen / F13
+        case 71: return 107; // ScrollLock / F14
+        case 72: return 113; // Pause / F15
+        case 73: return 114; // Insert / Help
+        case 74: return 115; case 75: return 116; case 76: return 117;
         case 77: return 119; case 78: return 121; case 79: return 124; case 80: return 123; case 81: return 125;
-        case 82: return 126; case 224: return 59; case 225: return 56; case 226: return 58; case 227: return 55;
+        case 82: return 126;
+        case 83: return 71;  // NumLock / Clear
+        case 84: return 75;  case 85: return 67;  case 86: return 78;  case 87: return 69;  case 88: return 76;
+        case 89: return 83;  case 90: return 84;  case 91: return 85;  case 92: return 86;  case 93: return 87;
+        case 94: return 88;  case 95: return 89;  case 96: return 91;  case 97: return 92;  case 98: return 82;
+        case 99: return 65;
+        case 100: return 10; // ISO Non-US backslash
+        case 101: return 110;// Menu / Application
+        case 103: return 81; // Keypad =
+        case 104: return 105; case 105: return 107; case 106: return 113; case 107: return 106;
+        case 108: return 64;  case 109: return 79;  case 110: return 80;  case 111: return 90;
+        case 224: return 59; case 225: return 56; case 226: return 58; case 227: return 55;
         case 228: return 62; case 229: return 60; case 230: return 61; case 231: return 54;
     }
     return -1;
@@ -753,61 +1096,43 @@ static NSUInteger ShimMacModifiers(UIKeyModifierFlags f) {
 
 @interface ShimAppDelegate : UIResponder <UIApplicationDelegate>
 @end
-@implementation ShimAppDelegate
-@end
-
 @interface ShimSceneDelegate : UIResponder <UIWindowSceneDelegate>
 @property (nonatomic, strong) UIWindow *window;
 @end
-
-@implementation ShimSceneDelegate
-- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options {
-    self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
-    gRootVC = [ShimViewController new];
-    gRootVC.view.backgroundColor = UIColor.blackColor;
-    self.window.rootViewController = gRootVC;
-    [self.window makeKeyAndVisible];
-    for (NSWindow *w in gWindows) ShimAttach(w);
-
-    static BOOL launched;
-    if (launched) return;
-    launched = YES;
-    // Run the Mac app's launch code after the scene is up: iOS kills apps whose first scene
-    // takes ~20 s to connect, and Mac games do heavy setup in applicationDidFinishLaunching.
-    dispatch_async(dispatch_get_main_queue(), ^{ [self finishMacLaunch]; });
+@implementation ShimAppDelegate
+- (UISceneConfiguration *)application:(UIApplication *)application
+configurationForConnectingSceneSession:(UISceneSession *)connectingSceneSession
+                             options:(UISceneConnectionOptions *)options {
+    UISceneConfiguration *cfg = [[UISceneConfiguration alloc] initWithName:nil sessionRole:connectingSceneSession.role];
+    cfg.delegateClass = ShimSceneDelegate.class;
+    return cfg;
 }
+@end
 
 // Foreground/background -> the Mac app-activation notifications games pause/resume on.
 static void ShimPostApp(NSString *name, SEL delegateSel) {
     NSApplication *app = NSApp;
     NSNotification *n = [NSNotification notificationWithName:name object:app];
-    if ([app.delegate respondsToSelector:delegateSel]) [app.delegate performSelector:delegateSel withObject:n];
+    id del = app.delegate;
+    if (del && class_getInstanceMethod(object_getClass(del), delegateSel) != NULL)
+        ((void (*)(id, SEL, id))objc_msgSend)(del, delegateSel, n);
     [NSNotificationCenter.defaultCenter postNotification:n];
 }
-- (void)sceneWillResignActive:(UIScene *)scene {
-    NSLog(@"SHIM scene sceneWillResignActive (app state %ld)", (long)UIApplication.sharedApplication.applicationState);
-    ShimPostApp(@"NSApplicationWillResignActiveNotification", @selector(applicationWillResignActive:));
-    ShimPostApp(@"NSApplicationDidResignActiveNotification", @selector(applicationDidResignActive:));
-    ShimWorkspaceActivation(NO);
-}
-- (void)sceneDidEnterBackground:(UIScene *)scene {
-    NSLog(@"SHIM scene sceneDidEnterBackground (app state %ld)", (long)UIApplication.sharedApplication.applicationState);
-    ShimPostApp(@"NSApplicationWillHideNotification", @selector(applicationWillHide:));
-    ShimPostApp(@"NSApplicationDidHideNotification", @selector(applicationDidHide:));
-}
-- (void)sceneWillEnterForeground:(UIScene *)scene {
-    NSLog(@"SHIM scene sceneWillEnterForeground (app state %ld)", (long)UIApplication.sharedApplication.applicationState);
-    ShimPostApp(@"NSApplicationWillUnhideNotification", @selector(applicationWillUnhide:));
-    ShimPostApp(@"NSApplicationDidUnhideNotification", @selector(applicationDidUnhide:));
-}
-- (void)sceneDidBecomeActive:(UIScene *)scene {
-    NSLog(@"SHIM scene sceneDidBecomeActive (app state %ld)", (long)UIApplication.sharedApplication.applicationState);
-    ShimPostApp(@"NSApplicationWillBecomeActiveNotification", @selector(applicationWillBecomeActive:));
-    ShimPostApp(@"NSApplicationDidBecomeActiveNotification", @selector(applicationDidBecomeActive:));
-    ShimWorkspaceActivation(YES);
+
+static void ShimCallAppDelegate(NSString *name, SEL delegateSel) {
+    NSApplication *app = NSApp;
+    id del = app.delegate;
+    if (del && class_getInstanceMethod(object_getClass(del), delegateSel) != NULL)
+        ((void (*)(id, SEL, id))objc_msgSend)(del, delegateSel, [NSNotification notificationWithName:name object:app]);
 }
 
-- (void)finishMacLaunch {
+static void ShimNotifyAllWindows(NSString *suffix) {
+    for (NSWindow *w in [gWindows copy]) ShimNotify(w, suffix);
+}
+
+static void ShimRunMacLaunchSequence(void) {
+    if (gMacLaunchTriggered) return;
+    gMacLaunchTriggered = YES;
     NSApplication *app = NSApp;
     NSNotification *will = [NSNotification notificationWithName:NSApplicationWillFinishLaunchingNotification object:app];
     NSNotification *did = [NSNotification notificationWithName:NSApplicationDidFinishLaunchingNotification object:app];
@@ -849,6 +1174,200 @@ static void ShimPostApp(NSString *name, SEL delegateSel) {
     CFRunLoopAddTimer(CFRunLoopGetMain(), t, kCFRunLoopCommonModes);
     CFRelease(t);
 }
+
+__attribute__((visibility("default")))
+void ShimSetGuestImagePath(const char *guestImagePath) {
+    if (guestImagePath && guestImagePath[0]) {
+        char resolved[PATH_MAX];
+        const char *use = realpath(guestImagePath, resolved) ? resolved : guestImagePath;
+        strlcpy(gGuestImagePath, use, sizeof gGuestImagePath);
+    } else {
+        gGuestImagePath[0] = 0;
+    }
+}
+
+static void ShimWireGCMouseFallback(GCMouse *mouse) {
+    GCMouseInput *mi = mouse.mouseInput;
+    if (!mi) return;
+    static NSTimeInterval gGcDownTime[2];
+    static BOOL gGcDownActive[2];
+    static void (^const emitBtn)(NSInteger, BOOL) = ^(NSInteger btn, BOOL pressed) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            NSTimeInterval now = CACurrentMediaTime();
+            // Dedup when UIKit indirect touch already handled the same click.
+            if (pressed && (gTouchMouseDown || (now - gLastTouchClickTime) < 0.025)) return;
+            if (!pressed && !gGcDownActive[btn]) return;
+            NSEvent *e = [NSEvent new];
+            e.window = gWindows.lastObject;
+            e.locationInWindow = gMouse;
+            e.timestamp = NSProcessInfo.processInfo.systemUptime;
+            e.modifierFlags = gModifiers | gStickyModifiers;
+            e.clickCount = 1;
+            e.buttonNumber = btn;
+            if (pressed) {
+                gGcDownActive[btn] = YES;
+                gGcDownTime[btn] = now;
+                e.type = (btn == 1) ? NSEventTypeRightMouseDown : NSEventTypeLeftMouseDown;
+                ShimDispatch(e);
+            } else {
+                NSTimeInterval elapsed = now - gGcDownTime[btn];
+                NSTimeInterval delay = elapsed < kShimMinClickHoldSeconds ? (kShimMinClickHoldSeconds - elapsed) : 0;
+                void (^sendUp)(void) = ^{
+                    if (!gGcDownActive[btn]) return;
+                    gGcDownActive[btn] = NO;
+                    NSEvent *up = [NSEvent new];
+                    up.window = gWindows.lastObject;
+                    up.locationInWindow = gMouse;
+                    up.timestamp = NSProcessInfo.processInfo.systemUptime;
+                    up.modifierFlags = gModifiers | gStickyModifiers;
+                    up.clickCount = 1;
+                    up.buttonNumber = btn;
+                    up.type = (btn == 1) ? NSEventTypeRightMouseUp : NSEventTypeLeftMouseUp;
+                    ShimDispatch(up);
+                };
+                if (delay > 0) dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), sendUp);
+                else sendUp();
+            }
+        });
+    };
+    if (mi.leftButton) {
+        mi.leftButton.pressedChangedHandler = ^(GCControllerButtonInput *b, float value, BOOL pressed) {
+            (void)b; (void)value;
+            emitBtn(gRightClickMode ? 1 : 0, pressed);
+        };
+    }
+    if (mi.rightButton) {
+        mi.rightButton.pressedChangedHandler = ^(GCControllerButtonInput *b, float value, BOOL pressed) {
+            (void)b; (void)value;
+            emitBtn(1, pressed);
+        };
+    }
+}
+
+__attribute__((visibility("default")))
+void ShimAttachGameHostWindow(UIWindow *window, const char *guestImagePath) {
+    ShimSetGuestImagePath(guestImagePath);
+    gMacLaunchTriggered = NO;
+    gRootVC = [ShimViewController new];
+    gRootVC.view.backgroundColor = UIColor.blackColor;
+    window.rootViewController = gRootVC;
+    [window makeKeyAndVisible];
+    ShimSetActiveGameScreen(window.windowScene.screen);
+    if ([window.windowScene.session.role isEqualToString:UIWindowSceneSessionRoleApplication]) {
+        ShimRegisterExternalAccessoryOnVC(gRootVC);
+    }
+    ShimRefreshScreenSnapshotNow();
+    for (NSWindow *w in gWindows) ShimAttach(w);
+    gUIKitStarted = YES;
+
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        for (GCMouse *m in GCMouse.mice) ShimWireGCMouseFallback(m);
+        NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+        [nc addObserverForName:GCMouseDidConnectNotification object:nil queue:NSOperationQueue.mainQueue
+                    usingBlock:^(NSNotification *n) {
+            if ([n.object isKindOfClass:GCMouse.class]) ShimWireGCMouseFallback((GCMouse *)n.object);
+        }];
+        [nc addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:NSOperationQueue.mainQueue
+                    usingBlock:^(__unused NSNotification *n) {
+            ShimPostApp(@"NSApplicationWillResignActiveNotification", @selector(applicationWillResignActive:));
+            ShimPostApp(@"NSApplicationDidResignActiveNotification", @selector(applicationDidResignActive:));
+            ShimWorkspaceActivation(NO);
+            ShimNotifyAllWindows(@"DidResignKey");
+            ShimNotifyAllWindows(@"DidResignMain");
+        }];
+        [nc addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:NSOperationQueue.mainQueue
+                    usingBlock:^(__unused NSNotification *n) {
+            for (NSWindow *w in [gWindows copy]) w.miniaturized = YES;
+            ShimNotifyAllWindows(@"DidMiniaturize");
+            ShimPostApp(@"NSApplicationWillHideNotification", @selector(applicationWillHide:));
+            ShimPostApp(@"NSApplicationDidHideNotification", @selector(applicationDidHide:));
+            ShimCallAppDelegate(@"UIApplicationDidEnterBackgroundNotification", @selector(applicationDidEnterBackground:));
+            ShimBgGateEnter("appkit-didEnterBackground");
+        }];
+        [nc addObserverForName:UIApplicationWillEnterForegroundNotification object:nil queue:NSOperationQueue.mainQueue
+                    usingBlock:^(__unused NSNotification *n) {
+            ShimBgGateLeave("appkit-willEnterForeground");
+            ShimPostApp(@"NSApplicationWillUnhideNotification", @selector(applicationWillUnhide:));
+            ShimPostApp(@"NSApplicationDidUnhideNotification", @selector(applicationDidUnhide:));
+            ShimCallAppDelegate(@"UIApplicationWillEnterForegroundNotification", @selector(applicationWillEnterForeground:));
+            for (NSWindow *w in [gWindows copy]) w.miniaturized = NO;
+            ShimNotifyAllWindows(@"DidDeminiaturize");
+        }];
+        [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue
+                    usingBlock:^(__unused NSNotification *n) {
+            ShimBgGateLeave("appkit-didBecomeActive");
+            ShimPostApp(@"NSApplicationWillBecomeActiveNotification", @selector(applicationWillBecomeActive:));
+            ShimPostApp(@"NSApplicationDidBecomeActiveNotification", @selector(applicationDidBecomeActive:));
+            ShimWorkspaceActivation(YES);
+            ShimNotifyAllWindows(@"DidBecomeMain");
+            ShimNotifyAllWindows(@"DidBecomeKey");
+        }];
+        [nc addObserverForName:UIApplicationWillTerminateNotification object:nil queue:NSOperationQueue.mainQueue
+                    usingBlock:^(__unused NSNotification *n) {
+            ShimPostApp(@"NSApplicationWillTerminateNotification", @selector(applicationWillTerminate:));
+        }];
+    });
+    [NSNotificationCenter.defaultCenter postNotificationName:@"SHIMOverlayBringToFrontNotification" object:nil];
+}
+
+@implementation ShimSceneDelegate
+- (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options {
+    self.window = [[UIWindow alloc] initWithWindowScene:(UIWindowScene *)scene];
+    gRootVC = [ShimViewController new];
+    gRootVC.view.backgroundColor = UIColor.blackColor;
+    self.window.rootViewController = gRootVC;
+    [self.window makeKeyAndVisible];
+    ShimRegisterExternalAccessoryOnVC(gRootVC);
+    for (NSWindow *w in gWindows) ShimAttach(w);
+
+    static BOOL launched;
+    if (launched) return;
+    launched = YES;
+    // Run the Mac app's launch code after the scene is up: iOS kills apps whose first scene
+    // takes ~20 s to connect, and Mac games do heavy setup in applicationDidFinishLaunching.
+    dispatch_async(dispatch_get_main_queue(), ^{ [self finishMacLaunch]; });
+}
+
+- (void)sceneWillResignActive:(UIScene *)scene {
+    NSLog(@"SHIM scene sceneWillResignActive (app state %ld)", (long)UIApplication.sharedApplication.applicationState);
+    ShimPostApp(@"NSApplicationWillResignActiveNotification", @selector(applicationWillResignActive:));
+    ShimPostApp(@"NSApplicationDidResignActiveNotification", @selector(applicationDidResignActive:));
+    ShimWorkspaceActivation(NO);
+    ShimNotifyAllWindows(@"DidResignKey");
+    ShimNotifyAllWindows(@"DidResignMain");
+}
+- (void)sceneDidEnterBackground:(UIScene *)scene {
+    NSLog(@"SHIM scene sceneDidEnterBackground (app state %ld)", (long)UIApplication.sharedApplication.applicationState);
+    for (NSWindow *w in [gWindows copy]) w.miniaturized = YES;
+    ShimNotifyAllWindows(@"DidMiniaturize");
+    ShimPostApp(@"NSApplicationWillHideNotification", @selector(applicationWillHide:));
+    ShimPostApp(@"NSApplicationDidHideNotification", @selector(applicationDidHide:));
+    ShimCallAppDelegate(@"UIApplicationDidEnterBackgroundNotification", @selector(applicationDidEnterBackground:));
+    ShimBgGateEnter("scene-didEnterBackground");
+}
+- (void)sceneWillEnterForeground:(UIScene *)scene {
+    NSLog(@"SHIM scene sceneWillEnterForeground (app state %ld)", (long)UIApplication.sharedApplication.applicationState);
+    ShimBgGateLeave("scene-willEnterForeground");
+    ShimPostApp(@"NSApplicationWillUnhideNotification", @selector(applicationWillUnhide:));
+    ShimPostApp(@"NSApplicationDidUnhideNotification", @selector(applicationDidUnhide:));
+    ShimCallAppDelegate(@"UIApplicationWillEnterForegroundNotification", @selector(applicationWillEnterForeground:));
+    for (NSWindow *w in [gWindows copy]) w.miniaturized = NO;
+    ShimNotifyAllWindows(@"DidDeminiaturize");
+}
+- (void)sceneDidBecomeActive:(UIScene *)scene {
+    NSLog(@"SHIM scene sceneDidBecomeActive (app state %ld)", (long)UIApplication.sharedApplication.applicationState);
+    ShimBgGateLeave("scene-didBecomeActive");
+    ShimPostApp(@"NSApplicationWillBecomeActiveNotification", @selector(applicationWillBecomeActive:));
+    ShimPostApp(@"NSApplicationDidBecomeActiveNotification", @selector(applicationDidBecomeActive:));
+    ShimWorkspaceActivation(YES);
+    ShimNotifyAllWindows(@"DidBecomeMain");
+    ShimNotifyAllWindows(@"DidBecomeKey");
+}
+
+- (void)finishMacLaunch {
+    ShimRunMacLaunchSequence();
+}
 @end
 
 // MARK: NSAlert (logged; no UI yet)
@@ -858,6 +1377,27 @@ static void ShimPostApp(NSString *name, SEL delegateSel) {
 @property (nonatomic, copy) NSString *informativeText;
 @end
 
+__attribute__((visibility("default"))) UIViewController *ShimGetRootVC(void) { return gRootVC; }
+__attribute__((visibility("default"))) void ShimSetRightClickMode(BOOL on) { gRightClickMode = on; }
+__attribute__((visibility("default"))) BOOL ShimGetRightClickMode(void) { return gRightClickMode; }
+__attribute__((visibility("default"))) void ShimSetStickyModifiers(NSUInteger mask) { gStickyModifiers = mask; }
+__attribute__((visibility("default"))) NSUInteger ShimGetStickyModifiers(void) { return gStickyModifiers; }
+
+__attribute__((visibility("default")))
+void ShimInjectKey(unsigned short keyCode, NSString *chars, BOOL down) {
+    NSEvent *e = [NSEvent new];
+    e.type = down ? NSEventTypeKeyDown : NSEventTypeKeyUp;
+    e.keyCode = keyCode;
+    e.characters = chars ?: @"";
+    e.charactersIgnoringModifiers = chars ?: @"";
+    e.modifierFlags = gModifiers | gStickyModifiers;
+    e.timestamp = NSProcessInfo.processInfo.systemUptime;
+    e.locationInWindow = gMouse;
+    e.window = gWindows.lastObject;
+    ShimDispatch(e);
+}
+
+
 @implementation NSAlert
 SHIM_RESOLVE
 - (id)addButtonWithTitle:(NSString *)title { NSLog(@"SHIM NSAlert button: %@", title); return nil; }
@@ -865,4 +1405,170 @@ SHIM_RESOLVE
     NSLog(@"SHIM NSAlert runModal: %@ | %@", self.messageText, self.informativeText);
     return 1000;  // NSAlertFirstButtonReturn
 }
+@end
+
+@interface NSImageRep : NSObject
+@property (nonatomic) CGSize size;
+@property (nonatomic) NSInteger pixelsWide, pixelsHigh;
+@property (nonatomic) BOOL hasAlpha;
+@property (nonatomic) NSInteger bitsPerSample;
+@property (nonatomic, copy) NSString *colorSpaceName;
+@end
+@implementation NSImageRep
+SHIM_RESOLVE
+@end
+
+@interface NSBitmapImageRep : NSImageRep {
+    NSMutableData *_bitmapStorage;
+}
+@property (nonatomic) NSInteger samplesPerPixel, bytesPerRow, bitsPerPixel;
+@property (nonatomic) BOOL planar;
+@property (nonatomic) NSUInteger bitmapFormat;
+@end
+@implementation NSBitmapImageRep
+SHIM_RESOLVE
+- (instancetype)initWithBitmapDataPlanes:(unsigned char **)planes
+                              pixelsWide:(NSInteger)width
+                              pixelsHigh:(NSInteger)height
+                           bitsPerSample:(NSInteger)bps
+                         samplesPerPixel:(NSInteger)spp
+                                hasAlpha:(BOOL)alpha
+                                isPlanar:(BOOL)isPlanar
+                          colorSpaceName:(NSString *)colorSpaceName
+                            bitmapFormat:(NSUInteger)bitmapFormat
+                             bytesPerRow:(NSInteger)rBytes
+                            bitsPerPixel:(NSInteger)pBits {
+    if ((self = [super init])) {
+        self.pixelsWide = MAX(0, width);
+        self.pixelsHigh = MAX(0, height);
+        self.bitsPerSample = bps > 0 ? bps : 8;
+        self.hasAlpha = alpha;
+        self.colorSpaceName = colorSpaceName;
+        self.size = CGSizeMake(self.pixelsWide, self.pixelsHigh);
+        _samplesPerPixel = spp > 0 ? spp : (alpha ? 4 : 3);
+        _planar = isPlanar;
+        _bitmapFormat = bitmapFormat;
+        _bitsPerPixel = pBits > 0 ? pBits : self.bitsPerSample * (isPlanar ? 1 : _samplesPerPixel);
+        _bytesPerRow = rBytes > 0 ? rBytes : (self.pixelsWide * _bitsPerPixel + 7) / 8;
+        NSUInteger total = (NSUInteger)_bytesPerRow * (NSUInteger)self.pixelsHigh;
+        _bitmapStorage = [NSMutableData dataWithLength:MAX(total, (NSUInteger)64)];
+        if (planes && planes[0] && total > 0) {
+            memcpy(_bitmapStorage.mutableBytes, planes[0], total);
+        }
+    }
+    return self;
+}
+- (instancetype)initWithBitmapDataPlanes:(unsigned char **)planes
+                              pixelsWide:(NSInteger)width
+                              pixelsHigh:(NSInteger)height
+                           bitsPerSample:(NSInteger)bps
+                         samplesPerPixel:(NSInteger)spp
+                                hasAlpha:(BOOL)alpha
+                                isPlanar:(BOOL)isPlanar
+                          colorSpaceName:(NSString *)colorSpaceName
+                             bytesPerRow:(NSInteger)rBytes
+                            bitsPerPixel:(NSInteger)pBits {
+    return [self initWithBitmapDataPlanes:planes pixelsWide:width pixelsHigh:height
+                            bitsPerSample:bps samplesPerPixel:spp hasAlpha:alpha
+                                 isPlanar:isPlanar colorSpaceName:colorSpaceName
+                             bitmapFormat:0 bytesPerRow:rBytes bitsPerPixel:pBits];
+}
+- (unsigned char *)bitmapData {
+    if (!_bitmapStorage) _bitmapStorage = [NSMutableData dataWithLength:64];
+    return (unsigned char *)_bitmapStorage.mutableBytes;
+}
+- (void)getBitmapDataPlanes:(unsigned char **)data {
+    if (data) data[0] = [self bitmapData];
+}
+- (BOOL)isPlanar { return _planar; }
+@end
+
+@interface NSImage : NSObject {
+    NSMutableArray *_reps;
+}
+@property (nonatomic) CGSize size;
+@end
+@implementation NSImage
+SHIM_RESOLVE
++ (instancetype)imageNamed:(NSString *)name { return [self new]; }
+- (instancetype)initByReferencingFile:(NSString *)fileName {
+    if (!fileName || ![NSFileManager.defaultManager fileExistsAtPath:fileName]) return nil;
+    return [super init];
+}
+- (instancetype)initWithContentsOfFile:(NSString *)fileName {
+    if (!fileName || ![NSFileManager.defaultManager fileExistsAtPath:fileName]) return nil;
+    return [super init];
+}
+- (instancetype)initWithSize:(CGSize)size {
+    if ((self = [super init])) _size = size;
+    return self;
+}
+- (void)addRepresentation:(NSImageRep *)rep {
+    if (!rep) return;
+    if (!_reps) _reps = [NSMutableArray new];
+    [_reps addObject:rep];
+}
+- (NSArray *)representations {
+    if (_reps.count) return [_reps copy];
+    NSImageRep *rep = [NSImageRep new];
+    rep.size = _size;
+    return @[rep];
+}
+- (BOOL)isValid { return YES; }
+@end
+
+@interface NSCursor : NSObject
+@property (nonatomic, strong) NSImage *image;
+@property (nonatomic) CGPoint hotSpot;
+@end
+@implementation NSCursor
+SHIM_RESOLVE
++ (NSCursor *)arrowCursor { static NSCursor *c; if (!c) c = [NSCursor new]; return c; }
++ (void)hide {}
++ (void)unhide {}
++ (void)setHiddenUntilMouseMoves:(BOOL)flag {}
++ (void)pop {}
+- (instancetype)initWithImage:(NSImage *)newImage hotSpot:(CGPoint)aPoint {
+    if ((self = [super init])) { _image = newImage; _hotSpot = aPoint; }
+    return self;
+}
+- (instancetype)initWithImage:(NSImage *)newImage foregroundColorHint:(id)fg backgroundColorHint:(id)bg hotSpot:(CGPoint)aPoint {
+    return [self initWithImage:newImage hotSpot:aPoint];
+}
+- (void)set {}
+- (void)push {}
+@end
+
+@interface NSTrackingArea : NSObject
+@property (nonatomic, readonly) CGRect rect;
+@property (nonatomic, readonly) NSUInteger options;
+@property (nonatomic, readonly, weak) id owner;
+@property (nonatomic, readonly, copy) NSDictionary *userInfo;
+@end
+@implementation NSTrackingArea
+SHIM_RESOLVE
+- (instancetype)initWithRect:(CGRect)rect options:(NSUInteger)options owner:(id)owner userInfo:(NSDictionary *)userInfo {
+    if ((self = [super init])) { _rect = rect; _options = options; _owner = owner; _userInfo = [userInfo copy]; }
+    return self;
+}
+@end
+
+@interface NSPasteboard : NSObject
+@end
+@implementation NSPasteboard
+SHIM_RESOLVE
++ (instancetype)generalPasteboard { static id pb; if (!pb) pb = [self new]; return pb; }
+- (NSInteger)changeCount { return (NSInteger)UIPasteboard.generalPasteboard.changeCount; }
+- (NSString *)stringForType:(NSString *)t { return UIPasteboard.generalPasteboard.string; }
+- (BOOL)setString:(NSString *)s forType:(NSString *)t { UIPasteboard.generalPasteboard.string = s; return YES; }
+- (NSInteger)clearContents { UIPasteboard.generalPasteboard.string = @""; return 1; }
+- (NSArray *)types { return UIPasteboard.generalPasteboard.hasStrings ? @[NSPasteboardTypeString] : @[]; }
+@end
+
+@interface NSOpenGLContext : NSObject
+@end
+@implementation NSOpenGLContext
+SHIM_RESOLVE
++ (id)currentContext { return nil; }
++ (void)clearCurrentContext {}
 @end

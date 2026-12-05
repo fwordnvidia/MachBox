@@ -14,6 +14,7 @@ EXPORT int curl_global_init(long flags) { return CURLE_OK; }
 EXPORT int curl_global_init_mem(long flags, void *m, void *f, void *r, void *s, void *c) { return CURLE_OK; }
 EXPORT void curl_global_cleanup(void) {}
 EXPORT void *curl_easy_init(void) { return calloc(1, sizeof(ShimCurl)); }
+EXPORT void *curl_easy_duphandle(void *h) { (void)h; return calloc(1, sizeof(ShimCurl)); }
 EXPORT int curl_easy_setopt(void *h, int opt, ...) { return CURLE_OK; }
 EXPORT int curl_easy_getinfo(void *h, int info, ...) {
     va_list ap; va_start(ap, info); void *out = va_arg(ap, void *); va_end(ap);
@@ -40,3 +41,6 @@ EXPORT void *curl_slist_append(void *list, const char *s) {
 EXPORT void curl_slist_free_all(void *list) {
     for (ShimSlist *l = list, *next; l; l = next) { next = l->next; free(l->data); free(l); }
 }
+EXPORT void *curl_share_init(void) { return calloc(1, sizeof(ShimCurl)); }
+EXPORT int curl_share_setopt(void *sh, int opt, ...) { return 0; }
+EXPORT int curl_share_cleanup(void *sh) { free(sh); return 0; }

@@ -24,9 +24,18 @@ targets:
     sources: [Src]
     settings: {PRODUCT_BUNDLE_IDENTIFIER: $BID, DEVELOPMENT_TEAM: $TEAM, CODE_SIGN_STYLE: Automatic, GENERATE_INFOPLIST_FILE: YES}
 YML
-if [ $# -gt 0 ]; then
+ENTS=()
+if [ "${NO_IML:-0}" != "1" ]; then
+  ENTS+=("com.apple.developer.kernel.increased-memory-limit")
+fi
+for e in "$@"; do
+  skip=0
+  for cur in "${ENTS[@]}"; do [ "$cur" = "$e" ] && skip=1 && break; done
+  [ "$skip" -eq 0 ] && ENTS+=("$e")
+done
+if [ ${#ENTS[@]} -gt 0 ]; then
   printf '    entitlements:\n      path: Src/app.entitlements\n      properties:\n' >> project.yml
-  for e in "$@"; do echo "        $e: true" >> project.yml; done
+  for e in "${ENTS[@]}"; do echo "        $e: true" >> project.yml; done
 fi
 xcodegen -q
 # The throwaway app may fail to compile/link; only its embedded profile matters.
@@ -35,5 +44,11 @@ xcodebuild -project ProfileGen.xcodeproj -scheme App -configuration Debug -desti
 P=$(find dd -path '*Debug-iphoneos/App.app/embedded.mobileprovision' | head -1)
 [ -n "$P" ] || { echo "no profile produced; see $W/build.log"; exit 1; }
 cp "$P" "$T/profiles/$BID.mobileprovision"
-security cms -D -i "$T/profiles/$BID.mobileprovision" | plutil -extract Entitlements xml1 -o - - | grep -oE '<key>[^<]+' | sed 's/<key>/  /'
+ENT_XML=$(security cms -D -i "$T/profiles/$BID.mobileprovision" | plutil -extract Entitlements xml1 -o - -)
+echo "$ENT_XML" | grep -oE '<key>[^<]+' | sed 's/<key>/  /'
+if echo "$ENT_XML" | grep -q 'com.apple.developer.kernel.increased-memory-limit'; then
+  echo "IML entitlement: PRESENT"
+else
+  echo "WARNING: IML entitlement missing from profile (free-account Xcode profile may have stripped it; GetMoreRam can patch App ID if needed)"
+fi
 echo "-> $T/profiles/$BID.mobileprovision"

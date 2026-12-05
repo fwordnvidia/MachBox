@@ -10,3 +10,7 @@ DerivedData/
 dd/
 build/
 *.xcodeproj/
+env.local.sh
+*.local.sh
+*.o
+*.log

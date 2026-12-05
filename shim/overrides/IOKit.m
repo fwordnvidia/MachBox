@@ -46,3 +46,13 @@ __attribute__((visibility("default"))) void IONotificationPortDestroy(IONotifica
     if (!real) real = dlsym(dlopen("/System/Library/Frameworks/IOKit.framework/Versions/A/IOKit", RTLD_LAZY), "IONotificationPortDestroy");
     real(port);
 }
+
+__attribute__((visibility("default")))
+CFDictionaryRef IODisplayCreateInfoDictionary(uint32_t framebuffer, uint32_t options) {
+    NSDictionary *info = @{
+        @"DisplayProductName": @{@"en_US": @"iPad"},
+        @"DisplayVendorID": @(0x610),
+        @"DisplayProductID": @(1),
+    };
+    return (CFDictionaryRef)CFBridgingRetain(info);
+}
