@@ -1,6 +1,6 @@
 [package]
 name = "maccontainer_desktop"
-version = "0.2.3"
+version = "0.3.0"
 description = "MachBox Desktop Companion (Zero-Xcode, Steam/Epic ARM64 Fetcher, 7-Day Auto-Resign, Auto-Update)"
 authors = ["MachBox contributors"]
 license = "MIT"

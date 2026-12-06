@@ -41,6 +41,60 @@ class StoreFetcherTests(unittest.TestCase):
         r2 = store_fetcher.parse_steam_appdetails_json("999999", payload_win_only)
         self.assertTrue(r2["ok"])
         self.assertFalse(r2["mac_supported"])
+        self.assertEqual(r2["hardware_profile"]["demand_tier"], "unknown")
+        self.assertEqual(r2["hardware_profile"]["demand_score"], 0)
+
+    def test_parse_steam_requirements_profile_tiers(self):
+        light_data = {
+            "mac_requirements": {
+                "recommended": "<strong>Recommended:</strong><br><ul><li><strong>Memory:</strong> 4 GB RAM</li><li><strong>Graphics:</strong> Intel HD 5000 / 2GB VRAM</li></ul>"
+            }
+        }
+        p_light = store_fetcher.parse_steam_requirements_profile(light_data)
+        self.assertEqual(p_light["demand_tier"], "light")
+        self.assertEqual(p_light["demand_score"], 15)
+        self.assertEqual(p_light["recommended_ram_gb"], 4)
+        self.assertEqual(p_light["source"], "mac_recommended")
+
+        med_light_data = {
+            "pc_requirements": {
+                "recommended": "Memory: 8 GB RAM<br>Graphics: NVIDIA GTX 1060 6GB"
+            }
+        }
+        p_ml = store_fetcher.parse_steam_requirements_profile(med_light_data)
+        self.assertEqual(p_ml["demand_tier"], "medium_light")
+        self.assertEqual(p_ml["demand_score"], 35)
+        self.assertEqual(p_ml["source"], "pc_recommended")
+
+        med_data = {
+            "mac_requirements": {
+                "minimum": "Memory: 16 GB RAM<br>Graphics: Apple M1 Pro or GTX 1070"
+            }
+        }
+        p_med = store_fetcher.parse_steam_requirements_profile(med_data)
+        self.assertEqual(p_med["demand_tier"], "medium")
+        self.assertEqual(p_med["demand_score"], 58)
+        self.assertEqual(p_med["source"], "mac_minimum")
+
+        heavy_data = {
+            "pc_requirements": {
+                "recommended": "Memory: 16 GB RAM<br>Graphics: GeForce RTX 3060 / RX 6700 XT"
+            }
+        }
+        p_heavy = store_fetcher.parse_steam_requirements_profile(heavy_data)
+        self.assertEqual(p_heavy["demand_tier"], "heavy")
+        self.assertEqual(p_heavy["demand_score"], 78)
+
+        ultra_data = {
+            "pc_requirements": {
+                "recommended": "Memory: 32 GB RAM<br>Graphics: NVIDIA GeForce RTX 4080 or M3 Max"
+            }
+        }
+        p_ultra = store_fetcher.parse_steam_requirements_profile(ultra_data)
+        self.assertEqual(p_ultra["demand_tier"], "ultra")
+        self.assertEqual(p_ultra["demand_score"], 95)
+
+        self.assertEqual(store_fetcher.parse_steam_requirements_profile({})["demand_tier"], "unknown")
 
     def test_parse_legendary_info_json(self):
         payload = {

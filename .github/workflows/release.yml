@@ -59,7 +59,7 @@ jobs:
 
           mkdir -p build/release/companion_pkg/companion build/release/companion_pkg/tools
           cp companion/maccontainer_companion.py companion/launch_mac.command companion/launch_windows.bat build/release/companion_pkg/companion/
-          for f in pack_game.py macho.py stub_emitter.py gap.py scan_reservations.py store_discovery.py store_fetcher.py auto_resign.py updater.py ios_sdk_index.txt.xz; do
+          for f in pack_game.py macho.py stub_emitter.py gap.py scan_reservations.py store_discovery.py store_fetcher.py save_vault.py auto_resign.py updater.py ios_sdk_index.txt.xz; do
             cp "tools/$f" build/release/companion_pkg/tools/
           done
           cp VERSION build/release/companion_pkg/VERSION
@@ -89,13 +89,12 @@ jobs:
             cat > build/release/notes.md << 'EOF'
           ## 🧪 MachBox Early Access / Beta (`v${{ steps.meta.outputs.version }}`)
 
-          **Channel / 通道**: `beta` (**Pre-release**) — Spatial Cinema UI + Experimental Enhancements Enabled by Default:
-          - **Spatial Cinema UI Redesign**: Full-bleed hero artwork backdrop with dual directional scrims, detached Spatial-Glass HUD pills, localized game logos, 2:3 cinema poster shelf, live telemetry card, VisionOS floating Control Center side-sheet, and redesigned Spatial Glass Virtual Gamepad (sculpted cross D-Pad, concave thumbsticks, specular ABXY/PS/Switch buttons)
-          - Adaptive 7.1 Virtual Audio + Personalized HRTF + Head Tracking + HDMI/USB-C LPCM passthrough (`CoreAudio.m` / `AudioUnit.m`)
-          - Core Haptics Dual-Layer Taptic Engine (iPhone L-bed + R-texture, shoulder clicks, local `.ahap` fingerprint rules, Audio-SNR fallback)
-          - Auto HDR Inline Debanding (`Low`)
+          **Channel / 通道**: `beta` (**Pre-release**) — Includes all `v0.2.3` Stable fixes plus 3 Early Access features awaiting broader multi-device & cross-platform verification:
+          - **Save Vault & 1-Click Rollback (`save_vault.py` / `cloud_saves.m` / Desktop UI)**: 6-layer anti-overwrite safety guards (launch lock, crash recovery guard, pre-pull rollback snapshot, rolling backups, multi-slot snapshot browser, WebDAV / Same-Wi-Fi LAN / iCloud Drive sync).
+          - **Steam Recommended Specs Auto-Profiling (`store_fetcher.py` / `pack_game.py`)**: Automatically extracts Steam `mac_requirements` / `pc_requirements` GPU & RAM tiers into `game_manifest.json` (`hardware_profile`) during Steam library fetch for SoC-aware frame pacing.
+          - **Multi-Device & Peripheral Early Access Regression**: Open for community testing on iPad Pro/Air/mini, 4K External TV Dock (TV-Only & Mirror HDR), and physical Xbox / DualSense controllers alongside Auto FPS Boost tuning (`TODO.md`).
 
-          > Tested on unit tests & iOS Simulators; feedback from real hardware welcomed via GitHub Issues!
+          > Tested on unit tests & iOS Simulators; real-device feedback across iPad, external TVs, and cross-device Save Vault sync is welcomed via GitHub Issues!
           EOF
           else
             cat > build/release/notes.md << 'EOF'

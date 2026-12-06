@@ -7,6 +7,7 @@ macOS .app payload via legitimate user-authenticated open-source tools
 (DepotDownloader, SteamCMD, or Legendary), and verify arm64 Mach-O slices before
 handing off to the Zero-Xcode pack_game pipeline.
 """
+import html
 import json
 import os
 import platform
@@ -92,8 +93,164 @@ def detect_fetch_tools(extra_dirs=None):
     return out
 
 
+def _strip_steam_req_html(raw_html):
+    """Strip Steam requirement HTML into clean newline-separated lines."""
+    if not raw_html or not isinstance(raw_html, str):
+        return ""
+    txt = re.sub(r"(?i)<br\s*/?>|</li>|</p>", "\n", raw_html)
+    txt = re.sub(r"<[^>]+>", " ", txt)
+    txt = html.unescape(txt)
+    lines = [re.sub(r"\s+", " ", ln).strip() for ln in txt.splitlines()]
+    return "\n".join(ln for ln in lines if ln)
+
+
+def _extract_req_field(clean_text, keys):
+    for ln in clean_text.splitlines():
+        for k in keys:
+            m = re.match(rf"^(?:{k})\s*[:：]\s*(.+)$", ln, flags=re.IGNORECASE)
+            if m:
+                return m.group(1).strip()
+    return ""
+
+
+def _parse_ram_gb(text):
+    if not text:
+        return 0
+    best = 0
+    for m in re.finditer(r"(\d+)\s*(GB|MB)\s*(?:RAM|Memory|内存)?", text, flags=re.IGNORECASE):
+        val = int(m.group(1))
+        unit = m.group(2).upper()
+        gb = max(1, (val + 512) // 1024) if unit == "MB" else val
+        if gb > best:
+            best = gb
+    return best
+
+
+def _score_gpu_requirement(gpu_text, full_text, ram_gb):
+    blob = f"{gpu_text}\n{full_text}".lower()
+    # Explicit GPU hierarchy from highest demand -> lightest
+    if re.search(
+        r"\brtx\s*(?:30[789]0|40[789]0|50[789]0)(?:\s*ti|\s*super)?\b"
+        r"|\brx\s*(?:6800|69\d0|7800|7900)\b"
+        r"|\bapple\s*m[345]\s*(?:max|ultra)\b"
+        r"|\bm[345]\s*(?:max|ultra)\b",
+        blob,
+    ):
+        return "ultra", 95
+    if re.search(
+        r"\brtx\s*(?:20[78]0|3060|4060)(?:\s*ti|\s*super)?\b"
+        r"|\brx\s*(?:67\d0|7600|7700)\b"
+        r"|\bapple\s*(?:m2\s*max|m[345]\s*pro|m1\s*max)\b"
+        r"|\b(?:m2\s*max|m[345]\s*pro|m1\s*max)\b",
+        blob,
+    ):
+        return "heavy", 78
+    if re.search(
+        r"\bgtx\s*(?:10[78]0|1660)(?:\s*ti|\s*super)?\b"
+        r"|\brtx\s*(?:2060|3050|4050)(?:\s*ti|\s*super)?\b"
+        r"|\brx\s*(?:5600|5700|6600|6650)(?:\s*xt)?\b"
+        r"|\bintel\s*arc\s*a[57]\d0\b"
+        r"|\bapple\s*(?:m1\s*pro|m2\s*pro|m[345])\b"
+        r"|\b(?:m1\s*pro|m2\s*pro)\b",
+        blob,
+    ):
+        return "medium", 58
+    if re.search(
+        r"\bgtx\s*(?:9[78]0|1050|1060|1650)(?:\s*ti|\s*super)?\b"
+        r"|\brx\s*(?:4[78]0|5[789]0|5500|6500)(?:\s*xt)?\b"
+        r"|\br9\s*(?:280|290|380|390)\b"
+        r"|\bapple\s*m[12]\b"
+        r"|\b(?:m1|m2)\s*(?:gpu|chip|processor|or better)?\b",
+        blob,
+    ):
+        return "medium_light", 35
+    if re.search(
+        r"\bintel\s*(?:hd|uhd|iris)\b"
+        r"|\bgtx\s*(?:4\d0|5\d0|6\d0|7\d0|9[56]0)(?:\s*ti)?\b"
+        r"|\bgt\s*\d{3,4}\b"
+        r"|\bradeon\s*hd\b"
+        r"|\brx\s*(?:460|5[456]0)\b"
+        r"|\bintegrated\b",
+        blob,
+    ):
+        return "light", 15
+
+    # VRAM heuristic on GPU text
+    vram_gb = _parse_ram_gb(gpu_text)
+    if vram_gb >= 12:
+        return "ultra", 95
+    if vram_gb >= 8:
+        return "heavy", 78
+    if vram_gb >= 6:
+        return "medium", 58
+    if vram_gb >= 4:
+        return "medium_light", 35
+    if vram_gb in (1, 2):
+        return "light", 15
+
+    # RAM fallback if GPU string didn't match known cards
+    if ram_gb >= 32:
+        return "heavy", 78
+    if ram_gb >= 16:
+        return "medium", 58
+    if ram_gb >= 8:
+        return "medium_light", 35
+    if ram_gb >= 1:
+        return "light", 15
+    return "unknown", 0
+
+
+def parse_steam_requirements_profile(data):
+    """Extract a coarse hardware demand profile from Steam mac_requirements / pc_requirements."""
+    if not isinstance(data, dict):
+        return {
+            "demand_tier": "unknown",
+            "demand_score": 0,
+            "recommended_gpu": "",
+            "recommended_ram_gb": 0,
+            "source": "none",
+        }
+
+    candidates = [
+        ("mac_recommended", (data.get("mac_requirements") or {}).get("recommended")),
+        ("pc_recommended", (data.get("pc_requirements") or {}).get("recommended")),
+        ("mac_minimum", (data.get("mac_requirements") or {}).get("minimum")),
+        ("pc_minimum", (data.get("pc_requirements") or {}).get("minimum")),
+    ]
+    chosen_src = "none"
+    clean_text = ""
+    for src_name, raw in candidates:
+        stripped = _strip_steam_req_html(raw)
+        if stripped:
+            chosen_src = src_name
+            clean_text = stripped
+            break
+
+    if not clean_text:
+        return {
+            "demand_tier": "unknown",
+            "demand_score": 0,
+            "recommended_gpu": "",
+            "recommended_ram_gb": 0,
+            "source": "none",
+        }
+
+    gpu_line = _extract_req_field(clean_text, ["Graphics", "Video Card", "GPU", "显卡", "图形"])
+    ram_line = _extract_req_field(clean_text, ["Memory", "RAM", "内存"])
+    ram_gb = _parse_ram_gb(ram_line)
+    tier, score = _score_gpu_requirement(gpu_line, clean_text, ram_gb)
+
+    return {
+        "demand_tier": tier,
+        "demand_score": int(score),
+        "recommended_gpu": gpu_line[:140],
+        "recommended_ram_gb": int(ram_gb),
+        "source": chosen_src,
+    }
+
+
 def parse_steam_appdetails_json(app_id, payload):
-    """Parse Steam store appdetails JSON for macOS platform support & artwork."""
+    """Parse Steam store appdetails JSON for macOS platform support, artwork, and specs profile."""
     aid = str(app_id).strip()
     if isinstance(payload, (bytes, bytearray)):
         payload = json.loads(payload.decode("utf-8", errors="replace"))
@@ -120,6 +277,7 @@ def parse_steam_appdetails_json(app_id, payload):
         },
         "header_image": data.get("header_image") or "",
         "short_description": data.get("short_description") or "",
+        "hardware_profile": parse_steam_requirements_profile(data),
     }
 
 

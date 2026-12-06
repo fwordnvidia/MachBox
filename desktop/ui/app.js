@@ -2,6 +2,16 @@ let API_BASE = "";
 let CUR_LANG = localStorage.getItem("mc_desk_lang") || ((navigator.language || "en").toLowerCase().startsWith("zh") ? "zh" : "en");
 let LAST_ENV = null;
 let LAST_UPDATE_RES = null;
+let LAST_SAVE_OVERVIEW = null;
+const OPEN_TM_DRAWERS = new Set();
+
+function escHtml(s) {
+  return String(s == null ? "" : s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;");
+}
 
 const I18N = {
   zh: {
@@ -10,9 +20,45 @@ const I18N = {
     btn_connect: "连接设备",
     tab_onboard: "1. 免费账号引导",
     tab_games: "2. Steam/Epic 导入与拉取",
-    tab_resign: "3. 7 天自动续签",
-    tab_remote: "4. 远程控制中心",
-    tab_updates: "5. 更新与通道",
+    tab_saves: "3. 存档保险箱与同步",
+    tab_resign: "4. 7 天自动续签",
+    tab_remote: "5. 远程控制中心",
+    tab_updates: "6. 更新与通道",
+    sv_hero_title: "PC 主档保险箱与时光机一键回滚",
+    sv_hero_sub: "已开启防误覆盖保护：首份原始 PC 存档自动永久锁定，每次写回或回滚前都会先保留时光机快照。",
+    sv_refresh: "刷新保险箱",
+    sv_ch_title: "第 1 步 · 选择手机与电脑共享存档的方式",
+    sv_ch_desc: "按你的设备组合挑最省心的路线，无需研究复杂桥接；Windows 不强求安装 iCloud。",
+    sv_rec_badge: "推荐",
+    sv_cross_badge: "Win · Mac · iOS 全通",
+    sv_ch_lan_t: "同 Wi-Fi 局域网直连",
+    sv_ch_lan_d: "Win + iPhone 最省心：不注册网盘、不用梯子，回家连同一 Wi-Fi 一键安全互传。",
+    sv_ch_ic_t: "iCloud Drive（苹果原生）",
+    sv_ch_ic_d: "Mac + iPhone 最佳选择：国内直连、免登录无感同步；不建议 Windows 端使用。",
+    sv_ch_wd_t: "WebDAV 云盘（坚果云 / NAS）",
+    sv_ch_wd_d: "Win · Mac · iPhone 三端直连不翻墙；支持坚果云、群晖、飞牛 NAS、Alist。",
+    sv_ic_lbl: "Mac 端 iCloud Drive 同步目录",
+    sv_save_cfg: "保存设置",
+    sv_wd_url: "WebDAV 服务器地址",
+    sv_wd_path: "远端存放目录",
+    sv_wd_user: "账号 / 邮箱",
+    sv_wd_pass: "应用专用密码",
+    sv_wd_tip: "提示：坚果云请在「账户信息 → 安全选项 → 第三方应用管理」生成专用密码，而非直接填登录密码。",
+    sv_wd_test: "一键测试连接",
+    sv_sec_title: "第 2 步 · PC 主档安全策略（彻底杜绝手机端意外覆盖）",
+    sv_m_conf_t: "🛡️ PC 写保护 · 回写前需我确认（推荐）",
+    sv_m_conf_d: "电脑 → 手机随时推送；手机 → 电脑先停在暂存区做 6 项体检，由你核对后再先备份、后覆盖。",
+    sv_m_ro_t: "🔒 PC 只读保险 · 绝不改写 Steam/Epic 存档",
+    sv_m_ro_d: "严格单向电脑 → 手机；任何情况都不会自动往电脑游戏目录回写，只读 0 风险。",
+    sv_m_auto_t: "⚡ 智能自动双向（仅全项体检通过时）",
+    sv_m_auto_d: "仅当无闪退、无空档、体积正常且无分叉冲突时自动回写（写入前仍强制先快照），有异常照样拦截。",
+    sv_games_title: "第 3 步 · 游戏存档库、待审核手机档与时光机回滚",
+    sv_btn_add_custom: "+ 添加自定义游戏存档目录",
+    sv_cf_name: "游戏名称",
+    sv_cf_pc: "PC 存档文件夹路径",
+    sv_cf_ios: "iOS 端相对路径（可选）",
+    sv_cf_save: "保存到保险箱列表",
+    sv_cf_cancel: "取消",
     ob_title: "免费 Apple ID 新手 3 步向导（7 天开发签名）",
     ob_desc: "所有导入的游戏都运行在同一个 MachBox 容器内，仅占用免费账号的 1 个安装名额与 1 个 App ID。",
     ob_s1_title: "步骤 1 · 插入数据线 & 开启「开发者模式」",
@@ -78,9 +124,45 @@ const I18N = {
     btn_connect: "Connect",
     tab_onboard: "1. Free Account Setup",
     tab_games: "2. Steam / Epic & ARM64 Fetch",
-    tab_resign: "3. 7-Day Auto-Resign",
-    tab_remote: "4. Remote Control Center",
-    tab_updates: "5. Updates & Channels",
+    tab_saves: "3. Save Vault & Sync",
+    tab_resign: "4. 7-Day Auto-Resign",
+    tab_remote: "5. Remote Control Center",
+    tab_updates: "6. Updates & Channels",
+    sv_hero_title: "PC Master Save Vault & One-Click Time Machine Rollback",
+    sv_hero_sub: "Overwrite protection active: your first PC master save is locked permanently, and every apply or rollback saves an undoable snapshot first.",
+    sv_refresh: "Refresh Vault",
+    sv_ch_title: "Step 1 · Choose How Your Devices Share Saves",
+    sv_ch_desc: "Pick the simplest sync path for your PC + iPhone/iPad setup. No awkward workarounds or Windows iCloud headaches.",
+    sv_rec_badge: "Recommended",
+    sv_cross_badge: "Win · Mac · iOS",
+    sv_ch_lan_t: "Same Wi-Fi (LAN Direct)",
+    sv_ch_lan_d: "Best for Windows + iPhone. Zero cloud accounts, no proxy needed, syncs directly over home Wi-Fi.",
+    sv_ch_ic_t: "iCloud Drive (Apple Native)",
+    sv_ch_ic_d: "Best for Mac + iPhone. Zero sign-in, works anywhere. Not recommended on Windows due to iCloud Windows instability.",
+    sv_ch_wd_t: "WebDAV Cloud (Jianguoyun / NAS)",
+    sv_ch_wd_d: "Direct sync across Win, Mac & iPhone without proxy. Works with Jianguoyun, Synology, fnOS, or Alist.",
+    sv_ic_lbl: "Mac iCloud Drive Sync Folder",
+    sv_save_cfg: "Save Settings",
+    sv_wd_url: "WebDAV Server URL",
+    sv_wd_path: "Remote Folder",
+    sv_wd_user: "Username / Email",
+    sv_wd_pass: "App Password",
+    sv_wd_tip: "Tip: On Jianguoyun, create a dedicated third-party App Password in Security Settings instead of your login password.",
+    sv_wd_test: "Test Connection",
+    sv_sec_title: "Step 2 · PC Master Safety Policy (Prevent Accidental Overwrites)",
+    sv_m_conf_t: "🛡️ Write-Protected (Recommended)",
+    sv_m_conf_d: "PC → Mobile pushes freely. Mobile → PC stages for 6-layer health checks & your 1-click confirmation, backing up PC first.",
+    sv_m_ro_t: "🔒 PC Read-Only Vault",
+    sv_m_ro_d: "Strict 1-way PC → Mobile mirror. Never writes back to your Steam/Epic PC save folder automatically.",
+    sv_m_auto_t: "⚡ Smart Auto (Clean Only)",
+    sv_m_auto_d: "Auto-applies mobile progress only when all 6 health checks pass cleanly; blocks crashes, 0-byte files & conflicts.",
+    sv_games_title: "Step 3 · Game Save Vault & One-Click Rollback",
+    sv_btn_add_custom: "+ Add Custom Save Folder",
+    sv_cf_name: "Game Name",
+    sv_cf_pc: "PC Save Folder Path",
+    sv_cf_ios: "iOS Relative Path (Optional)",
+    sv_cf_save: "Register Save Folder",
+    sv_cf_cancel: "Cancel",
     ob_title: "Free Apple Account Interactive Setup Guide (7-Day Developer Profile)",
     ob_desc: "All imported games live inside the single MachBox app, consuming only 1 App slot and 1 App ID on a free 7-day Apple ID.",
     ob_s1_title: "Step 1 · USB Connection & iOS Developer Mode",
@@ -155,11 +237,13 @@ function toggleLang() {
   CUR_LANG = CUR_LANG === "zh" ? "en" : "zh";
   localStorage.setItem("mc_desk_lang", CUR_LANG);
   applyLang();
+  if (LAST_SAVE_OVERVIEW) renderSaveOverview(LAST_SAVE_OVERVIEW);
 }
 
 function switchTab(name) {
   document.querySelectorAll(".tab-btn").forEach(b => b.classList.toggle("active", b.getAttribute("data-tab") === name));
   document.querySelectorAll(".tab-panel").forEach(p => p.classList.toggle("active", p.id === `tab-${name}`));
+  if (name === "saves") loadSaveVault(false);
 }
 
 async function initBackendBase() {
@@ -250,8 +334,9 @@ async function refreshAll() {
     const uc = env.update_config || {};
     document.getElementById("upChannel").value = uc.channel || "stable";
     document.getElementById("upAutoCheck").checked = uc.auto_check !== false;
-    setPill("updatePill", "", `v${env.app_version || "0.2.1"} · ${(uc.channel || "stable")}`);
+    setPill("updatePill", "", `v${env.app_version || "0.2.2"} · ${(uc.channel || "stable")}`);
     await checkOnboarding();
+    loadSaveVault(false);
     if (uc.auto_check !== false && !LAST_UPDATE_RES) {
       checkUpdates(false);
     }
@@ -536,6 +621,425 @@ async function pollUpdateJob(id) {
 function openUpdateReleasePage() {
   const url = (LAST_UPDATE_RES && LAST_UPDATE_RES.release_url) || "https://github.com/fwordnvidia/MachBox/releases";
   openExternal(url);
+}
+
+// ---- Save Vault, Cloud/LAN Sync & One-Click Time Machine Rollback ----
+
+function showSvToast(msg, isErr) {
+  const el = document.getElementById("svToast");
+  if (!el) return;
+  el.style.display = "block";
+  el.className = isErr ? "toast-banner err" : "toast-banner";
+  el.textContent = msg;
+}
+
+function formatEpoch(sec) {
+  if (!sec) return "--";
+  try {
+    return new Date(sec * 1000).toLocaleString();
+  } catch (_) {
+    return String(sec);
+  }
+}
+
+function reasonBadgeText(reason) {
+  const mapZh = {
+    initial_pc_master: "🔒 原始 PC 主档",
+    pre_apply_backup: "🛡️ 覆盖前自动备份",
+    pre_rollback_backup: "↩️ 回滚前现场",
+    pre_sync_backup: "☁️ 同步前备份",
+    manual_backup: "📌 手动备份",
+  };
+  const mapEn = {
+    initial_pc_master: "🔒 Original PC Master",
+    pre_apply_backup: "🛡️ Pre-Overwrite Backup",
+    pre_rollback_backup: "↩️ Pre-Rollback State",
+    pre_sync_backup: "☁️ Pre-Sync Backup",
+    manual_backup: "📌 Manual Backup",
+  };
+  return (CUR_LANG === "zh" ? mapZh : mapEn)[reason] || reason;
+}
+
+async function loadSaveVault(showToast) {
+  try {
+    const ov = await apiGet("/local/saves/overview");
+    if (!ov || !ov.ok) return;
+    LAST_SAVE_OVERVIEW = ov;
+    renderSaveOverview(ov);
+    if (showToast) {
+      showSvToast(CUR_LANG === "zh" ? "存档保险箱已刷新 ✓" : "Save Vault refreshed ✓", false);
+    }
+  } catch (e) {
+    showSvToast(String(e), true);
+  }
+}
+
+function renderSaveOverview(ov) {
+  const cfg = ov.config || {};
+  const ch = cfg.channel || "lan";
+  const mode = cfg.safety_mode || "safe_confirm";
+  const isZh = CUR_LANG === "zh";
+
+  const recCh = ov.recommended_channel || "lan";
+  document.getElementById("svRecLan").style.display = recCh === "lan" ? "inline-flex" : "none";
+  document.getElementById("svRecIcloud").style.display = recCh === "icloud" ? "inline-flex" : "none";
+
+  document.getElementById("svChLan").classList.toggle("active", ch === "lan");
+  document.getElementById("svChIcloud").classList.toggle("active", ch === "icloud");
+  document.getElementById("svChWebdav").classList.toggle("active", ch === "webdav");
+  document.getElementById("svIcloudBox").style.display = ch === "icloud" ? "block" : "none";
+  document.getElementById("svWebdavBox").style.display = ch === "webdav" ? "block" : "none";
+
+  document.getElementById("svIcloudDir").value = cfg.icloud_dir || "";
+  const wd = cfg.webdav || {};
+  document.getElementById("svWdUrl").value = wd.url || "";
+  document.getElementById("svWdPath").value = wd.remote_path || "/MachBox_Saves";
+  document.getElementById("svWdUser").value = wd.username || "";
+  document.getElementById("svWdPass").value = wd.password || "";
+
+  document.getElementById("svModeConfirm").classList.toggle("active", mode === "safe_confirm");
+  document.getElementById("svModeReadonly").classList.toggle("active", mode === "pc_readonly");
+  document.getElementById("svModeAuto").classList.toggle("active", mode === "auto_apply");
+
+  const osTxt = ov.platform === "darwin"
+    ? (isZh ? "检测到当前为 macOS：推荐 iCloud Drive（国内直连免登录）或同 Wi-Fi 局域网。" : "macOS detected: iCloud Drive (native) or Same Wi-Fi LAN recommended.")
+    : (isZh ? "检测到当前为 Windows：强烈推荐使用「同 Wi-Fi 局域网」或「WebDAV（坚果云/NAS）」，避开 Win 版 iCloud 卡顿。" : "Windows detected: LAN Direct or WebDAV recommended (avoids iCloud for Windows reliability issues).");
+  document.getElementById("svOsHint").textContent = osTxt;
+
+  const games = ov.games || [];
+  const pend = Number(ov.pending_review_count || 0);
+  const snaps = Number(ov.total_snapshots || 0);
+  const sumPill = document.getElementById("svSummaryPill");
+  sumPill.className = pend > 0 ? "pill warn" : "pill ok";
+  sumPill.textContent = isZh
+    ? `${games.length} 款游戏 · ${snaps} 份快照${pend > 0 ? ` · ${pend} 个手机档待确认` : ""}`
+    : `${games.length} Games · ${snaps} Snapshots${pend > 0 ? ` · ${pend} Pending Review` : ""}`;
+  document.getElementById("svVaultRootHint").textContent = isZh
+    ? `保险箱位置: ${ov.vault_root || ""}`
+    : `Vault Location: ${ov.vault_root || ""}`;
+
+  renderSaveGames(games);
+}
+
+function renderSaveGames(games) {
+  const list = document.getElementById("svGamesList");
+  list.innerHTML = "";
+  const isZh = CUR_LANG === "zh";
+  if (!games.length) {
+    const empty = document.createElement("div");
+    empty.className = "muted";
+    empty.style.padding = "14px 4px";
+    empty.textContent = isZh
+      ? "暂未自动发现已知游戏存档目录。你可以点击右上角「+ 添加自定义游戏存档目录」把任意游戏纳入保险箱保护。"
+      : "No known PC game save folders found automatically yet. Click '+ Add Custom Save Folder' above to protect any game.";
+    list.appendChild(empty);
+    return;
+  }
+
+  for (const g of games) {
+    const gid = g.game_id;
+    const card = document.createElement("div");
+    card.className = `save-card${g.staged_mobile ? " has-staged" : ""}`;
+
+    const masterBadge = g.has_locked_master
+      ? `<span class="pill badge-lock">${isZh ? "🔒 原始主档已锁定" : "🔒 Master Locked"}</span>`
+      : `<span class="pill">${isZh ? "尚未留首份快照" : "No Snapshot Yet"}</span>`;
+    const snapCount = Number(g.snapshot_count || 0);
+    const storeTag = `<span class="badge b-store">${escHtml(String(g.store || "pc").toUpperCase())}</span>`;
+    const rcInfo = (g.remotecache && g.remotecache.has_remotecache)
+      ? `<span class="badge b-ok">${isZh ? "Steam 云缓存已识别" : "Steam Cloud VDF"}</span>`
+      : "";
+
+    let stagedHtml = "";
+    if (g.staged_mobile) {
+      const st = g.staged_mobile;
+      const rep = st.report || {};
+      const sev = rep.severity || "warn";
+      const sevCls = sev === "block" ? "sev-block" : (sev === "ok" ? "sev-ok" : "");
+      const sevLabel = sev === "ok"
+        ? (isZh ? "🟢 6 项安全体检全部通过" : "🟢 All 6 Health Checks Passed")
+        : (sev === "block"
+          ? (isZh ? "🔴 拦截告警：检测到疑似异常存档" : "🔴 Blocked: Possible Corrupt/Crash Save")
+          : (isZh ? "🟡 注意：请核对差异与冲突后再决定" : "🟡 Review Required: Divergence or Size Warning"));
+      const issues = []
+        .concat(rep.blocks || [])
+        .concat(rep.conflicts || [])
+        .concat(rep.warnings || []);
+      const issueHtml = issues.length
+        ? `<div class="muted" style="color:#ffd8a6;margin-top:6px;">${issues.map(escHtml).join("<br/>")}</div>`
+        : "";
+      const safeId = escHtml(gid);
+      stagedHtml = `
+        <div class="staged-banner ${sevCls}">
+          <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:8px;">
+            <strong>${sevLabel}</strong>
+            <span class="muted">${isZh ? "来源设备" : "Source"}: ${escHtml(st.source_device || "Mobile")} · ${formatEpoch(st.received_at)}</span>
+          </div>
+          <div class="muted" style="margin-top:6px;">
+            ${isZh ? "手机端待应用" : "Incoming"}: ${rep.incoming_files || 0} ${isZh ? "文件" : "files"} (${escHtml(rep.incoming_size_human || "0 B")})
+            &nbsp;|&nbsp;
+            ${isZh ? "当前 PC 主档" : "Current PC"}: ${rep.pc_files || 0} ${isZh ? "文件" : "files"} (${escHtml(rep.pc_size_human || "0 B")})
+          </div>
+          ${issueHtml}
+          <div class="inline-row" style="margin-top:10px;">
+            <button class="btn sm ${sev === "block" ? "danger-btn" : ""}" onclick="applyStagedSave('${safeId}', ${sev !== "ok"})">
+              ${isZh ? "先备份当前 PC，再应用此进度" : "Backup PC First & Apply"}
+            </button>
+            <button class="btn sec sm" onclick="discardStagedSave('${safeId}')">
+              ${isZh ? "忽略并丢弃此手机档" : "Discard Staged Save"}
+            </button>
+          </div>
+        </div>
+      `;
+    }
+
+    const safeId = escHtml(gid);
+    const drawerOpen = OPEN_TM_DRAWERS.has(gid);
+    card.innerHTML = `
+      <div class="save-card-top">
+        <div>
+          <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+            <span class="gtitle" style="font-size:15px;">${escHtml(g.name || gid)}</span>
+            ${storeTag}
+            ${rcInfo}
+            ${masterBadge}
+          </div>
+          <div class="save-path">${escHtml(g.pc_save_dir || (isZh ? "未设置 PC 路径" : "PC path unset"))}</div>
+          <div class="muted" style="margin-top:4px;">
+            PC: ${g.file_count || 0} ${isZh ? "个文件" : "files"} · ${escHtml(g.size_human || "0 B")}
+            &nbsp;·&nbsp;
+            iOS: <code>${escHtml(g.ios_rel_path || "")}</code>
+            ${g.last_sync_at ? ` &nbsp;·&nbsp; ${isZh ? "上次同步" : "Last Sync"}: ${formatEpoch(g.last_sync_at)}` : ""}
+          </div>
+        </div>
+        <div class="inline-row">
+          <button class="btn sm" onclick="backupGameNow('${safeId}')">${isZh ? "立即备份" : "Backup Now"}</button>
+          <button class="btn sec sm" onclick="pushGameSave('${safeId}')">${isZh ? "发给手机 / 云端" : "Push to Mobile"}</button>
+          <button class="btn sec sm" onclick="pullGameSave('${safeId}')">${isZh ? "从手机 / 云端拉取" : "Pull for Review"}</button>
+          <button class="btn warn-btn sm" onclick="toggleTmDrawer('${safeId}')">${isZh ? `时光机回滚 (${snapCount})` : `Time Machine (${snapCount})`}</button>
+        </div>
+      </div>
+      ${stagedHtml}
+      <div id="tm-drawer-${safeId}" class="tm-drawer" style="display:${drawerOpen ? "block" : "none"};">
+        <div class="muted">${isZh ? "回滚前会自动把当前 PC 存档也拍一份快照存好，随时可以反悔。" : "Rollback automatically snapshots your current PC saves first so every restore is undoable."}</div>
+        <div id="tm-list-${safeId}" class="tm-list"><div class="muted">${isZh ? "加载快照中..." : "Loading snapshots..."}</div></div>
+      </div>
+    `;
+    list.appendChild(card);
+    if (drawerOpen) {
+      loadGameSnapshots(gid);
+    }
+  }
+}
+
+async function selectSaveChannel(channel) {
+  await apiPost("/local/saves/config", { channel });
+  await loadSaveVault(false);
+}
+
+async function selectSafetyMode(safety_mode) {
+  await apiPost("/local/saves/config", { safety_mode });
+  await loadSaveVault(false);
+  const zhMsg = safety_mode === "pc_readonly"
+    ? "已切换为「PC 只读保险模式」，不会主动写入电脑游戏目录。"
+    : (safety_mode === "auto_apply"
+      ? "已切换为「智能自动双向」，仍会在碰撞/闪退/空档时强制拦截。"
+      : "已切换为「PC 写保护 · 回写前需确认（推荐）」。");
+  if (CUR_LANG === "zh") showSvToast(zhMsg, false);
+}
+
+async function saveVaultChannelConfig() {
+  const payload = {
+    icloud_dir: document.getElementById("svIcloudDir").value.trim(),
+    webdav: {
+      url: document.getElementById("svWdUrl").value.trim(),
+      remote_path: document.getElementById("svWdPath").value.trim() || "/MachBox_Saves",
+      username: document.getElementById("svWdUser").value.trim(),
+      password: document.getElementById("svWdPass").value,
+    },
+  };
+  const r = await apiPost("/local/saves/config", payload);
+  showSvToast(r.ok ? (CUR_LANG === "zh" ? "同步通道配置已保存 ✓" : "Sync channel saved ✓") : (r.error || "Save failed"), !r.ok);
+  await loadSaveVault(false);
+}
+
+async function testWebdavConn() {
+  const msg = document.getElementById("svWdTestResult");
+  msg.textContent = CUR_LANG === "zh" ? "正在连接测试..." : "Testing WebDAV...";
+  const r = await apiPost("/local/saves/webdav-test", {
+    url: document.getElementById("svWdUrl").value.trim(),
+    remote_path: document.getElementById("svWdPath").value.trim() || "/MachBox_Saves",
+    username: document.getElementById("svWdUser").value.trim(),
+    password: document.getElementById("svWdPass").value,
+  });
+  msg.style.color = r.ok ? "#3cd483" : "#ff6266";
+  msg.textContent = r.ok ? (CUR_LANG === "zh" ? "读写连接成功 ✓" : "Read/Write Verified ✓") : `✗ ${r.error || "Failed"}`;
+}
+
+async function backupGameNow(game_id) {
+  const r = await apiPost("/local/saves/backup", { game_id, reason: "manual_backup" });
+  if (r.ok) {
+    OPEN_TM_DRAWERS.add(game_id);
+    showSvToast(CUR_LANG === "zh" ? `已创建时光机备份快照 ✓ (${r.snapshot.file_count} 个文件)` : `Snapshot created ✓ (${r.snapshot.file_count} files)`, false);
+    await loadSaveVault(false);
+  } else {
+    showSvToast(r.error || "Backup failed", true);
+  }
+}
+
+async function pushGameSave(game_id) {
+  const ch = (LAST_SAVE_OVERVIEW && LAST_SAVE_OVERVIEW.config && LAST_SAVE_OVERVIEW.config.channel) || "lan";
+  const ipad = ipadAddr();
+  if (ch === "lan" && !ipad) {
+    return showSvToast(CUR_LANG === "zh" ? "使用局域网同步请先在顶部输入 iPhone/iPad 的局域网地址。" : "Enter iPhone/iPad LAN IP at top first for LAN sync.", true);
+  }
+  const r = await apiPost("/local/saves/sync-push", { game_id, ipad, channel: ch });
+  showSvToast(r.ok ? (CUR_LANG === "zh" ? `已安全推送 ${r.pushed_files || r.copied_files || 0} 个存档文件 ✓` : `Pushed ${r.pushed_files || r.copied_files || 0} save files ✓`) : (r.error || "Push failed"), !r.ok);
+  await loadSaveVault(false);
+}
+
+async function pullGameSave(game_id) {
+  const ch = (LAST_SAVE_OVERVIEW && LAST_SAVE_OVERVIEW.config && LAST_SAVE_OVERVIEW.config.channel) || "lan";
+  const ipad = ipadAddr();
+  if (ch === "lan" && !ipad) {
+    return showSvToast(CUR_LANG === "zh" ? "使用局域网同步请先在顶部输入 iPhone/iPad 的局域网地址。" : "Enter iPhone/iPad LAN IP at top first for LAN sync.", true);
+  }
+  const r = await apiPost("/local/saves/sync-pull", { game_id, ipad, channel: ch });
+  if (!r.ok) {
+    showSvToast(r.error || "Pull failed", true);
+  } else if (r.auto_applied) {
+    OPEN_TM_DRAWERS.add(game_id);
+    showSvToast(CUR_LANG === "zh" ? "已自动备份旧 PC 档并应用最新手机进度 ✓" : "Backed up PC and auto-applied mobile progress ✓", false);
+  } else {
+    showSvToast(CUR_LANG === "zh" ? "已拉取到安全暂存区并完成 6 项体检，请在下方卡片确认是否写入 PC。" : "Staged for review with 6-layer health check. Review below before writing to PC.", false);
+  }
+  await loadSaveVault(false);
+}
+
+async function applyStagedSave(game_id, needsConfirm) {
+  const isZh = CUR_LANG === "zh";
+  if (needsConfirm) {
+    const ok = confirm(isZh
+      ? "安全检查发现冲突或体积异常。系统仍会先完整备份当前 PC 主档后再写入，确定继续应用吗？"
+      : "Safety check flagged a warning or conflict. MachBox will still snapshot your current PC saves first. Apply anyway?");
+    if (!ok) return;
+  }
+  const r = await apiPost("/local/saves/apply-staged", { game_id, force: !!needsConfirm });
+  if (r.ok) {
+    OPEN_TM_DRAWERS.add(game_id);
+    showSvToast(isZh ? `已先备份 PC 并应用 ${r.copied_files} 个文件 ✓（不想要可随时在时光机一键回滚）` : `Backed up PC & applied ${r.copied_files} files ✓`, false);
+    await loadSaveVault(false);
+  } else {
+    showSvToast(r.error || "Apply failed", true);
+  }
+}
+
+async function discardStagedSave(game_id) {
+  await apiPost("/local/saves/discard-staged", { game_id });
+  showSvToast(CUR_LANG === "zh" ? "已丢弃待审核的手机档，PC 原档未受任何影响。" : "Discarded staged mobile save; PC saves untouched.", false);
+  await loadSaveVault(false);
+}
+
+async function toggleTmDrawer(game_id) {
+  if (OPEN_TM_DRAWERS.has(game_id)) {
+    OPEN_TM_DRAWERS.delete(game_id);
+  } else {
+    OPEN_TM_DRAWERS.add(game_id);
+  }
+  const drawer = document.getElementById(`tm-drawer-${game_id}`);
+  if (drawer) {
+    drawer.style.display = OPEN_TM_DRAWERS.has(game_id) ? "block" : "none";
+    if (OPEN_TM_DRAWERS.has(game_id)) await loadGameSnapshots(game_id);
+  }
+}
+
+async function loadGameSnapshots(game_id) {
+  const box = document.getElementById(`tm-list-${game_id}`);
+  if (!box) return;
+  const isZh = CUR_LANG === "zh";
+  const r = await apiGet(`/local/saves/snapshots?game_id=${encodeURIComponent(game_id)}`);
+  const snaps = (r && r.snapshots) || [];
+  if (!snaps.length) {
+    box.innerHTML = `<div class="muted">${isZh ? "暂无历史快照，点击右上角「立即备份」即可保留首份永久锁定的原始 PC 主档。" : "No snapshots yet. Click Backup Now to lock your first PC master snapshot."}</div>`;
+    return;
+  }
+  box.innerHTML = "";
+  for (const s of snaps) {
+    const row = document.createElement("div");
+    row.className = `tm-row${s.locked ? " locked" : ""}`;
+    row.innerHTML = `
+      <div>
+        <div>
+          <span class="pill ${s.locked ? "badge-lock" : ""}">${escHtml(reasonBadgeText(s.reason))}</span>
+          <strong style="margin-left:6px;font-size:13px;">${escHtml(formatEpoch(s.created_at))}</strong>
+        </div>
+        <div class="muted" style="margin-top:4px;">
+          ${s.file_count || 0} ${isZh ? "个文件" : "files"} · ${escHtml(s.size_human || "0 B")}
+          · ${isZh ? "设备" : "Device"}: ${escHtml(s.source_device || "PC")}
+          ${s.note ? ` · ${escHtml(s.note)}` : ""}
+        </div>
+      </div>
+      <div class="inline-row">
+        <button class="btn sec sm" onclick="toggleSnapshotLock('${escHtml(game_id)}', '${escHtml(s.snapshot_id)}', ${!s.locked})">
+          ${s.locked ? (isZh ? "已锁定" : "Locked") : (isZh ? "锁定" : "Lock")}
+        </button>
+        <button class="btn warn-btn sm" onclick="rollbackGameSnapshot('${escHtml(game_id)}', '${escHtml(s.snapshot_id)}', '${escHtml(formatEpoch(s.created_at))}')">
+          ${isZh ? "一键回滚" : "1-Click Rollback"}
+        </button>
+      </div>
+    `;
+    box.appendChild(row);
+  }
+}
+
+async function toggleSnapshotLock(game_id, snapshot_id, locked) {
+  const r = await apiPost("/local/saves/snapshot-lock", { game_id, snapshot_id, locked });
+  if (r.ok) {
+    await loadSaveVault(false);
+  } else {
+    showSvToast(r.error || "Lock update failed", true);
+  }
+}
+
+async function rollbackGameSnapshot(game_id, snapshot_id, timeStr) {
+  const isZh = CUR_LANG === "zh";
+  const ok = confirm(isZh
+    ? `确认将 PC 存档一键回滚到「${timeStr}」？\n\n放心：回滚前会自动为您当前的 PC 存档也保留一份快照，不会丢失当前进度。`
+    : `Roll back PC saves to ${timeStr}?\n\nMachBox will automatically snapshot your current PC saves first so you can undo anytime.`);
+  if (!ok) return;
+  const r = await apiPost("/local/saves/rollback", { game_id, snapshot_id });
+  if (r.ok) {
+    OPEN_TM_DRAWERS.add(game_id);
+    showSvToast(isZh ? `已一键回滚 ${r.restored_files} 个文件 ✓（已自动保留回滚前现场快照）` : `Rolled back ${r.restored_files} files ✓ (pre-rollback snapshot saved)`, false);
+    await loadSaveVault(false);
+  } else {
+    showSvToast(r.error || "Rollback failed", true);
+  }
+}
+
+function toggleCustomSaveForm() {
+  const el = document.getElementById("svCustomForm");
+  el.style.display = el.style.display === "none" ? "block" : "none";
+}
+
+async function submitCustomGameSave() {
+  const name = document.getElementById("svCfName").value.trim();
+  const pc_save_dir = document.getElementById("svCfPcDir").value.trim();
+  const ios_rel_path = document.getElementById("svCfIosRel").value.trim();
+  if (!name || !pc_save_dir) {
+    return showSvToast(CUR_LANG === "zh" ? "请填写游戏名称和 PC 存档文件夹路径。" : "Enter game name and PC save folder path.", true);
+  }
+  const r = await apiPost("/local/saves/register", { name, pc_save_dir, ios_rel_path, store: "custom" });
+  if (r.ok) {
+    document.getElementById("svCfName").value = "";
+    document.getElementById("svCfPcDir").value = "";
+    document.getElementById("svCfIosRel").value = "";
+    document.getElementById("svCustomForm").style.display = "none";
+    showSvToast(CUR_LANG === "zh" ? `已添加「${name}」到存档保险箱 ✓` : `Added ${name} to Save Vault ✓`, false);
+    await loadSaveVault(false);
+  } else {
+    showSvToast(r.error || "Register failed", true);
+  }
 }
 
 (async () => {

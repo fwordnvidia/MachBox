@@ -352,6 +352,8 @@ def pack_game_api(
     use_xcode_stubs=False,
     zip_out=None,
     artwork=None,
+    steam_app_id=None,
+    hardware_profile=None,
     progress_cb=None,
 ):
     """Pack a macOS arm64 .app into a MacContainer package; returns manifest + artifact metadata."""
@@ -742,6 +744,10 @@ def pack_game_api(
         "app_parent_redirect": redirect_app_parent or "",
         "signed_team": signed_team,
     }
+    if steam_app_id:
+        manifest["steam_app_id"] = str(steam_app_id)
+    if isinstance(hardware_profile, dict) and hardware_profile:
+        manifest["hardware_profile"] = hardware_profile
     with open(os.path.join(out, "game_manifest.json"), "w", encoding="utf-8") as mf:
         json.dump(manifest, mf, indent=2, ensure_ascii=False)
     emit("manifest", f"wrote {out}/game_manifest.json (team={signed_team or 'unsigned'})", 0.85)
@@ -811,7 +817,16 @@ def main(argv=None):
     ap.add_argument("--reservation-divisor", type=int, default=4)
     ap.add_argument("--zip", dest="zip_out", default=None, help="Also create a ZIP64 archive at this path")
     ap.add_argument("--artwork", default=None, help="Optional cover image to copy as cover.jpg/.png")
+    ap.add_argument("--steam-app-id", default=None, help="Optional Steam AppID metadata to record in game_manifest.json")
+    ap.add_argument("--hardware-profile-json", default=None, help="Optional JSON string for hardware_profile in game_manifest.json")
     a = ap.parse_args(argv)
+
+    hw_prof = None
+    if a.hardware_profile_json:
+        try:
+            hw_prof = json.loads(a.hardware_profile_json)
+        except ValueError as exc:
+            sys.exit(f"Invalid --hardware-profile-json: {exc}")
 
     try:
         pack_game_api(
@@ -839,6 +854,8 @@ def main(argv=None):
             use_xcode_stubs=a.use_xcode_stubs,
             zip_out=a.zip_out,
             artwork=a.artwork,
+            steam_app_id=a.steam_app_id,
+            hardware_profile=hw_prof,
         )
     except (RuntimeError, ValueError, FileNotFoundError) as exc:
         sys.exit(str(exc))

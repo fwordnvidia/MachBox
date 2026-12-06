@@ -5,6 +5,7 @@ import http.client
 import http.server
 import json
 import os
+import re
 import shutil
 import socketserver
 import subprocess
@@ -29,6 +30,7 @@ import store_discovery  # noqa: E402
 import store_fetcher  # noqa: E402
 import auto_resign  # noqa: E402
 import updater  # noqa: E402
+import save_vault  # noqa: E402
 
 ALREADY_COMPRESSED_EXTS = {
     ".png", ".jpg", ".jpeg", ".webp", ".gif",
@@ -286,6 +288,8 @@ def pack_and_import_app(
     sdk_index=None,
     container=None,
     allow_network=False,
+    steam_app_id=None,
+    hardware_profile=None,
     progress_cb=None,
 ):
     """Pack a macOS .app (zero Xcode) and either write a ZIP or push directly to iPad/iPhone."""
@@ -316,6 +320,8 @@ def pack_and_import_app(
             allow_network=allow_network,
             artwork=cover_path,
             zip_out=target_zip,
+            steam_app_id=steam_app_id,
+            hardware_profile=hardware_profile,
             progress_cb=fwd_pack,
         )
         if pack_only:
@@ -440,11 +446,23 @@ def _start_fetch_and_import_job(params):
                 log_fn=lambda ln: update("fetching", ln, 0.35),
             )
             update("verified", f"Verified arm64: {verified['name']} ({','.join(verified['archs'])})", 0.50)
+            hw_profile = None
+            steam_aid = None
+            if store == "steam" and re.fullmatch(r"\d+", str(app_id).strip()):
+                steam_aid = str(app_id).strip()
+                try:
+                    meta = store_fetcher.check_steam_macos_support(steam_aid, timeout=6)
+                    if meta.get("ok") and isinstance(meta.get("hardware_profile"), dict):
+                        hw_profile = meta["hardware_profile"]
+                except Exception:
+                    hw_profile = None
             res = pack_and_import_app(
                 verified["app_path"],
                 ipad_url=params.get("ipad"),
                 pack_only=bool(params.get("pack_only")),
                 out_zip=params.get("out_zip"),
+                steam_app_id=steam_aid,
+                hardware_profile=hw_profile,
                 progress_cb=lambda st, msg, fr=None: update(st, msg, 0.50 + 0.50 * (fr or 0.0)),
             )
             res["verified_arm64"] = verified
@@ -822,6 +840,7 @@ def _build_env_snapshot():
         "resign_config": cfg,
         "profile_info": pinfo,
         "resign_eval": eval_res,
+        "save_vault_summary": save_vault.summary_line(),
     }
 
 
@@ -897,6 +916,16 @@ def create_companion_server(port=18430):
             elif parsed.path == "/local/update/check":
                 ch = (qs.get("channel") or [None])[0]
                 self._send_json(200, updater.check_for_updates(channel=ch))
+            elif parsed.path == "/local/saves/overview":
+                self._send_json(200, save_vault.get_overview())
+            elif parsed.path == "/local/saves/snapshots":
+                gid = (qs.get("game_id") or [""])[0]
+                self._send_json(200, {
+                    "ok": True,
+                    "game_id": gid,
+                    "snapshots": save_vault.list_snapshots(gid),
+                    "meta": save_vault.load_game_meta(gid),
+                })
             elif parsed.path == "/local/cover":
                 img_path = (qs.get("path") or [""])[0]
                 ext = os.path.splitext(img_path)[1].lower()
@@ -1001,6 +1030,66 @@ def create_companion_server(port=18430):
                 elif self.path == "/local/update/download":
                     jid = _start_update_download_job(body)
                     self._send_json(200, {"ok": True, "job_id": jid})
+                elif self.path == "/local/saves/config":
+                    saved = save_vault.save_config(body)
+                    self._send_json(200, {"ok": True, "config": saved})
+                elif self.path == "/local/saves/webdav-test":
+                    self._send_json(200, save_vault.test_webdav_connection(body.get("webdav") or body))
+                elif self.path == "/local/saves/register":
+                    entry = save_vault.register_custom_game(
+                        game_id=body.get("game_id") or "",
+                        name=body.get("name") or "",
+                        pc_save_dir=body.get("pc_save_dir") or "",
+                        ios_rel_path=body.get("ios_rel_path") or "",
+                        store=body.get("store") or "custom",
+                        process_names=body.get("process_names") or [],
+                        steam_appid=body.get("steam_appid") or "",
+                    )
+                    self._send_json(200, {"ok": True, "game": entry})
+                elif self.path == "/local/saves/backup":
+                    res = save_vault.create_snapshot(
+                        body.get("game_id") or "",
+                        reason=body.get("reason") or "manual_backup",
+                        lock=body.get("lock"),
+                        note=body.get("note") or "",
+                    )
+                    self._send_json(200 if res.get("ok") else 400, res)
+                elif self.path == "/local/saves/snapshot-lock":
+                    res = save_vault.toggle_snapshot_lock(
+                        body.get("game_id") or "",
+                        body.get("snapshot_id") or "",
+                        bool(body.get("locked")),
+                    )
+                    self._send_json(200 if res.get("ok") else 404, res)
+                elif self.path == "/local/saves/rollback":
+                    res = save_vault.rollback_to_snapshot(
+                        body.get("game_id") or "",
+                        body.get("snapshot_id") or "",
+                    )
+                    self._send_json(200 if res.get("ok") else 400, res)
+                elif self.path == "/local/saves/sync-push":
+                    res = save_vault.sync_push(
+                        body.get("game_id") or "",
+                        ipad_url=ipad,
+                        channel=body.get("channel"),
+                    )
+                    self._send_json(200 if res.get("ok") else 400, res)
+                elif self.path == "/local/saves/sync-pull":
+                    res = save_vault.sync_pull(
+                        body.get("game_id") or "",
+                        ipad_url=ipad,
+                        channel=body.get("channel"),
+                    )
+                    self._send_json(200 if res.get("ok") else 400, res)
+                elif self.path == "/local/saves/apply-staged":
+                    res = save_vault.apply_staged_to_pc(
+                        body.get("game_id") or "",
+                        force=bool(body.get("force")),
+                    )
+                    self._send_json(200 if res.get("ok") else 400, res)
+                elif self.path == "/local/saves/discard-staged":
+                    res = save_vault.discard_staged(body.get("game_id") or "")
+                    self._send_json(200, res)
                 elif self.path == "/local/push-game":
                     p = os.path.expanduser(body.get("path", ""))
                     res = push_dir(ipad, p) if os.path.isdir(p) else push_zip(ipad, p)

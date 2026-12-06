@@ -2955,3 +2955,709 @@ static UIColor *MCDefaultAccent(void) {
 
 @end
 
+#pragma mark - MCSaveVaultViewController
+
+static NSString *MCSaveFormatByteCount(unsigned long long bytes) {
+    if (bytes < 1024ULL) return [NSString stringWithFormat:@"%llu B", bytes];
+    if (bytes < 1024ULL * 1024ULL) return [NSString stringWithFormat:@"%.1f KB", (double)bytes / 1024.0];
+    return [NSString stringWithFormat:@"%.2f MB", (double)bytes / (1024.0 * 1024.0)];
+}
+
+@interface MCSaveVaultViewController ()
+@property (nonatomic, strong) UIView *dimScrimView;
+@property (nonatomic, strong) UIView *sheetShadowHost;
+@property (nonatomic, strong) MCGlassSurfaceView *sheetContainer;
+@property (nonatomic, strong) NSLayoutConstraint *sheetWidthConstraint;
+@property (nonatomic, strong) MCStatusChipView *gameChip;
+@property (nonatomic, strong) MCGlassSurfaceView *shieldCard;
+@property (nonatomic, strong) UILabel *shieldTitleLabel;
+@property (nonatomic, strong) UILabel *shieldDetailLabel;
+@property (nonatomic, strong) MCGlassButton *crashClearBtn;
+@property (nonatomic, strong) UISegmentedControl *channelSeg;
+@property (nonatomic, strong) UILabel *channelDescLabel;
+@property (nonatomic, strong) MCGlassButton *channelPrimaryBtn;
+@property (nonatomic, strong) MCGlassButton *channelSecondaryBtn;
+@property (nonatomic, strong) UIStackView *snapshotsStack;
+@property (nonatomic, strong) NSMutableArray<NSString *> *displayedSnapshotIds;
+@end
+
+@implementation MCSaveVaultViewController
+
+- (UIColor *)effectiveAccent {
+    return self.accentColor ?: MCDefaultAccent();
+}
+
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+}
+
+- (UIView *)wrapGlassCard:(UIView *)inner tint:(UIColor *)tint border:(UIColor *)border {
+    MCGlassSurfaceView *box = [[MCGlassSurfaceView alloc] initWithBlurStyle:UIBlurEffectStyleSystemUltraThinMaterialDark
+                                                               cornerRadius:14];
+    [box setTintBackgroundColor:tint];
+    [box setBorderColor:border width:0.85];
+    inner.translatesAutoresizingMaskIntoConstraints = NO;
+    [box.contentContainer addSubview:inner];
+    [NSLayoutConstraint activateConstraints:@[
+        [inner.topAnchor constraintEqualToAnchor:box.contentContainer.topAnchor constant:10],
+        [inner.bottomAnchor constraintEqualToAnchor:box.contentContainer.bottomAnchor constant:-10],
+        [inner.leadingAnchor constraintEqualToAnchor:box.contentContainer.leadingAnchor constant:12],
+        [inner.trailingAnchor constraintEqualToAnchor:box.contentContainer.trailingAnchor constant:-12],
+    ]];
+    return box;
+}
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.controllerUserInteractionEnabled = NO;
+    self.displayedSnapshotIds = [NSMutableArray new];
+    self.view.backgroundColor = UIColor.clearColor;
+
+    [NSNotificationCenter.defaultCenter addObserver:self
+                                           selector:@selector(onCloudUpdate:)
+                                               name:MCCloudSyncDidUpdateNotification
+                                             object:nil];
+
+    UIView *scrim = [UIView new];
+    scrim.translatesAutoresizingMaskIntoConstraints = NO;
+    scrim.backgroundColor = [UIColor colorWithRed:0.02 green:0.03 blue:0.05 alpha:0.72];
+    [scrim addGestureRecognizer:[[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(closeModal)]];
+    [self.view addSubview:scrim];
+    self.dimScrimView = scrim;
+
+    UIView *shadowHost = [UIView new];
+    shadowHost.translatesAutoresizingMaskIntoConstraints = NO;
+    shadowHost.backgroundColor = UIColor.clearColor;
+    shadowHost.layer.shadowColor = UIColor.blackColor.CGColor;
+    shadowHost.layer.shadowOpacity = 0.68;
+    shadowHost.layer.shadowRadius = 28.0;
+    shadowHost.layer.shadowOffset = CGSizeMake(0, 14);
+    [self.view addSubview:shadowHost];
+    self.sheetShadowHost = shadowHost;
+
+    MCGlassSurfaceView *sheet = [[MCGlassSurfaceView alloc] initWithBlurStyle:UIBlurEffectStyleSystemThickMaterialDark
+                                                                 cornerRadius:26];
+    sheet.translatesAutoresizingMaskIntoConstraints = NO;
+    [sheet setTintBackgroundColor:[UIColor colorWithRed:0.06 green:0.08 blue:0.13 alpha:0.86]];
+    [sheet setBorderColor:[UIColor colorWithWhite:1.0 alpha:0.22] width:1.0];
+    [shadowHost addSubview:sheet];
+    self.sheetContainer = sheet;
+
+    [NSLayoutConstraint activateConstraints:@[
+        [scrim.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [scrim.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        [scrim.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [scrim.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+
+        [sheet.topAnchor constraintEqualToAnchor:shadowHost.topAnchor],
+        [sheet.bottomAnchor constraintEqualToAnchor:shadowHost.bottomAnchor],
+        [sheet.leadingAnchor constraintEqualToAnchor:shadowHost.leadingAnchor],
+        [sheet.trailingAnchor constraintEqualToAnchor:shadowHost.trailingAnchor],
+    ]];
+
+    UIView *sc = sheet.contentContainer;
+
+    UILabel *hdrTitle = [UILabel new];
+    hdrTitle.translatesAutoresizingMaskIntoConstraints = NO;
+    hdrTitle.text = MCLoc(@"存档保险箱与回滚", @"Save Vault");
+    hdrTitle.font = [UIFont systemFontOfSize:19 weight:UIFontWeightBold];
+    hdrTitle.textColor = UIColor.whiteColor;
+    hdrTitle.adjustsFontSizeToFitWidth = YES;
+    hdrTitle.minimumScaleFactor = 0.78;
+    [sc addSubview:hdrTitle];
+
+    NSString *gDisplay = self.gameName.length ? self.gameName : (self.gameId.length ? self.gameId : @"MachBox");
+    MCStatusChipView *gChip = [[MCStatusChipView alloc] initWithDotColor:[self effectiveAccent]
+                                                              symbolName:@"shield.checkered"
+                                                                    text:gDisplay];
+    [gChip setTintedAccent:[self effectiveAccent]];
+    gChip.translatesAutoresizingMaskIntoConstraints = NO;
+    [sc addSubview:gChip];
+    self.gameChip = gChip;
+
+    MCGlassButton *doneBtn = [MCGlassButton buttonWithTitle:MCLoc(@"完成", @"Done") symbolName:@"checkmark" style:MCGlassButtonStylePrimary];
+    doneBtn.accentColor = [self effectiveAccent];
+    doneBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [doneBtn addTarget:self action:@selector(closeModal) forControlEvents:UIControlEventTouchUpInside];
+    [sc addSubview:doneBtn];
+
+    UIScrollView *scroll = [UIScrollView new];
+    scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    scroll.alwaysBounceVertical = YES;
+    [sc addSubview:scroll];
+
+    UIStackView *stack = [UIStackView new];
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 9;
+    [scroll addSubview:stack];
+
+    UILayoutGuide *sg = self.view.safeAreaLayoutGuide;
+    self.sheetWidthConstraint = [shadowHost.widthAnchor constraintEqualToConstant:456.0];
+    self.sheetWidthConstraint.priority = 999;
+    [NSLayoutConstraint activateConstraints:@[
+        [shadowHost.topAnchor constraintEqualToAnchor:sg.topAnchor constant:8],
+        [shadowHost.bottomAnchor constraintEqualToAnchor:sg.bottomAnchor constant:-8],
+        [shadowHost.trailingAnchor constraintEqualToAnchor:sg.trailingAnchor constant:-14],
+        [shadowHost.leadingAnchor constraintGreaterThanOrEqualToAnchor:sg.leadingAnchor constant:14],
+        self.sheetWidthConstraint,
+
+        [hdrTitle.topAnchor constraintEqualToAnchor:sc.topAnchor constant:14],
+        [hdrTitle.leadingAnchor constraintEqualToAnchor:sc.leadingAnchor constant:16],
+        [gChip.centerYAnchor constraintEqualToAnchor:hdrTitle.centerYAnchor],
+        [gChip.leadingAnchor constraintEqualToAnchor:hdrTitle.trailingAnchor constant:8],
+        [gChip.trailingAnchor constraintLessThanOrEqualToAnchor:doneBtn.leadingAnchor constant:-8],
+        [doneBtn.centerYAnchor constraintEqualToAnchor:hdrTitle.centerYAnchor],
+        [doneBtn.trailingAnchor constraintEqualToAnchor:sc.trailingAnchor constant:-16],
+
+        [scroll.topAnchor constraintEqualToAnchor:hdrTitle.bottomAnchor constant:10],
+        [scroll.leadingAnchor constraintEqualToAnchor:sc.leadingAnchor],
+        [scroll.trailingAnchor constraintEqualToAnchor:sc.trailingAnchor],
+        [scroll.bottomAnchor constraintEqualToAnchor:sc.bottomAnchor constant:-6],
+
+        [stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor constant:2],
+        [stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-12],
+        [stack.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor constant:16],
+        [stack.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor constant:-16],
+        [stack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor constant:-32],
+    ]];
+
+    // Card 1: Safety Shield + Quick Backup / Sync Actions
+    UILabel *sTitle = [UILabel new];
+    sTitle.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightBold];
+    sTitle.numberOfLines = 0;
+    self.shieldTitleLabel = sTitle;
+
+    UILabel *sDesc = [UILabel new];
+    sDesc.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightRegular];
+    sDesc.textColor = [UIColor colorWithWhite:0.84 alpha:1.0];
+    sDesc.numberOfLines = 0;
+    self.shieldDetailLabel = sDesc;
+
+    MCGlassButton *clearBtn = [MCGlassButton buttonWithTitle:MCLoc(@"确认本地存档正常 · 恢复同步", @"Confirm Save Healthy · Resume Sync")
+                                                  symbolName:@"checkmark.shield.fill"
+                                                       style:MCGlassButtonStyleGlass];
+    clearBtn.accentColor = [UIColor systemOrangeColor];
+    [clearBtn addTarget:self action:@selector(clearCrashGuardTapped) forControlEvents:UIControlEventTouchUpInside];
+    clearBtn.hidden = YES;
+    self.crashClearBtn = clearBtn;
+
+    MCGlassButton *backupBtn = [MCGlassButton buttonWithTitle:MCLoc(@"立即备份", @"Backup Now")
+                                                   symbolName:@"lock.shield.fill"
+                                                        style:MCGlassButtonStylePrimary];
+    backupBtn.accentColor = [self effectiveAccent];
+    [backupBtn addTarget:self action:@selector(backupNowTapped) forControlEvents:UIControlEventTouchUpInside];
+
+    MCGlassButton *syncBtn = [MCGlassButton buttonWithTitle:MCLoc(@"立即同步", @"Sync Now")
+                                                 symbolName:@"arrow.triangle.2.circlepath"
+                                                      style:MCGlassButtonStyleGlass];
+    syncBtn.accentColor = [self effectiveAccent];
+    [syncBtn addTarget:self action:@selector(syncNowTapped) forControlEvents:UIControlEventTouchUpInside];
+
+    UIStackView *btnRow = [[UIStackView alloc] initWithArrangedSubviews:@[backupBtn, syncBtn]];
+    btnRow.axis = UILayoutConstraintAxisHorizontal;
+    btnRow.distribution = UIStackViewDistributionFillEqually;
+    btnRow.spacing = 8;
+
+    UIStackView *shieldInner = [[UIStackView alloc] initWithArrangedSubviews:@[sTitle, sDesc, clearBtn, btnRow]];
+    shieldInner.axis = UILayoutConstraintAxisVertical;
+    shieldInner.spacing = 6;
+    MCGlassSurfaceView *shieldBox = (MCGlassSurfaceView *)[self wrapGlassCard:shieldInner
+                                                                          tint:[UIColor colorWithRed:0.12 green:0.55 blue:0.40 alpha:0.20]
+                                                                        border:[UIColor colorWithRed:0.24 green:0.86 blue:0.60 alpha:0.42]];
+    self.shieldCard = shieldBox;
+    [stack addArrangedSubview:shieldBox];
+
+    // Card 2: Sync Channel Selector (iCloud / WebDAV / LAN)
+    UILabel *chTitle = [UILabel new];
+    chTitle.text = MCLoc(@"同步通道（Win / Mac 均可互通）", @"Sync Channel (Win & Mac Friendly)");
+    chTitle.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
+    chTitle.textColor = UIColor.whiteColor;
+
+    UISegmentedControl *chSeg = [[UISegmentedControl alloc] initWithItems:@[
+        @"iCloud",
+        @"WebDAV",
+        MCLoc(@"局域网", @"LAN"),
+    ]];
+    chSeg.selectedSegmentTintColor = [self effectiveAccent];
+    [chSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:0.86 alpha:1.0]} forState:UIControlStateNormal];
+    [chSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: UIColor.blackColor} forState:UIControlStateSelected];
+    [chSeg addTarget:self action:@selector(channelChanged:) forControlEvents:UIControlEventValueChanged];
+    self.channelSeg = chSeg;
+
+    UILabel *chDesc = [UILabel new];
+    chDesc.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightRegular];
+    chDesc.textColor = [UIColor colorWithWhite:0.78 alpha:1.0];
+    chDesc.numberOfLines = 0;
+    self.channelDescLabel = chDesc;
+
+    MCGlassButton *chBtn1 = [MCGlassButton buttonWithTitle:MCLoc(@"配置", @"Configure") symbolName:@"slider.horizontal.3" style:MCGlassButtonStyleGlass];
+    chBtn1.accentColor = [self effectiveAccent];
+    [chBtn1 addTarget:self action:@selector(channelPrimaryTapped) forControlEvents:UIControlEventTouchUpInside];
+    self.channelPrimaryBtn = chBtn1;
+
+    MCGlassButton *chBtn2 = [MCGlassButton buttonWithTitle:MCLoc(@"测试", @"Test") symbolName:@"checkmark.circle" style:MCGlassButtonStyleGlass];
+    chBtn2.accentColor = [self effectiveAccent];
+    [chBtn2 addTarget:self action:@selector(channelSecondaryTapped) forControlEvents:UIControlEventTouchUpInside];
+    self.channelSecondaryBtn = chBtn2;
+
+    UIStackView *chBtnRow = [[UIStackView alloc] initWithArrangedSubviews:@[chBtn1, chBtn2]];
+    chBtnRow.axis = UILayoutConstraintAxisHorizontal;
+    chBtnRow.distribution = UIStackViewDistributionFillProportionally;
+    chBtnRow.spacing = 8;
+
+    UIStackView *chInner = [[UIStackView alloc] initWithArrangedSubviews:@[chTitle, chSeg, chDesc, chBtnRow]];
+    chInner.axis = UILayoutConstraintAxisVertical;
+    chInner.spacing = 6;
+    [stack addArrangedSubview:[self wrapGlassCard:chInner
+                                             tint:[UIColor colorWithWhite:1.0 alpha:0.06]
+                                           border:[UIColor colorWithWhite:1.0 alpha:0.14]]];
+
+    // Card 3: Time Machine Snapshot History & 1-Click Rollback
+    UILabel *tmTitle = [UILabel new];
+    tmTitle.text = MCLoc(@"时光机快照与一键回滚", @"Time Machine Snapshots & 1-Click Rollback");
+    tmTitle.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
+    tmTitle.textColor = UIColor.whiteColor;
+
+    UILabel *tmSub = [UILabel new];
+    tmSub.text = MCLoc(@"回滚前会自动保留您当前的存档，随时可以反悔。", @"MachBox snapshots your current save first so rollback is always undoable.");
+    tmSub.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightRegular];
+    tmSub.textColor = [UIColor colorWithWhite:0.74 alpha:1.0];
+    tmSub.numberOfLines = 0;
+
+    UIStackView *snapsStack = [UIStackView new];
+    snapsStack.axis = UILayoutConstraintAxisVertical;
+    snapsStack.spacing = 7;
+    self.snapshotsStack = snapsStack;
+
+    UIStackView *tmInner = [[UIStackView alloc] initWithArrangedSubviews:@[tmTitle, tmSub, snapsStack]];
+    tmInner.axis = UILayoutConstraintAxisVertical;
+    tmInner.spacing = 7;
+    [stack addArrangedSubview:[self wrapGlassCard:tmInner
+                                             tint:[UIColor colorWithWhite:1.0 alpha:0.06]
+                                           border:[UIColor colorWithWhite:1.0 alpha:0.14]]];
+
+    [self refreshState];
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    CGSize safeSz = self.view.safeAreaLayoutGuide.layoutFrame.size;
+    if (safeSz.width < 100.0) safeSz = self.view.bounds.size;
+    if (safeSz.width >= 600.0) {
+        CGFloat frac = (safeSz.height < 500.0) ? 0.56 : 0.48;
+        self.sheetWidthConstraint.constant = MIN(500.0, MAX(380.0, floor(safeSz.width * frac)));
+    } else {
+        self.sheetWidthConstraint.constant = MAX(290.0, safeSz.width - 24.0);
+    }
+}
+
+- (void)viewWillAppear:(BOOL)animated {
+    [super viewWillAppear:animated];
+    [self refreshState];
+    [[MCGamepadNavigator shared] pushTarget:self];
+    if (animated && self.sheetShadowHost) {
+        self.sheetShadowHost.transform = CGAffineTransformMakeTranslation(24.0, 0);
+        MCAnimateSpring(0.30, 0.88, ^{
+            self.sheetShadowHost.transform = CGAffineTransformIdentity;
+        }, nil);
+    }
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    [[MCGamepadNavigator shared] popTarget:self];
+}
+
+- (void)onCloudUpdate:(NSNotification *)n {
+    (void)n;
+    [self refreshState];
+}
+
+- (NSDictionary *)effectiveManifest {
+    if (self.manifest.count) return self.manifest;
+    return @{@"id": self.gameId ?: @"default", @"name": self.gameName ?: @"MachBox"};
+}
+
+- (NSString *)effectiveGameId {
+    NSDictionary *m = [self effectiveManifest];
+    return [m[@"id"] isKindOfClass:NSString.class] && [m[@"id"] length] ? m[@"id"] : (self.gameId ?: @"default");
+}
+
+- (NSString *)localizedReasonLabel:(NSString *)reason {
+    if ([reason isEqualToString:@"initial_ios_backup"] || [reason isEqualToString:@"initial_pc_master"]) {
+        return MCLoc(@"🔒 原始主档", @"🔒 Master Copy");
+    }
+    if ([reason isEqualToString:@"pre_sync_backup"] || [reason isEqualToString:@"pre_lan_sync_backup"]) {
+        return MCLoc(@"☁️ 同步前备份", @"☁️ Pre-Sync");
+    }
+    if ([reason isEqualToString:@"pre_rollback_backup"]) {
+        return MCLoc(@"↩️ 回滚前现场", @"↩️ Pre-Rollback");
+    }
+    return MCLoc(@"📌 手动备份", @"📌 Manual");
+}
+
+- (void)refreshState {
+    NSString *gid = [self effectiveGameId];
+    NSDictionary *man = [self effectiveManifest];
+    NSDictionary *stats = MCSaveComputeLocalStats(self.gameDir, man, nil);
+    NSUInteger fileCount = [stats[@"file_count"] unsignedIntegerValue];
+    unsigned long long totalBytes = [stats[@"total_bytes"] unsignedLongLongValue];
+    BOOL clean = MCSaveLastSessionWasClean(gid);
+
+    if (clean) {
+        [self.shieldCard setTintBackgroundColor:[UIColor colorWithRed:0.15 green:0.75 blue:0.52 alpha:0.12]];
+        [self.shieldCard setBorderColor:[UIColor colorWithRed:0.24 green:0.86 blue:0.60 alpha:0.36] width:0.85];
+        self.shieldTitleLabel.text = MCLoc(@"🛡️ 防误覆盖保护已开启", @"🛡️ Overwrite Protection Active");
+        self.shieldTitleLabel.textColor = [UIColor colorWithRed:0.54 green:0.98 blue:0.78 alpha:1.0];
+        self.shieldDetailLabel.text = [NSString stringWithFormat:
+            MCLoc(@"当前本机共 %lu 个存档文件 (%@)。每次同步覆盖或回滚前都会先保留时光机快照。",
+                  @"%lu local save files (%@). A Time Machine snapshot is always created before overwrite or rollback."),
+            (unsigned long)fileCount, MCSaveFormatByteCount(totalBytes)];
+        self.crashClearBtn.hidden = YES;
+    } else {
+        [self.shieldCard setTintBackgroundColor:[UIColor colorWithRed:0.95 green:0.56 blue:0.15 alpha:0.15]];
+        [self.shieldCard setBorderColor:[UIColor systemOrangeColor] width:1.0];
+        self.shieldTitleLabel.text = MCLoc(@"⚠️ 检测到上次运行闪退/强退 · 已暂停自动上传", @"⚠️ Unclean Previous Exit · Auto-Upload Paused");
+        self.shieldTitleLabel.textColor = [UIColor systemOrangeColor];
+        self.shieldDetailLabel.text = MCLoc(@"为避免未写完的残缺存档污染电脑或云端主档，请先确认存档完好后再恢复。",
+                                            @"To prevent partial crash saves from overwriting PC/cloud progress, verify saves first or restore a snapshot below.");
+        self.crashClearBtn.hidden = NO;
+    }
+
+    NSString *ch = MCSaveSyncChannel();
+    if ([ch isEqualToString:@"webdav"]) {
+        self.channelSeg.selectedSegmentIndex = 1;
+        NSDictionary *wd = MCSaveWebDAVConfig();
+        BOOL ok = MCSaveWebDAVIsConfigured();
+        self.channelDescLabel.text = ok
+            ? [NSString stringWithFormat:MCLoc(@"已配置 WebDAV (%@)。Win · Mac · iPhone 三端直连不翻墙。", @"WebDAV linked (%@). Cross-platform Win · Mac · iOS direct sync."), wd[@"url"]]
+            : MCLoc(@"支持坚果云、群晖、飞牛 NAS 与 Alist（国内直连，推荐 Win 用户使用）。", @"Works with Jianguoyun, Synology, fnOS & Alist (great for Windows + iPhone without VPN).");
+        [self.channelPrimaryBtn setTitleText:MCLoc(@"配置 WebDAV", @"Configure WebDAV") symbolName:@"server.rack"];
+        [self.channelSecondaryBtn setTitleText:MCLoc(@"测试连接", @"Test") symbolName:@"checkmark.circle"];
+        self.channelSecondaryBtn.hidden = NO;
+    } else if ([ch isEqualToString:@"lan"]) {
+        self.channelSeg.selectedSegmentIndex = 2;
+        self.channelDescLabel.text = MCLoc(@"回家与电脑连同一个 Wi-Fi，在桌面端点击推送/拉取即可安全同步并留档回滚。",
+                                           @"Connect to the same Wi-Fi as your Windows/Mac PC and use MachBox Desktop to sync & review safely.");
+        [self.channelPrimaryBtn setTitleText:MCLoc(@"打开局域网伴侣", @"Open LAN Companion") symbolName:@"wifi"];
+        self.channelSecondaryBtn.hidden = YES;
+    } else {
+        self.channelSeg.selectedSegmentIndex = 0;
+        self.channelDescLabel.text = MCCloudStatusSummary();
+        [self.channelPrimaryBtn setTitleText:(MCCloudIsConfigured() ? MCLoc(@"更换 iCloud 目录", @"Change iCloud Folder") : MCLoc(@"选择 iCloud 目录", @"Link iCloud Folder"))
+                                  symbolName:@"folder.badge.gearshape"];
+        [self.channelSecondaryBtn setTitleText:MCLoc(@"解绑", @"Unlink") symbolName:@"icloud.slash"];
+        self.channelSecondaryBtn.hidden = !MCCloudIsConfigured();
+    }
+
+    // Rebuild Time Machine snapshot list
+    for (UIView *v in [self.snapshotsStack.arrangedSubviews copy]) {
+        [self.snapshotsStack removeArrangedSubview:v];
+        [v removeFromSuperview];
+    }
+    [self.displayedSnapshotIds removeAllObjects];
+
+    NSArray<NSDictionary *> *snaps = MCSaveListSnapshots(gid);
+    if (!snaps.count) {
+        UILabel *empty = [UILabel new];
+        empty.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightRegular];
+        empty.textColor = [UIColor colorWithWhite:0.65 alpha:1.0];
+        empty.numberOfLines = 0;
+        empty.text = MCLoc(@"暂无历史快照。点上方「立即备份」即可保留首份永久锁定的原始存档。",
+                           @"No snapshots yet. Tap 'Backup Now' above to lock your first master save copy.");
+        [self.snapshotsStack addArrangedSubview:empty];
+        return;
+    }
+
+    NSDateFormatter *df = [NSDateFormatter new];
+    df.dateStyle = NSDateFormatterShortStyle;
+    df.timeStyle = NSDateFormatterShortStyle;
+
+    for (NSUInteger idx = 0; idx < snaps.count; idx++) {
+        NSDictionary *s = snaps[idx];
+        NSString *snapId = s[@"snapshot_id"] ?: @"";
+        [self.displayedSnapshotIds addObject:snapId];
+        BOOL locked = [s[@"locked"] boolValue];
+        NSDate *dt = [NSDate dateWithTimeIntervalSince1970:[s[@"created_at"] doubleValue]];
+
+        UILabel *topLbl = [UILabel new];
+        topLbl.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+        topLbl.textColor = UIColor.whiteColor;
+        topLbl.text = [NSString stringWithFormat:@"%@ · %@", [self localizedReasonLabel:s[@"reason"] ?: @""], [df stringFromDate:dt]];
+        topLbl.numberOfLines = 0;
+
+        UILabel *subLbl = [UILabel new];
+        subLbl.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightRegular];
+        subLbl.textColor = [UIColor colorWithWhite:0.74 alpha:1.0];
+        subLbl.text = [NSString stringWithFormat:MCLoc(@"%@ 个文件 · %@%@", @"%@ files · %@%@"),
+                       s[@"file_count"] ?: @0,
+                       MCSaveFormatByteCount([s[@"total_bytes"] unsignedLongLongValue]),
+                       locked ? MCLoc(@" · 已锁定防清理", @" · Locked") : @""];
+
+        UIStackView *leftInfo = [[UIStackView alloc] initWithArrangedSubviews:@[topLbl, subLbl]];
+        leftInfo.axis = UILayoutConstraintAxisVertical;
+        leftInfo.spacing = 2;
+
+        MCGlassButton *lockBtn = [MCGlassButton buttonWithTitle:nil
+                                                     symbolName:(locked ? @"lock.fill" : @"lock.open")
+                                                          style:MCGlassButtonStyleGlass];
+        lockBtn.tag = (NSInteger)idx;
+        [lockBtn addTarget:self action:@selector(snapshotLockTapped:) forControlEvents:UIControlEventTouchUpInside];
+
+        MCGlassButton *rbBtn = [MCGlassButton buttonWithTitle:MCLoc(@"一键回滚", @"Rollback")
+                                                   symbolName:@"arrow.uturn.backward.circle"
+                                                        style:MCGlassButtonStyleGlass];
+        rbBtn.accentColor = [UIColor systemOrangeColor];
+        rbBtn.tag = (NSInteger)idx;
+        [rbBtn addTarget:self action:@selector(snapshotRollbackTapped:) forControlEvents:UIControlEventTouchUpInside];
+
+        UIStackView *rowBtns = [[UIStackView alloc] initWithArrangedSubviews:@[lockBtn, rbBtn]];
+        rowBtns.axis = UILayoutConstraintAxisHorizontal;
+        rowBtns.spacing = 6;
+
+        UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[leftInfo, rowBtns]];
+        row.axis = UILayoutConstraintAxisHorizontal;
+        row.alignment = UIStackViewAlignmentCenter;
+        row.spacing = 8;
+
+        UIView *pillCard = [self wrapGlassCard:row
+                                          tint:(locked ? [UIColor colorWithRed:0.18 green:0.88 blue:0.81 alpha:0.08] : [UIColor colorWithWhite:1.0 alpha:0.03])
+                                        border:(locked ? [UIColor colorWithRed:0.18 green:0.88 blue:0.81 alpha:0.34] : [UIColor colorWithWhite:1.0 alpha:0.09])];
+        [self.snapshotsStack addArrangedSubview:pillCard];
+    }
+}
+
+- (void)showVaultAlert:(NSString *)title message:(NSString *)msg {
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:title message:msg preferredStyle:UIAlertControllerStyleAlert];
+    [a addAction:[UIAlertAction actionWithTitle:MCLoc(@"好", @"OK") style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:a animated:YES completion:nil];
+}
+
+- (void)clearCrashGuardTapped {
+    MCSaveClearCrashGuard([self effectiveGameId]);
+    MCHapticImpact(UIImpactFeedbackStyleMedium);
+    [self refreshState];
+    if (self.onStateChanged) self.onStateChanged();
+}
+
+- (void)backupNowTapped {
+    NSError *err = nil;
+    NSDictionary *snap = MCSaveCreateSnapshot(self.gameDir, [self effectiveManifest], @"manual_backup", NO, &err);
+    if (snap) {
+        MCHapticImpact(UIImpactFeedbackStyleMedium);
+        [self refreshState];
+        if (self.onStateChanged) self.onStateChanged();
+        [self showVaultAlert:MCLoc(@"备份已保存", @"Backup Saved")
+                     message:[NSString stringWithFormat:MCLoc(@"已为当前存档拍摄时光机快照（%@ 个文件），随时可一键回滚。",
+                                                              @"Created Time Machine snapshot (%@ files). You can roll back to it anytime."), snap[@"file_count"]]];
+    } else {
+        [self showVaultAlert:MCLoc(@"暂无可备份存档", @"Nothing to Back Up")
+                     message:err.localizedDescription ?: MCLoc(@"当前还未产生游戏存档文件。", @"No save files exist yet for this game.")];
+    }
+}
+
+- (void)syncNowTapped {
+    NSString *ch = MCSaveSyncChannel();
+    if ([ch isEqualToString:@"lan"]) {
+        if (self.onOpenLanCompanion) {
+            [self dismissViewControllerAnimated:YES completion:self.onOpenLanCompanion];
+        } else {
+            [self showVaultAlert:MCLoc(@"局域网同步", @"LAN Sync")
+                         message:MCLoc(@"请确保手机与电脑连在同一 Wi-Fi，然后在桌面端 MachBox 中一键推送或拉取。",
+                                       @"Connect to the same Wi-Fi as your PC and sync from MachBox Desktop.")];
+        }
+        return;
+    }
+    if ([ch isEqualToString:@"webdav"] && !MCSaveWebDAVIsConfigured()) {
+        [self showWebDAVConfigDialog];
+        return;
+    }
+    if ([ch isEqualToString:@"icloud"] && !MCCloudIsConfigured()) {
+        [self channelPrimaryTapped];
+        return;
+    }
+
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:MCLoc(@"选择同步方向", @"Choose Sync Direction")
+                                                                   message:MCLoc(@"每次拉取覆盖前，系统都会自动先留一份本地备份快照。",
+                                                                                 @"Before pulling remote saves over local files, a safety backup snapshot is saved automatically.")
+                                                            preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    [sheet addAction:[UIAlertAction actionWithTitle:MCLoc(@"拉取云端存档到本机 (先自动备份本地)", @"Pull Cloud Saves (Auto-Backup First)")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(__unused UIAlertAction *act) {
+        MCCloudSyncGame(weakSelf.gameDir, [weakSelf effectiveManifest], YES, ^(BOOL ok, MCCloudSyncStats st, NSString *sum) {
+            (void)st;
+            [weakSelf refreshState];
+            if (weakSelf.onStateChanged) weakSelf.onStateChanged();
+            [weakSelf showVaultAlert:(ok ? MCLoc(@"拉取完成", @"Pull Complete") : MCLoc(@"拉取失败", @"Pull Failed")) message:sum];
+        });
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:MCLoc(@"上传本机最新存档到云端", @"Push Local Saves to Cloud")
+                                              style:UIAlertActionStyleDefault
+                                            handler:^(__unused UIAlertAction *act) {
+        MCCloudSyncGame(weakSelf.gameDir, [weakSelf effectiveManifest], NO, ^(BOOL ok, MCCloudSyncStats st, NSString *sum) {
+            (void)st;
+            [weakSelf refreshState];
+            if (weakSelf.onStateChanged) weakSelf.onStateChanged();
+            [weakSelf showVaultAlert:(ok ? MCLoc(@"上传完成", @"Push Complete") : MCLoc(@"上传失败", @"Push Failed")) message:sum];
+        });
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:MCLoc(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    sheet.popoverPresentationController.sourceView = self.view;
+    sheet.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)channelChanged:(UISegmentedControl *)seg {
+    NSArray<NSString *> *chs = @[@"icloud", @"webdav", @"lan"];
+    NSInteger idx = MAX(0, MIN(2, seg.selectedSegmentIndex));
+    MCSaveSetSyncChannel(chs[(NSUInteger)idx]);
+    MCHapticSelection();
+    [self refreshState];
+    if (self.onStateChanged) self.onStateChanged();
+}
+
+- (void)channelPrimaryTapped {
+    NSString *ch = MCSaveSyncChannel();
+    if ([ch isEqualToString:@"webdav"]) {
+        [self showWebDAVConfigDialog];
+    } else if ([ch isEqualToString:@"lan"]) {
+        if (self.onOpenLanCompanion) {
+            [self dismissViewControllerAnimated:YES completion:self.onOpenLanCompanion];
+        }
+    } else {
+        if (self.onPickCloudFolder) {
+            [self dismissViewControllerAnimated:YES completion:self.onPickCloudFolder];
+        }
+    }
+}
+
+- (void)channelSecondaryTapped {
+    NSString *ch = MCSaveSyncChannel();
+    if ([ch isEqualToString:@"webdav"]) {
+        __weak typeof(self) weakSelf = self;
+        MCSaveWebDAVTestConnection(^(BOOL ok, NSString *message) {
+            [weakSelf showVaultAlert:(ok ? MCLoc(@"连接成功", @"Connected") : MCLoc(@"连接失败", @"Connection Failed"))
+                             message:message];
+        });
+    } else if ([ch isEqualToString:@"icloud"]) {
+        MCCloudClearBookmark();
+        [self refreshState];
+        if (self.onStateChanged) self.onStateChanged();
+    }
+}
+
+- (void)showWebDAVConfigDialog {
+    NSDictionary *cur = MCSaveWebDAVConfig();
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:MCLoc(@"配置 WebDAV 云盘", @"Configure WebDAV")
+                                                               message:MCLoc(@"坚果云示例: https://dav.jianguoyun.com/dav（请填写安全选项里生成的应用密码）",
+                                                                             @"Jianguoyun example: https://dav.jianguoyun.com/dav (use an app password)")
+                                                        preferredStyle:UIAlertControllerStyleAlert];
+    [a addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"https://dav.jianguoyun.com/dav";
+        tf.text = cur[@"url"];
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        tf.autocorrectionType = UITextAutocorrectionTypeNo;
+    }];
+    [a addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = MCLoc(@"远端目录 (默认 /MachBox_Saves)", @"Remote Folder (/MachBox_Saves)");
+        tf.text = cur[@"remote_path"];
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    }];
+    [a addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = MCLoc(@"账号 / 邮箱", @"Username / Email");
+        tf.text = cur[@"username"];
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    }];
+    [a addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = MCLoc(@"应用专用密码", @"App Password");
+        tf.text = cur[@"password"];
+        tf.secureTextEntry = YES;
+    }];
+    __weak typeof(self) weakSelf = self;
+    [a addAction:[UIAlertAction actionWithTitle:MCLoc(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [a addAction:[UIAlertAction actionWithTitle:MCLoc(@"保存并测试", @"Save & Test") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *act) {
+        NSArray<UITextField *> *tfs = a.textFields;
+        MCSaveSetWebDAVConfig(@{
+            @"url": tfs.count > 0 ? (tfs[0].text ?: @"") : @"",
+            @"remote_path": tfs.count > 1 ? (tfs[1].text ?: @"/MachBox_Saves") : @"/MachBox_Saves",
+            @"username": tfs.count > 2 ? (tfs[2].text ?: @"") : @"",
+            @"password": tfs.count > 3 ? (tfs[3].text ?: @"") : @"",
+        });
+        [weakSelf refreshState];
+        if (weakSelf.onStateChanged) weakSelf.onStateChanged();
+        MCSaveWebDAVTestConnection(^(BOOL ok, NSString *message) {
+            [weakSelf showVaultAlert:(ok ? MCLoc(@"WebDAV 已就绪", @"WebDAV Ready") : MCLoc(@"WebDAV 测试失败", @"WebDAV Test Failed"))
+                             message:message];
+        });
+    }]];
+    [self presentViewController:a animated:YES completion:nil];
+}
+
+- (void)snapshotLockTapped:(MCGlassButton *)sender {
+    NSInteger idx = sender.tag;
+    if (idx < 0 || idx >= (NSInteger)self.displayedSnapshotIds.count) return;
+    NSString *snapId = self.displayedSnapshotIds[(NSUInteger)idx];
+    NSString *gid = [self effectiveGameId];
+    BOOL currentlyLocked = NO;
+    for (NSDictionary *s in MCSaveListSnapshots(gid)) {
+        if ([s[@"snapshot_id"] isEqualToString:snapId]) {
+            currentlyLocked = [s[@"locked"] boolValue];
+            break;
+        }
+    }
+    MCSaveToggleSnapshotLock(gid, snapId, !currentlyLocked);
+    MCHapticSelection();
+    [self refreshState];
+}
+
+- (void)snapshotRollbackTapped:(MCGlassButton *)sender {
+    NSInteger idx = sender.tag;
+    if (idx < 0 || idx >= (NSInteger)self.displayedSnapshotIds.count) return;
+    NSString *snapId = self.displayedSnapshotIds[(NSUInteger)idx];
+    UIAlertController *a = [UIAlertController alertControllerWithTitle:MCLoc(@"确认一键回滚存档？", @"Confirm 1-Click Rollback?")
+                                                               message:MCLoc(@"回滚前会自动将当前存档再拍一份快照保存，即使反悔也能随时切回来。",
+                                                                             @"Your current saves will be backed up first before restoring, so rollback is 100% undoable.")
+                                                        preferredStyle:UIAlertControllerStyleAlert];
+    __weak typeof(self) weakSelf = self;
+    [a addAction:[UIAlertAction actionWithTitle:MCLoc(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [a addAction:[UIAlertAction actionWithTitle:MCLoc(@"先备份并回滚", @"Backup & Rollback")
+                                          style:UIAlertActionStyleDestructive
+                                        handler:^(__unused UIAlertAction *act) {
+        NSError *err = nil;
+        NSDictionary *pre = nil;
+        BOOL ok = MCSaveRollbackToSnapshot(weakSelf.gameDir, [weakSelf effectiveManifest], snapId, &pre, &err);
+        MCHapticImpact(UIImpactFeedbackStyleHeavy);
+        [weakSelf refreshState];
+        if (weakSelf.onStateChanged) weakSelf.onStateChanged();
+        if (ok) {
+            [weakSelf showVaultAlert:MCLoc(@"已一键回滚 ✓", @"Rolled Back ✓")
+                             message:MCLoc(@"已恢复所选时间点存档，并已为您自动保留了回滚前现场。",
+                                           @"Restored selected snapshot cleanly and saved a pre-rollback backup.")];
+        } else {
+            [weakSelf showVaultAlert:MCLoc(@"回滚失败", @"Rollback Failed")
+                             message:err.localizedDescription ?: @"Unknown error"];
+        }
+    }]];
+    [self presentViewController:a animated:YES completion:nil];
+}
+
+- (void)handleGamepadAction:(MCGamepadAction)action {
+    if (action == MCGamepadActionBack || action == MCGamepadActionMenu) {
+        [self closeModal];
+    } else if (action == MCGamepadActionLeft || action == MCGamepadActionRight) {
+        NSInteger step = (action == MCGamepadActionRight) ? 1 : -1;
+        NSInteger n = (NSInteger)self.channelSeg.numberOfSegments;
+        self.channelSeg.selectedSegmentIndex = (self.channelSeg.selectedSegmentIndex + step + n) % n;
+        [self channelChanged:self.channelSeg];
+    } else if (action == MCGamepadActionX) {
+        [self backupNowTapped];
+    }
+}
+
+- (void)closeModal {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+
+@end

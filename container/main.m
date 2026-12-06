@@ -1507,6 +1507,15 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
         ShimPreviewVirtualPadInView(self.view, @(vpadPreviewEnv));
     }
 
+    static BOOL saveVaultPreviewed;
+    const char *svPreviewEnv = getenv("MC_PREVIEW_SAVE_VAULT");
+    if (svPreviewEnv && svPreviewEnv[0] && !saveVaultPreviewed) {
+        saveVaultPreviewed = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self openSaveVaultForSelectedGame];
+        });
+    }
+
     static BOOL autoRan;
     const char *autoId = getenv("MC_AUTO_LAUNCH");
     if (autoId && autoId[0] && !autoRan) {
@@ -2147,11 +2156,11 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
                              symbolName:@"wifi"
                             destructive:NO
                                 handler:^{ [weakSelf openLanCompanion]; }],
-        [MCActionMenuItem itemWithTitle:MCLoc(@"iCloud Drive 云存档管理", @"iCloud Drive Cloud Saves")
+        [MCActionMenuItem itemWithTitle:MCLoc(@"存档保险箱与一键回滚", @"Save Vault & 1-Click Rollback")
                                subtitle:MCCloudStatusSummary()
-                             symbolName:@"icloud"
+                             symbolName:@"lock.shield.fill"
                             destructive:NO
-                                handler:^{ [weakSelf openCloudMenu]; }],
+                                handler:^{ [weakSelf openSaveVaultForSelectedGame]; }],
         [MCActionMenuItem itemWithTitle:MCLoc(@"控制中心 (画质 · 超分 · HDR · 外屏)", @"Control Center (Scale · HDR · Display · Language)")
                                subtitle:ShimEnhancerSummary()
                              symbolName:@"slider.horizontal.3"
@@ -2259,6 +2268,38 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     });
 }
 
+- (void)openSaveVaultForSelectedGame {
+    if (self.selectedIndex < (NSInteger)self.games.count && self.games.count) {
+        [self openSaveVaultForEntry:self.games[(NSUInteger)self.selectedIndex]];
+    } else {
+        [self openSaveVaultForEntry:nil];
+    }
+}
+
+- (void)openSaveVaultForEntry:(MCGameEntry * _Nullable)g {
+    MCSaveVaultViewController *vc = [MCSaveVaultViewController new];
+    if (g) {
+        vc.gameId = g.gameId;
+        vc.gameName = g.manifest[@"name"] ?: g.gameId;
+        vc.gameDir = g.dirPath;
+        vc.manifest = g.manifest;
+        vc.accentColor = g.artwork.accentColor;
+    } else {
+        vc.gameId = @"machbox_vault";
+        vc.gameName = @"MachBox";
+        if (self.selectedIndex < (NSInteger)self.games.count) {
+            vc.accentColor = self.games[(NSUInteger)self.selectedIndex].artwork.accentColor;
+        }
+    }
+    __weak typeof(self) weakSelf = self;
+    vc.onPickCloudFolder = ^{ [weakSelf pickCloudFolder]; };
+    vc.onOpenLanCompanion = ^{ [weakSelf openLanCompanion]; };
+    vc.onStateChanged = ^{ [weakSelf updateStatusUI]; };
+    vc.modalPresentationStyle = UIModalPresentationOverFullScreen;
+    vc.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
+    [self presentViewController:vc animated:YES completion:nil];
+}
+
 - (void)openGraphicsSettings {
     [self openGraphicsSettingsAtTab:0];
 }
@@ -2297,6 +2338,11 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
                              symbolName:@"play.fill"
                             destructive:NO
                                 handler:^{ [weakSelf launchGame:g coldBoot:NO]; }],
+        [MCActionMenuItem itemWithTitle:MCLoc(@"存档保险箱与一键回滚", @"Save Vault & 1-Click Rollback")
+                               subtitle:MCCloudStatusSummary()
+                             symbolName:@"lock.shield.fill"
+                            destructive:NO
+                                handler:^{ [weakSelf openSaveVaultForEntry:g]; }],
         [MCActionMenuItem itemWithTitle:MCLoc(@"冷启动模式（下次打开生效）", @"Cold-Boot Mode (Next App Launch)")
                                subtitle:MCLoc(@"独立进程入口启动，兼容复杂初始化游戏", @"Launches as primary process entry for complex initializers")
                              symbolName:@"bolt.circle"
@@ -2574,6 +2620,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
 
         CFRunLoopTimerRef t = CFRunLoopTimerCreateWithHandler(NULL, CFAbsoluteTimeGetCurrent() + 0.01, 0, 0, 0,
                                                               ^(__unused CFRunLoopTimerRef timer) {
+            MCSaveMarkGameSessionStarted(g.gameId);
             NSString *exePath = [NSBundle.mainBundle executablePath];
             char *arg0 = strdup(exePath.fileSystemRepresentation);
             char *argv[] = {arg0, NULL};
@@ -3055,12 +3102,14 @@ configurationForConnectingSceneSession:(UISceneSession *)connectingSceneSession
 }
 - (void)applicationWillTerminate:(UIApplication *)application {
     (void)application;
+    MCSaveMarkGameSessionCleanExit(nil);
     MCCloudTriggerActiveGamePushIfNeeded("applicationWillTerminate");
 }
 @end
 
 int main(int argc, char *argv[]) {
     @autoreleasepool {
+        MCSaveDetectUncleanPreviousSessionOnBoot();
         NSString *pendingPath = MCPendingLaunchPath();
         if ([NSFileManager.defaultManager fileExistsAtPath:pendingPath]) {
             NSData *pd = [NSData dataWithContentsOfFile:pendingPath];
@@ -3073,6 +3122,7 @@ int main(int argc, char *argv[]) {
                 MCGuestMainFn entry = MCLoadAndResolveGuest(gameDir, manifest, &dylibPath, &err);
                 if (entry) {
                     NSLog(@"MC cold-booting %@ (%@)", gameDir.lastPathComponent, dylibPath.lastPathComponent);
+                    MCSaveMarkGameSessionStarted([manifest[@"id"] isKindOfClass:NSString.class] ? manifest[@"id"] : gameDir.lastPathComponent);
                     return entry(argc, argv);
                 }
                 [err ?: @"Cold-boot dlopen failed" writeToFile:MCLastErrorPath()

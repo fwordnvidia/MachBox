@@ -129,6 +129,53 @@ int main(int argc, char *argv[]) {
                                                      encoding:NSUTF8StringEncoding error:nil];
         assert([pulled isEqualToString:@"cloud-profile-v2"]);
 
+        // 5. ZIP create/extract round-trip
+        NSString *zipSrc = [root stringByAppendingPathComponent:@"zip_src"];
+        NSString *zipOut = [root stringByAppendingPathComponent:@"test_save.zip"];
+        NSString *zipDst = [root stringByAppendingPathComponent:@"zip_dst"];
+        WriteFileWithMtime([zipSrc stringByAppendingPathComponent:@"Profile1.sav"], @"zip-save-v1", now - 4);
+        WriteFileWithMtime([zipSrc stringByAppendingPathComponent:@"sub/cfg.json"], @"{\"ok\":true}", now - 4);
+        WriteFileWithMtime([zipSrc stringByAppendingPathComponent:@"PSOCache/skip.bin"], @"nope", now - 4);
+        assert(MCCloudCreateZip(zipSrc, zipOut, nil, &err));
+        assert(MCCloudExtractZip(zipOut, zipDst, &err));
+        NSString *u1 = [NSString stringWithContentsOfFile:[zipDst stringByAppendingPathComponent:@"Profile1.sav"] encoding:NSUTF8StringEncoding error:nil];
+        NSString *u2 = [NSString stringWithContentsOfFile:[zipDst stringByAppendingPathComponent:@"sub/cfg.json"] encoding:NSUTF8StringEncoding error:nil];
+        assert([u1 isEqualToString:@"zip-save-v1"]);
+        assert([u2 isEqualToString:@"{\"ok\":true}"]);
+        assert(![fm fileExistsAtPath:[zipDst stringByAppendingPathComponent:@"PSOCache/skip.bin"]]);
+
+        // 6. Local Time Machine Vault & undoable rollback
+        NSString *iosVault = [root stringByAppendingPathComponent:@"ios_vault"];
+        setenv("MACHBOX_IOS_SAVE_VAULT_DIR", iosVault.fileSystemRepresentation, 1);
+        NSDictionary *snapMan = @{@"id": @"vault_game", @"save_rel": @"Documents/Saves"};
+        WriteFileWithMtime([fakeHome stringByAppendingPathComponent:@"Documents/Saves/Profile1.sav"], @"ios-master-v1", now - 10);
+        NSDictionary *snap1 = MCSaveCreateSnapshot(nil, snapMan, @"manual_backup", NO, &err);
+        assert(snap1 != nil);
+        assert([snap1[@"reason"] isEqualToString:@"initial_ios_backup"]);
+        assert([snap1[@"locked"] boolValue] == YES);
+
+        WriteFileWithMtime([fakeHome stringByAppendingPathComponent:@"Documents/Saves/Profile1.sav"], @"ios-progress-v2", now - 1);
+        NSDictionary *preRb = nil;
+        assert(MCSaveRollbackToSnapshot(nil, snapMan, snap1[@"snapshot_id"], &preRb, &err));
+        assert(preRb != nil);
+        assert([preRb[@"reason"] isEqualToString:@"pre_rollback_backup"]);
+        NSString *restored = [NSString stringWithContentsOfFile:[fakeHome stringByAppendingPathComponent:@"Documents/Saves/Profile1.sav"]
+                                                        encoding:NSUTF8StringEncoding error:nil];
+        assert([restored isEqualToString:@"ios-master-v1"]);
+        assert(MCSaveToggleSnapshotLock(@"vault_game", preRb[@"snapshot_id"], YES));
+
+        // 7. Crash guard simulation (stale PID session)
+        [NSUserDefaults.standardUserDefaults setObject:@{
+            @"game_id": @"vault_game",
+            @"pid": @(9999999),
+            @"started_at": @(12345)
+        } forKey:@"mc_save_active_session_v1"];
+        [NSUserDefaults.standardUserDefaults synchronize];
+        MCSaveDetectUncleanPreviousSessionOnBoot();
+        assert(MCSaveLastSessionWasClean(@"vault_game") == NO);
+        MCSaveClearCrashGuard(@"vault_game");
+        assert(MCSaveLastSessionWasClean(@"vault_game") == YES);
+
         printf("test_cloud_saves C-harness OK\n");
         return 0;
     }
@@ -150,6 +197,7 @@ class CloudSavesTests(unittest.TestCase):
                 harness_m,
                 os.path.join(CONTAINER, "cloud_saves.m"),
                 "-framework", "Foundation",
+                "-lz",
                 "-o", bin_path,
             ])
             work = os.path.join(tmp, "work")

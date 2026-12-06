@@ -93,7 +93,7 @@ static void MCSendHTTPResponse(int fd, int code, const char *status, const char 
          "Content-Type: %s\r\n"
          "Content-Length: %lu\r\n"
          "Access-Control-Allow-Origin: *\r\n"
-         "Access-Control-Allow-Headers: Content-Type, X-Filename, X-P12-Password\r\n"
+         "Access-Control-Allow-Headers: Content-Type, X-Filename, X-P12-Password, X-Base-Hash, X-Source-Device\r\n"
          "Connection: close\r\n\r\n",
         code, status, ctype, (unsigned long)body.length];
     NSData *hdrData = [hdr dataUsingEncoding:NSUTF8StringEncoding];
@@ -606,6 +606,184 @@ static void MCHandleConfigPost(int fd, NSString *bodyPath) {
     MCSendJSON(fd, 200, @{@"ok": @YES, @"enhancer": ShimEnhancerSummary() ?: @""});
 }
 
+static NSString *MCSanitizeSaveRel(NSString *rawRel) {
+    NSString *s = [rawRel stringByReplacingOccurrencesOfString:@"\\" withString:@"/"];
+    s = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    while ([s hasPrefix:@"/"]) s = [s substringFromIndex:1];
+    while ([s hasSuffix:@"/"]) s = [s substringToIndex:s.length - 1];
+    if (!s.length || [s containsString:@".."]) return nil;
+    return s;
+}
+
+static BOOL MCLookupInstalledGame(NSString *gameId, NSString **outDir, NSDictionary **outManifest) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *gamesRoot = MCGamesRootDirPath();
+    NSString *targetSafe = MCSaveGameSafeId(gameId);
+    for (NSString *sub in ([fm contentsOfDirectoryAtPath:gamesRoot error:nil] ?: @[])) {
+        NSString *subDir = [gamesRoot stringByAppendingPathComponent:sub];
+        NSString *mPath = [subDir stringByAppendingPathComponent:@"game_manifest.json"];
+        if (![fm fileExistsAtPath:mPath]) mPath = [subDir stringByAppendingPathComponent:@"manifest.json"];
+        NSData *mData = [NSData dataWithContentsOfFile:mPath];
+        NSDictionary *man = mData ? [NSJSONSerialization JSONObjectWithData:mData options:0 error:nil] : nil;
+        if (![man isKindOfClass:NSDictionary.class]) continue;
+        NSString *mid = man[@"id"] ?: sub;
+        if ([mid isEqualToString:gameId] || [MCSaveGameSafeId(mid) isEqualToString:targetSafe]) {
+            if (outDir) *outDir = subDir;
+            if (outManifest) *outManifest = man;
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static void MCHandleSavesList(int fd) {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *gamesRoot = MCGamesRootDirPath();
+    NSMutableArray *list = [NSMutableArray new];
+    for (NSString *sub in ([fm contentsOfDirectoryAtPath:gamesRoot error:nil] ?: @[])) {
+        NSString *subDir = [gamesRoot stringByAppendingPathComponent:sub];
+        NSString *mPath = [subDir stringByAppendingPathComponent:@"game_manifest.json"];
+        if (![fm fileExistsAtPath:mPath]) mPath = [subDir stringByAppendingPathComponent:@"manifest.json"];
+        NSData *mData = [NSData dataWithContentsOfFile:mPath];
+        NSDictionary *man = mData ? [NSJSONSerialization JSONObjectWithData:mData options:0 error:nil] : nil;
+        if (![man isKindOfClass:NSDictionary.class]) continue;
+        NSString *gid = man[@"id"] ?: sub;
+        NSDictionary *st = MCSaveComputeLocalStats(subDir, man, nil);
+        NSArray *snaps = MCSaveListSnapshots(gid);
+        [list addObject:@{
+            @"game_id": gid,
+            @"name": man[@"name"] ?: gid,
+            @"clean_exit": @(MCSaveLastSessionWasClean(gid)),
+            @"file_count": st[@"file_count"] ?: @0,
+            @"total_bytes": st[@"total_bytes"] ?: @0,
+            @"tree_hash": st[@"tree_hash"] ?: @"",
+            @"rel_paths": st[@"rel_paths"] ?: @[],
+            @"snapshot_count": @(snaps.count),
+        }];
+    }
+    MCSendJSON(fd, 200, @{@"ok": @YES, @"games": list});
+}
+
+static void MCHandleSavesPull(int fd, NSDictionary *query) {
+    NSString *gameId = [query[@"game_id"] isKindOfClass:NSString.class] ? query[@"game_id"] : @"default";
+    NSString *explicitRel = MCSanitizeSaveRel(query[@"save_rel"] ?: @"");
+    NSString *gameDir = nil;
+    NSDictionary *man = nil;
+    MCLookupInstalledGame(gameId, &gameDir, &man);
+    NSDictionary *effMan = man ?: @{@"id": gameId};
+
+    NSString *chosenRel = explicitRel;
+    if (!chosenRel.length) {
+        NSArray<NSString *> *rels = MCCloudResolveSaveRelPaths(gameDir, effMan);
+        chosenRel = rels.firstObject ?: @"Documents/Saves";
+        for (NSString *r in rels) {
+            NSDictionary *s = MCSaveComputeLocalStats(gameDir, effMan, r);
+            if ([s[@"file_count"] unsignedIntegerValue] > 0) {
+                chosenRel = r;
+                break;
+            }
+        }
+    }
+
+    NSString *srcDir = [NSHomeDirectory() stringByAppendingPathComponent:chosenRel];
+    NSString *tmpZip = [NSTemporaryDirectory() stringByAppendingPathComponent:[NSString stringWithFormat:@"mc_lan_pull_%@.zip", NSUUID.UUID.UUIDString]];
+    NSError *err = nil;
+    if (!MCCloudCreateZip(srcDir, tmpZip, nil, &err)) {
+        MCSendJSON(fd, 404, @{@"ok": @NO, @"error": err.localizedDescription ?: MCLoc(@"找不到本地存档目录", @"Local save directory not found")});
+        return;
+    }
+
+    NSData *zipData = [NSData dataWithContentsOfFile:tmpZip];
+    [NSFileManager.defaultManager removeItemAtPath:tmpZip error:nil];
+    if (!zipData.length) {
+        MCSendJSON(fd, 404, @{@"ok": @NO, @"error": MCLoc(@"存档压缩包为空", @"Save archive is empty")});
+        return;
+    }
+
+    NSDictionary *st = MCSaveComputeLocalStats(gameDir, effMan, chosenRel);
+    NSString *baseHash = [NSUserDefaults.standardUserDefaults dictionaryForKey:@"mc_save_last_hash_map_v1"][MCSaveGameSafeId(gameId)]
+        ?: (st[@"tree_hash"] ?: @"");
+    NSString *devName = @"MachBox iOS";
+#if TARGET_OS_IPHONE
+    __block NSString *dname = nil;
+    dispatch_sync(dispatch_get_main_queue(), ^{
+        dname = UIDevice.currentDevice.name;
+    });
+    if (dname.length) devName = dname;
+#endif
+    NSMutableString *hdr = [NSMutableString stringWithFormat:
+        @"HTTP/1.1 200 OK\r\n"
+         "Content-Type: application/zip\r\n"
+         "Content-Length: %lu\r\n"
+         "X-Game-Id: %@\r\n"
+         "X-Clean-Exit: %s\r\n"
+         "X-Base-Hash: %@\r\n"
+         "X-Source-Device: %@\r\n"
+         "Access-Control-Allow-Origin: *\r\n"
+         "Connection: close\r\n\r\n",
+        (unsigned long)zipData.length,
+        MCSaveGameSafeId(gameId),
+        MCSaveLastSessionWasClean(gameId) ? "1" : "0",
+        baseHash ?: @"",
+        [devName stringByReplacingOccurrencesOfString:@"\r" withString:@" "]];
+    NSData *hdrData = [hdr dataUsingEncoding:NSUTF8StringEncoding];
+    MCWriteAll(fd, hdrData.bytes, hdrData.length);
+    MCWriteAll(fd, zipData.bytes, zipData.length);
+}
+
+static void MCHandleSavesPush(int fd, NSString *zipTempPath, NSDictionary *query, NSDictionary *headers) {
+    NSString *gameId = [query[@"game_id"] isKindOfClass:NSString.class] ? query[@"game_id"] : @"default";
+    NSString *saveRel = MCSanitizeSaveRel(query[@"save_rel"] ?: @"");
+    NSString *gameDir = nil;
+    NSDictionary *man = nil;
+    MCLookupInstalledGame(gameId, &gameDir, &man);
+    NSDictionary *effMan = man ?: (saveRel.length ? @{@"id": gameId, @"save_rel": saveRel} : @{@"id": gameId});
+
+    if (!saveRel.length) {
+        saveRel = MCCloudResolveSaveRelPaths(gameDir, effMan).firstObject ?: @"Documents/Saves";
+    }
+
+    // Safety: snapshot current iOS saves before applying incoming PC save
+    NSDictionary *preSnap = nil;
+    NSDictionary *curStats = MCSaveComputeLocalStats(gameDir, effMan, saveRel);
+    if ([curStats[@"file_count"] unsignedIntegerValue] > 0) {
+        preSnap = MCSaveCreateSnapshot(gameDir, effMan, @"pre_lan_sync_backup", NO, nil);
+    }
+
+    NSString *destDir = [NSHomeDirectory() stringByAppendingPathComponent:saveRel];
+    NSError *err = nil;
+    BOOL ok = MCCloudExtractZip(zipTempPath, destDir, &err);
+    [NSFileManager.defaultManager removeItemAtPath:zipTempPath error:nil];
+
+    if (!ok) {
+        MCSendJSON(fd, 400, @{@"ok": @NO, @"error": err.localizedDescription ?: MCLoc(@"存档解压失败", @"Failed extracting save archive")});
+        return;
+    }
+
+    NSDictionary *after = MCSaveComputeLocalStats(gameDir, effMan, saveRel);
+    NSString *hdrBase = headers[@"x-base-hash"];
+    NSString *recHash = (hdrBase.length ? hdrBase : after[@"tree_hash"]) ?: @"";
+    if (recHash.length) {
+        NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+        NSMutableDictionary *map = [[ud dictionaryForKey:@"mc_save_last_hash_map_v1"] mutableCopy] ?: [NSMutableDictionary new];
+        map[MCSaveGameSafeId(gameId)] = recHash;
+        [ud setObject:map forKey:@"mc_save_last_hash_map_v1"];
+        [ud synchronize];
+    }
+    MCSaveClearCrashGuard(gameId);
+
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [NSNotificationCenter.defaultCenter postNotificationName:MCCloudSyncDidUpdateNotification object:nil];
+    });
+    MCSendJSON(fd, 200, @{
+        @"ok": @YES,
+        @"game_id": MCSaveGameSafeId(gameId),
+        @"save_rel": saveRel,
+        @"copied_files": after[@"file_count"] ?: @0,
+        @"backup_snapshot_id": preSnap[@"snapshot_id"] ?: @"",
+    });
+}
+
 static void MCHandleClientSocket(int clientFd) {
     int yes = 1;
     setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
@@ -671,10 +849,15 @@ static void MCHandleClientSocket(int clientFd) {
             payload = MCBuildStatusPayload();
         });
         MCSendJSON(clientFd, 200, payload);
+    } else if ([method isEqualToString:@"GET"] && [path isEqualToString:@"/api/saves/list"]) {
+        MCHandleSavesList(clientFd);
+    } else if ([method isEqualToString:@"GET"] && [path isEqualToString:@"/api/saves/pull"]) {
+        MCHandleSavesPull(clientFd, query);
     } else if ([method isEqualToString:@"POST"] &&
                ([path isEqualToString:@"/api/import/game"] ||
                 [path isEqualToString:@"/api/import/p12"] ||
-                [path isEqualToString:@"/api/config"])) {
+                [path isEqualToString:@"/api/config"] ||
+                [path isEqualToString:@"/api/saves/push"])) {
         if (contentLen == 0) {
             MCSendJSON(clientFd, 400, @{@"ok": @NO, @"error": MCLoc(@"缺少 Content-Length", @"Missing Content-Length")});
         } else {
@@ -686,6 +869,8 @@ static void MCHandleClientSocket(int clientFd) {
                 MCHandleImportGame(clientFd, bodyFile, query, headers);
             } else if ([path isEqualToString:@"/api/import/p12"]) {
                 MCHandleImportP12(clientFd, bodyFile, headers);
+            } else if ([path isEqualToString:@"/api/saves/push"]) {
+                MCHandleSavesPush(clientFd, bodyFile, query, headers);
             } else {
                 MCHandleConfigPost(clientFd, bodyFile);
             }

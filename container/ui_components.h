@@ -115,4 +115,15 @@ typedef NS_ENUM(NSInteger, MCGlassButtonStyle) {
 @property (nonatomic, strong, nullable) UIColor *accentColor;
 @end
 
+@interface MCSaveVaultViewController : GCEventViewController <MCGamepadNavTarget>
+@property (nonatomic, copy, nullable) NSString *gameId;
+@property (nonatomic, copy, nullable) NSString *gameName;
+@property (nonatomic, copy, nullable) NSString *gameDir;
+@property (nonatomic, copy, nullable) NSDictionary *manifest;
+@property (nonatomic, strong, nullable) UIColor *accentColor;
+@property (nonatomic, copy, nullable) void (^onPickCloudFolder)(void);
+@property (nonatomic, copy, nullable) void (^onOpenLanCompanion)(void);
+@property (nonatomic, copy, nullable) void (^onStateChanged)(void);
+@end
+
 NS_ASSUME_NONNULL_END

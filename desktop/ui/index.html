@@ -22,7 +22,7 @@
         <span class="pill" id="lanPill">LAN: --</span>
         <span class="pill" id="usbPill">USB: --</span>
         <span class="pill" id="certPill">Cert: --</span>
-        <span class="pill" id="updatePill" style="cursor:pointer" onclick="switchTab('updates')">v0.2.1</span>
+        <span class="pill" id="updatePill" style="cursor:pointer" onclick="switchTab('updates')">v0.2.2</span>
         <button class="btn sec sm" id="langBtn" onclick="toggleLang()">中文</button>
       </div>
     </div>
@@ -30,9 +30,10 @@
     <div class="tabs">
       <button class="tab-btn active" data-tab="onboarding" onclick="switchTab('onboarding')" data-i18n="tab_onboard">1. Free Account Setup</button>
       <button class="tab-btn" data-tab="games" onclick="switchTab('games')" data-i18n="tab_games">2. Steam / Epic &amp; ARM64 Fetch</button>
-      <button class="tab-btn" data-tab="resign" onclick="switchTab('resign')" data-i18n="tab_resign">3. 7-Day Auto-Resign</button>
-      <button class="tab-btn" data-tab="remote" onclick="switchTab('remote')" data-i18n="tab_remote">4. Remote Control Center</button>
-      <button class="tab-btn" data-tab="updates" onclick="switchTab('updates')" data-i18n="tab_updates">5. Updates &amp; Channels</button>
+      <button class="tab-btn" data-tab="saves" onclick="switchTab('saves')" data-i18n="tab_saves">3. Save Vault &amp; Sync</button>
+      <button class="tab-btn" data-tab="resign" onclick="switchTab('resign')" data-i18n="tab_resign">4. 7-Day Auto-Resign</button>
+      <button class="tab-btn" data-tab="remote" onclick="switchTab('remote')" data-i18n="tab_remote">5. Remote Control Center</button>
+      <button class="tab-btn" data-tab="updates" onclick="switchTab('updates')" data-i18n="tab_updates">6. Updates &amp; Channels</button>
     </div>
 
     <!-- TAB 1: S2Arm-Inspired Free Account Onboarding -->
@@ -150,7 +151,146 @@
       </div>
     </section>
 
-    <!-- TAB 3: 7-Day Free Account Auto-Resign -->
+    <!-- TAB 3: Safe Save Vault, Cloud/LAN Sync & One-Click Rollback -->
+    <section id="tab-saves" class="tab-panel">
+      <div class="vault-hero">
+        <div>
+          <div class="vault-hero-title">
+            <span>🛡️</span>
+            <span data-i18n="sv_hero_title">PC Master Save Protection &amp; Time Machine Vault</span>
+          </div>
+          <div class="vault-hero-sub" id="svHeroSub" data-i18n="sv_hero_sub">PC master protection is active: original PC saves are auto-locked, and every overwrite or rollback saves an undoable snapshot first.</div>
+        </div>
+        <div class="inline-row">
+          <span class="pill ok" id="svSummaryPill">--</span>
+          <button class="btn sm" onclick="loadSaveVault(true)" data-i18n="sv_refresh">Refresh Vault</button>
+        </div>
+      </div>
+
+      <div id="svToast" class="toast-banner" style="display:none;"></div>
+
+      <div class="card">
+        <h2 data-i18n="sv_ch_title">Step 1 · Choose How Your Devices Share Saves</h2>
+        <div class="muted" id="svOsHint" data-i18n="sv_ch_desc">Pick the simplest sync path for your PC + iPhone/iPad setup. No awkward workarounds needed.</div>
+        <div class="choice-grid">
+          <button type="button" class="choice-card" id="svChLan" onclick="selectSaveChannel('lan')">
+            <div class="choice-head">
+              <span data-i18n="sv_ch_lan_t">Same Wi-Fi (LAN Direct)</span>
+              <span class="pill ok" id="svRecLan" style="display:none;" data-i18n="sv_rec_badge">Recommended</span>
+            </div>
+            <div class="choice-desc" data-i18n="sv_ch_lan_d">Best for Windows + iPhone. Zero cloud accounts, no VPN/proxy, transfers straight over home Wi-Fi.</div>
+          </button>
+          <button type="button" class="choice-card" id="svChIcloud" onclick="selectSaveChannel('icloud')">
+            <div class="choice-head">
+              <span data-i18n="sv_ch_ic_t">iCloud Drive (Apple Native)</span>
+              <span class="pill ok" id="svRecIcloud" style="display:none;" data-i18n="sv_rec_badge">Recommended</span>
+            </div>
+            <div class="choice-desc" data-i18n="sv_ch_ic_d">Best for Mac + iPhone. Zero login, works anywhere. Not recommended on Windows due to iCloud Windows instability.</div>
+          </button>
+          <button type="button" class="choice-card" id="svChWebdav" onclick="selectSaveChannel('webdav')">
+            <div class="choice-head">
+              <span data-i18n="sv_ch_wd_t">WebDAV Cloud (Jianguoyun / NAS)</span>
+              <span class="pill" data-i18n="sv_cross_badge">Win · Mac · iOS</span>
+            </div>
+            <div class="choice-desc" data-i18n="sv_ch_wd_d">Direct connection across Win, Mac &amp; iPhone without proxy. Works with Jianguoyun, Synology, fnOS, or Alist.</div>
+          </button>
+        </div>
+
+        <div id="svIcloudBox" class="sub-config-box" style="display:none;">
+          <label class="lbl" data-i18n="sv_ic_lbl">iCloud Drive Sync Folder (Mac)</label>
+          <div class="inline-row" style="margin-top:6px;">
+            <input id="svIcloudDir" style="flex:1;margin-top:0;" placeholder="~/Library/Mobile Documents/com~apple~CloudDocs/MachBox_Saves" />
+            <button class="btn sm" onclick="saveVaultChannelConfig()" data-i18n="sv_save_cfg">Save Settings</button>
+          </div>
+        </div>
+
+        <div id="svWebdavBox" class="sub-config-box" style="display:none;">
+          <div class="grid2">
+            <div>
+              <label class="lbl" data-i18n="sv_wd_url">WebDAV Server URL</label>
+              <input id="svWdUrl" placeholder="https://dav.jianguoyun.com/dav" />
+            </div>
+            <div>
+              <label class="lbl" data-i18n="sv_wd_path">Remote Folder</label>
+              <input id="svWdPath" placeholder="/MachBox_Saves" />
+            </div>
+            <div>
+              <label class="lbl" data-i18n="sv_wd_user">Username / Email</label>
+              <input id="svWdUser" placeholder="user@example.com" />
+            </div>
+            <div>
+              <label class="lbl" data-i18n="sv_wd_pass">App Password</label>
+              <input id="svWdPass" type="password" placeholder="App-specific password" />
+            </div>
+          </div>
+          <div class="muted" style="margin-top:8px;" data-i18n="sv_wd_tip">Tip: On Jianguoyun (坚果云), create a third-party App Password in Security Settings instead of your login password.</div>
+          <div class="inline-row" style="margin-top:8px;">
+            <button class="btn sec sm" onclick="testWebdavConn()" data-i18n="sv_wd_test">Test Connection</button>
+            <button class="btn sm" onclick="saveVaultChannelConfig()" data-i18n="sv_save_cfg">Save Settings</button>
+            <span id="svWdTestResult" class="muted"></span>
+          </div>
+        </div>
+      </div>
+
+      <div class="card">
+        <h2 data-i18n="sv_sec_title">Step 2 · PC Master Safety Policy (Prevent Accidental Overwrites)</h2>
+        <div class="choice-grid">
+          <button type="button" class="choice-card" id="svModeConfirm" onclick="selectSafetyMode('safe_confirm')">
+            <div class="choice-head">
+              <span data-i18n="sv_m_conf_t">🛡️ Write-Protected (Recommended)</span>
+            </div>
+            <div class="choice-desc" data-i18n="sv_m_conf_d">PC → Mobile pushes freely. Mobile → PC pauses for your 1-click confirmation and auto-snapshots PC before writing.</div>
+          </button>
+          <button type="button" class="choice-card" id="svModeReadonly" onclick="selectSafetyMode('pc_readonly')">
+            <div class="choice-head">
+              <span data-i18n="sv_m_ro_t">🔒 PC Read-Only Vault</span>
+            </div>
+            <div class="choice-desc" data-i18n="sv_m_ro_d">Strict 1-way PC → Mobile mirror. Never writes back to your Steam/Epic PC save folder automatically.</div>
+          </button>
+          <button type="button" class="choice-card" id="svModeAuto" onclick="selectSafetyMode('auto_apply')">
+            <div class="choice-head">
+              <span data-i18n="sv_m_auto_t">⚡ Smart Auto (Clean Only)</span>
+            </div>
+            <div class="choice-desc" data-i18n="sv_m_auto_d">Auto-applies mobile progress only when all 6 safety checks pass cleanly; still blocks crashes, 0-byte files &amp; conflicts.</div>
+          </button>
+        </div>
+      </div>
+
+      <div class="card">
+        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;">
+          <div>
+            <h2 data-i18n="sv_games_title">Step 3 · Game Save Vault &amp; One-Click Rollback</h2>
+            <div class="muted" id="svVaultRootHint">--</div>
+          </div>
+          <button class="btn sec sm" onclick="toggleCustomSaveForm()" data-i18n="sv_btn_add_custom">+ Add Custom Save Folder</button>
+        </div>
+
+        <div id="svCustomForm" class="sub-config-box" style="display:none;">
+          <div class="grid3">
+            <div>
+              <label class="lbl" data-i18n="sv_cf_name">Game Name</label>
+              <input id="svCfName" placeholder="e.g. Hades II" />
+            </div>
+            <div>
+              <label class="lbl" data-i18n="sv_cf_pc">PC Save Folder Path</label>
+              <input id="svCfPcDir" placeholder="/Users/... or C:\Users\..." />
+            </div>
+            <div>
+              <label class="lbl" data-i18n="sv_cf_ios">iOS Relative Path (Optional)</label>
+              <input id="svCfIosRel" placeholder="Library/Application Support/..." />
+            </div>
+          </div>
+          <div class="inline-row" style="margin-top:8px;">
+            <button class="btn sm" onclick="submitCustomGameSave()" data-i18n="sv_cf_save">Register Save Folder</button>
+            <button class="btn sec sm" onclick="toggleCustomSaveForm()" data-i18n="sv_cf_cancel">Cancel</button>
+          </div>
+        </div>
+
+        <div id="svGamesList" class="save-cards-list"></div>
+      </div>
+    </section>
+
+    <!-- TAB 4: 7-Day Free Account Auto-Resign -->
     <section id="tab-resign" class="tab-panel">
       <div class="card">
         <h2 data-i18n="rs_title">7-Day Free Account Auto-Resign (USB Plug-in &amp; Same-LAN Wi-Fi)</h2>
@@ -220,7 +360,7 @@
       </div>
     </section>
 
-    <!-- TAB 4: Remote Control Center -->
+    <!-- TAB 5: Remote Control Center -->
     <section id="tab-remote" class="tab-panel">
       <div class="card">
         <h2 data-i18n="rc_title">Remote Graphics, Audio &amp; Core Haptics Presets</h2>
@@ -328,7 +468,7 @@
       </div>
     </section>
 
-    <!-- TAB 5: Dual-Channel Auto-Update & Download -->
+    <!-- TAB 6: Dual-Channel Auto-Update & Download -->
     <section id="tab-updates" class="tab-panel">
       <div class="card">
         <h2 data-i18n="up_title">Dual-Channel Auto-Update &amp; Channel Switcher</h2>
