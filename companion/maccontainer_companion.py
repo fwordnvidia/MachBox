@@ -28,6 +28,7 @@ import pack_game  # noqa: E402
 import store_discovery  # noqa: E402
 import store_fetcher  # noqa: E402
 import auto_resign  # noqa: E402
+import updater  # noqa: E402
 
 ALREADY_COMPRESSED_EXTS = {
     ".png", ".jpg", ".jpeg", ".webp", ".gif",
@@ -470,11 +471,80 @@ def _start_fetch_and_import_job(params):
     return job_id
 
 
+def _start_update_download_job(opts):
+    job_id = str(uuid.uuid4())[:8]
+    with _JOBS_LOCK:
+        _JOBS[job_id] = {
+            "id": job_id,
+            "done": False,
+            "ok": False,
+            "stage": "queued",
+            "progress": 0.0,
+            "message": "Preparing update download...",
+            "logs": [],
+            "result": None,
+            "error": None,
+        }
+
+    def worker():
+        try:
+            url = opts.get("url") or ""
+            filename = opts.get("filename") or None
+            kind = str(opts.get("kind") or "").lower()
+            auto_open = bool(opts.get("auto_open"))
+
+            def on_prog(written, total):
+                frac = (written / total) if total > 0 else 0.35
+                with _JOBS_LOCK:
+                    j = _JOBS[job_id]
+                    j["stage"] = "downloading"
+                    j["progress"] = min(0.95, 0.05 + 0.90 * frac)
+                    j["message"] = f"Downloading {filename or 'update'}: {written / (1024 * 1024):.1f} MB"
+
+            with _JOBS_LOCK:
+                _JOBS[job_id]["stage"] = "downloading"
+                _JOBS[job_id]["logs"].append(f"Downloading {url}")
+            res = updater.download_update_asset(url, filename=filename, progress_cb=on_prog)
+            dl_path = res["path"]
+            if kind in ("ipad_ipa", "iphone_ipa"):
+                rcfg = auto_resign.load_resign_config()
+                rcfg["ipa_path"] = dl_path
+                if kind == "iphone_ipa":
+                    rcfg["iphone_mode"] = True
+                auto_resign.save_resign_config(rcfg)
+                with _JOBS_LOCK:
+                    _JOBS[job_id]["logs"].append(f"Synced new IPA path to 7-Day Auto-Resign: {dl_path}")
+            if auto_open:
+                if sys.platform == "darwin":
+                    subprocess.Popen(["open", dl_path])
+                elif os.name == "nt":
+                    os.startfile(dl_path)  # type: ignore[attr-defined]
+            with _JOBS_LOCK:
+                j = _JOBS[job_id]
+                j["done"] = True
+                j["ok"] = True
+                j["stage"] = "done"
+                j["progress"] = 1.0
+                j["message"] = f"Downloaded: {res['filename']}"
+                j["result"] = res
+        except Exception as exc:
+            with _JOBS_LOCK:
+                j = _JOBS[job_id]
+                j["done"] = True
+                j["ok"] = False
+                j["stage"] = "error"
+                j["error"] = str(exc)
+                j["logs"].append(f"ERROR: {exc}")
+
+    threading.Thread(target=worker, daemon=True).start()
+    return job_id
+
+
 def _web_dashboard_html():
     return """<!doctype html>
 <html lang="en"><head><meta charset="utf-8">
 <meta name="viewport" content="width=device-width,initial-scale=1">
-<title data-i18n="title">MacContainer Companion (Zero-Xcode)</title>
+<title data-i18n="title">MatchBox Companion (Zero-Xcode)</title>
 <style>
 body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#0c1118;color:#eef3f8;margin:0;padding:18px;}
 .wrap{max-width:920px;margin:0 auto;}
@@ -510,7 +580,7 @@ pre{background:#090c11;border-radius:10px;padding:10px;font-size:12px;overflow:a
 </style></head><body><div class="wrap">
 <div class="card">
   <div class="head-row">
-    <h1 data-i18n="title">MacContainer Cross-Platform Companion</h1>
+    <h1 data-i18n="title">MatchBox Cross-Platform Companion</h1>
     <button class="lang-btn" id="langToggle" onclick="toggleLang()">中文 / EN</button>
   </div>
   <div class="muted" data-i18n="subtitle">Zero Xcode needed: 1-click import from Steam &amp; Epic/Heroic libraries, or push packed games, .zip, .p12 certs, and graphics presets over LAN.</div>
@@ -586,26 +656,26 @@ pre{background:#090c11;border-radius:10px;padding:10px;font-size:12px;overflow:a
 </div>
 <script>
 const I18N={
-  zh:{title:'MacContainer 跨平台伴侣端 (无需 Xcode)',subtitle:'纯 Python 零 Xcode 打包转换：支持 Steam / Epic / Heroic 一键扫描与无线导入，或推送已打包目录、.zip、.p12 证书及画质设定。',
+  zh:{title:'MatchBox 跨平台伴侣端 (无需 Xcode)',subtitle:'纯 Python 零 Xcode 打包转换：支持 Steam / Epic / Heroic 一键扫描与无线导入，或推送已打包目录、.zip、.p12 证书及画质设定。',
       ipad_ph:'设备地址，例如 192.168.1.50:18420',connect_btn:'连接并读取状态',not_connected:'未连接',
       store_title:'Steam & Epic / Heroic 游戏库一键导入',st_all:'全部平台 (Steam + Epic)',extra_ph:'可选：自定义 SteamLibrary / Epic 文件夹路径',
       scan_btn:'扫描已安装游戏',compat_only:'仅显示支持 Apple Silicon (arm64 / 通用二进制) 的游戏',
       g_title:'手动推送：本地 .app / 已打包目录 / .zip',g_ph:'本地绝对路径，如 /path/to/Game.app 或 game.zip',g_btn:'一键打包 / 推送到设备',
       p_title:'推送 .p12 证书到设备',p_path:'本机 .p12 文件路径',p_pass:'证书密码（可留空）',p_btn:'推送证书',
       c_title:'远程设置画质与性能 HUD',u_off:'超分: 原生关闭',fc_0:'锁帧: 不限',fg_off:'插帧: 关闭',fg_2x:'插帧: 光流 2×',db_off:'去色带: 关闭',db_low:'去色带: 低 (推荐)',db_med:'去色带: 中',sa_auto:'空间音频: 自动 7.1/HRTF',sa_nat:'空间音频: 仅原生 7.1',sa_off:'空间音频: 关闭 (2.0)',ht_off:'头部追踪: 关闭',ht_on:'头部追踪: 开启',hp_auto:'Taptic触感: 自动',hp_nat:'Taptic触感: 仅原生',hp_aud:'Taptic触感: 音频辅助',hp_off:'Taptic触感: 关闭',hs_low:'触感强度: 弱',hs_med:'触感强度: 中 (推荐)',hs_hi:'触感强度: 强',hud_on:'性能 HUD: 开启',hud_off:'性能 HUD: 关闭',c_btn:'应用到设备',
-      pushing:'打包/传输中，请保持设备端 MacContainer 前台显示...',pushing_p12:'上传证书中...',
+      pushing:'打包/传输中，请保持设备端 MatchBox 前台显示...',pushing_p12:'上传证书中...',
       imp_btn:'一键导入',zip_btn:'仅打包 ZIP',scanning:'正在扫描本机 Steam / Epic 游戏库...',
       need_ipad:'请先在顶部输入设备的局域网 IP 和端口',zip_prompt:'输入输出 ZIP 文件路径（可留空存入系统临时目录）',
       c_native:'Apple Silicon 原生',c_uni:'通用架构 (含 arm64)',c_intel:'仅 Intel x86_64',c_none:'无 Mac 客户端',
       found_fmt:'共发现 {total} 款游戏，其中 {ok} 款支持 iOS arm64 一键导入。',btn:'English'},
-  en:{title:'MacContainer Cross-Platform Companion (Zero-Xcode)',subtitle:'Pure-Python Zero-Xcode packer: 1-click scan & import from Steam & Epic/Heroic, or push packed dirs, .zip, .p12 certs, and graphics presets over LAN.',
+  en:{title:'MatchBox Cross-Platform Companion (Zero-Xcode)',subtitle:'Pure-Python Zero-Xcode packer: 1-click scan & import from Steam & Epic/Heroic, or push packed dirs, .zip, .p12 certs, and graphics presets over LAN.',
       ipad_ph:'Device URL, e.g. 192.168.1.50:18420',connect_btn:'Connect & Query Status',not_connected:'Not connected',
       store_title:'Steam & Epic / Heroic One-Click Import',st_all:'All Stores (Steam + Epic)',extra_ph:'Optional custom SteamLibrary / Epic folder',
       scan_btn:'Scan Installed Libraries',compat_only:'Show Apple Silicon / Universal compatible games only',
       g_title:'Manual Push: .app Bundle, Packed Dir, or .zip',g_ph:'Local path, e.g. /path/to/Game.app or game.zip',g_btn:'Pack / Zip & Push to Device',
       p_title:'Push .p12 Certificate',p_path:'Path to local .p12 file',p_pass:'Certificate password (optional)',p_btn:'Push Certificate',
       c_title:'Remote Graphics & PerfHUD Presets',u_off:'Scale: Native',fc_0:'Frame Cap: Unlimited',fg_off:'Frame Gen: Off',fg_2x:'Frame Gen: Optical Flow 2x',db_off:'Deband: Off',db_low:'Deband: Low (Rec)',db_med:'Deband: Medium',sa_auto:'Spatial Audio: Auto (Rec)',sa_nat:'Spatial: Native 7.1',sa_off:'Spatial: Off (2.0)',ht_off:'Head Tracking: Off',ht_on:'Head Tracking: On',hp_auto:'Haptics: Auto (Rec)',hp_nat:'Haptics: Native',hp_aud:'Haptics: Audio Assist',hp_off:'Haptics: Off',hs_low:'Strength: Low',hs_med:'Strength: Med (Rec)',hs_hi:'Strength: High',hud_on:'PerfHUD: On',hud_off:'PerfHUD: Off',c_btn:'Apply to Device',
-      pushing:'Packing / transferring, keep MacContainer open on your device...',pushing_p12:'Uploading certificate...',
+      pushing:'Packing / transferring, keep MatchBox open on your device...',pushing_p12:'Uploading certificate...',
       imp_btn:'1-Click Import',zip_btn:'Pack ZIP',scanning:'Scanning Steam / Epic libraries...',
       need_ipad:'Enter device IP:port at top first',zip_prompt:'Optional output .zip path (leave blank for temp folder)',
       c_native:'Apple Silicon Native',c_uni:'Universal (arm64)',c_intel:'Intel x86_64 Only',c_none:'No macOS App',
@@ -743,6 +813,9 @@ def _build_env_snapshot():
     eval_res = auto_resign.evaluate_resign_due(cfg, pinfo, usb_connected=len(usb_devs) > 0, lan_reachable=False)
     return {
         "ok": True,
+        "app_name": updater.APP_NAME,
+        "app_version": updater.get_current_version(),
+        "update_config": updater.load_update_config(),
         "fetch_tools": store_fetcher.detect_fetch_tools(),
         "signing": auto_resign.detect_signing_backends(),
         "usb_devices": usb_devs,
@@ -813,6 +886,17 @@ def create_companion_server(port=18430):
                     "profile_info": pinfo,
                     "signing": env["signing"],
                 })
+            elif parsed.path == "/local/update/config":
+                self._send_json(200, {
+                    "ok": True,
+                    "app_name": updater.APP_NAME,
+                    "app_version": updater.get_current_version(),
+                    "repo": updater.GITHUB_REPO,
+                    "config": updater.load_update_config(),
+                })
+            elif parsed.path == "/local/update/check":
+                ch = (qs.get("channel") or [None])[0]
+                self._send_json(200, updater.check_for_updates(channel=ch))
             elif parsed.path == "/local/cover":
                 img_path = (qs.get("path") or [""])[0]
                 ext = os.path.splitext(img_path)[1].lower()
@@ -911,6 +995,12 @@ def create_companion_server(port=18430):
                 elif self.path == "/local/resign/sideloadly":
                     ipa = body.get("ipa_path") or auto_resign.load_resign_config().get("ipa_path") or ""
                     self._send_json(200, auto_resign.launch_sideloadly_with_ipa(ipa))
+                elif self.path == "/local/update/config":
+                    saved = updater.save_update_config(body)
+                    self._send_json(200, {"ok": True, "config": saved})
+                elif self.path == "/local/update/download":
+                    jid = _start_update_download_job(body)
+                    self._send_json(200, {"ok": True, "job_id": jid})
                 elif self.path == "/local/push-game":
                     p = os.path.expanduser(body.get("path", ""))
                     res = push_dir(ipad, p) if os.path.isdir(p) else push_zip(ipad, p)
@@ -954,7 +1044,7 @@ def serve_web(port=18430, open_browser=False):
     with create_companion_server(port=port) as httpd:
         actual_port = httpd.server_address[1]
         url = f"http://127.0.0.1:{actual_port}/"
-        print(f"MacContainer Companion Web UI listening on {url}", flush=True)
+        print(f"MatchBox Companion Web UI listening on {url}", flush=True)
         if open_browser:
             webbrowser.open(url)
         httpd.serve_forever()

@@ -119,7 +119,9 @@ static void ShimReadPrefsIntoGlobals(void) {
         modeStr = [[NSString stringWithUTF8String:env] lowercaseString];
     } else {
         NSString *udMode = [NSUserDefaults.standardUserDefaults stringForKey:@"MCSpatialAudioMode"];
-        modeStr = udMode ? [udMode lowercaseString] : @"auto";
+        NSString *relCh = [[NSBundle.mainBundle.infoDictionary[@"MCReleaseChannel"] ?: @"beta" description] lowercaseString];
+        NSString *defMode = [relCh isEqualToString:@"stable"] ? @"off" : @"auto";
+        modeStr = udMode ? [udMode lowercaseString] : defMode;
     }
     ShimSpatialMode m = SHIM_SPATIAL_AUTO;
     if ([modeStr isEqualToString:@"off"] || [modeStr isEqualToString:@"0"] || [modeStr isEqualToString:@"false"]) {

@@ -2,6 +2,7 @@
 #import "selfsign.h"
 #import "cloud_saves.h"
 #import "mc_i18n.h"
+#import "ui_components.h"
 
 #import <arpa/inet.h>
 #import <ifaddrs.h>
@@ -161,8 +162,15 @@ static NSDictionary *MCBuildStatusPayload(void) {
     }
 
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    NSDictionary *updSnap = MCCachedUpdateSnapshot();
     return @{
         @"ok": @YES,
+        @"app_name": @"MatchBox",
+        @"app_version": MCCurrentAppVersion(),
+        @"release_channel": MCReleaseChannel(),
+        @"update_channel": MCUpdateChannel(),
+        @"latest_version": updSnap[@"latest_version"] ?: @"",
+        @"update_available": updSnap[@"update_available"] ?: @NO,
         @"service": @"MacContainerLAN",
         @"port": @(MCLanServerPort()),
         @"url": MCLanServerURLString() ?: @"",
@@ -181,11 +189,11 @@ static NSDictionary *MCBuildStatusPayload(void) {
         @"frame_cap": [ud stringForKey:@"MCFrameCap"] ?: @"0",
         @"frame_gen": [ud stringForKey:@"MCFrameGenMode"] ?: @"off",
         @"auto_hdr": [ud objectForKey:@"MCAutoHDRMode"] ? [ud stringForKey:@"MCAutoHDRMode"] : ([(ShimGetAutoHDRTelemetry() ?: @{})[@"mode"] isKindOfClass:NSString.class] ? (ShimGetAutoHDRTelemetry() ?: @{})[@"mode"] : @"pumbo"),
-        @"deband": [ud objectForKey:@"MCDebandMode"] ? [ud stringForKey:@"MCDebandMode"] : @"low",
+        @"deband": [ud objectForKey:@"MCDebandMode"] ? [ud stringForKey:@"MCDebandMode"] : MCDefaultExperimentalModeForKey(@"MCDebandMode"),
         @"ext_mirror": [ud objectForKey:@"MCExternalMirrorMode"] ? [ud stringForKey:@"MCExternalMirrorMode"] : @"tv_only",
-        @"spatial_audio": [ud objectForKey:@"MCSpatialAudioMode"] ? [ud stringForKey:@"MCSpatialAudioMode"] : @"auto",
+        @"spatial_audio": [ud objectForKey:@"MCSpatialAudioMode"] ? [ud stringForKey:@"MCSpatialAudioMode"] : MCDefaultExperimentalModeForKey(@"MCSpatialAudioMode"),
         @"head_tracking": @([ud objectForKey:@"MCHeadTrackingEnabled"] ? [ud boolForKey:@"MCHeadTrackingEnabled"] : NO),
-        @"haptics_mode": [ud objectForKey:@"MCHapticsMode"] ? [ud stringForKey:@"MCHapticsMode"] : @"auto",
+        @"haptics_mode": [ud objectForKey:@"MCHapticsMode"] ? [ud stringForKey:@"MCHapticsMode"] : MCDefaultExperimentalModeForKey(@"MCHapticsMode"),
         @"haptics_strength": [ud objectForKey:@"MCHapticsStrength"] ? [ud stringForKey:@"MCHapticsStrength"] : @"medium",
         @"hdr_telemetry": ShimGetAutoHDRTelemetry() ?: @{},
         @"audio_telemetry": ShimGetAudioTelemetry() ?: @{},
@@ -198,7 +206,7 @@ static NSString *MCHtmlDashboard(void) {
     NSString *tpl =
 @"<!doctype html><html lang='en'><head><meta charset='utf-8'>"
  "<meta name='viewport' content='width=device-width,initial-scale=1'>"
- "<title data-i18n='title'>MacContainer LAN Companion</title>"
+ "<title data-i18n='title'>MatchBox LAN Companion</title>"
  "<style>"
  "body{font-family:-apple-system,BlinkMacSystemFont,'Segoe UI',sans-serif;background:#11141b;color:#eef2f7;margin:0;padding:20px;}"
  ".wrap{max-width:740px;margin:0 auto;}"
@@ -213,7 +221,7 @@ static NSString *MCHtmlDashboard(void) {
  "pre{background:#0b0e14;padding:12px;border-radius:10px;overflow:auto;font-size:12px;color:#bfe8e2;}"
  ".row{display:grid;grid-template-columns:1fr 1fr;gap:10px;}"
  "</style></head><body><div class='wrap'>"
- "<div class='card'><div class='head-row'><h1 data-i18n='title'>MacContainer LAN Companion</h1>"
+ "<div class='card'><div class='head-row'><h1 data-i18n='title'>MatchBox LAN Companion</h1>"
  "<button class='lang-btn' id='langToggle' onclick='toggleLang()'>中文 / EN</button></div>"
  "<div class='muted' data-i18n='subtitle'>Push packed game bundles (.zip), .p12 signing certs, and graphics presets directly from Mac / Windows / Android without Xcode.</div>"
  "<pre id='status'>Loading...</pre></div>"
@@ -281,7 +289,7 @@ static NSString *MCHtmlDashboard(void) {
  "</div><script>"
  "const DEF_LANG='__MC_DEF_LANG__';"
  "const I18N={"
- "zh:{title:'MacContainer 局域网导入伴侣',subtitle:'支持 Mac / Windows / Android 浏览器免 Xcode 直接推送游戏包 (.zip)、签名证书 (.p12) 与画质设置。',"
+ "zh:{title:'MatchBox 局域网导入伴侣',subtitle:'支持 Mac / Windows / Android 浏览器免 Xcode 直接推送游戏包 (.zip)、签名证书 (.p12) 与画质设置。',"
  "s1_title:'1. 导入已打包游戏 (.zip)',s1_desc:'选择由 maccontainer_companion.py 或 pack_game.py 生成的游戏包压缩文件。',s1_btn:'上传并解压到设备',"
  "s2_title:'2. 导入签名证书 (.p12)',s2_ph:'证书密码（无密码可留空）',s2_btn:'导入证书',"
  "s3_title:'3. 画质与性能预设',s3_btn:'应用到设备',u_auto:'超分: 智能推荐 (按屏幕)',u_off:'超分: 原生',"
@@ -294,7 +302,7 @@ static NSString *MCHtmlDashboard(void) {
  "hs_low:'触感强度: 弱 (55%)',hs_med:'触感强度: 中 (85% 推荐)',hs_hi:'触感强度: 强 (100%)',"
  "ext_tv:'外屏: 电视独占 (推荐)',ext_mir:'外屏: 镜像外屏 (双屏)',ext_off:'外屏: 关闭',hud_on:'性能 HUD: 开启',hud_off:'性能 HUD: 关闭',"
  "uploading:'上传中',imported:'导入成功: ',failed:'失败: ',importing:'导入中...',cert_ok:'证书已加载: ',saved:'已保存',btn:'English'},"
- "en:{title:'MacContainer LAN Companion',subtitle:'Push packed game bundles (.zip), .p12 signing certs, and graphics presets wirelessly from Mac / Windows / Android without Xcode.',"
+ "en:{title:'MatchBox LAN Companion',subtitle:'Push packed game bundles (.zip), .p12 signing certs, and graphics presets wirelessly from Mac / Windows / Android without Xcode.',"
  "s1_title:'1. Import Packed Game (.zip)',s1_desc:'Choose a game archive packed with companion/maccontainer_companion.py or tools/pack_game.py.',s1_btn:'Upload & Extract to Device',"
  "s2_title:'2. Import Signing Certificate (.p12)',s2_ph:'Certificate password (leave blank if none)',s2_btn:'Import Certificate',"
  "s3_title:'3. Graphics & Performance Presets',s3_btn:'Apply to Device',u_auto:'Scale: Auto (Per-Device)',u_off:'Scale: Native 100%',"

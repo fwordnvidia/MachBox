@@ -3,25 +3,26 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
-  <title>MacContainer Desktop</title>
+  <title>MatchBox Desktop</title>
   <link rel="stylesheet" href="styles.css" />
 </head>
 <body>
   <div class="app-shell">
     <div class="topbar">
       <div class="brand">
-        <div class="brand-dot">MC</div>
+        <img src="icon.png" class="brand-logo" alt="MatchBox" />
         <div>
-          <h1 data-i18n="app_title">MacContainer Desktop</h1>
+          <h1 data-i18n="app_title">MatchBox Desktop</h1>
           <small data-i18n="app_sub">Zero-Xcode Packager · Steam/Epic ARM64 Fetcher · 7-Day Auto-Resign</small>
         </div>
       </div>
       <div class="conn-bar">
-        <input id="ipadUrl" style="width:195px;margin-top:0" placeholder="192.168.1.50:18420" />
+        <input id="ipadUrl" style="width:185px;margin-top:0" placeholder="192.168.1.50:18420" />
         <button class="btn sm" onclick="refreshAll()" data-i18n="btn_connect">Connect</button>
         <span class="pill" id="lanPill">LAN: --</span>
         <span class="pill" id="usbPill">USB: --</span>
         <span class="pill" id="certPill">Cert: --</span>
+        <span class="pill" id="updatePill" style="cursor:pointer" onclick="switchTab('updates')">v0.2.1</span>
         <button class="btn sec sm" id="langBtn" onclick="toggleLang()">中文</button>
       </div>
     </div>
@@ -31,6 +32,7 @@
       <button class="tab-btn" data-tab="games" onclick="switchTab('games')" data-i18n="tab_games">2. Steam / Epic &amp; ARM64 Fetch</button>
       <button class="tab-btn" data-tab="resign" onclick="switchTab('resign')" data-i18n="tab_resign">3. 7-Day Auto-Resign</button>
       <button class="tab-btn" data-tab="remote" onclick="switchTab('remote')" data-i18n="tab_remote">4. Remote Control Center</button>
+      <button class="tab-btn" data-tab="updates" onclick="switchTab('updates')" data-i18n="tab_updates">5. Updates &amp; Channels</button>
     </div>
 
     <!-- TAB 1: S2Arm-Inspired Free Account Onboarding -->
@@ -323,6 +325,45 @@
         </div>
         <button class="btn" onclick="applyRemoteConfig()" data-i18n="rc_apply">Apply Presets to Connected Device</button>
         <pre id="remoteStatusPre">Not connected.</pre>
+      </div>
+    </section>
+
+    <!-- TAB 5: Dual-Channel Auto-Update & Download -->
+    <section id="tab-updates" class="tab-panel">
+      <div class="card">
+        <h2 data-i18n="up_title">Dual-Channel Auto-Update &amp; Channel Switcher</h2>
+        <div class="muted" data-i18n="up_desc">Choose Stable (device-verified core) or Beta (Early Access for Spatial Audio, Core Haptics &amp; Debanding previews). Downloading a new IPA automatically updates the 7-Day Auto-Resign path.</div>
+
+        <div class="grid2" style="margin-top:12px;">
+          <div>
+            <label class="lbl" data-i18n="up_channel_lbl">Update Channel</label>
+            <select id="upChannel" onchange="saveUpdateCfg()">
+              <option value="stable" data-i18n="up_ch_stable">Stable (Device-Verified Release)</option>
+              <option value="beta" data-i18n="up_ch_beta">Early Access / Beta (Pre-release Previews)</option>
+            </select>
+          </div>
+          <div style="display:flex;align-items:flex-end;gap:12px;">
+            <label class="chk-row" style="margin-bottom:8px;">
+              <input type="checkbox" id="upAutoCheck" checked onchange="saveUpdateCfg()" />
+              <span data-i18n="up_auto_lbl">Auto-check on startup</span>
+            </label>
+          </div>
+        </div>
+
+        <div class="inline-row" style="margin-top:12px;">
+          <button class="btn" onclick="checkUpdates(true)" data-i18n="up_btn_check">Check for Updates Now</button>
+          <button class="btn sec" id="upBtnDesktop" style="display:none;" onclick="downloadSelectedAsset('desktop')" data-i18n="up_btn_dl_desktop">Download Desktop Update</button>
+          <button class="btn sec" id="upBtnIpad" style="display:none;" onclick="downloadSelectedAsset('ipad_ipa')" data-i18n="up_btn_dl_ipad">Download iPad IPA</button>
+          <button class="btn sec" id="upBtnIphone" style="display:none;" onclick="downloadSelectedAsset('iphone_ipa')" data-i18n="up_btn_dl_iphone">Download iPhone IPA</button>
+          <button class="btn sec" id="upBtnWeb" onclick="openUpdateReleasePage()" data-i18n="up_btn_web">Open Release Page</button>
+        </div>
+
+        <div id="upJobWrap" class="prog-wrap" style="display:none;">
+          <div id="upJobText" class="muted"></div>
+          <div class="prog-bar"><div id="upJobFill" class="prog-fill"></div></div>
+        </div>
+
+        <pre id="upStatusPre" style="margin-top:12px;">Ready to check GitHub Releases.</pre>
       </div>
     </section>
   </div>

@@ -30,7 +30,9 @@ static ShimHapticsMode ShimReadHapticsModePref(void) {
         s = [[NSString stringWithUTF8String:env] lowercaseString];
     } else {
         NSString *ud = [NSUserDefaults.standardUserDefaults stringForKey:@"MCHapticsMode"];
-        s = ud ? [ud lowercaseString] : @"auto";
+        NSString *relCh = [[NSBundle.mainBundle.infoDictionary[@"MCReleaseChannel"] ?: @"beta" description] lowercaseString];
+        NSString *defMode = [relCh isEqualToString:@"stable"] ? @"off" : @"auto";
+        s = ud ? [ud lowercaseString] : defMode;
     }
     if ([s isEqualToString:@"off"] || [s isEqualToString:@"0"] || [s isEqualToString:@"false"]) return SHIM_HAPTICS_OFF;
     if ([s isEqualToString:@"native"] || [s isEqualToString:@"native_only"]) return SHIM_HAPTICS_NATIVE_ONLY;

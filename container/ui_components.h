@@ -12,6 +12,15 @@ FOUNDATION_EXPORT void MCAnimateSpring(NSTimeInterval duration,
 FOUNDATION_EXPORT void MCHapticImpact(UIImpactFeedbackStyle style);
 FOUNDATION_EXPORT void MCHapticSelection(void);
 
+FOUNDATION_EXPORT NSString *const MCUpdateCheckDidFinishNotification;
+FOUNDATION_EXPORT NSString *MCCurrentAppVersion(void);
+FOUNDATION_EXPORT NSString *MCReleaseChannel(void);
+FOUNDATION_EXPORT NSString *MCUpdateChannel(void);
+FOUNDATION_EXPORT void MCSetUpdateChannel(NSString *channel);
+FOUNDATION_EXPORT NSString *MCDefaultExperimentalModeForKey(NSString *key);
+FOUNDATION_EXPORT NSDictionary *MCCachedUpdateSnapshot(void);
+FOUNDATION_EXPORT void MCCheckUpdatesAsync(BOOL force, void (^ _Nullable completion)(NSDictionary *result));
+
 @interface MCGlassSurfaceView : UIView
 @property (nonatomic, strong, readonly) UIView *contentContainer;
 - (instancetype)initWithBlurStyle:(UIBlurEffectStyle)style cornerRadius:(CGFloat)radius;

@@ -768,16 +768,30 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
 
     UIImageView *emblem = [UIImageView new];
     emblem.translatesAutoresizingMaskIntoConstraints = NO;
-    UIImageSymbolConfiguration *symCfg = [UIImageSymbolConfiguration configurationWithPointSize:19 weight:UIImageSymbolWeightSemibold];
-    emblem.image = [[UIImage systemImageNamed:@"macwindow.on.rectangle" withConfiguration:symCfg]
-        imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
-    emblem.tintColor = [UIColor colorWithRed:0.22 green:0.86 blue:0.80 alpha:1.0];
+    UIImage *brandImg = [UIImage imageNamed:@"AppIcon60x60@2x.png"];
+    if (brandImg) {
+        emblem.image = brandImg;
+        emblem.contentMode = UIViewContentModeScaleAspectFill;
+        emblem.clipsToBounds = YES;
+        MCApplyContinuousRadius(emblem, 7);
+        emblem.layer.borderWidth = 0.5;
+        emblem.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
+        [NSLayoutConstraint activateConstraints:@[
+            [emblem.widthAnchor constraintEqualToConstant:26],
+            [emblem.heightAnchor constraintEqualToConstant:26],
+        ]];
+    } else {
+        UIImageSymbolConfiguration *symCfg = [UIImageSymbolConfiguration configurationWithPointSize:19 weight:UIImageSymbolWeightSemibold];
+        emblem.image = [[UIImage systemImageNamed:@"macwindow.on.rectangle" withConfiguration:symCfg]
+            imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+        emblem.tintColor = [UIColor colorWithRed:0.22 green:0.86 blue:0.80 alpha:1.0];
+    }
 
     UILabel *appTitle = [UILabel new];
     appTitle.translatesAutoresizingMaskIntoConstraints = NO;
     appTitle.font = [UIFont systemFontOfSize:17.5 weight:UIFontWeightBold];
     appTitle.textColor = UIColor.whiteColor;
-    appTitle.text = @"MacContainer";
+    appTitle.text = @"MatchBox";
     [appTitle setContentCompressionResistancePriority:UILayoutPriorityDefaultHigh forAxis:UILayoutConstraintAxisHorizontal];
 
     MCStatusChipView *padChip = [[MCStatusChipView alloc] initWithDotColor:[UIColor systemGrayColor]
@@ -1138,13 +1152,13 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     self.emptyCard = card;
 
     UIImageView *iv = [UIImageView new];
-    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:42 weight:UIImageSymbolWeightMedium];
+    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:32 weight:UIImageSymbolWeightMedium];
     iv.image = [[UIImage systemImageNamed:@"square.stack.3d.up.fill" withConfiguration:cfg]
         imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
     iv.tintColor = [UIColor colorWithRed:0.22 green:0.86 blue:0.80 alpha:1.0];
 
     UILabel *t = [UILabel new];
-    t.text = MCLoc(@"欢迎使用 MacContainer", @"Welcome to MacContainer");
+    t.text = MCLoc(@"欢迎使用 MatchBox", @"Welcome to MatchBox");
     t.font = [UIFont systemFontOfSize:22 weight:UIFontWeightBold];
     t.textColor = UIColor.whiteColor;
     self.emptyTitleLabel = t;
@@ -1173,17 +1187,22 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     UIStackView *st = [[UIStackView alloc] initWithArrangedSubviews:@[iv, t, sub, btns]];
     st.axis = UILayoutConstraintAxisVertical;
     st.alignment = UIStackViewAlignmentCenter;
-    st.spacing = 12;
+    st.spacing = 10;
     st.translatesAutoresizingMaskIntoConstraints = NO;
     [card.contentContainer addSubview:st];
 
+    NSLayoutConstraint *centerY = [card.centerYAnchor constraintEqualToAnchor:self.heroSpaceGuide.centerYAnchor];
+    centerY.priority = UILayoutPriorityDefaultHigh;
+
     [NSLayoutConstraint activateConstraints:@[
-        [st.topAnchor constraintEqualToAnchor:card.contentContainer.topAnchor constant:24],
-        [st.bottomAnchor constraintEqualToAnchor:card.contentContainer.bottomAnchor constant:-24],
+        [st.topAnchor constraintEqualToAnchor:card.contentContainer.topAnchor constant:16],
+        [st.bottomAnchor constraintEqualToAnchor:card.contentContainer.bottomAnchor constant:-16],
         [st.leadingAnchor constraintEqualToAnchor:card.contentContainer.leadingAnchor constant:24],
         [st.trailingAnchor constraintEqualToAnchor:card.contentContainer.trailingAnchor constant:-24],
         [card.centerXAnchor constraintEqualToAnchor:self.heroSpaceGuide.centerXAnchor],
-        [card.centerYAnchor constraintEqualToAnchor:self.heroSpaceGuide.centerYAnchor],
+        centerY,
+        [card.topAnchor constraintGreaterThanOrEqualToAnchor:self.topBar.bottomAnchor constant:10],
+        [card.bottomAnchor constraintLessThanOrEqualToAnchor:self.bottomDock.topAnchor constant:-10],
         [card.widthAnchor constraintLessThanOrEqualToConstant:460],
         [card.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.heroSpaceGuide.leadingAnchor],
         [card.trailingAnchor constraintLessThanOrEqualToAnchor:self.heroSpaceGuide.trailingAnchor],
@@ -1221,6 +1240,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     self.dockHintLabel.font = [UIFont systemFontOfSize:(phoneLandscape ? 10.5 : 11.5) weight:UIFontWeightMedium];
 
     self.engineSummaryCard.hidden = (safeSz.width < 840.0 || safeSz.height < 520.0);
+    self.collectionView.hidden = phoneLandscape && (self.viewMode == MCLibraryViewModeCarousel) && (self.games.count == 0);
     CGFloat iconSide = phoneLandscape ? 82.0 : (compactH ? 112.0 : 148.0);
     self.heroIconWidthConstraint.constant = iconSide;
     self.heroIconHeightConstraint.constant = iconSide;
@@ -1291,6 +1311,9 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     self.gridTopConstraint.active = isGrid;
     self.heroStage.hidden = isGrid || (self.games.count == 0);
     self.emptyCard.hidden = isGrid || (self.games.count > 0);
+    CGSize safeSz = self.view.safeAreaLayoutGuide.layoutFrame.size;
+    CGFloat layoutH = safeSz.height >= 100.0 ? safeSz.height : self.view.bounds.size.height;
+    self.collectionView.hidden = (!isGrid && self.games.count == 0 && layoutH < 500.0);
     self.viewModeSeg.selectedSegmentIndex = isGrid ? 1 : 0;
 
     if (isGrid && self.focusZone == MCFocusZoneHeroActions) {
@@ -1353,6 +1376,23 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
         }
     }
 
+    static BOOL autoSettingsOpened;
+    const char *settingsEnv = getenv("MC_AUTO_OPEN_SETTINGS");
+    if (settingsEnv && settingsEnv[0] && !autoSettingsOpened) {
+        autoSettingsOpened = YES;
+        NSInteger tabIdx = (NSInteger)atoi(settingsEnv);
+        if (tabIdx < 0 || tabIdx > 2) tabIdx = 0;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self openGraphicsSettingsAtTab:tabIdx];
+        });
+    }
+
+    static BOOL autoUpdateChecked;
+    if (!autoUpdateChecked) {
+        autoUpdateChecked = YES;
+        MCCheckUpdatesAsync(NO, nil);
+    }
+
     [self reloadLibrary];
 
     static BOOL autoRan;
@@ -1407,7 +1447,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     self.engHdrTitle.text = MCLoc(@"自动 HDR", @"Auto HDR");
     self.engMirrorTitle.text = MCLoc(@"外屏输出", @"External");
     self.engHudTitle.text = MCLoc(@"实时 HUD", @"PerfHUD");
-    self.emptyTitleLabel.text = MCLoc(@"欢迎使用 MacContainer", @"Welcome to MacContainer");
+    self.emptyTitleLabel.text = MCLoc(@"欢迎使用 MatchBox", @"Welcome to MatchBox");
     self.emptySubLabel.text = MCLoc(@"从电脑或文件 App 导入经过打包的 macOS 原生 ARM64 游戏，即可在 iPad / iPhone 上直接运行。",
                                     @"Import packed native ARM64 macOS games from Files or via LAN Companion to run directly on iPad / iPhone.");
     [self.emptyImportBtn setTitleText:MCLoc(@"导入第一个游戏", @"Import First Game") symbolName:@"plus.circle.fill"];
@@ -1550,6 +1590,9 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     BOOL isCarousel = (self.viewMode == MCLibraryViewModeCarousel);
     self.heroStage.hidden = (!hasGames || !isCarousel);
     self.emptyCard.hidden = (hasGames || !isCarousel);
+    CGSize safeSz = self.view.safeAreaLayoutGuide.layoutFrame.size;
+    CGFloat layoutH = safeSz.height >= 100.0 ? safeSz.height : self.view.bounds.size.height;
+    self.collectionView.hidden = (isCarousel && !hasGames && layoutH < 500.0);
 
     if (!hasGames) {
         self.wideBackdropImageView.hidden = YES;
@@ -2324,8 +2367,8 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
             NSData *jd = [NSJSONSerialization dataWithJSONObject:pending options:0 error:nil];
             [jd writeToFile:MCPendingLaunchPath() atomically:YES];
             [self showAlert:MCLoc(@"冷启动已就绪", @"Cold Boot Armed")
-                    message:MCLoc(@"请上滑关闭 MacContainer 并重新打开，将直接冷启动该游戏。",
-                                  @"Force-quit MacContainer and reopen it to cold-boot this game.")];
+                    message:MCLoc(@"请上滑关闭 MatchBox 并重新打开，将直接冷启动该游戏。",
+                                  @"Force-quit MatchBox and reopen it to cold-boot this game.")];
             return;
         }
 
@@ -2432,7 +2475,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
 
     UILabel *title = [UILabel new];
     title.translatesAutoresizingMaskIntoConstraints = NO;
-    title.text = self.gameTitle.length ? self.gameTitle : @"MacContainer";
+    title.text = self.gameTitle.length ? self.gameTitle : @"MatchBox";
     title.font = [UIFont systemFontOfSize:26 weight:UIFontWeightBold];
     title.textColor = UIColor.whiteColor;
     title.textAlignment = NSTextAlignmentCenter;
@@ -2621,7 +2664,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     t.font = [UIFont systemFontOfSize:26 weight:UIFontWeightBold];
     t.textColor = [UIColor colorWithRed:0.42 green:0.94 blue:0.88 alpha:1.0];
     t.textAlignment = NSTextAlignmentCenter;
-    t.text = MCLoc(@"MacContainer 外屏 HDR 镜像已就绪", @"MacContainer External HDR Mirror Ready");
+    t.text = MCLoc(@"MatchBox 外屏 HDR 镜像已就绪", @"MatchBox External HDR Mirror Ready");
     self.standbyTitleLabel = t;
 
     UILabel *d = [UILabel new];
@@ -2703,8 +2746,8 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     NSString *mode = ht[@"mode"] ?: @"standard";
     BOOL tvOnly = (ShimGetExternalDisplayMode() == 2);
     self.standbyTitleLabel.text = tvOnly
-        ? MCLoc(@"MacContainer 电视独占输出已就绪", @"MacContainer TV-Only Output Ready")
-        : MCLoc(@"MacContainer 外屏 HDR 镜像已就绪", @"MacContainer External HDR Mirror Ready");
+        ? MCLoc(@"MatchBox 电视独占输出已就绪", @"MatchBox TV-Only Output Ready")
+        : MCLoc(@"MatchBox 外屏 HDR 镜像已就绪", @"MatchBox External HDR Mirror Ready");
     NSString *text = [NSString stringWithFormat:
         MCLoc(@"外屏分辨率: %.0f×%.0f @ %ldHz\n"
               "外屏 EDR 净空: %.2fx (峰值上限 %.2fx) · Auto HDR: %@\n"

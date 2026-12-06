@@ -1,7 +1,7 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "MacContainer Desktop",
-  "version": "0.2.0",
+  "productName": "MatchBox Desktop",
+  "version": "0.2.1",
   "identifier": "com.macosgametoios.desktop",
   "build": {
     "frontendDist": "../ui"
@@ -10,7 +10,7 @@
     "withGlobalTauri": true,
     "windows": [
       {
-        "title": "MacContainer Desktop",
+        "title": "MatchBox Desktop",
         "width": 1160,
         "height": 760,
         "minWidth": 900,
@@ -24,7 +24,7 @@
   },
   "bundle": {
     "active": true,
-    "targets": ["dmg", "nsis", "msi"],
+    "targets": "all",
     "icon": [
       "icons/32x32.png",
       "icons/128x128.png",
@@ -42,6 +42,8 @@
       "../../tools/store_discovery.py": "tools/store_discovery.py",
       "../../tools/store_fetcher.py": "tools/store_fetcher.py",
       "../../tools/auto_resign.py": "tools/auto_resign.py",
+      "../../tools/updater.py": "tools/updater.py",
+      "../../VERSION": "VERSION",
       "../../tools/base_shims.json": "tools/base_shims.json",
       "../../tools/ios_sdk_index.txt.xz": "tools/ios_sdk_index.txt.xz"
     }

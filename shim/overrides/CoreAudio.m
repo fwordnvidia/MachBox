@@ -21,7 +21,9 @@ static BOOL ShimCoreAudioSpatialOff(void) {
         mode = [[NSString stringWithUTF8String:env] lowercaseString];
     } else {
         NSString *udVal = [NSUserDefaults.standardUserDefaults stringForKey:@"MCSpatialAudioMode"];
-        mode = udVal ? [udVal lowercaseString] : @"auto";
+        NSString *relCh = [[NSBundle.mainBundle.infoDictionary[@"MCReleaseChannel"] ?: @"beta" description] lowercaseString];
+        NSString *defMode = [relCh isEqualToString:@"stable"] ? @"off" : @"auto";
+        mode = udVal ? [udVal lowercaseString] : defMode;
     }
     return ([mode isEqualToString:@"off"] || [mode isEqualToString:@"0"] || [mode isEqualToString:@"false"]);
 }

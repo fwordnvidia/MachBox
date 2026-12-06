@@ -22,6 +22,175 @@ void MCApplyContinuousRadius(UIView *view, CGFloat radius) {
     view.layer.cornerCurve = kCACornerCurveContinuous;
 }
 
+NSString *const MCUpdateCheckDidFinishNotification = @"MCUpdateCheckDidFinishNotification";
+
+NSString *MCCurrentAppVersion(void) {
+    NSString *v = NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"];
+    return v.length ? v : @"0.2.1";
+}
+
+NSString *MCReleaseChannel(void) {
+    NSString *ch = [NSBundle.mainBundle.infoDictionary[@"MCReleaseChannel"] lowercaseString];
+    if ([ch isEqualToString:@"stable"] || [ch isEqualToString:@"beta"]) return ch;
+    return [MCCurrentAppVersion() containsString:@"-"] ? @"beta" : @"stable";
+}
+
+NSString *MCUpdateChannel(void) {
+    NSString *ch = [[NSUserDefaults.standardUserDefaults stringForKey:@"MCUpdateChannel"] lowercaseString];
+    if ([ch isEqualToString:@"stable"] || [ch isEqualToString:@"beta"]) return ch;
+    return MCReleaseChannel();
+}
+
+void MCSetUpdateChannel(NSString *channel) {
+    NSString *ch = [channel.lowercaseString isEqualToString:@"beta"] ? @"beta" : @"stable";
+    [NSUserDefaults.standardUserDefaults setObject:ch forKey:@"MCUpdateChannel"];
+    [NSUserDefaults.standardUserDefaults synchronize];
+}
+
+NSString *MCDefaultExperimentalModeForKey(NSString *key) {
+    BOOL stable = [MCReleaseChannel() isEqualToString:@"stable"];
+    if ([key isEqualToString:@"MCDebandMode"]) return stable ? @"off" : @"low";
+    if ([key isEqualToString:@"MCSpatialAudioMode"]) return stable ? @"off" : @"auto";
+    if ([key isEqualToString:@"MCHapticsMode"]) return stable ? @"off" : @"auto";
+    return @"off";
+}
+
+static NSComparisonResult MCCompareVersions(NSString *lhs, NSString *rhs) {
+    NSString *a = [lhs stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSString *b = [rhs stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if ([a.lowercaseString hasPrefix:@"v"]) a = [a substringFromIndex:1];
+    if ([b.lowercaseString hasPrefix:@"v"]) b = [b substringFromIndex:1];
+
+    NSArray<NSString *> *aSplit = [a componentsSeparatedByString:@"-"];
+    NSArray<NSString *> *bSplit = [b componentsSeparatedByString:@"-"];
+    NSArray<NSString *> *aCore = [aSplit[0] componentsSeparatedByString:@"."];
+    NSArray<NSString *> *bCore = [bSplit[0] componentsSeparatedByString:@"."];
+    for (NSUInteger i = 0; i < 3; i++) {
+        NSInteger av = (i < aCore.count) ? aCore[i].integerValue : 0;
+        NSInteger bv = (i < bCore.count) ? bCore[i].integerValue : 0;
+        if (av != bv) return (av > bv) ? NSOrderedDescending : NSOrderedAscending;
+    }
+    BOOL aStable = (aSplit.count == 1);
+    BOOL bStable = (bSplit.count == 1);
+    if (aStable != bStable) return aStable ? NSOrderedDescending : NSOrderedAscending;
+    if (!aStable && !bStable) {
+        NSArray<NSString *> *ap = [aSplit[1] componentsSeparatedByString:@"."];
+        NSArray<NSString *> *bp = [bSplit[1] componentsSeparatedByString:@"."];
+        NSUInteger n = MAX(ap.count, bp.count);
+        for (NSUInteger i = 0; i < n; i++) {
+            NSString *as = (i < ap.count) ? ap[i] : @"";
+            NSString *bs = (i < bp.count) ? bp[i] : @"";
+            NSScanner *sa = [NSScanner scannerWithString:as];
+            NSScanner *sb = [NSScanner scannerWithString:bs];
+            NSInteger ai = 0, bi = 0;
+            BOOL aNum = [sa scanInteger:&ai] && sa.isAtEnd;
+            BOOL bNum = [sb scanInteger:&bi] && sb.isAtEnd;
+            if (aNum && bNum) {
+                if (ai != bi) return (ai > bi) ? NSOrderedDescending : NSOrderedAscending;
+            } else {
+                NSComparisonResult cr = [as compare:bs options:NSCaseInsensitiveSearch];
+                if (cr != NSOrderedSame) return cr;
+            }
+        }
+    }
+    return NSOrderedSame;
+}
+
+NSDictionary *MCCachedUpdateSnapshot(void) {
+    NSDictionary *snap = [NSUserDefaults.standardUserDefaults dictionaryForKey:@"MCUpdateCachedSnapshot"];
+    if ([snap isKindOfClass:NSDictionary.class] && snap[@"latest_version"]) return snap;
+    return @{
+        @"ok": @YES,
+        @"current_version": MCCurrentAppVersion(),
+        @"release_channel": MCReleaseChannel(),
+        @"update_channel": MCUpdateChannel(),
+        @"latest_version": @"",
+        @"latest_tag": @"",
+        @"update_available": @NO,
+        @"release_url": @"https://github.com/fwordnvidia/macos-game-to-ios/releases"
+    };
+}
+
+void MCCheckUpdatesAsync(BOOL force, void (^completion)(NSDictionary *result)) {
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    NSTimeInterval now = [[NSDate date] timeIntervalSince1970];
+    NSTimeInterval lastTs = [ud doubleForKey:@"MCUpdateLastCheckTs"];
+    NSString *channel = MCUpdateChannel();
+    NSDictionary *cached = [ud dictionaryForKey:@"MCUpdateCachedSnapshot"];
+    if (!force && (now - lastTs) < (6.0 * 3600.0) && [cached isKindOfClass:NSDictionary.class] &&
+        [cached[@"update_channel"] isEqualToString:channel]) {
+        if (completion) {
+            dispatch_async(dispatch_get_main_queue(), ^{ completion(cached); });
+        }
+        return;
+    }
+
+    NSString *repo = NSBundle.mainBundle.infoDictionary[@"MCUpdateRepo"] ?: @"fwordnvidia/macos-game-to-ios";
+    NSString *urlStr = [NSString stringWithFormat:@"https://api.github.com/repos/%@/releases?per_page=20", repo];
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlStr]];
+    req.timeoutInterval = 8.0;
+    [req setValue:@"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
+    [req setValue:[NSString stringWithFormat:@"MatchBox/%@", MCCurrentAppVersion()] forHTTPHeaderField:@"User-Agent"];
+
+    [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
+        (void)resp;
+        NSDictionary *best = nil;
+        NSString *errMsg = err.localizedDescription;
+        if (data && !err) {
+            id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            if ([obj isKindOfClass:NSArray.class]) {
+                for (NSDictionary *rel in (NSArray *)obj) {
+                    if (![rel isKindOfClass:NSDictionary.class] || [rel[@"draft"] boolValue]) continue;
+                    NSString *tag = [rel[@"tag_name"] isKindOfClass:NSString.class] ? rel[@"tag_name"] : @"";
+                    if (!tag.length) continue;
+                    BOOL isPre = [rel[@"prerelease"] boolValue] ||
+                                 ([tag.lowercaseString rangeOfString:@"-beta"].location != NSNotFound) ||
+                                 ([tag.lowercaseString rangeOfString:@"-alpha"].location != NSNotFound) ||
+                                 ([tag.lowercaseString rangeOfString:@"-rc"].location != NSNotFound);
+                    if ([channel isEqualToString:@"stable"] && isPre) continue;
+                    if (!best || MCCompareVersions(tag, best[@"tag_name"]) == NSOrderedDescending) {
+                        best = rel;
+                    }
+                }
+            } else if ([obj isKindOfClass:NSDictionary.class] && obj[@"message"]) {
+                errMsg = obj[@"message"];
+            }
+        }
+
+        NSString *curVer = MCCurrentAppVersion();
+        NSString *latestTag = [best[@"tag_name"] isKindOfClass:NSString.class] ? best[@"tag_name"] : @"";
+        NSString *latestVer = ([latestTag.lowercaseString hasPrefix:@"v"]) ? [latestTag substringFromIndex:1] : latestTag;
+        BOOL hasUpdate = (latestVer.length > 0 && MCCompareVersions(latestVer, curVer) == NSOrderedDescending);
+        NSString *relUrl = [best[@"html_url"] isKindOfClass:NSString.class]
+            ? best[@"html_url"]
+            : [NSString stringWithFormat:@"https://github.com/%@/releases", repo];
+
+        NSDictionary *result = @{
+            @"ok": @(best != nil || (!errMsg.length)),
+            @"error": errMsg ?: @"",
+            @"current_version": curVer,
+            @"release_channel": MCReleaseChannel(),
+            @"update_channel": channel,
+            @"latest_tag": latestTag,
+            @"latest_version": latestVer,
+            @"is_prerelease": @([best[@"prerelease"] boolValue]),
+            @"update_available": @(hasUpdate),
+            @"release_url": relUrl,
+            @"release_name": [best[@"name"] isKindOfClass:NSString.class] ? best[@"name"] : latestTag,
+            @"checked_at": @(now),
+        };
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if ([result[@"ok"] boolValue]) {
+                [ud setDouble:now forKey:@"MCUpdateLastCheckTs"];
+                [ud setObject:result forKey:@"MCUpdateCachedSnapshot"];
+                [ud synchronize];
+            }
+            [NSNotificationCenter.defaultCenter postNotificationName:MCUpdateCheckDidFinishNotification object:result];
+            if (completion) completion(result);
+        });
+    }] resume];
+}
+
 void MCAnimateSpring(NSTimeInterval duration,
                      CGFloat damping,
                      void (^animations)(void),
@@ -902,6 +1071,11 @@ static UIColor *MCDefaultAccent(void) {
 @property (nonatomic, strong) UILabel *hapticsDescLabel;
 @property (nonatomic, strong) UISegmentedControl *hapticsStrengthSeg;
 @property (nonatomic, strong) UISegmentedControl *languageSeg;
+@property (nonatomic, strong) UISegmentedControl *updateChannelSeg;
+@property (nonatomic, strong) UILabel *updateStatusLabel;
+@property (nonatomic, strong) MCGlassButton *updateCheckBtn;
+@property (nonatomic, strong) MCGlassButton *updateOpenBtn;
+@property (nonatomic, copy) NSString *cachedUpdateURL;
 @property (nonatomic, strong) NSArray<UIView *> *tabPages;
 @property (nonatomic, strong) NSArray<NSArray<UIView *> *> *tabFocusRows;
 @property (nonatomic) NSInteger activeTab;
@@ -1255,7 +1429,7 @@ static UIColor *MCDefaultAccent(void) {
     dbSeg.selectedSegmentTintColor = [self effectiveAccent];
     [dbSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:0.86 alpha:1.0]} forState:UIControlStateNormal];
     [dbSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: UIColor.blackColor} forState:UIControlStateSelected];
-    NSString *curDb = ([ud objectForKey:@"MCDebandMode"] != nil) ? [ud stringForKey:@"MCDebandMode"] : @"low";
+    NSString *curDb = ([ud objectForKey:@"MCDebandMode"] != nil) ? [ud stringForKey:@"MCDebandMode"] : MCDefaultExperimentalModeForKey(@"MCDebandMode");
     NSString *dbLow = curDb.lowercaseString;
     if ([dbLow isEqualToString:@"med"] || [dbLow isEqualToString:@"high"]) dbLow = @"medium";
     NSUInteger dbIdx = [[self.class debandKeys] indexOfObject:dbLow];
@@ -1322,7 +1496,7 @@ static UIColor *MCDefaultAccent(void) {
     saSeg.selectedSegmentTintColor = [self effectiveAccent];
     [saSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:0.86 alpha:1.0]} forState:UIControlStateNormal];
     [saSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: UIColor.blackColor} forState:UIControlStateSelected];
-    NSString *curSA = ([ud objectForKey:@"MCSpatialAudioMode"] != nil) ? [ud stringForKey:@"MCSpatialAudioMode"] : @"auto";
+    NSString *curSA = ([ud objectForKey:@"MCSpatialAudioMode"] != nil) ? [ud stringForKey:@"MCSpatialAudioMode"] : MCDefaultExperimentalModeForKey(@"MCSpatialAudioMode");
     NSString *saLow = curSA.lowercaseString;
     if ([saLow isEqualToString:@"native_only"]) saLow = @"native";
     NSUInteger saIdx = [[self.class spatialAudioKeys] indexOfObject:saLow];
@@ -1488,7 +1662,7 @@ static UIColor *MCDefaultAccent(void) {
     hapSeg.selectedSegmentTintColor = [self effectiveAccent];
     [hapSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:0.86 alpha:1.0]} forState:UIControlStateNormal];
     [hapSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: UIColor.blackColor} forState:UIControlStateSelected];
-    NSString *curHap = ([ud objectForKey:@"MCHapticsMode"] != nil) ? [ud stringForKey:@"MCHapticsMode"] : @"auto";
+    NSString *curHap = ([ud objectForKey:@"MCHapticsMode"] != nil) ? [ud stringForKey:@"MCHapticsMode"] : MCDefaultExperimentalModeForKey(@"MCHapticsMode");
     NSUInteger hapIdx = [[self.class hapticsModeKeys] indexOfObject:curHap.lowercaseString];
     hapSeg.selectedSegmentIndex = (hapIdx != NSNotFound) ? (NSInteger)hapIdx : 0;
     [hapSeg addTarget:self action:@selector(settingsChanged) forControlEvents:UIControlEventValueChanged];
@@ -1563,10 +1737,52 @@ static UIColor *MCDefaultAccent(void) {
     UIView *langRow = [self wrapGlassRow:langStack];
     [page2 addArrangedSubview:langRow];
 
+    // MatchBox Version & Dual-Channel Auto-Update Checker
+    UILabel *updTitle = [UILabel new];
+    updTitle.text = [NSString stringWithFormat:MCLoc(@"MatchBox 版本与更新检测 (v%@)", @"MatchBox Version & Updates (v%@)"), MCCurrentAppVersion()];
+    updTitle.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    updTitle.textColor = UIColor.whiteColor;
+    UISegmentedControl *upSeg = [[UISegmentedControl alloc] initWithItems:@[
+        MCLoc(@"稳定版 (Stable)", @"Stable"),
+        MCLoc(@"抢先版 (Beta)", @"Beta Preview"),
+    ]];
+    upSeg.selectedSegmentTintColor = [self effectiveAccent];
+    [upSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:0.86 alpha:1.0]} forState:UIControlStateNormal];
+    [upSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: UIColor.blackColor} forState:UIControlStateSelected];
+    upSeg.selectedSegmentIndex = [MCUpdateChannel() isEqualToString:@"beta"] ? 1 : 0;
+    [upSeg addTarget:self action:@selector(updateChannelChanged:) forControlEvents:UIControlEventValueChanged];
+    self.updateChannelSeg = upSeg;
+
+    UILabel *updDesc = [UILabel new];
+    updDesc.font = [UIFont systemFontOfSize:12];
+    updDesc.textColor = [UIColor colorWithWhite:0.74 alpha:1.0];
+    updDesc.numberOfLines = 0;
+    self.updateStatusLabel = updDesc;
+
+    MCGlassButton *chkBtn = [MCGlassButton buttonWithTitle:MCLoc(@"立即检测更新", @"Check for Updates") symbolName:@"arrow.triangle.2.circlepath" style:MCGlassButtonStyleGlass];
+    [chkBtn addTarget:self action:@selector(checkUpdatesTapped) forControlEvents:UIControlEventTouchUpInside];
+    self.updateCheckBtn = chkBtn;
+    MCGlassButton *dlBtn = [MCGlassButton buttonWithTitle:MCLoc(@"打开发布页", @"Open Releases") symbolName:@"arrow.down.circle.fill" style:MCGlassButtonStylePrimary];
+    dlBtn.accentColor = [self effectiveAccent];
+    dlBtn.hidden = YES;
+    [dlBtn addTarget:self action:@selector(openUpdateDownloadTapped) forControlEvents:UIControlEventTouchUpInside];
+    self.updateOpenBtn = dlBtn;
+    UIStackView *updBtnRow = [[UIStackView alloc] initWithArrangedSubviews:@[chkBtn, dlBtn]];
+    updBtnRow.axis = UILayoutConstraintAxisHorizontal;
+    updBtnRow.distribution = UIStackViewDistributionFillEqually;
+    updBtnRow.spacing = 8;
+
+    UIStackView *updStack = [[UIStackView alloc] initWithArrangedSubviews:@[updTitle, upSeg, updDesc, updBtnRow]];
+    updStack.axis = UILayoutConstraintAxisVertical;
+    updStack.spacing = 7;
+    UIView *updRow = [self wrapGlassRow:updStack];
+    [page2 addArrangedSubview:updRow];
+    [self refreshUpdateRowWithSnapshot:MCCachedUpdateSnapshot()];
+
     self.tabFocusRows = @[
         @[preRow, uRow, shRow, tmpRow],
         @[hRow, dbRow, mRow, saRow, htRow],
-        @[cRow, fRow, pRow, vpRow, hapRow, hapStrRow, langRow],
+        @[cRow, fRow, pRow, vpRow, hapRow, hapStrRow, langRow, updRow],
     ];
     NSInteger initTab = MAX(0, MIN(2, self.initialTabIndex));
     self.activeTab = initTab;
@@ -1598,7 +1814,7 @@ static UIColor *MCDefaultAccent(void) {
 
 - (void)openMirrorWindowTapped {
     NSUserActivity *act = [[NSUserActivity alloc] initWithActivityType:@"com.macosgametoios.maccontainer.externalMirror"];
-    act.title = MCLoc(@"MacContainer 外屏 HDR 镜像", @"MacContainer External HDR Mirror");
+    act.title = MCLoc(@"MatchBox 外屏 HDR 镜像", @"MatchBox External HDR Mirror");
     UISceneSessionActivationRequest *req = [UISceneSessionActivationRequest request];
     req.userActivity = act;
     [UIApplication.sharedApplication activateSceneSessionForRequest:req errorHandler:^(NSError *err) {
@@ -2024,12 +2240,89 @@ static UIColor *MCDefaultAccent(void) {
                 MCHapticSelection();
                 [self languageSegmentChanged:self.languageSeg];
                 return;
+            } else if (self.focusedRow == 7) {
+                if (action == MCGamepadActionConfirm) {
+                    MCHapticSelection();
+                    if (!self.updateOpenBtn.hidden) {
+                        [self openUpdateDownloadTapped];
+                    } else {
+                        [self checkUpdatesTapped];
+                    }
+                    return;
+                }
+                NSInteger n = self.updateChannelSeg.numberOfSegments;
+                self.updateChannelSeg.selectedSegmentIndex = (self.updateChannelSeg.selectedSegmentIndex + step + n) % n;
+                MCHapticSelection();
+                [self updateChannelChanged:self.updateChannelSeg];
+                return;
             }
         }
         MCHapticSelection();
         [self settingsChanged];
     } else if (action == MCGamepadActionBack || action == MCGamepadActionMenu) {
         [self closeModal];
+    }
+}
+
+- (void)refreshUpdateRowWithSnapshot:(NSDictionary *)snap {
+    NSString *cur = MCCurrentAppVersion();
+    NSString *ch = MCUpdateChannel();
+    NSString *chZh = [ch isEqualToString:@"beta"] ? @"抢先版 (Beta)" : @"稳定版 (Stable)";
+    NSString *chEn = [ch isEqualToString:@"beta"] ? @"Beta" : @"Stable";
+    NSString *relUrl = [snap[@"release_url"] isKindOfClass:NSString.class]
+        ? snap[@"release_url"]
+        : @"https://github.com/fwordnvidia/macos-game-to-ios/releases";
+    self.cachedUpdateURL = relUrl;
+
+    NSString *latestTag = [snap[@"latest_tag"] isKindOfClass:NSString.class] ? snap[@"latest_tag"] : @"";
+    BOOL avail = [snap[@"update_available"] boolValue];
+    NSString *err = [snap[@"error"] isKindOfClass:NSString.class] ? snap[@"error"] : @"";
+    if (avail && latestTag.length) {
+        self.updateStatusLabel.text = [NSString stringWithFormat:
+            MCLoc(@"发现 %@ 通道新版本：%@（当前 v%@）", @"New %@ release found: %@ (current v%@)"),
+            chZh, latestTag, cur];
+        self.updateStatusLabel.textColor = [self effectiveAccent];
+        self.updateOpenBtn.hidden = NO;
+    } else if (latestTag.length) {
+        self.updateStatusLabel.text = [NSString stringWithFormat:
+            MCLoc(@"当前 v%@ 已是 %@ 通道最新（最近检测: %@）", @"Up to date on %@ channel: v%@ (latest: %@)"),
+            cur, chZh, latestTag];
+        self.updateStatusLabel.textColor = [UIColor colorWithWhite:0.74 alpha:1.0];
+        self.updateOpenBtn.hidden = YES;
+    } else if (err.length) {
+        self.updateStatusLabel.text = [NSString stringWithFormat:
+            MCLoc(@"版本检测暂不可用：%@", @"Update check unavailable: %@"), err];
+        self.updateStatusLabel.textColor = [UIColor colorWithWhite:0.74 alpha:1.0];
+        self.updateOpenBtn.hidden = YES;
+    } else {
+        self.updateStatusLabel.text = [NSString stringWithFormat:
+            MCLoc(@"当前 v%@ · 订阅通道：%@（启动自动检测，也可点下方立即检查）", @"Current v%@ · Channel: %@ (auto-checks on launch)"),
+            cur, chEn];
+        self.updateStatusLabel.textColor = [UIColor colorWithWhite:0.74 alpha:1.0];
+        self.updateOpenBtn.hidden = YES;
+    }
+}
+
+- (void)updateChannelChanged:(UISegmentedControl *)seg {
+    MCSetUpdateChannel(seg.selectedSegmentIndex == 1 ? @"beta" : @"stable");
+    [self checkUpdatesTapped];
+}
+
+- (void)checkUpdatesTapped {
+    self.updateStatusLabel.text = MCLoc(@"正在向 GitHub Releases 查询最新版本...", @"Checking GitHub Releases...");
+    __weak typeof(self) weakSelf = self;
+    MCCheckUpdatesAsync(YES, ^(NSDictionary *result) {
+        [weakSelf refreshUpdateRowWithSnapshot:result];
+    });
+}
+
+- (void)openUpdateDownloadTapped {
+    NSString *urlStr = self.cachedUpdateURL.length
+        ? self.cachedUpdateURL
+        : @"https://github.com/fwordnvidia/macos-game-to-ios/releases";
+    NSURL *u = [NSURL URLWithString:urlStr];
+    if (u) {
+        [UIApplication.sharedApplication openURL:u options:@{} completionHandler:nil];
     }
 }
 

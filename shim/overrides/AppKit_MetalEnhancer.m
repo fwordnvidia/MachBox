@@ -14,9 +14,12 @@
 #import <time.h>
 
 #if !defined(SHIM_PACING_UNIT_TEST)
+#import <TargetConditionals.h>
 #import <dlfcn.h>
 #import <Metal/Metal.h>
+#if !TARGET_OS_SIMULATOR
 #import <MetalFX/MetalFX.h>
+#endif
 #import <QuartzCore/CADisplayLink.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <UIKit/UIKit.h>
@@ -1460,8 +1463,10 @@ void ShimEnhancerReloadSettings(void) {
         ([ud objectForKey:@"MCAutoHDRMode"] != nil ? ShimParseAutoHDR([ud stringForKey:@"MCAutoHDRMode"]) : recHdr);
 
     const char *dbEnv = getenv("SHIM_DEBAND_MODE");
+    NSString *relCh = [[NSBundle.mainBundle.infoDictionary[@"MCReleaseChannel"] ?: @"beta" description] lowercaseString];
+    NSString *defaultDb = [relCh isEqualToString:@"stable"] ? @"off" : @"low";
     NSString *dbStr = (dbEnv && dbEnv[0]) ? @(dbEnv) :
-        ([ud objectForKey:@"MCDebandMode"] != nil ? [ud stringForKey:@"MCDebandMode"] : @"low");
+        ([ud objectForKey:@"MCDebandMode"] != nil ? [ud stringForKey:@"MCDebandMode"] : defaultDb);
     int dbMode = ShimParseDeband(dbStr);
 
     const char *mEnv = getenv("SHIM_EXT_MIRROR");
@@ -1628,7 +1633,11 @@ static BOOL ShimEnsureEnhancerPipelines(id<MTLDevice> dev) {
     NSUInteger poolW, poolH;
     MTLPixelFormat poolFmt;
 
+#if !TARGET_OS_SIMULATOR
     id<MTLFXSpatialScaler> spatialScaler;
+#else
+    id spatialScaler;
+#endif
     BOOL scalerAttempted;
     NSUInteger scInW, scInH, scOutW, scOutH;
     MTLPixelFormat scInFmt, scOutFmt;
@@ -1800,10 +1809,12 @@ static id<MTLTexture> ShimMakePrivateTex(id<MTLDevice> dev, MTLPixelFormat fmt, 
     return [dev newTextureWithDescriptor:td];
 }
 
+#if !TARGET_OS_SIMULATOR
 static MTLFXSpatialScalerColorProcessingMode ShimColorModeForFormat(MTLPixelFormat workFmt) {
     if (workFmt == MTLPixelFormatRGBA16Float) return MTLFXSpatialScalerColorProcessingModeHDR;
     return MTLFXSpatialScalerColorProcessingModePerceptual;
 }
+#endif
 
 static void ShimCallOriginalPresent(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable,
                                     ShimPresentKind kind, CFTimeInterval val) {
@@ -1819,9 +1830,14 @@ static void ShimCallOriginalPresent(id<MTLCommandBuffer> cb, id<CAMetalDrawable>
 }
 
 static void ShimForwardHandlers(ShimProxyDrawable *proxy, id<CAMetalDrawable> realDrawable) {
+#if !TARGET_OS_SIMULATOR
     for (MTLDrawablePresentedHandler h in proxy.presentedHandlers) {
         [realDrawable addPresentedHandler:h];
     }
+#else
+    (void)proxy;
+    (void)realDrawable;
+#endif
 }
 
 static void ShimAttachPresentTelemetry(id<CAMetalDrawable> drawable) {
@@ -1830,11 +1846,13 @@ static void ShimAttachPresentTelemetry(id<CAMetalDrawable> drawable) {
         if (objc_getAssociatedObject(drawable, kTelemetryAttachedKey)) return;
         objc_setAssociatedObject(drawable, kTelemetryAttachedKey, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
     }
+#if !TARGET_OS_SIMULATOR
     [drawable addPresentedHandler:^(id<MTLDrawable> d) {
         CFTimeInterval pt = d.presentedTime;
         if (pt <= 0.0) pt = CACurrentMediaTime();
         ShimRecordHwPresentTime(pt);
     }];
+#endif
 }
 
 static void ShimMarkCapOutCountedOnce(id drawable) {
@@ -2604,6 +2622,7 @@ static void ShimRunPresentJob(ShimPendingPresent *pending, uint64_t waitVal) {
     BOOL wantRCAS = (gPSO_RCAS != nil) &&
                     ((needUpscale && sharpMode != ShimSharpnessOff) ||
                      (!needUpscale && sharpMode == ShimSharpnessHigh && !tempAct));
+#if !TARGET_OS_SIMULATOR
     id<MTLFXSpatialScaler> scaler = nil;
     if (needUpscale) {
         if (st->scInW != inW || st->scInH != inH || st->scOutW != outW ||
@@ -2633,6 +2652,10 @@ static void ShimRunPresentJob(ShimPendingPresent *pending, uint64_t waitVal) {
         }
         scaler = st->spatialScaler;
     }
+#else
+    id scaler = nil;
+    (void)scaler;
+#endif
 
     // Prepare 3-color working ring + mid + luma/flow textures when needed (in guest SDR format).
     BOOL needCurrColor = needUpscale || needLuma || wantRCAS;
@@ -2640,7 +2663,9 @@ static void ShimRunPresentJob(ShimPendingPresent *pending, uint64_t waitVal) {
     NSUInteger fw = MAX(4, lw / 8), fh = MAX(4, lh / 8);
 
     MTLTextureUsage fullUsage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget | MTLTextureUsagePixelFormatView;
+#if !TARGET_OS_SIMULATOR
     if (scaler) fullUsage |= scaler.outputTextureUsage;
+#endif
 
     if (needCurrColor && (!st->currColor || st->fullW != outW || st->fullH != outH || st->fullFmt != stageFmt)) {
         st->currColor = ShimMakePrivateTex(dev, stageWorkFmt, outW, outH, fullUsage);
@@ -2691,6 +2716,7 @@ static void ShimRunPresentJob(ShimPendingPresent *pending, uint64_t waitVal) {
     if (needUpscale && dstTex) {
         id<MTLTexture> scaleOut = rcasAllocated ? st->upscaleTmp : dstTex;
         int scKindUsed = 0;
+#if !TARGET_OS_SIMULATOR
         if (scaler) {
             scaler.colorTexture = inRaw;
             scaler.inputContentWidth = inW;
@@ -2706,6 +2732,16 @@ static void ShimRunPresentJob(ShimPendingPresent *pending, uint64_t waitVal) {
             [ce endEncoding];
             scKindUsed = 2;
         }
+#else
+        if (gPSO_Upscale) {
+            id<MTLComputeCommandEncoder> ce = [cb1 computeCommandEncoder];
+            [ce setTexture:inRaw atIndex:0];
+            [ce setTexture:scaleOut atIndex:1];
+            ShimDispatch2D(ce, gPSO_Upscale, outW, outH);
+            [ce endEncoding];
+            scKindUsed = 2;
+        }
+#endif
         if (rcasAllocated && scKindUsed > 0) {
             ShimRCASUniforms ru = {
                 (sharpMode == ShimSharpnessHigh) ? 0.65f : 0.40f,
@@ -3317,6 +3353,7 @@ static IMP SwapEnh(Class c, SEL s, IMP imp) {
     return method_setImplementation(m, imp);
 }
 
+#if !TARGET_OS_SIMULATOR
 static void ShimGuestTemporalEncode(id self, SEL _cmd, id<MTLCommandBuffer> cb) {
     id<MTLFXTemporalScaler> ts = (id<MTLFXTemporalScaler>)self;
     NSUInteger iw = ts.inputContentWidth;
@@ -3356,6 +3393,7 @@ static id ShimNewTemporalScalerWithDevice(id self, SEL _cmd, id<MTLDevice> dev) 
     }
     return scaler;
 }
+#endif
 
 static void ShimHookCBClass(Class cbc) {
     if (!cbc || gCBHookCount >= 4) return;
@@ -3400,10 +3438,12 @@ __attribute__((constructor)) static void ShimMetalEnhancerInit(void) {
     gOrigGetWantsEDR = method_getImplementation(class_getInstanceMethod(CAMetalLayer.class, @selector(wantsExtendedDynamicRangeContent)));
     gOrigSetColorspace = SwapEnh(CAMetalLayer.class, @selector(setColorspace:), (IMP)ShimEnhancerSetColorspace);
 
+#if !TARGET_OS_SIMULATOR
     Class tsDescCls = NSClassFromString(@"MTLFXTemporalScalerDescriptor");
     if (tsDescCls) {
         gOrigNewTemporalScaler = SwapEnh(tsDescCls, @selector(newTemporalScalerWithDevice:), (IMP)ShimNewTemporalScalerWithDevice);
     }
+#endif
 
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
     id<MTLCommandQueue> q = [dev newCommandQueue];

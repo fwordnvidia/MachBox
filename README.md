@@ -1,4 +1,8 @@
-# macos-game-to-ios
+<p align="center">
+  <img src="assets/icon.png" width="108" height="108" alt="MatchBox Logo" />
+</p>
+
+# MatchBox (`macos-game-to-ios`)
 
 **English** | **[简体中文](README_CN.md)**
 
@@ -6,7 +10,16 @@
 >
 > Unofficial open-source research project, not affiliated with or endorsed by Apple, Valve, Supergiant Games, CD PROJEKT, AMD, NVIDIA, Sony, Microsoft, or Nintendo. See [Legal & Safety](#legal-and-safety).
 
-Run **native Apple-silicon macOS games & apps on iPad and iPhone** without modifying their source code or recompiling the game. Mach-O platform tags, dynamic library install names, and load paths are retargeted cleanly to iOS while macOS-only system frameworks (`AppKit`, `CoreGraphics`, `IOKit`, `AudioUnit`, `Carbon`, etc.) are bridged to iOS via `UIKit`, `Metal`, `MetalFX`, and `GameController`.
+Run **native Apple-silicon macOS games & apps on iPad and iPhone** without modifying their source code or recompiling the game, paired with a cross-platform **MatchBox Desktop** companion for Windows & macOS. Mach-O platform tags, dynamic library install names, and load paths are retargeted cleanly to iOS while macOS-only system frameworks (`AppKit`, `CoreGraphics`, `IOKit`, `AudioUnit`, `Carbon`, etc.) are bridged to iOS via `UIKit`, `Metal`, `MetalFX`, and `GameController`.
+
+## Dual-Channel Releases & Auto-Update
+
+MatchBox publishes two release tracks on GitHub Releases and includes built-in **channel selection + auto-update checks** in both the iOS Control Center and **MatchBox Desktop (`5. Updates & Channels`)**:
+
+| Channel | Tag Pattern | Target Audience | Default Behavior |
+| :--- | :--- | :--- | :--- |
+| **Stable (`Latest`)** | `v0.2.x` | Everyday play | Real-device verified core (MetalFX/RCAS, Auto HDR, Frame Gen, Virtual Pad, Zero-Xcode Importer, 7-Day Auto-Resign). Experimental 7.1 Spatial Audio, Core Haptics synthesis, and Inline Debanding default to `Off` (toggleable anytime). |
+| **Early Access / Beta (`Pre-release`)** | `v0.3.x-beta.x` | Testers & early adopters | Enables Adaptive 7.1 Spatial Audio, Core Haptics Taptic synthesis, and Auto HDR Inline Debanding by default for field testing. |
 
 ---
 

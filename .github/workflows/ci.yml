@@ -23,8 +23,9 @@ jobs:
       - name: Build unsigned iPad & iPhone IPAs (-Wall -Werror)
         run: |
           mkdir -p build/ci
-          python3 tools/build_container.py build/ci/iPad/MacContainer.app com.macosgametoios.maccontainer --unsigned --ipa build/ci/MacContainer-iPad.ipa
-          python3 tools/build_container.py build/ci/iPhone/MacContainer.app com.macosgametoios.maccontainer --unsigned --iphone --ipa build/ci/MacContainer-iPhone.ipa
+          VER=$(cat VERSION | tr -d '[:space:]')
+          python3 tools/build_container.py build/ci/iPad/MacContainer.app com.macosgametoios.maccontainer --unsigned --channel stable --version "$VER" --ipa build/ci/MatchBox-iPad.ipa
+          python3 tools/build_container.py build/ci/iPhone/MacContainer.app com.macosgametoios.maccontainer --unsigned --iphone --channel beta --version "${VER}-beta.ci" --ipa build/ci/MatchBox-iPhone-Beta.ipa
 
       - name: Zero-Xcode pack_game smoke test
         run: |
@@ -53,10 +54,10 @@ jobs:
       - name: Upload unsigned IPA artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: maccontainer-unsigned-ipas
+          name: matchbox-unsigned-ipas
           path: |
-            build/ci/MacContainer-iPad.ipa
-            build/ci/MacContainer-iPhone.ipa
+            build/ci/MatchBox-iPad.ipa
+            build/ci/MatchBox-iPhone-Beta.ipa
           if-no-files-found: error
 
   check-desktop:
@@ -69,7 +70,7 @@ jobs:
         uses: actions/checkout@v4
 
       - name: Check Python syntax on desktop tools
-        run: python3 -m py_compile companion/maccontainer_companion.py tools/store_fetcher.py tools/auto_resign.py || python -m py_compile companion/maccontainer_companion.py tools/store_fetcher.py tools/auto_resign.py
+        run: python3 -m py_compile companion/maccontainer_companion.py tools/store_fetcher.py tools/auto_resign.py tools/updater.py || python -m py_compile companion/maccontainer_companion.py tools/store_fetcher.py tools/auto_resign.py tools/updater.py
 
       - name: Check & test Tauri 2.0 Rust desktop shell
         run: cargo test --manifest-path desktop/src-tauri/Cargo.toml

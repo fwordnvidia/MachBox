@@ -168,14 +168,15 @@ pub fn run() {
                 }
             }
 
-            let show_item = MenuItem::with_id(app, "show", "Open MacContainer Desktop", true, None::<&str>)?;
+            let show_item = MenuItem::with_id(app, "show", "Open MatchBox Desktop", true, None::<&str>)?;
             let resign_item = MenuItem::with_id(app, "resign_now", "Check 7-Day Auto-Resign Now", true, None::<&str>)?;
+            let update_item = MenuItem::with_id(app, "check_updates", "Check for Updates", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show_item, &resign_item, &quit_item])?;
+            let menu = Menu::with_items(app, &[&show_item, &resign_item, &update_item, &quit_item])?;
 
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&menu)
-                .tooltip("MacContainer Desktop (7-Day Auto-Resign)")
+                .tooltip("MatchBox Desktop (7-Day Auto-Resign & Updates)")
                 .on_menu_event(move |app, event| {
                     match event.id.as_ref() {
                         "show" => {
@@ -191,6 +192,13 @@ pub fn run() {
                                 trigger_local_post(p, "/local/resign/tick", "{\"force\":false}");
                             });
                             let _ = app.emit("resign-tick-requested", ());
+                        }
+                        "check_updates" => {
+                            if let Some(win) = app.get_webview_window("main") {
+                                let _ = win.show();
+                                let _ = win.set_focus();
+                            }
+                            let _ = app.emit("check-updates-requested", ());
                         }
                         "quit" => {
                             if let Ok(mut guard) = app.state::<CompanionState>().child.lock() {
@@ -227,7 +235,7 @@ pub fn run() {
             }
         })
         .build(tauri::generate_context!())
-        .expect("error while building MacContainer Desktop");
+        .expect("error while building MatchBox Desktop");
 
     app.run(move |_app_handle, event| {
         if let RunEvent::Exit = event {

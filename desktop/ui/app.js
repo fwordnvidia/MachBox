@@ -1,22 +1,24 @@
 let API_BASE = "";
 let CUR_LANG = localStorage.getItem("mc_desk_lang") || ((navigator.language || "en").toLowerCase().startsWith("zh") ? "zh" : "en");
 let LAST_ENV = null;
+let LAST_UPDATE_RES = null;
 
 const I18N = {
   zh: {
-    app_title: "MacContainer 桌面伴侣",
+    app_title: "MatchBox Desktop",
     app_sub: "零 Xcode 打包 · Win/Mac 拉取 Steam/Epic ARM64 · 7 天免费账号自动续签",
     btn_connect: "连接设备",
     tab_onboard: "1. 免费账号引导",
     tab_games: "2. Steam/Epic 导入与拉取",
     tab_resign: "3. 7 天自动续签",
     tab_remote: "4. 远程控制中心",
+    tab_updates: "5. 更新与通道",
     ob_title: "免费 Apple ID 新手 3 步向导（7 天开发签名）",
-    ob_desc: "所有导入的游戏都运行在同一个 MacContainer 容器内，仅占用免费账号的 1 个安装名额与 1 个 App ID。",
+    ob_desc: "所有导入的游戏都运行在同一个 MatchBox 容器内，仅占用免费账号的 1 个安装名额与 1 个 App ID。",
     ob_s1_title: "步骤 1 · 插入数据线 & 开启「开发者模式」",
     ob_s1_desc: "首次用数据线连接 iPhone / iPad 后，iOS 才会在「设置 → 隐私与安全性 → 开发者模式」显示开关；打开并按提示重启一次即可。",
     ob_s2_title: "步骤 2 · 信任开发者证书（仿 S2Arm 视觉引导）",
-    ob_s2_desc: "通过 Sideloadly / SideStore / Xcode 安装好 MacContainer 后，打开前请按下方路径点选信任：",
+    ob_s2_desc: "通过 Sideloadly / SideStore / Xcode 安装好 MatchBox 后，打开前请按下方路径点选信任：",
     ob_crumb: "iOS 设置 → 通用 → VPN 与设备管理",
     ob_mock_r1: "开发者 App",
     ob_mock_r2: "信任 \"你的 Apple ID...\"",
@@ -57,22 +59,34 @@ const I18N = {
     rs_force: "强制立即重签",
     rc_title: "远程画质、7.1 空间音频与 Core Haptics 控制中心",
     rc_apply: "下发配置到已连接设备",
+    up_title: "双通道自动更新检测与下载 (Stable / Beta)",
+    up_desc: "稳定版仅追踪已完成真机验证的发行版；抢先测试版可提前体验空间音频、线性马达双层震动与去色带。下载新 IPA 后会自动填入「7 天自动续签」。",
+    up_channel_lbl: "更新通道",
+    up_ch_stable: "稳定版 (Stable · 已验证核心功能)",
+    up_ch_beta: "抢先体验版 (Beta / Pre-release)",
+    up_auto_lbl: "启动时自动检测更新",
+    up_btn_check: "立即检测更新",
+    up_btn_dl_desktop: "下载桌面端更新",
+    up_btn_dl_ipad: "下载最新 iPad IPA（同步续签）",
+    up_btn_dl_iphone: "下载最新 iPhone IPA（同步续签）",
+    up_btn_web: "打开发布页",
     lang_btn: "English"
   },
   en: {
-    app_title: "MacContainer Desktop",
+    app_title: "MatchBox Desktop",
     app_sub: "Zero-Xcode Packager · Steam/Epic ARM64 Fetcher · 7-Day Auto-Resign",
     btn_connect: "Connect",
     tab_onboard: "1. Free Account Setup",
     tab_games: "2. Steam / Epic & ARM64 Fetch",
     tab_resign: "3. 7-Day Auto-Resign",
     tab_remote: "4. Remote Control Center",
+    tab_updates: "5. Updates & Channels",
     ob_title: "Free Apple Account Interactive Setup Guide (7-Day Developer Profile)",
-    ob_desc: "All imported games live inside the single MacContainer app, consuming only 1 App slot and 1 App ID on a free 7-day Apple ID.",
+    ob_desc: "All imported games live inside the single MatchBox app, consuming only 1 App slot and 1 App ID on a free 7-day Apple ID.",
     ob_s1_title: "Step 1 · USB Connection & iOS Developer Mode",
     ob_s1_desc: "Connect your iPad/iPhone with USB so iOS reveals Settings → Privacy & Security → Developer Mode. Turn Developer Mode ON and reboot if prompted.",
     ob_s2_title: "Step 2 · Trust Developer App (VPN & Device Management Visual Guide)",
-    ob_s2_desc: "After installing MacContainer via Sideloadly, SideStore, or Xcode, trust your developer certificate on the iOS device before opening:",
+    ob_s2_desc: "After installing MatchBox via Sideloadly, SideStore, or Xcode, trust your developer certificate on the iOS device before opening:",
     ob_crumb: "iOS Settings → General → VPN & Device Management",
     ob_mock_r1: "DEVELOPER APP",
     ob_mock_r2: "Trust \"your-apple-id@...\"",
@@ -101,7 +115,7 @@ const I18N = {
     manual_title: "Manual Push: .app Bundle / Packed Dir / .zip",
     btn_push_manual: "Pack / Push",
     rs_title: "7-Day Free Account Auto-Resign (USB Plug-in & Same-LAN Wi-Fi)",
-    rs_desc: "Runs quietly in the system tray and renews your MacContainer signature + syncs .p12 before the 7-day free certificate expires.",
+    rs_desc: "Runs quietly in the system tray and renews your MatchBox signature + syncs .p12 before the 7-day free certificate expires.",
     rs_backend: "Signing Backend",
     rs_thresh: "Auto-Renew Threshold (Remaining Hours ≤)",
     rs_en: "Enable Tray Auto-Resign",
@@ -113,6 +127,17 @@ const I18N = {
     rs_force: "Force Renew Now",
     rc_title: "Remote Graphics, 7.1 Spatial Audio & Core Haptics Presets",
     rc_apply: "Apply Presets to Connected Device",
+    up_title: "Dual-Channel Auto-Update & Channel Switcher",
+    up_desc: "Choose Stable (device-verified core) or Beta (Early Access for Spatial Audio, Core Haptics & Debanding previews). Downloading a new IPA automatically updates the 7-Day Auto-Resign path.",
+    up_channel_lbl: "Update Channel",
+    up_ch_stable: "Stable (Device-Verified Release)",
+    up_ch_beta: "Early Access / Beta (Pre-release Previews)",
+    up_auto_lbl: "Auto-check on startup",
+    up_btn_check: "Check for Updates Now",
+    up_btn_dl_desktop: "Download Desktop Update",
+    up_btn_dl_ipad: "Download iPad IPA (Auto-Sync Resign)",
+    up_btn_dl_iphone: "Download iPhone IPA (Auto-Sync Resign)",
+    up_btn_web: "Open Release Page",
     lang_btn: "中文"
   }
 };
@@ -143,6 +168,10 @@ async function initBackendBase() {
       API_BASE = await window.__TAURI__.core.invoke("get_backend_url");
       if (window.__TAURI__.event) {
         window.__TAURI__.event.listen("resign-tick-requested", () => refreshAll());
+        window.__TAURI__.event.listen("check-updates-requested", () => {
+          switchTab("updates");
+          checkUpdates(true);
+        });
       }
       return;
     } catch (_) {}
@@ -218,7 +247,14 @@ async function refreshAll() {
     document.getElementById("rsIphone").checked = !!rc.iphone_mode;
 
     renderFetchTools(env.fetch_tools || {});
+    const uc = env.update_config || {};
+    document.getElementById("upChannel").value = uc.channel || "stable";
+    document.getElementById("upAutoCheck").checked = uc.auto_check !== false;
+    setPill("updatePill", "", `v${env.app_version || "0.2.1"} · ${(uc.channel || "stable")}`);
     await checkOnboarding();
+    if (uc.auto_check !== false && !LAST_UPDATE_RES) {
+      checkUpdates(false);
+    }
   } catch (e) {
     setPill("lanPill", "err", `Err: ${e}`);
   }
@@ -417,6 +453,89 @@ async function applyRemoteConfig() {
   });
   document.getElementById("remoteStatusPre").textContent = JSON.stringify(r, null, 2);
   await checkOnboarding();
+}
+
+async function saveUpdateCfg() {
+  const ch = document.getElementById("upChannel").value;
+  const ac = document.getElementById("upAutoCheck").checked;
+  await apiPost("/local/update/config", { channel: ch, auto_check: ac });
+  checkUpdates(false);
+}
+
+async function checkUpdates(interactive) {
+  const ch = document.getElementById("upChannel").value;
+  const pre = document.getElementById("upStatusPre");
+  if (interactive) pre.textContent = CUR_LANG === "zh" ? "正在向 GitHub Releases 查询更新..." : "Checking GitHub Releases...";
+  const res = await apiGet(`/local/update/check?channel=${encodeURIComponent(ch)}`);
+  LAST_UPDATE_RES = res;
+  if (!res.ok) {
+    setPill("updatePill", "warn", `v${res.current_version || "?"}`);
+    if (interactive) pre.textContent = `Error: ${res.error || "Network error"}`;
+    return;
+  }
+  const hasUpd = !!res.update_available;
+  const chLabel = res.channel === "beta" ? "Beta" : "Stable";
+  if (hasUpd) {
+    setPill("updatePill", "warn", `${res.latest_tag} Available!`);
+  } else {
+    setPill("updatePill", "ok", `v${res.current_version} (${chLabel})`);
+  }
+  const dAsset = res.recommended_desktop_asset;
+  const ipadAsset = res.ios_assets && res.ios_assets.ipad_ipa;
+  const iphoneAsset = res.ios_assets && res.ios_assets.iphone_ipa;
+  document.getElementById("upBtnDesktop").style.display = dAsset ? "inline-flex" : "none";
+  document.getElementById("upBtnIpad").style.display = ipadAsset ? "inline-flex" : "none";
+  document.getElementById("upBtnIphone").style.display = iphoneAsset ? "inline-flex" : "none";
+
+  pre.textContent = JSON.stringify({
+    current_version: res.current_version,
+    channel: res.channel,
+    latest_tag: res.latest_tag,
+    is_prerelease: res.is_prerelease,
+    update_available: res.update_available,
+    published_at: res.published_at,
+    release_name: res.release_name,
+    desktop_asset: dAsset ? dAsset.name : null,
+    ipad_ipa: ipadAsset ? ipadAsset.name : null,
+    iphone_ipa: iphoneAsset ? iphoneAsset.name : null,
+    notes_preview: (res.release_notes || "").slice(0, 500),
+  }, null, 2);
+}
+
+async function downloadSelectedAsset(kind) {
+  if (!LAST_UPDATE_RES || !LAST_UPDATE_RES.ok) await checkUpdates(true);
+  const res = LAST_UPDATE_RES || {};
+  let asset = null;
+  if (kind === "desktop") asset = res.recommended_desktop_asset;
+  else if (kind === "ipad_ipa") asset = res.ios_assets && res.ios_assets.ipad_ipa;
+  else if (kind === "iphone_ipa") asset = res.ios_assets && res.ios_assets.iphone_ipa;
+  if (!asset || !asset.url) return alert(CUR_LANG === "zh" ? "该通道当前版本未附带对应安装包。" : "No matching asset in this release.");
+
+  const r = await apiPost("/local/update/download", {
+    url: asset.url,
+    filename: asset.name,
+    kind,
+    auto_open: kind === "desktop",
+  });
+  if (r.job_id) pollUpdateJob(r.job_id);
+}
+
+async function pollUpdateJob(id) {
+  const wrap = document.getElementById("upJobWrap");
+  wrap.style.display = "block";
+  const j = await apiGet(`/local/job/${id}`);
+  document.getElementById("upJobFill").style.width = `${Math.round((j.progress || 0) * 100)}%`;
+  document.getElementById("upJobText").textContent = `[${j.stage}] ${j.message}`;
+  if (!j.done) setTimeout(() => pollUpdateJob(id), 500);
+  else if (j.ok && j.result && j.result.path) {
+    document.getElementById("upJobText").textContent = `✓ ${j.result.path}`;
+    refreshAll();
+  }
+}
+
+function openUpdateReleasePage() {
+  const url = (LAST_UPDATE_RES && LAST_UPDATE_RES.release_url) || "https://github.com/fwordnvidia/macos-game-to-ios/releases";
+  openExternal(url);
 }
 
 (async () => {

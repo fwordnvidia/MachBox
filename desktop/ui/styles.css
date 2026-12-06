@@ -48,16 +48,15 @@ html, body {
   gap: 12px;
 }
 
-.brand-dot {
-  width: 36px;
-  height: 36px;
+.brand-logo {
+  width: 38px;
+  height: 38px;
   border-radius: 10px;
-  background: linear-gradient(135deg, #1b3146, #0f1b2b);
+  object-fit: cover;
   border: 1px solid rgba(46, 224, 206, 0.45);
-  display: grid;
-  place-items: center;
-  color: var(--accent);
-  font-weight: 800;
+  background: #000;
+  flex-shrink: 0;
+}
   font-size: 16px;
 }
 

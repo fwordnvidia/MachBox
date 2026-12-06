@@ -1,4 +1,8 @@
-# macos-game-to-ios
+<p align="center">
+  <img src="assets/icon.png" width="108" height="108" alt="MatchBox Logo" />
+</p>
+
+# MatchBox (`macos-game-to-ios`)
 
 **[English](README.md)** | **简体中文**
 
@@ -6,7 +10,16 @@
 >
 > 非官方开源技术研究项目，与 Apple、Valve、Supergiant Games、CD PROJEKT、AMD、NVIDIA、Sony、Microsoft 或 Nintendo 均无任何关联或背书关系。使用前请阅读[法律与安全声明](#法律与安全声明)。
 
-无需修改游戏源码或重新编译，将**原生 Apple Silicon (`arm64`) macOS 游戏与应用**直接运行在 **iPad 和 iPhone** 上。核心原理是在不破坏系统签名机制的前提下，对 Mach-O 平台标记、动态库路径与加载目录进行重定位，并通过自研 `UIKit`、`Metal`、`MetalFX` 与 `GameController` 垫片（Shim）桥接缺失的 macOS 系统框架（`AppKit`、`CoreGraphics`、`IOKit`、`AudioUnit`、`Carbon` 等）。
+无需修改游戏源码或重新编译，将**原生 Apple Silicon (`arm64`) macOS 游戏与应用**直接运行在 **iPad 和 iPhone** 上，并配套跨平台 **MatchBox Desktop** 桌面伴侣（Windows / macOS）。核心原理是在不破坏系统签名机制的前提下，对 Mach-O 平台标记、动态库路径与加载目录进行重定位，并通过自研 `UIKit`、`Metal`、`MetalFX` 与 `GameController` 垫片（Shim）桥接缺失的 macOS 系统框架（`AppKit`、`CoreGraphics`、`IOKit`、`AudioUnit`、`Carbon` 等）。
+
+## 双通道发布与自动更新检测
+
+MatchBox 在 GitHub Releases 提供**稳定版 / 抢先版**双通道，并在 iOS 控制中心与桌面端（**5. 更新与通道**）内置**通道切换 + 启动自动检测 + 一键下载**：
+
+| 发布通道 | 版本号形式 | 适用人群 | 默认开关策略 |
+| :--- | :--- | :--- | :--- |
+| **稳定版 (`Stable` / `Latest`)** | `v0.2.x` | 日常主力游玩 | 仅默认启用经真机完整实测的核心能力（MetalFX/RCAS、Auto HDR、光流插帧、虚拟手柄、Zero-Xcode 导包、7 天续签）；自适应 7.1 空间音频、Core Haptics 震动、去色带默认关闭（可随时在控制中心手动开启）。 |
+| **抢先体验版 (`Beta` / `Pre-release`)** | `v0.3.x-beta.x` | 尝鲜与硬件反馈测试 | 默认开启自适应 7.1 空间音频、Core Haptics 双层马达震动与去色带等新特性，方便提前实机验证。 |
 
 ---
 

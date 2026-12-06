@@ -9,6 +9,7 @@
 #import <stdatomic.h>
 #import <mach-o/dyld.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <Metal/Metal.h>
 #import <QuartzCore/QuartzCore.h>
 
@@ -439,9 +440,15 @@ __attribute__((constructor)) static void ShimAbsorbInit(void) {
     gLibFile = method_setImplementation(class_getInstanceMethod(dc, @selector(newLibraryWithFile:error:)), (IMP)ShimLibFile);
     gLibSource = method_setImplementation(class_getInstanceMethod(dc, @selector(newLibraryWithSource:options:error:)), (IMP)ShimLibSource);
     if (@available(iOS 26.0, *)) {
-        id compiler = [device newCompilerWithDescriptor:[MTL4CompilerDescriptor new] error:nil];
-        Method cm = compiler ? class_getInstanceMethod(object_getClass(compiler), @selector(newLibraryWithDescriptor:error:)) : NULL;
-        if (cm) gC4Lib = method_setImplementation(cm, (IMP)ShimC4Lib);
+        Class descCls = NSClassFromString(@"MTL4CompilerDescriptor");
+        SEL newCompSel = NSSelectorFromString(@"newCompilerWithDescriptor:error:");
+        if (descCls && [device respondsToSelector:newCompSel]) {
+            id desc = [descCls new];
+            NSError *cErr = nil;
+            id compiler = ((id (*)(id, SEL, id, NSError **))objc_msgSend)(device, newCompSel, desc, &cErr);
+            Method cm = compiler ? class_getInstanceMethod(object_getClass(compiler), NSSelectorFromString(@"newLibraryWithDescriptor:error:")) : NULL;
+            if (cm) gC4Lib = method_setImplementation(cm, (IMP)ShimC4Lib);
+        }
     }
     gBufLen = Swap(dc, @selector(newBufferWithLength:options:), (IMP)ShimBufLen);
     gBufBytes = Swap(dc, @selector(newBufferWithBytes:length:options:), (IMP)ShimBufBytes);

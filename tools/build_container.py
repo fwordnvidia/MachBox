@@ -67,16 +67,34 @@ def main():
     ap.add_argument("--identity", default=os.environ.get("IDENTITY"))
     ap.add_argument("--team", default=os.environ.get("TEAM", ""))
     ap.add_argument("--unsigned", action="store_true", help="Build ad-hoc/unsigned bundle for CI & AltStore/SideStore")
+    ap.add_argument("--simulator", action="store_true", help="Build for arm64 iOS Simulator (ad-hoc, no MetalFX)")
     ap.add_argument("--iphone", action="store_true", help="Configure Info.plist for iPhone full-screen landscape mode")
     ap.add_argument("--ipa", default=None, help="Also package Payload/MacContainer.app into an .ipa archive")
+    ap.add_argument("--version", default=None, help="CFBundleShortVersionString (defaults to repo VERSION)")
+    ap.add_argument("--channel", choices=["stable", "beta"], default=None, help="Release channel (stable or beta)")
     ap.add_argument("--no-increased-memory-limit", action="store_true")
     ap.add_argument("--overflow-margin-mb", type=int, default=512)
     a = ap.parse_args()
 
-    if not a.unsigned and (not a.profile or not a.identity or not a.team):
-        sys.exit("Pass --profile, --identity (or env IDENTITY), and --team (or env TEAM), or pass --unsigned")
+    if not a.version:
+        ver_file = os.path.join(ROOT, "VERSION")
+        a.version = open(ver_file, encoding="utf-8").read().strip() if os.path.isfile(ver_file) else "0.2.1"
+    a.version = a.version.lstrip("vV")
+    if not a.channel:
+        a.channel = "beta" if "-" in a.version else "stable"
 
-    sdk = SDK or gap.get_sdk_path(required=True)
+    if not a.unsigned and not a.simulator and (not a.profile or not a.identity or not a.team):
+        sys.exit("Pass --profile, --identity (or env IDENTITY), and --team (or env TEAM), or pass --unsigned / --simulator")
+
+    sdk_name = "iphonesimulator" if a.simulator else "iphoneos"
+    target_triple = "arm64-apple-ios17.0-simulator" if a.simulator else "arm64-apple-ios17.0"
+    if a.simulator:
+        sdk = run("xcrun", "--sdk", "iphonesimulator", "--show-sdk-path").strip()
+        if not sdk or not os.path.isdir(sdk):
+            sys.exit("iPhoneSimulator SDK not found via xcrun")
+    else:
+        sdk = SDK or gap.get_sdk_path(required=True)
+
     out = os.path.abspath(a.out_app)
     tmp = os.path.dirname(out)
     fw_dir = os.path.join(out, "Frameworks")
@@ -88,10 +106,12 @@ def main():
     open(empty_c, "w").write("\n")
 
     common_flags = [
-        "xcrun", "-sdk", "iphoneos", "clang", "-fobjc-arc", "-target", "arm64-apple-ios17.0",
+        "xcrun", "-sdk", sdk_name, "clang", "-fobjc-arc", "-target", target_triple,
         "-dynamiclib", "-Wno-incompatible-library-redeclaration",
         "-framework", "Foundation", "-framework", "UIKit", "-framework", "QuartzCore",
-        "-framework", "CoreGraphics", "-framework", "Metal", "-framework", "MetalFX", "-framework", "GameController",
+        "-framework", "CoreGraphics", "-framework", "Metal",
+        *([] if a.simulator else ["-framework", "MetalFX"]),
+        "-framework", "GameController",
     ]
 
     specs = [
@@ -123,7 +143,7 @@ def main():
 
     cxx_alloc_o = os.path.join(tmp, "mc_cxx_alloc.o")
     run(
-        "xcrun", "-sdk", "iphoneos", "clang++", "-std=c++17", "-fobjc-arc", "-target", "arm64-apple-ios17.0",
+        "xcrun", "-sdk", sdk_name, "clang++", "-std=c++17", "-fobjc-arc", "-target", target_triple,
         "-Wall", "-Werror", "-c",
         os.path.join(CONTAINER_DIR, "cxx_alloc.mm"),
         "-o", cxx_alloc_o,
@@ -131,7 +151,7 @@ def main():
 
     exe_path = os.path.join(out, "MacContainer")
     run(
-        "xcrun", "-sdk", "iphoneos", "clang", "-fobjc-arc", "-target", "arm64-apple-ios17.0",
+        "xcrun", "-sdk", sdk_name, "clang", "-fobjc-arc", "-target", target_triple,
         "-Wall", "-Werror",
         "-I", CONTAINER_DIR,
         os.path.join(CONTAINER_DIR, "main.m"),
@@ -151,7 +171,7 @@ def main():
         "-lz",
         "-framework", "Foundation", "-framework", "UIKit", "-framework", "CoreGraphics", "-framework", "Security",
         "-framework", "UniformTypeIdentifiers", "-framework", "QuartzCore",
-        "-framework", "Metal", "-framework", "MetalFX", "-framework", "GameController",
+        "-framework", "Metal", *([] if a.simulator else ["-framework", "MetalFX"]), "-framework", "GameController",
         "-o", exe_path,
     )
 
@@ -171,13 +191,24 @@ def main():
         "UISceneConfigurationName": "ExternalMirror",
         "UISceneDelegateClassName": "MCExternalMirrorSceneDelegate",
     }]
+    icons_src = os.path.join(ROOT, "assets", "ios_icons")
+    if os.path.isdir(icons_src):
+        for fn in sorted(os.listdir(icons_src)):
+            if fn.endswith(".png"):
+                shutil.copy2(os.path.join(icons_src, fn), os.path.join(out, fn))
+        icon_files = ["AppIcon60x60", "AppIcon76x76", "AppIcon83.5x83.5"]
+        plist["CFBundleIcons"] = {"CFBundlePrimaryIcon": {"CFBundleIconFiles": icon_files}}
+        plist["CFBundleIcons~ipad"] = {"CFBundlePrimaryIcon": {"CFBundleIconFiles": icon_files}}
+
     plist.update(
         CFBundleExecutable="MacContainer",
-        CFBundleDisplayName="MacContainer",
-        CFBundleName="MacContainer",
+        CFBundleDisplayName="MatchBox",
+        CFBundleName="MatchBox",
         CFBundleIdentifier=a.bundle_id,
-        CFBundleShortVersionString="1.0",
-        CFBundleVersion="1",
+        CFBundleShortVersionString=a.version,
+        CFBundleVersion="21",
+        MCReleaseChannel=a.channel,
+        MCUpdateRepo="fwordnvidia/macos-game-to-ios",
         UIFileSharingEnabled=True,
         LSSupportsOpeningDocumentsInPlace=True,
         NSLocalNetworkUsageDescription="Receive packed game bundles, signing certificates, and presets over your local network from the Companion app.",
@@ -196,7 +227,12 @@ def main():
     )
     plistlib.dump(plist, open(os.path.join(out, "Info.plist"), "wb"))
 
-    if a.unsigned:
+    if a.simulator:
+        for f in sorted(os.listdir(fw_dir)):
+            run("codesign", "-f", "-s", "-", os.path.join(fw_dir, f))
+        run("codesign", "-f", "-s", "-", out)
+        print(f"built simulator (ad-hoc) {out}")
+    elif a.unsigned:
         ent_path = os.path.join(tmp, "mc_entitlements.plist")
         ents = plistlib.loads(
             open(os.path.join(SHIM_DIR, "entitlements.plist")).read()
