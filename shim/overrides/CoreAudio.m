@@ -3,7 +3,16 @@
 #import <Foundation/Foundation.h>
 #import <AVFoundation/AVFoundation.h>
 #import <CoreAudio/CoreAudioTypes.h>
+#if __has_include(<CoreAudio/AudioHardwareBase.h>)
 #import <CoreAudio/AudioHardwareBase.h>
+#else
+typedef UInt32 AudioObjectID;
+typedef struct AudioObjectPropertyAddress {
+    UInt32 mSelector;
+    UInt32 mScope;
+    UInt32 mElement;
+} AudioObjectPropertyAddress;
+#endif
 
 enum {
     kShimSystemObject = 1,     // kAudioObjectSystemObject
