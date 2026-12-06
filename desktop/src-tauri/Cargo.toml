@@ -2,7 +2,7 @@
 name = "maccontainer_desktop"
 version = "0.2.1"
 description = "MatchBox Desktop Companion (Zero-Xcode, Steam/Epic ARM64 Fetcher, 7-Day Auto-Resign, Auto-Update)"
-authors = ["macos-game-to-ios contributors"]
+authors = ["MatchBox contributors"]
 license = "MIT"
 edition = "2021"
 

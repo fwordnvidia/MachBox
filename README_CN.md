@@ -2,7 +2,7 @@
   <img src="assets/icon.png" width="108" height="108" alt="MatchBox Logo" />
 </p>
 
-# MatchBox (`macos-game-to-ios`)
+# MatchBox
 
 **[English](README.md)** | **简体中文**
 

@@ -208,7 +208,7 @@ def main():
         CFBundleShortVersionString=a.version,
         CFBundleVersion="21",
         MCReleaseChannel=a.channel,
-        MCUpdateRepo="fwordnvidia/macos-game-to-ios",
+        MCUpdateRepo="fwordnvidia/MatchBox",
         UIFileSharingEnabled=True,
         LSSupportsOpeningDocumentsInPlace=True,
         NSLocalNetworkUsageDescription="Receive packed game bundles, signing certificates, and presets over your local network from the Companion app.",

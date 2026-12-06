@@ -25,7 +25,7 @@ SAMPLE_RELEASES = [
         "prerelease": False,
         "draft": False,
         "published_at": "2026-12-05T10:00:00Z",
-        "html_url": "https://github.com/fwordnvidia/macos-game-to-ios/releases/tag/v0.1.0",
+        "html_url": "https://github.com/fwordnvidia/MatchBox/releases/tag/v0.1.0",
         "body": "Initial release",
         "assets": [],
     },
@@ -35,7 +35,7 @@ SAMPLE_RELEASES = [
         "prerelease": False,
         "draft": False,
         "published_at": "2026-12-06T04:00:00Z",
-        "html_url": "https://github.com/fwordnvidia/macos-game-to-ios/releases/tag/v0.2.1",
+        "html_url": "https://github.com/fwordnvidia/MatchBox/releases/tag/v0.2.1",
         "body": "Stable release notes",
         "assets": [
             {"name": "MatchBox-iPad.ipa", "size": 1000, "browser_download_url": "https://example.invalid/MatchBox-iPad.ipa"},
@@ -50,7 +50,7 @@ SAMPLE_RELEASES = [
         "prerelease": True,
         "draft": False,
         "published_at": "2026-12-06T04:30:00Z",
-        "html_url": "https://github.com/fwordnvidia/macos-game-to-ios/releases/tag/v0.3.0-beta.1",
+        "html_url": "https://github.com/fwordnvidia/MatchBox/releases/tag/v0.3.0-beta.1",
         "body": "Spatial Audio + Haptics + Deband early access",
         "assets": [
             {"name": "MatchBox-iPad.ipa", "size": 1200, "browser_download_url": "https://example.invalid/MatchBox-iPad-beta.ipa"},

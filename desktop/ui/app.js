@@ -534,7 +534,7 @@ async function pollUpdateJob(id) {
 }
 
 function openUpdateReleasePage() {
-  const url = (LAST_UPDATE_RES && LAST_UPDATE_RES.release_url) || "https://github.com/fwordnvidia/macos-game-to-ios/releases";
+  const url = (LAST_UPDATE_RES && LAST_UPDATE_RES.release_url) || "https://github.com/fwordnvidia/MatchBox/releases";
   openExternal(url);
 }
 

@@ -9,7 +9,7 @@ import urllib.error
 import urllib.request
 
 APP_NAME = "MatchBox"
-GITHUB_REPO = "fwordnvidia/macos-game-to-ios"
+GITHUB_REPO = "fwordnvidia/MatchBox"
 DEFAULT_CHANNEL = "stable"
 VALID_CHANNELS = ("stable", "beta")
 

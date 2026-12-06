@@ -107,7 +107,7 @@ NSDictionary *MCCachedUpdateSnapshot(void) {
         @"latest_version": @"",
         @"latest_tag": @"",
         @"update_available": @NO,
-        @"release_url": @"https://github.com/fwordnvidia/macos-game-to-ios/releases"
+        @"release_url": @"https://github.com/fwordnvidia/MatchBox/releases"
     };
 }
 
@@ -125,7 +125,7 @@ void MCCheckUpdatesAsync(BOOL force, void (^completion)(NSDictionary *result)) {
         return;
     }
 
-    NSString *repo = NSBundle.mainBundle.infoDictionary[@"MCUpdateRepo"] ?: @"fwordnvidia/macos-game-to-ios";
+    NSString *repo = NSBundle.mainBundle.infoDictionary[@"MCUpdateRepo"] ?: @"fwordnvidia/MatchBox";
     NSString *urlStr = [NSString stringWithFormat:@"https://api.github.com/repos/%@/releases?per_page=20", repo];
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlStr]];
     req.timeoutInterval = 8.0;
@@ -2271,7 +2271,7 @@ static UIColor *MCDefaultAccent(void) {
     NSString *chEn = [ch isEqualToString:@"beta"] ? @"Beta" : @"Stable";
     NSString *relUrl = [snap[@"release_url"] isKindOfClass:NSString.class]
         ? snap[@"release_url"]
-        : @"https://github.com/fwordnvidia/macos-game-to-ios/releases";
+        : @"https://github.com/fwordnvidia/MatchBox/releases";
     self.cachedUpdateURL = relUrl;
 
     NSString *latestTag = [snap[@"latest_tag"] isKindOfClass:NSString.class] ? snap[@"latest_tag"] : @"";
@@ -2319,7 +2319,7 @@ static UIColor *MCDefaultAccent(void) {
 - (void)openUpdateDownloadTapped {
     NSString *urlStr = self.cachedUpdateURL.length
         ? self.cachedUpdateURL
-        : @"https://github.com/fwordnvidia/macos-game-to-ios/releases";
+        : @"https://github.com/fwordnvidia/MatchBox/releases";
     NSURL *u = [NSURL URLWithString:urlStr];
     if (u) {
         [UIApplication.sharedApplication openURL:u options:@{} completionHandler:nil];

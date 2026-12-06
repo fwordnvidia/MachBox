@@ -2,7 +2,7 @@
   <img src="assets/icon.png" width="108" height="108" alt="MatchBox Logo" />
 </p>
 
-# MatchBox (`macos-game-to-ios`)
+# MatchBox
 
 **English** | **[简体中文](README_CN.md)**
 
@@ -146,7 +146,7 @@ python3 -m unittest discover -s tools -p 'test_*.py' -v
 
 ## Acknowledgements & Open-Source Credits
 
-This project stands on the shoulders of many open-source authors, researchers, and gaming communities. We deeply appreciate every contributor whose work made `macos-game-to-ios` possible:
+This project stands on the shoulders of many open-source authors, researchers, and gaming communities. We deeply appreciate every contributor whose work made `MatchBox` possible:
 
 - **Upstream Foundation**
   - **Ross Fisher ([`zorrobyte/macos-on-ios-public`](https://github.com/zorrobyte/macos-on-ios-public))** — **Upstream Author & Core Foundation**. Designed and proved the original Mach-O iOS retagging pipeline, `gap.py` stub generation, reservation adapter, and UIKit-backed macOS shim architecture under the MIT License. All upstream attribution and commit history are preserved.
