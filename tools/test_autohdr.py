@@ -28,6 +28,7 @@ typedef struct {
     uint32_t algo;
     float satBoost;
     uint32_t debandMode;
+    uint32_t outputPQ;
 } TestUniforms;
 
 typedef struct {
@@ -132,7 +133,7 @@ int main(int argc, char **argv) {
         tdOut.storageMode = MTLStorageModeShared;
         id<MTLTexture> outTex = [dev newTextureWithDescriptor:tdOut];
 
-        TestUniforms u = { pStd.k1, pStd.k2, pStd.k3, pStd.p, pStd.headroom, pStd.shoulder, 0u, 1u, (uint32_t)pStd.algo, pStd.satBoost, 0u };
+        TestUniforms u = { pStd.k1, pStd.k2, pStd.k3, pStd.p, pStd.headroom, pStd.shoulder, 0u, 1u, (uint32_t)pStd.algo, pStd.satBoost, 0u, 0u };
         id<MTLCommandQueue> q = [dev newCommandQueue];
         id<MTLCommandBuffer> cb = [q commandBuffer];
         id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
@@ -216,10 +217,22 @@ int main(int argc, char **argv) {
         assert(rTV.renderW == 1920 && rTV.renderH == 1080);
         assert(rTV.frameGenMode == ShimFrameGenOff);
 
+        ShimDisplayRecommendation riPad13 = ShimRecommendForDisplay(2752, 2064, 120.0);
+        assert(riPad13.upscaleMode == ShimUpscaleBalanced);
+        assert(fabs(riPad13.scale - 0.67) < 1e-6);
+        assert(riPad13.renderW == 1844 && riPad13.renderH == 1384);
+        assert(riPad13.frameGenMode == ShimFrameGenAuto2x);
+
+        ShimDisplayRecommendation rAir = ShimRecommendForDisplay(2736, 1260, 120.0);
+        assert(rAir.upscaleMode == ShimUpscaleQuality);
+        assert(fabs(rAir.scale - 0.75) < 1e-6);
+        assert(rAir.renderW == 2052 && rAir.renderH == 946);
+        assert(rAir.frameGenMode == ShimFrameGenAuto2x);
+
         ShimDisplayRecommendation rPad = ShimRecommendForDisplay(2388, 1668, 120.0);
-        assert(rPad.upscaleMode == ShimUpscaleOff);
-        assert(fabs(rPad.scale - 1.0) < 1e-6);
-        assert(rPad.renderW == 2388 && rPad.renderH == 1668);
+        assert(rPad.upscaleMode == ShimUpscaleQuality);
+        assert(fabs(rPad.scale - 0.75) < 1e-6);
+        assert(rPad.renderW == 1792 && rPad.renderH == 1252);
         assert(rPad.frameGenMode == ShimFrameGenAuto2x);
 
         ShimDisplayRecommendation rFHD = ShimRecommendForDisplay(1920, 1080, 60.0);
@@ -234,7 +247,7 @@ int main(int argc, char **argv) {
         for (int ai = 0; ai < 3; ai++) {
             ShimAutoHDRParams pa = ShimComputeAutoHDRParams(algos[ai], ShimPanelLCDSoftEDR, 2.0, 2.0);
             assert(pa.engaged == 1);
-            TestUniforms ua = { pa.k1, pa.k2, pa.k3, pa.p, pa.headroom, pa.shoulder, 0u, 1u, (uint32_t)pa.algo, pa.satBoost, 0u };
+            TestUniforms ua = { pa.k1, pa.k2, pa.k3, pa.p, pa.headroom, pa.shoulder, 0u, 1u, (uint32_t)pa.algo, pa.satBoost, 0u, 0u };
             id<MTLCommandBuffer> cbA = [q commandBuffer];
             id<MTLComputeCommandEncoder> ceA = [cbA computeCommandEncoder];
             [ceA setComputePipelineState:pso];
@@ -401,7 +414,7 @@ int main(int argc, char **argv) {
         uint16_t *dbRaw = (uint16_t *)malloc((size_t)dw * dh * 8);
         float maxStep[3] = {0}, edgeDiff[3] = {0};
         for (uint32_t m = 0; m < 3; m++) {
-            TestUniforms ud = { pDb.k1, pDb.k2, pDb.k3, pDb.p, pDb.headroom, pDb.shoulder, 0u, 1u, (uint32_t)pDb.algo, pDb.satBoost, m };
+            TestUniforms ud = { pDb.k1, pDb.k2, pDb.k3, pDb.p, pDb.headroom, pDb.shoulder, 0u, 1u, (uint32_t)pDb.algo, pDb.satBoost, m, 0u };
             id<MTLCommandBuffer> cbD = [q commandBuffer];
             id<MTLComputeCommandEncoder> ceD = [cbD computeCommandEncoder];
             [ceD setComputePipelineState:pso];
@@ -437,6 +450,47 @@ int main(int argc, char **argv) {
         assert(maxStep[2] < maxStep[0] * 0.50f);
         assert(edgeDiff[1] > edgeDiff[0] * 0.95f);
         assert(edgeDiff[2] > edgeDiff[0] * 0.95f);
+
+        // 10. Metal GPU 10-bit BGR10A2Unorm + ITU-R BT.2100 PQ output encoding verification
+        MTLTextureDescriptor *tdPqOut = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGR10A2Unorm width:256 height:1 mipmapped:NO];
+        tdPqOut.usage = MTLTextureUsageShaderWrite;
+        tdPqOut.storageMode = MTLStorageModeShared;
+        id<MTLTexture> pqOut = [dev newTextureWithDescriptor:tdPqOut];
+        TestUniforms uPQ = { pStd.k1, pStd.k2, pStd.k3, pStd.p, pStd.headroom, pStd.shoulder, 0u, 1u, (uint32_t)pStd.algo, pStd.satBoost, 0u, 1u };
+        id<MTLCommandBuffer> cbPQ = [q commandBuffer];
+        id<MTLComputeCommandEncoder> cePQ = [cbPQ computeCommandEncoder];
+        [cePQ setComputePipelineState:pso];
+        [cePQ setTexture:inTex atIndex:0];
+        [cePQ setTexture:pqOut atIndex:1];
+        [cePQ setBytes:&uPQ length:sizeof(uPQ) atIndex:0];
+        [cePQ dispatchThreadgroups:MTLSizeMake(16, 1, 1) threadsPerThreadgroup:MTLSizeMake(16, 1, 1)];
+        [cePQ endEncoding];
+        [cbPQ commit];
+        [cbPQ waitUntilCompleted];
+
+        uint32_t pqRaw[256] = {0};
+        [pqOut getBytes:pqRaw bytesPerRow:256 * 4 fromRegion:MTLRegionMake2D(0, 0, 256, 1) mipmapLevel:0];
+        double prevPqG = -1.0;
+        for (int c = 0; c < 256; c++) {
+            uint32_t px = pqRaw[c];
+            double pb = (double)(px & 0x3FFu) / 1023.0;
+            double pg = (double)((px >> 10) & 0x3FFu) / 1023.0;
+            double pr = (double)((px >> 20) & 0x3FFu) / 1023.0;
+            assert(fabs(pr - pg) < 0.003 && fabs(pb - pg) < 0.003);
+            assert(pg >= prevPqG - 1e-6);
+            prevPqG = pg;
+        }
+        double pq0 = (double)((pqRaw[0] >> 10) & 0x3FFu) / 1023.0;
+        double pq255 = (double)((pqRaw[255] >> 10) & 0x3FFu) / 1023.0;
+        double y255 = 4.1516 * (203.0 / 10000.0);
+        double m1 = 2610.0 / 16384.0, m2 = 2523.0 / 32.0;
+        double c1 = 3424.0 / 4096.0, c2 = 2413.0 / 128.0, c3 = 2392.0 / 128.0;
+        double ym1 = pow(y255, m1);
+        double expPq255 = pow((c1 + c2 * ym1) / (1.0 + c3 * ym1), m2);
+        assert(pq0 == 0.0);
+        assert(fabs(pq255 - expPq255) < 0.01);
+        printf("[test_autohdr] 10-bit BGR10A2Unorm PQ output: pq0=%.4f pq255=%.4f (expected %.4f)\n",
+               pq0, pq255, expPq255);
     }
     return 0;
 }

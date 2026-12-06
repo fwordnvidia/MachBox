@@ -101,9 +101,15 @@ jobs:
             cat > build/release/notes.md << 'EOF'
           ## ✅ MachBox Stable Release (`v${{ steps.meta.outputs.version }}`)
 
-          **Channel / 通道**: `stable` (**Recommended**) — Includes the **Spatial Cinema UI Redesign** (full-bleed hero artwork + dual directional scrims, detached Spatial-Glass HUD pills, 2:3 cinema poster shelf, live telemetry card, VisionOS floating Control Center side-sheet, and redesigned Spatial Glass Virtual Gamepad), alongside MetalFX + Denoised RCAS, 3-Mode Auto HDR, 2× Optical-Flow Frame Gen, External TV Dock, Zero-Xcode Steam/Epic Importer, 7-Day Auto-Resign, and Dual-Channel Auto-Updater.
+          **Channel / 通道**: `stable` (**Recommended**) — Major Handheld Thermal, HDR, Audio Telemetry, Haptics & Custom Gamepad Update:
+          - **120Hz ProMotion Unlock & 80Hz Anti-Backpressure**: Fixed minimum frame duration lock (`CADisableMinimumFrameDurationOnPhone=True`), added native 80 FPS LTPO pacing (`12.5 ms`), SoC-aware default 60 FPS cap, and an 80Hz Frame-Gen ceiling guard preventing 40+40 thermal back-pressure.
+          - **10-bit PQ Auto HDR + Mobile Upscaling Polish**: Switched HDR output to 10-bit `MTLPixelFormatBGR10A2Unorm` (half memory bandwidth), tuned Debanding default `Off`, refined mobile MetalFX thresholds (`>=2300px`), and removed 18 live blur/shadow layers on the overlay for smoother handheld thermals.
+          - **2× Optical-Flow Frame Gen Motion-Blur Fix**: Fixed `sdr_display_bypass` real-frame `d2` drops (100% interpolated frames at 60 FPS) and replaced 50/50 double-exposure fallback with sharp current-frame fallback.
+          - **Native Game Rumble + Perceptual Taptic Boost**: Exported `_availability_version_check` (macOS→iOS mapping) + Xbox virtual controller haptics metadata so native macOS titles (`SDL2`/`GCController`) rumble accurately; added nonlinear Taptic gain curve, resonant continuous bed control, and heavy left-motor impact thump.
+          - **Global + Per-Game Virtual Gamepad Editor**: Customize position & scale per button/stick with global default + per-game override scope management in-game and in Control Center.
+          - **8-Channel Audio Signal Telemetry**: Live per-channel RMS dBFS & `active_mask` inspection in logs & telemetry (`CoreAudio.m` / `AudioUnit.m`).
 
-          Experimental audio spatializer, Taptic haptics synthesis, and debanding remain installed and **default to `Off`** on the Stable channel (you can toggle them anytime inside Control Center, or switch to the `Beta` channel).
+          *(Experimental debanding & audio/haptics toggles remain controllable in Control Center; see `TODO.md` for upcoming Early Access & Auto-FPS tuning items.)*
           EOF
           fi
 

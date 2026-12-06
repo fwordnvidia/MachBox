@@ -39,6 +39,9 @@ typedef struct {
 
 extern void ShimGetStatsSnapshot(ShimStatsSnapshot *outSnap) __attribute__((weak_import));
 extern void ShimGetEnhancerMetrics(ShimEnhancerMetrics *outMetrics) __attribute__((weak_import));
+extern int ShimEnhancerPollFpsUpgradeSuggestion(int *outPrimaryCap, int *outSecondaryCap, double *outGpuMs, char *outHintBuf, size_t hintBufLen) __attribute__((weak_import));
+extern void ShimEnhancerSetGameFrameCap(int cap) __attribute__((weak_import));
+extern void ShimEnhancerDismissFpsSuggestion(void) __attribute__((weak_import));
 
 static NSString *const kShimPerfHUDKey = @"MCPerfHUDEnabled";
 static NSString *const kShimPerfHUDChangedNotification = @"SHIMPerfHUDChangedNotification";
@@ -224,21 +227,7 @@ enum { kSparkCapacity = 36 };
         self.layer.borderWidth = 0.5;
         self.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.20].CGColor;
 
-        if (UIAccessibilityIsReduceTransparencyEnabled()) {
-            self.backgroundColor = [UIColor colorWithRed:0.06 green:0.07 blue:0.10 alpha:0.94];
-        } else {
-            self.backgroundColor = [UIColor colorWithRed:0.05 green:0.06 blue:0.09 alpha:0.30];
-            UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
-            blur.translatesAutoresizingMaskIntoConstraints = NO;
-            blur.userInteractionEnabled = NO;
-            [self addSubview:blur];
-            [NSLayoutConstraint activateConstraints:@[
-                [blur.topAnchor constraintEqualToAnchor:self.topAnchor],
-                [blur.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
-                [blur.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
-                [blur.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
-            ]];
-        }
+        self.backgroundColor = [UIColor colorWithRed:0.05 green:0.07 blue:0.11 alpha:(UIAccessibilityIsReduceTransparencyEnabled() ? 0.94 : 0.76)];
 
         _fpsLabel = [UILabel new];
         _fpsLabel.font = [UIFont monospacedDigitSystemFontOfSize:17 weight:UIFontWeightBold];
@@ -491,6 +480,218 @@ enum { kSparkCapacity = 36 };
 
 @end
 
+// MARK: Non-Intrusive Top-Center FPS Boost Toast
+
+@interface ShimFpsAdviceToastView : UIView
+@property (nonatomic, strong) UILabel *titleLabel;
+@property (nonatomic, strong) UIButton *primaryBtn;
+@property (nonatomic, strong) UIButton *secondaryBtn;
+@property (nonatomic, strong) UIButton *closeBtn;
+@property (nonatomic, strong) NSTimer *pollTimer;
+@property (nonatomic) NSInteger primaryCap;
+@property (nonatomic) NSInteger secondaryCap;
+@property (nonatomic) NSUInteger showToken;
++ (instancetype)shared;
+- (void)attachToContainer:(UIView *)container;
+@end
+
+@implementation ShimFpsAdviceToastView
+
++ (instancetype)shared {
+    static ShimFpsAdviceToastView *inst;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{ inst = [ShimFpsAdviceToastView new]; });
+    return inst;
+}
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        self.translatesAutoresizingMaskIntoConstraints = NO;
+        self.backgroundColor = [UIColor colorWithRed:0.06 green:0.09 blue:0.12 alpha:0.90];
+        self.layer.cornerRadius = 18.0;
+        self.layer.borderWidth = 1.0;
+        self.layer.borderColor = [UIColor colorWithRed:0.28 green:0.86 blue:0.78 alpha:0.42].CGColor;
+        self.hidden = YES;
+        self.alpha = 0.0;
+
+        _titleLabel = [UILabel new];
+        _titleLabel.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold];
+        _titleLabel.textColor = [UIColor colorWithWhite:0.95 alpha:1.0];
+        _titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
+
+        _primaryBtn = [self makeChipButtonWithBg:[UIColor colorWithRed:0.22 green:0.84 blue:0.75 alpha:0.95]
+                                              fg:[UIColor colorWithWhite:0.06 alpha:1.0]];
+        [_primaryBtn addTarget:self action:@selector(primaryTapped) forControlEvents:UIControlEventTouchUpInside];
+
+        _secondaryBtn = [self makeChipButtonWithBg:[UIColor colorWithWhite:1.0 alpha:0.14]
+                                                fg:UIColor.whiteColor];
+        [_secondaryBtn addTarget:self action:@selector(secondaryTapped) forControlEvents:UIControlEventTouchUpInside];
+
+        _closeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+        UIButtonConfiguration *closeCfg = [UIButtonConfiguration plainButtonConfiguration];
+        closeCfg.title = @"✕";
+        closeCfg.baseForegroundColor = [UIColor colorWithWhite:0.65 alpha:1.0];
+        closeCfg.contentInsets = NSDirectionalEdgeInsetsMake(4.0, 6.0, 4.0, 6.0);
+        closeCfg.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *inAttrs) {
+            NSMutableDictionary *m = [inAttrs mutableCopy];
+            m[NSFontAttributeName] = [UIFont systemFontOfSize:12.0 weight:UIFontWeightBold];
+            return m;
+        };
+        _closeBtn.configuration = closeCfg;
+        [_closeBtn addTarget:self action:@selector(dismissTapped) forControlEvents:UIControlEventTouchUpInside];
+
+        UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[_titleLabel, _primaryBtn, _secondaryBtn, _closeBtn]];
+        row.translatesAutoresizingMaskIntoConstraints = NO;
+        row.axis = UILayoutConstraintAxisHorizontal;
+        row.alignment = UIStackViewAlignmentCenter;
+        row.spacing = 6.0;
+        [self addSubview:row];
+
+        [NSLayoutConstraint activateConstraints:@[
+            [row.topAnchor constraintEqualToAnchor:self.topAnchor constant:7.0],
+            [row.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-7.0],
+            [row.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:12.0],
+            [row.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-8.0],
+            [self.heightAnchor constraintGreaterThanOrEqualToConstant:36.0],
+        ]];
+    }
+    return self;
+}
+
+- (UIButton *)makeChipButtonWithBg:(UIColor *)bg fg:(UIColor *)fg {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    b.backgroundColor = bg;
+    b.layer.cornerRadius = 11.0;
+    UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
+    cfg.baseForegroundColor = fg;
+    cfg.contentInsets = NSDirectionalEdgeInsetsMake(4.0, 9.0, 4.0, 9.0);
+    cfg.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *inAttrs) {
+        NSMutableDictionary *m = [inAttrs mutableCopy];
+        m[NSFontAttributeName] = [UIFont monospacedDigitSystemFontOfSize:11.5 weight:UIFontWeightBold];
+        return m;
+    };
+    b.configuration = cfg;
+    [b setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    return b;
+}
+
+- (void)setChipButton:(UIButton *)btn title:(NSString *)title {
+    UIButtonConfiguration *cfg = [btn.configuration copy] ?: [UIButtonConfiguration plainButtonConfiguration];
+    cfg.title = title;
+    btn.configuration = cfg;
+}
+
+- (void)attachToContainer:(UIView *)container {
+    if (!container) return;
+    if (self.superview != container) {
+        [self removeFromSuperview];
+        [container addSubview:self];
+        UILayoutGuide *safe = container.safeAreaLayoutGuide;
+        [NSLayoutConstraint activateConstraints:@[
+            [self.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
+            [self.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8.0],
+            [self.widthAnchor constraintLessThanOrEqualToAnchor:safe.widthAnchor constant:-24.0],
+        ]];
+    } else {
+        [container bringSubviewToFront:self];
+    }
+    if (!self.pollTimer) {
+        __weak typeof(self) weakSelf = self;
+        self.pollTimer = [NSTimer timerWithTimeInterval:1.0 repeats:YES block:^(__unused NSTimer *t) {
+            [weakSelf pollAdvisor];
+        }];
+        [NSRunLoop.mainRunLoop addTimer:self.pollTimer forMode:NSRunLoopCommonModes];
+    }
+}
+
+- (void)pollAdvisor {
+    if (!ShimEnhancerPollFpsUpgradeSuggestion) return;
+    int pri = 0, sec = 0;
+    double gpuMs = 0.0;
+    char hintBuf[96] = "";
+    if (ShimEnhancerPollFpsUpgradeSuggestion(&pri, &sec, &gpuMs, hintBuf, sizeof(hintBuf)) == 1 && pri > 0) {
+        NSString *hint = hintBuf[0] ? [NSString stringWithUTF8String:hintBuf] : @"";
+        [self presentWithPrimaryCap:pri secondaryCap:sec hint:hint];
+    }
+}
+
+- (void)presentWithPrimaryCap:(int)pri secondaryCap:(int)sec hint:(NSString *)hint {
+    self.primaryCap = pri;
+    self.secondaryCap = sec;
+    self.primaryBtn.hidden = NO;
+    [self setChipButton:self.primaryBtn title:[NSString stringWithFormat:@"%d FPS", pri]];
+    if (sec > 0) {
+        self.secondaryBtn.hidden = NO;
+        [self setChipButton:self.secondaryBtn title:[NSString stringWithFormat:@"%d FPS", sec]];
+    } else {
+        self.secondaryBtn.hidden = YES;
+    }
+    self.closeBtn.hidden = NO;
+    if (hint.length > 0) {
+        self.titleLabel.text = [NSString stringWithFormat:ShimHUDLoc(@"负载宽松 (%@) · 建议升档", @"Headroom OK (%@) · Boost?"), hint];
+    } else {
+        self.titleLabel.text = ShimHUDLoc(@"负载宽松 · 可升更高帧率", @"Headroom OK · Higher FPS Ready");
+    }
+
+    NSUInteger tok = ++self.showToken;
+    self.hidden = NO;
+    self.alpha = 0.0;
+    if (!UIAccessibilityIsReduceMotionEnabled()) {
+        self.transform = CGAffineTransformMakeTranslation(0.0, -10.0);
+    }
+    [UIView animateWithDuration:(UIAccessibilityIsReduceMotionEnabled() ? 0.15 : 0.25)
+                          delay:0.0
+                        options:UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionCurveEaseOut
+                     animations:^{
+        self.alpha = 1.0;
+        self.transform = CGAffineTransformIdentity;
+    } completion:nil];
+
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (weakSelf && weakSelf.showToken == tok && !weakSelf.hidden) {
+            [weakSelf hideAnimated];
+        }
+    });
+}
+
+- (void)applyCapAndConfirm:(int)cap {
+    if (cap <= 0) return;
+    if (ShimEnhancerSetGameFrameCap) ShimEnhancerSetGameFrameCap(cap);
+    NSUInteger tok = ++self.showToken;
+    self.primaryBtn.hidden = YES;
+    self.secondaryBtn.hidden = YES;
+    self.closeBtn.hidden = YES;
+    self.titleLabel.text = [NSString stringWithFormat:ShimHUDLoc(@"已切换至 %d FPS（可在控制中心随时改回）", @"Switched to %d FPS (change anytime in Control Center)"), cap];
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        if (weakSelf && weakSelf.showToken == tok) {
+            [weakSelf hideAnimated];
+        }
+    });
+}
+
+- (void)primaryTapped { [self applyCapAndConfirm:(int)self.primaryCap]; }
+- (void)secondaryTapped { [self applyCapAndConfirm:(int)self.secondaryCap]; }
+
+- (void)dismissTapped {
+    ++self.showToken;
+    if (ShimEnhancerDismissFpsSuggestion) ShimEnhancerDismissFpsSuggestion();
+    [self hideAnimated];
+}
+
+- (void)hideAnimated {
+    if (self.hidden) return;
+    [UIView animateWithDuration:0.18 delay:0.0 options:UIViewAnimationOptionBeginFromCurrentState animations:^{
+        self.alpha = 0.0;
+    } completion:^(__unused BOOL finished) {
+        self.hidden = YES;
+        self.transform = CGAffineTransformIdentity;
+    }];
+}
+
+@end
+
 __attribute__((visibility("default")))
 void ShimPerfHUDSetEnabled(BOOL enabled) {
     unsetenv("SHIM_PERF_HUD");
@@ -512,5 +713,6 @@ __attribute__((visibility("default")))
 void ShimPerfHUDAttachToContainer(UIView *container) {
     if (!container) return;
     [[ShimPerfHUDView shared] attachToContainer:container];
+    [[ShimFpsAdviceToastView shared] attachToContainer:container];
     NSLog(@"SHIM PERFHUD attached (enabled=%d)", ShimPerfHUDIsEnabled() ? 1 : 0);
 }

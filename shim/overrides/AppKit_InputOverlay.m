@@ -9,6 +9,7 @@
 #include <math.h>
 #include <string.h>
 #include "HapticsCore.h"
+#import "VirtualPadProfiles.h"
 
 extern UIViewController *ShimGetRootVC(void);
 extern void ShimSetRightClickMode(BOOL on);
@@ -19,9 +20,12 @@ extern void ShimInjectKey(unsigned short keyCode, NSString *chars, BOOL down);
 extern void ShimIMLSummary(char *buf, size_t n) __attribute__((weak_import));
 extern BOOL ShimPerfHUDIsEnabled(void);
 extern void ShimPerfHUDToggle(void);
+extern void ShimPerfHUDSetEnabled(BOOL enabled);
 extern void ShimPerfHUDAttachToContainer(UIView *container);
+extern void ShimEnhancerReloadSettings(void);
 extern id ShimHapticsCreateVirtualDeviceHaptics(void);
 extern void ShimHapticsPlayButtonPress(int buttonKind, float value);
+extern void ShimHapticsReloadSettings(void);
 
 typedef NS_ENUM(NSInteger, ShimPadLayoutKind) {
     ShimPadLayoutXbox = 0,
@@ -29,8 +33,9 @@ typedef NS_ENUM(NSInteger, ShimPadLayoutKind) {
     ShimPadLayoutSwitch = 2,
 };
 
-static NSString *const kShimPadLayoutKey = @"MCVirtualPadLayout";
 static NSString *const kShimPadLayoutNotif = @"SHIMVirtualPadLayoutChangedNotification";
+static NSString *gActivePadGameId = nil;
+static NSString *gActivePadGameName = nil;
 
 static ShimPadLayoutKind ShimParsePadLayout(NSString *raw) {
     NSString *s = raw.lowercaseString;
@@ -64,21 +69,73 @@ static inline NSString *ShimOverlayLoc(NSString *zh, NSString *en) {
 }
 
 __attribute__((visibility("default")))
+void ShimVirtualPadConfigureGame(NSString *gameId, NSString *gameName) {
+    gActivePadGameId = (gameId.length) ? [gameId copy] : nil;
+    gActivePadGameName = (gameName.length) ? [gameName copy] : gActivePadGameId;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [NSNotificationCenter.defaultCenter postNotificationName:kShimPadLayoutNotif object:gActivePadGameId];
+    });
+}
+
+__attribute__((visibility("default")))
 NSString *ShimVirtualPadGetLayout(void) {
     const char *env = getenv("SHIM_VIRTUAL_PAD");
     if (env && env[0]) {
         return ShimPadLayoutKeyName(ShimParsePadLayout(@(env)));
     }
-    NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:kShimPadLayoutKey];
-    return ShimPadLayoutKeyName(ShimParsePadLayout(saved.length ? saved : @"xbox"));
+    return ShimVPadResolveStyle(NSUserDefaults.standardUserDefaults, gActivePadGameId);
+}
+
+__attribute__((visibility("default")))
+NSString *ShimVirtualPadGetGlobalLayout(void) {
+    return ShimVPadGetGlobalStyle(NSUserDefaults.standardUserDefaults);
+}
+
+__attribute__((visibility("default")))
+void ShimVirtualPadSetGlobalLayout(NSString *layout) {
+    NSString *canon = ShimPadLayoutKeyName(ShimParsePadLayout(layout));
+    ShimVPadSaveGlobalStyle(NSUserDefaults.standardUserDefaults, canon);
+    [NSNotificationCenter.defaultCenter postNotificationName:kShimPadLayoutNotif object:canon];
 }
 
 __attribute__((visibility("default")))
 void ShimVirtualPadSetLayout(NSString *layout) {
     NSString *canon = ShimPadLayoutKeyName(ShimParsePadLayout(layout));
-    [NSUserDefaults.standardUserDefaults setObject:canon forKey:kShimPadLayoutKey];
-    [NSUserDefaults.standardUserDefaults synchronize];
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    if (gActivePadGameId.length && ShimVPadHasGameOverride(ud, gActivePadGameId)) {
+        ShimVPadSaveGameProfile(ud, gActivePadGameId, gActivePadGameName, canon, nil);
+    } else {
+        ShimVPadSaveGlobalStyle(ud, canon);
+    }
     [NSNotificationCenter.defaultCenter postNotificationName:kShimPadLayoutNotif object:canon];
+}
+
+__attribute__((visibility("default")))
+BOOL ShimVirtualPadHasGlobalCustomGeometry(void) {
+    return ShimVPadHasGlobalCustomGeometry(NSUserDefaults.standardUserDefaults);
+}
+
+__attribute__((visibility("default")))
+void ShimVirtualPadClearGlobalCustomLayout(void) {
+    ShimVPadClearGlobalGeometry(NSUserDefaults.standardUserDefaults);
+    [NSNotificationCenter.defaultCenter postNotificationName:kShimPadLayoutNotif object:nil];
+}
+
+__attribute__((visibility("default")))
+NSArray<NSDictionary *> *ShimVirtualPadListGameOverrides(void) {
+    return ShimVPadListGameOverrides(NSUserDefaults.standardUserDefaults);
+}
+
+__attribute__((visibility("default")))
+void ShimVirtualPadClearGameOverride(NSString *gameId) {
+    ShimVPadClearGameOverride(NSUserDefaults.standardUserDefaults, gameId);
+    [NSNotificationCenter.defaultCenter postNotificationName:kShimPadLayoutNotif object:nil];
+}
+
+__attribute__((visibility("default")))
+void ShimVirtualPadClearAllGameOverrides(void) {
+    ShimVPadClearAllGameOverrides(NSUserDefaults.standardUserDefaults);
+    [NSNotificationCenter.defaultCenter postNotificationName:kShimPadLayoutNotif object:nil];
 }
 
 enum {
@@ -115,6 +172,9 @@ static IMP gOrigGCCurrent = NULL;
 static IMP gOrigGCVendorName = NULL;
 static IMP gOrigGCProductCategory = NULL;
 static IMP gOrigGCHaptics = NULL;
+static IMP gOrigSubGCVendorName = NULL;
+static IMP gOrigSubGCProductCategory = NULL;
+static IMP gOrigSubGCHaptics = NULL;
 
 static NSArray<GCController *> *ShimGCControllers(Class self, SEL _cmd) {
     NSArray<GCController *> *orig = gOrigGCControllers
@@ -163,6 +223,35 @@ static GCDeviceHaptics *ShimGCHaptics(id self, SEL _cmd) {
     return gOrigGCHaptics ? ((GCDeviceHaptics *(*)(id, SEL))gOrigGCHaptics)(self, _cmd) : nil;
 }
 
+static NSString *ShimSubGCVendorName(id self, SEL _cmd) {
+    if (self == gVirtualGC) {
+        if (gVirtualProfileLayout == ShimPadLayoutPS) return @"DualSense Wireless Controller";
+        if (gVirtualProfileLayout == ShimPadLayoutSwitch) return @"Pro Controller";
+        return @"Xbox Wireless Controller";
+    }
+    IMP fallback = gOrigSubGCVendorName ?: gOrigGCVendorName;
+    return fallback ? ((NSString *(*)(id, SEL))fallback)(self, _cmd) : nil;
+}
+
+static NSString *ShimSubGCProductCategory(id self, SEL _cmd) {
+    if (self == gVirtualGC) {
+        if (gVirtualProfileLayout == ShimPadLayoutPS) return @"DualSense";
+        if (gVirtualProfileLayout == ShimPadLayoutSwitch) return @"Nintendo Switch Pro Controller";
+        return @"Xbox One";
+    }
+    IMP fallback = gOrigSubGCProductCategory ?: gOrigGCProductCategory;
+    return fallback ? ((NSString *(*)(id, SEL))fallback)(self, _cmd) : nil;
+}
+
+static GCDeviceHaptics *ShimSubGCHaptics(id self, SEL _cmd) {
+    if (self == gVirtualGC) {
+        id vh = ShimHapticsCreateVirtualDeviceHaptics();
+        if (vh) return (GCDeviceHaptics *)vh;
+    }
+    IMP fallback = gOrigSubGCHaptics ?: gOrigGCHaptics;
+    return fallback ? ((GCDeviceHaptics *(*)(id, SEL))fallback)(self, _cmd) : nil;
+}
+
 static void ShimEnsureGCControllerHooks(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -205,6 +294,21 @@ static void ShimConnectVirtualGC(ShimPadLayoutKind kind) {
     if (!gVirtualGC) {
         gVirtualGC = [GCController controllerWithExtendedGamepad];
         gVirtualGC.handlerQueue = dispatch_get_main_queue();
+        Class vCls = object_getClass(gVirtualGC);
+        if (vCls && vCls != GCController.class) {
+            Method mVend = class_getInstanceMethod(vCls, @selector(vendorName));
+            if (mVend && method_getImplementation(mVend) != (IMP)ShimGCVendorName && method_getImplementation(mVend) != (IMP)ShimSubGCVendorName) {
+                gOrigSubGCVendorName = class_replaceMethod(vCls, @selector(vendorName), (IMP)ShimSubGCVendorName, method_getTypeEncoding(mVend));
+            }
+            Method mCat = class_getInstanceMethod(vCls, @selector(productCategory));
+            if (mCat && method_getImplementation(mCat) != (IMP)ShimGCProductCategory && method_getImplementation(mCat) != (IMP)ShimSubGCProductCategory) {
+                gOrigSubGCProductCategory = class_replaceMethod(vCls, @selector(productCategory), (IMP)ShimSubGCProductCategory, method_getTypeEncoding(mCat));
+            }
+            Method mHap = class_getInstanceMethod(vCls, @selector(haptics));
+            if (mHap && method_getImplementation(mHap) != (IMP)ShimGCHaptics && method_getImplementation(mHap) != (IMP)ShimSubGCHaptics) {
+                gOrigSubGCHaptics = class_replaceMethod(vCls, @selector(haptics), (IMP)ShimSubGCHaptics, method_getTypeEncoding(mHap));
+            }
+        }
     }
     if (gVirtualConnected && gVirtualProfileLayout == kind) return;
     if (gVirtualConnected) {
@@ -213,6 +317,11 @@ static void ShimConnectVirtualGC(ShimPadLayoutKind kind) {
     }
     gVirtualProfileLayout = kind;
     gVirtualConnected = YES;
+    NSLog(@"SHIM VIRTUAL GC connected cls=%@ vendor=%@ cat=%@ haptics=%d",
+          NSStringFromClass(object_getClass(gVirtualGC)),
+          gVirtualGC.vendorName,
+          gVirtualGC.productCategory,
+          (int)(gVirtualGC.haptics != nil));
     [NSNotificationCenter.defaultCenter postNotificationName:GCControllerDidConnectNotification object:gVirtualGC];
     [NSNotificationCenter.defaultCenter postNotificationName:GCControllerDidBecomeCurrentNotification object:gVirtualGC];
 }
@@ -302,7 +411,6 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
 @property (nonatomic) ShimPadControlID controlID;
 @property (nonatomic, strong) UILabel *label;
 @property (nonatomic, strong) UIView *glassClipView;
-@property (nonatomic, strong, nullable) UIVisualEffectView *blurView;
 @property (nonatomic, strong) CAGradientLayer *sheenLayer;
 @property (nonatomic, strong) UIColor *accentColor;
 @property (nonatomic) BOOL isCircular;
@@ -320,35 +428,16 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
         self.exclusiveTouch = NO;
         self.clipsToBounds = NO;
         self.backgroundColor = UIColor.clearColor;
-        self.layer.shadowColor = UIColor.blackColor.CGColor;
-        self.layer.shadowOpacity = 0.34;
-        self.layer.shadowRadius = 8.0;
-        self.layer.shadowOffset = CGSizeMake(0, 3);
 
         UIView *clip = [UIView new];
         clip.translatesAutoresizingMaskIntoConstraints = NO;
         clip.clipsToBounds = YES;
         clip.userInteractionEnabled = NO;
-        clip.backgroundColor = [UIColor colorWithRed:0.06 green:0.08 blue:0.12 alpha:(UIAccessibilityIsReduceTransparencyEnabled() ? 0.86 : 0.44)];
+        clip.backgroundColor = [UIColor colorWithRed:0.06 green:0.09 blue:0.14 alpha:(UIAccessibilityIsReduceTransparencyEnabled() ? 0.88 : 0.58)];
         clip.layer.borderWidth = 1.0;
         clip.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.24].CGColor;
         [self addSubview:clip];
         _glassClipView = clip;
-
-        if (!UIAccessibilityIsReduceTransparencyEnabled()) {
-            UIVisualEffectView *bv = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
-            bv.translatesAutoresizingMaskIntoConstraints = NO;
-            bv.userInteractionEnabled = NO;
-            bv.alpha = 0.88;
-            [clip addSubview:bv];
-            [NSLayoutConstraint activateConstraints:@[
-                [bv.topAnchor constraintEqualToAnchor:clip.topAnchor],
-                [bv.bottomAnchor constraintEqualToAnchor:clip.bottomAnchor],
-                [bv.leadingAnchor constraintEqualToAnchor:clip.leadingAnchor],
-                [bv.trailingAnchor constraintEqualToAnchor:clip.trailingAnchor],
-            ]];
-            _blurView = bv;
-        }
 
         CAGradientLayer *sheen = [CAGradientLayer layer];
         sheen.startPoint = CGPointMake(0.5, 0.0);
@@ -372,10 +461,6 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
             : [UIFont systemFontOfSize:(isMenu ? 10.5 : 12.0) weight:UIFontWeightBold];
         _label.adjustsFontSizeToFitWidth = YES;
         _label.minimumScaleFactor = 0.68;
-        _label.layer.shadowColor = UIColor.blackColor.CGColor;
-        _label.layer.shadowOpacity = 0.72;
-        _label.layer.shadowRadius = 3.0;
-        _label.layer.shadowOffset = CGSizeMake(0, 1);
         [self addSubview:_label];
 
         [NSLayoutConstraint activateConstraints:@[
@@ -407,15 +492,12 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
                         options:(UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState)
                      animations:^{
         self.glassClipView.backgroundColor = down
-            ? [ac colorWithAlphaComponent:0.54]
-            : [UIColor colorWithRed:0.06 green:0.08 blue:0.12 alpha:(UIAccessibilityIsReduceTransparencyEnabled() ? 0.86 : 0.44)];
+            ? [ac colorWithAlphaComponent:0.52]
+            : [UIColor colorWithRed:0.06 green:0.09 blue:0.14 alpha:(UIAccessibilityIsReduceTransparencyEnabled() ? 0.88 : 0.58)];
         self.glassClipView.layer.borderColor = down
             ? ac.CGColor
-            : [ac colorWithAlphaComponent:0.44].CGColor;
-        self.glassClipView.layer.borderWidth = down ? 1.5 : 1.0;
-        self.layer.shadowColor = down ? ac.CGColor : UIColor.blackColor.CGColor;
-        self.layer.shadowOpacity = down ? 0.65 : 0.34;
-        self.layer.shadowRadius = down ? 14.0 : 8.0;
+            : [ac colorWithAlphaComponent:0.46].CGColor;
+        self.glassClipView.layer.borderWidth = down ? 1.6 : 1.0;
         self.transform = down ? CGAffineTransformMakeScale(0.90, 0.90) : CGAffineTransformIdentity;
     } completion:nil];
     if (down) ShimPadHapticForControl(self.controlID);
@@ -425,7 +507,7 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
 - (void)setAccentColor:(UIColor *)accentColor {
     _accentColor = accentColor ?: ShimSpatialTeal();
     if (!_isDown) {
-        self.glassClipView.layer.borderColor = [_accentColor colorWithAlphaComponent:0.44].CGColor;
+        self.glassClipView.layer.borderColor = [_accentColor colorWithAlphaComponent:0.46].CGColor;
     }
 }
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
@@ -450,7 +532,6 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
 @interface ShimVirtualStickView : UIView
 @property (nonatomic) BOOL isRightStick;
 @property (nonatomic, strong) UIView *wellClip;
-@property (nonatomic, strong, nullable) UIVisualEffectView *wellBlur;
 @property (nonatomic, strong) CAShapeLayer *ticksLayer;
 @property (nonatomic, strong) UIView *knob;
 @property (nonatomic, strong) UIView *knobInnerRing;
@@ -471,25 +552,11 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
         wc.translatesAutoresizingMaskIntoConstraints = NO;
         wc.clipsToBounds = YES;
         wc.userInteractionEnabled = NO;
-        wc.backgroundColor = [UIColor colorWithRed:0.05 green:0.07 blue:0.11 alpha:(UIAccessibilityIsReduceTransparencyEnabled() ? 0.78 : 0.34)];
+        wc.backgroundColor = [UIColor colorWithRed:0.05 green:0.08 blue:0.13 alpha:(UIAccessibilityIsReduceTransparencyEnabled() ? 0.80 : 0.48)];
         wc.layer.borderWidth = 1.0;
-        wc.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.20].CGColor;
+        wc.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
         [self addSubview:wc];
         _wellClip = wc;
-
-        if (!UIAccessibilityIsReduceTransparencyEnabled()) {
-            UIVisualEffectView *wb = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
-            wb.translatesAutoresizingMaskIntoConstraints = NO;
-            wb.alpha = 0.72;
-            [wc addSubview:wb];
-            [NSLayoutConstraint activateConstraints:@[
-                [wb.topAnchor constraintEqualToAnchor:wc.topAnchor],
-                [wb.bottomAnchor constraintEqualToAnchor:wc.bottomAnchor],
-                [wb.leadingAnchor constraintEqualToAnchor:wc.leadingAnchor],
-                [wb.trailingAnchor constraintEqualToAnchor:wc.trailingAnchor],
-            ]];
-            _wellBlur = wb;
-        }
 
         CAShapeLayer *ticks = [CAShapeLayer layer];
         ticks.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
@@ -507,13 +574,9 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
         [wc addSubview:_tagLabel];
 
         UIView *k = [UIView new];
-        k.backgroundColor = [UIColor colorWithRed:0.14 green:0.18 blue:0.24 alpha:0.78];
+        k.backgroundColor = [UIColor colorWithRed:0.15 green:0.20 blue:0.27 alpha:0.84];
         k.layer.borderWidth = 1.35;
         k.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.56].CGColor;
-        k.layer.shadowColor = UIColor.blackColor.CGColor;
-        k.layer.shadowOpacity = 0.48;
-        k.layer.shadowRadius = 8.0;
-        k.layer.shadowOffset = CGSizeMake(0, 3);
         k.userInteractionEnabled = NO;
         [self addSubview:k];
         _knob = k;
@@ -582,11 +645,9 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
     _engaged = engaged;
     UIColor *ac = ShimSpatialTeal();
     _knob.backgroundColor = engaged
-        ? [ac colorWithAlphaComponent:0.56]
-        : [UIColor colorWithRed:0.14 green:0.18 blue:0.24 alpha:0.78];
+        ? [ac colorWithAlphaComponent:0.60]
+        : [UIColor colorWithRed:0.15 green:0.20 blue:0.27 alpha:0.84];
     _knob.layer.borderColor = engaged ? ac.CGColor : [UIColor colorWithWhite:1.0 alpha:0.56].CGColor;
-    _knob.layer.shadowColor = engaged ? ac.CGColor : UIColor.blackColor.CGColor;
-    _knob.layer.shadowOpacity = engaged ? 0.60 : 0.48;
     _knob.transform = engaged ? CGAffineTransformMakeScale(1.06, 1.06) : CGAffineTransformIdentity;
 }
 - (void)resetStick {
@@ -622,7 +683,6 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
 
 @interface ShimVirtualDPadView : UIView
 @property (nonatomic, strong) UIView *crossGlassHost;
-@property (nonatomic, strong, nullable) UIVisualEffectView *crossBlurView;
 @property (nonatomic, strong) CAShapeLayer *crossMaskLayer;
 @property (nonatomic, strong) CAShapeLayer *crossStrokeLayer;
 @property (nonatomic, strong) UIView *centerDimple;
@@ -638,34 +698,16 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
 @implementation ShimVirtualDPadView
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
-        self.backgroundColor = [UIColor colorWithRed:0.04 green:0.06 blue:0.10 alpha:0.26];
+        self.backgroundColor = [UIColor colorWithRed:0.04 green:0.06 blue:0.10 alpha:0.28];
         self.layer.borderWidth = 0.75;
-        self.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.14].CGColor;
-        self.layer.shadowColor = UIColor.blackColor.CGColor;
-        self.layer.shadowOpacity = 0.36;
-        self.layer.shadowRadius = 10.0;
-        self.layer.shadowOffset = CGSizeMake(0, 3);
+        self.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.16].CGColor;
 
         UIView *host = [UIView new];
         host.translatesAutoresizingMaskIntoConstraints = NO;
         host.userInteractionEnabled = NO;
-        host.backgroundColor = [UIColor colorWithRed:0.07 green:0.09 blue:0.14 alpha:(UIAccessibilityIsReduceTransparencyEnabled() ? 0.88 : 0.48)];
+        host.backgroundColor = [UIColor colorWithRed:0.06 green:0.09 blue:0.14 alpha:(UIAccessibilityIsReduceTransparencyEnabled() ? 0.88 : 0.58)];
         [self addSubview:host];
         _crossGlassHost = host;
-
-        if (!UIAccessibilityIsReduceTransparencyEnabled()) {
-            UIVisualEffectView *bv = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
-            bv.translatesAutoresizingMaskIntoConstraints = NO;
-            bv.alpha = 0.90;
-            [host addSubview:bv];
-            [NSLayoutConstraint activateConstraints:@[
-                [bv.topAnchor constraintEqualToAnchor:host.topAnchor],
-                [bv.bottomAnchor constraintEqualToAnchor:host.bottomAnchor],
-                [bv.leadingAnchor constraintEqualToAnchor:host.leadingAnchor],
-                [bv.trailingAnchor constraintEqualToAnchor:host.trailingAnchor],
-            ]];
-            _crossBlurView = bv;
-        }
 
         CAShapeLayer *mask = [CAShapeLayer layer];
         host.layer.mask = mask;
@@ -839,13 +881,44 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
 @property (nonatomic, strong) ShimVirtualStickView *leftStick;
 @property (nonatomic, strong) ShimVirtualStickView *rightStick;
 @property (nonatomic, strong) ShimVirtualDPadView *dpad;
+@property (nonatomic) BOOL editMode;
+@property (nonatomic) BOOL editingPerGameScope;
+@property (nonatomic, copy, nullable) NSString *selectedEditKey;
+@property (nonatomic, copy, nullable) void (^onEditStateChanged)(void);
+- (void)applyLayoutKind:(ShimPadLayoutKind)kind;
+- (void)reloadActiveProfilePrefs;
+- (BOOL)canUsePerGameScope;
+- (BOOL)activeGameHasOverride;
+- (void)setEditingScopePerGame:(BOOL)perGame;
+- (void)followGlobalProfile;
+- (void)adjustSelectedScaleBy:(CGFloat)delta;
+- (void)adjustGlobalScaleBy:(CGFloat)delta;
+- (void)cyclePadAlpha;
+- (void)resetCustomLayout;
+- (CGFloat)selectedScaleValue;
+- (CGFloat)globalScaleValue;
+- (CGFloat)padAlphaValue;
+- (NSString *)selectedDisplayName;
 @end
 
-@implementation ShimVirtualPadView
+@implementation ShimVirtualPadView {
+    NSMutableDictionary<NSString *, NSDictionary *> *_customControls;
+    CGFloat _globalScale;
+    CGFloat _padAlpha;
+    UIView *_editOverlayView;
+    CAShapeLayer *_editSelectionBorder;
+    NSString *_draggingKey;
+    CGPoint _dragStartCenter;
+}
+
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
         self.multipleTouchEnabled = YES;
         self.backgroundColor = UIColor.clearColor;
+        _customControls = [NSMutableDictionary new];
+        _globalScale = 1.0;
+        _padAlpha = 1.0;
+
         _ltBtn = [[ShimVirtualButtonView alloc] initWithControlID:ShimPadCtrlL2 circular:NO];
         _lbBtn = [[ShimVirtualButtonView alloc] initWithControlID:ShimPadCtrlL1 circular:NO];
         _l3Btn = [[ShimVirtualButtonView alloc] initWithControlID:ShimPadCtrlL3 circular:YES];
@@ -867,14 +940,318 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
                              _leftStick, _rightStick, _dpad]) {
             [self addSubview:v];
         }
+
+        _editOverlayView = [[UIView alloc] initWithFrame:self.bounds];
+        _editOverlayView.backgroundColor = [UIColor colorWithRed:0.04 green:0.06 blue:0.10 alpha:0.22];
+        _editOverlayView.hidden = YES;
+        _editOverlayView.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(handleEditTap:)];
+        UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(handleEditPan:)];
+        pan.maximumNumberOfTouches = 1;
+        [_editOverlayView addGestureRecognizer:tap];
+        [_editOverlayView addGestureRecognizer:pan];
+
+        _editSelectionBorder = [CAShapeLayer layer];
+        _editSelectionBorder.fillColor = [ShimSpatialTeal() colorWithAlphaComponent:0.12].CGColor;
+        _editSelectionBorder.strokeColor = ShimSpatialTeal().CGColor;
+        _editSelectionBorder.lineWidth = 2.0;
+        _editSelectionBorder.lineDashPattern = @[@5, @4];
+        [_editOverlayView.layer addSublayer:_editSelectionBorder];
+        [self addSubview:_editOverlayView];
+
+        [self reloadActiveProfilePrefs];
         [self applyLayoutKind:ShimParsePadLayout(ShimVirtualPadGetLayout())];
     }
     return self;
 }
 
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (self.editMode && _editOverlayView && !_editOverlayView.hidden) {
+        return [super hitTest:point withEvent:event];
+    }
     UIView *hit = [super hitTest:point withEvent:event];
     return (hit == self) ? nil : hit;
+}
+
+- (NSDictionary<NSString *, UIView *> *)controlViewMap {
+    return @{
+        @"lt": _ltBtn, @"lb": _lbBtn, @"l3": _l3Btn,
+        @"r3": _r3Btn, @"rb": _rbBtn, @"rt": _rtBtn,
+        @"ls": _leftStick, @"dpad": _dpad, @"rs": _rightStick,
+        @"a": _btnA, @"b": _btnB, @"x": _btnX, @"y": _btnY,
+        @"opt": _optBtn, @"menu": _menuBtn,
+    };
+}
+
+- (NSArray<NSString *> *)orderedControlKeys {
+    return @[@"lt", @"lb", @"l3", @"r3", @"rb", @"rt", @"ls", @"dpad", @"rs", @"a", @"b", @"x", @"y", @"opt", @"menu"];
+}
+
+- (NSString *)displayNameForControlKey:(NSString *)key {
+    if (!key.length) return ShimOverlayLoc(@"未选按键", @"No Selection");
+    UIView *v = [self controlViewMap][key];
+    if ([v isKindOfClass:ShimVirtualButtonView.class]) {
+        NSString *t = ((ShimVirtualButtonView *)v).label.text;
+        if (t.length) return t;
+    }
+    if ([key isEqualToString:@"ls"]) return ShimOverlayLoc(@"左摇杆", @"L-Stick");
+    if ([key isEqualToString:@"rs"]) return ShimOverlayLoc(@"右摇杆", @"R-Stick");
+    if ([key isEqualToString:@"dpad"]) return ShimOverlayLoc(@"十字键", @"D-Pad");
+    return key.uppercaseString;
+}
+
+- (void)loadGeometryFromDict:(NSDictionary *)saved {
+    NSDictionary *norm = ShimVPadNormalizedGeometry(saved);
+    [_customControls removeAllObjects];
+    _globalScale = [norm[@"globalScale"] doubleValue];
+    _padAlpha = [norm[@"padAlpha"] doubleValue];
+    NSDictionary *ctrls = norm[@"controls"];
+    if ([ctrls isKindOfClass:NSDictionary.class]) {
+        [ctrls enumerateKeysAndObjectsUsingBlock:^(id k, id obj, __unused BOOL *stop) {
+            if ([k isKindOfClass:NSString.class] && [obj isKindOfClass:NSDictionary.class]) {
+                _customControls[(NSString *)k] = [obj copy];
+            }
+        }];
+    }
+}
+
+- (NSDictionary *)currentGeometryDict {
+    return @{
+        @"globalScale": @(_globalScale),
+        @"padAlpha": @(_padAlpha),
+        @"controls": [_customControls copy],
+    };
+}
+
+- (BOOL)canUsePerGameScope {
+    return gActivePadGameId.length > 0;
+}
+
+- (BOOL)activeGameHasOverride {
+    return gActivePadGameId.length > 0 && ShimVPadHasGameOverride(NSUserDefaults.standardUserDefaults, gActivePadGameId);
+}
+
+- (void)reloadActiveProfilePrefs {
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    BOOL hasOv = (gActivePadGameId.length > 0 && ShimVPadHasGameOverride(ud, gActivePadGameId));
+    self.editingPerGameScope = hasOv;
+    [self loadGeometryFromDict:ShimVPadResolveGeometry(ud, gActivePadGameId)];
+    [self setNeedsLayout];
+    [self layoutIfNeeded];
+}
+
+- (void)saveCustomLayoutPrefs {
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    NSDictionary *payload = [self currentGeometryDict];
+    if (self.editingPerGameScope && gActivePadGameId.length) {
+        ShimVPadSaveGameProfile(ud, gActivePadGameId, gActivePadGameName, nil, payload);
+    } else {
+        ShimVPadSaveGlobalGeometry(ud, payload);
+    }
+}
+
+- (void)setEditingScopePerGame:(BOOL)perGame {
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    if (perGame && !gActivePadGameId.length) perGame = NO;
+    if (perGame) {
+        if (!ShimVPadHasGameOverride(ud, gActivePadGameId)) {
+            NSString *curStyle = ShimVirtualPadGetLayout();
+            ShimVPadSaveGameProfile(ud, gActivePadGameId, gActivePadGameName, curStyle, [self currentGeometryDict]);
+        }
+        self.editingPerGameScope = YES;
+        [self loadGeometryFromDict:ShimVPadResolveGeometry(ud, gActivePadGameId)];
+        [self applyLayoutKind:ShimParsePadLayout(ShimVPadResolveStyle(ud, gActivePadGameId))];
+    } else {
+        self.editingPerGameScope = NO;
+        [self loadGeometryFromDict:ShimVPadGetGlobalGeometry(ud)];
+        [self applyLayoutKind:ShimParsePadLayout(ShimVPadGetGlobalStyle(ud))];
+    }
+    [self setNeedsLayout];
+    [self layoutIfNeeded];
+    if (self.onEditStateChanged) self.onEditStateChanged();
+}
+
+- (void)followGlobalProfile {
+    if (gActivePadGameId.length) {
+        ShimVPadClearGameOverride(NSUserDefaults.standardUserDefaults, gActivePadGameId);
+    }
+    [self setEditingScopePerGame:NO];
+    [NSNotificationCenter.defaultCenter postNotificationName:kShimPadLayoutNotif object:nil];
+}
+
+- (void)setEditMode:(BOOL)editMode {
+    if (_editMode == editMode) return;
+    _editMode = editMode;
+    _editOverlayView.hidden = !editMode;
+    if (editMode) {
+        [self reloadActiveProfilePrefs];
+        [self bringSubviewToFront:_editOverlayView];
+        if (!self.selectedEditKey.length) self.selectedEditKey = @"a";
+    } else {
+        _draggingKey = nil;
+        [self saveCustomLayoutPrefs];
+        [self reloadActiveProfilePrefs];
+        [self applyLayoutKind:ShimParsePadLayout(ShimVirtualPadGetLayout())];
+    }
+    [self refreshEditSelectionOverlay];
+    if (self.onEditStateChanged) self.onEditStateChanged();
+}
+
+- (CGFloat)selectedScaleValue {
+    if (!self.selectedEditKey.length) return 1.0;
+    NSNumber *s = _customControls[self.selectedEditKey][@"scale"];
+    return [s isKindOfClass:NSNumber.class] ? fmin(1.60, fmax(0.65, s.doubleValue)) : 1.0;
+}
+
+- (CGFloat)globalScaleValue { return _globalScale; }
+- (CGFloat)padAlphaValue { return _padAlpha; }
+
+- (NSString *)selectedDisplayName {
+    return [self displayNameForControlKey:self.selectedEditKey];
+}
+
+- (void)adjustSelectedScaleBy:(CGFloat)delta {
+    if (!self.selectedEditKey.length) self.selectedEditKey = @"a";
+    NSMutableDictionary *entry = [_customControls[self.selectedEditKey] ?: @{} mutableCopy];
+    CGFloat cur = [entry[@"scale"] isKindOfClass:NSNumber.class] ? [entry[@"scale"] doubleValue] : 1.0;
+    CGFloat next = round(fmin(1.60, fmax(0.65, cur + delta)) * 20.0) / 20.0;
+    entry[@"scale"] = @(next);
+    _customControls[self.selectedEditKey] = [entry copy];
+    [self saveCustomLayoutPrefs];
+    [self setNeedsLayout];
+    [self layoutIfNeeded];
+    if (self.onEditStateChanged) self.onEditStateChanged();
+}
+
+- (void)adjustGlobalScaleBy:(CGFloat)delta {
+    _globalScale = round(fmin(1.35, fmax(0.75, _globalScale + delta)) * 20.0) / 20.0;
+    [self saveCustomLayoutPrefs];
+    [self setNeedsLayout];
+    [self layoutIfNeeded];
+    if (self.onEditStateChanged) self.onEditStateChanged();
+}
+
+- (void)cyclePadAlpha {
+    if (_padAlpha > 0.85) _padAlpha = 0.70;
+    else if (_padAlpha > 0.58) _padAlpha = 0.50;
+    else if (_padAlpha > 0.40) _padAlpha = 0.35;
+    else _padAlpha = 1.0;
+    [self saveCustomLayoutPrefs];
+    [self setNeedsLayout];
+    [self layoutIfNeeded];
+    if (self.onEditStateChanged) self.onEditStateChanged();
+}
+
+- (void)resetCustomLayout {
+    [_customControls removeAllObjects];
+    _globalScale = 1.0;
+    _padAlpha = 1.0;
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    if (self.editingPerGameScope && gActivePadGameId.length) {
+        ShimVPadSaveGameProfile(ud, gActivePadGameId, gActivePadGameName, nil, @{@"globalScale": @(1.0), @"padAlpha": @(1.0), @"controls": @{}});
+    } else {
+        ShimVPadClearGlobalGeometry(ud);
+    }
+    [self setNeedsLayout];
+    [self layoutIfNeeded];
+    if (self.onEditStateChanged) self.onEditStateChanged();
+}
+
+- (nullable NSString *)controlKeyAtPoint:(CGPoint)pt {
+    NSDictionary<NSString *, UIView *> *map = [self controlViewMap];
+    NSString *bestKey = nil;
+    CGFloat bestDist = CGFLOAT_MAX;
+    for (NSString *k in [self orderedControlKeys]) {
+        UIView *v = map[k];
+        CGRect hitRect = CGRectInset(v.frame, -12.0, -12.0);
+        if (CGRectContainsPoint(hitRect, pt)) {
+            CGFloat d = hypot(pt.x - CGRectGetMidX(v.frame), pt.y - CGRectGetMidY(v.frame));
+            if (d < bestDist) {
+                bestDist = d;
+                bestKey = k;
+            }
+        }
+    }
+    return bestKey;
+}
+
+- (void)refreshEditSelectionOverlay {
+    _editOverlayView.frame = self.bounds;
+    if (!self.editMode || !self.selectedEditKey.length) {
+        _editSelectionBorder.path = NULL;
+        return;
+    }
+    UIView *v = [self controlViewMap][self.selectedEditKey];
+    if (!v) {
+        _editSelectionBorder.path = NULL;
+        return;
+    }
+    CGRect box = CGRectInset(v.frame, -5.0, -5.0);
+    CGFloat cr = MIN(16.0, MIN(box.size.width, box.size.height) * 0.35);
+    _editSelectionBorder.path = [UIBezierPath bezierPathWithRoundedRect:box cornerRadius:cr].CGPath;
+}
+
+- (void)handleEditTap:(UITapGestureRecognizer *)gr {
+    CGPoint pt = [gr locationInView:self];
+    NSString *k = [self controlKeyAtPoint:pt];
+    if (k.length) {
+        self.selectedEditKey = k;
+        ShimHapticsPlayButtonPress((int)SHIM_HBTN_MENU, 0.5f);
+        [self refreshEditSelectionOverlay];
+        if (self.onEditStateChanged) self.onEditStateChanged();
+    }
+}
+
+- (void)handleEditPan:(UIPanGestureRecognizer *)gr {
+    CGPoint pt = [gr locationInView:self];
+    NSDictionary<NSString *, UIView *> *map = [self controlViewMap];
+    if (gr.state == UIGestureRecognizerStateBegan) {
+        NSString *k = [self controlKeyAtPoint:pt];
+        if (!k.length) {
+            _draggingKey = nil;
+            return;
+        }
+        self.selectedEditKey = k;
+        _draggingKey = k;
+        _dragStartCenter = map[k].center;
+        [self refreshEditSelectionOverlay];
+        if (self.onEditStateChanged) self.onEditStateChanged();
+    } else if (gr.state == UIGestureRecognizerStateChanged) {
+        if (!_draggingKey.length) return;
+        UIView *v = map[_draggingKey];
+        if (!v) return;
+        CGPoint delta = [gr translationInView:self];
+        UIEdgeInsets ins = self.safeAreaInsets;
+        CGFloat safeL = ins.left + 10.0;
+        CGFloat safeT = ins.top + 8.0;
+        CGFloat safeR = self.bounds.size.width - ins.right - 10.0;
+        CGFloat safeB = self.bounds.size.height - MAX(ins.bottom, 6.0) - 8.0;
+        CGFloat safeW = MAX(1.0, safeR - safeL);
+        CGFloat safeH = MAX(1.0, safeB - safeT);
+        CGFloat hw = v.bounds.size.width * 0.5;
+        CGFloat hh = v.bounds.size.height * 0.5;
+        CGFloat minX = MIN(safeL + hw, (safeL + safeR) * 0.5);
+        CGFloat maxX = MAX(safeR - hw, (safeL + safeR) * 0.5);
+        CGFloat minY = MIN(safeT + hh, (safeT + safeB) * 0.5);
+        CGFloat maxY = MAX(safeB - hh, (safeT + safeB) * 0.5);
+        CGFloat nxCenter = fmin(maxX, fmax(minX, _dragStartCenter.x + delta.x));
+        CGFloat nyCenter = fmin(maxY, fmax(minY, _dragStartCenter.y + delta.y));
+        CGFloat normX = (nxCenter - safeL) / safeW;
+        CGFloat normY = (nyCenter - safeT) / safeH;
+
+        NSMutableDictionary *entry = [_customControls[_draggingKey] ?: @{} mutableCopy];
+        entry[@"cx"] = @(normX);
+        entry[@"cy"] = @(normY);
+        _customControls[_draggingKey] = [entry copy];
+        [self setNeedsLayout];
+        [self layoutIfNeeded];
+    } else if (gr.state == UIGestureRecognizerStateEnded || gr.state == UIGestureRecognizerStateCancelled) {
+        if (_draggingKey.length) {
+            [self saveCustomLayoutPrefs];
+            _draggingKey = nil;
+            if (self.onEditStateChanged) self.onEditStateChanged();
+        }
+    }
 }
 
 - (void)applyLayoutKind:(ShimPadLayoutKind)kind {
@@ -915,8 +1292,11 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
     CGFloat W = self.bounds.size.width;
     CGFloat H = self.bounds.size.height;
     CGFloat safeL = ins.left + 10.0;
+    CGFloat safeT = ins.top + 8.0;
     CGFloat safeR = W - ins.right - 10.0;
     CGFloat safeB = H - MAX(ins.bottom, 6.0) - 8.0;
+    CGFloat safeW = MAX(1.0, safeR - safeL);
+    CGFloat safeH = MAX(1.0, safeB - safeT);
     BOOL compact = (W < 980.0 || H < 500.0);
 
     CGFloat trigW = compact ? 58.0 : 74.0;
@@ -928,42 +1308,87 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
     CGFloat btnSz = compact ? 44.0 : 54.0;
     CGFloat diaSz = compact ? 128.0 : 158.0;
 
-    // Sculpted staggered shoulders/triggers (well clear of top-left PerfHUD)
+    // Default geometry before per-control overrides
     CGFloat shY = safeB - (compact ? 202.0 : 254.0);
-    _ltBtn.frame = CGRectMake(safeL, shY - 3.0, trigW, trigH + 3.0);
-    _lbBtn.frame = CGRectMake(safeL + trigW + 7.0, shY, trigW, trigH);
-    _l3Btn.frame = CGRectMake(safeL + (trigW + 7.0) * 2.0, shY + 1.0, l3Sz, l3Sz);
+    CGRect baseLT = CGRectMake(safeL, shY - 3.0, trigW, trigH + 3.0);
+    CGRect baseLB = CGRectMake(safeL + trigW + 7.0, shY, trigW, trigH);
+    CGRect baseL3 = CGRectMake(safeL + (trigW + 7.0) * 2.0, shY + 1.0, l3Sz, l3Sz);
 
-    // Bottom-left Left Stick + Cross D-Pad
-    _leftStick.frame = CGRectMake(safeL + 2.0, safeB - lsSz - (compact ? 42.0 : 56.0), lsSz, lsSz);
-    _dpad.frame = CGRectMake(safeL + lsSz + 8.0, safeB - dpSz - 2.0, dpSz, dpSz);
+    CGRect baseLS = CGRectMake(safeL + 2.0, safeB - lsSz - (compact ? 42.0 : 56.0), lsSz, lsSz);
+    CGRect baseDP = CGRectMake(safeL + lsSz + 8.0, safeB - dpSz - 2.0, dpSz, dpSz);
 
-    // Right shoulders/triggers
     CGFloat rtX = safeR - trigW;
     CGFloat rbX = rtX - 7.0 - trigW;
     CGFloat r3X = rbX - 7.0 - l3Sz;
-    _rtBtn.frame = CGRectMake(rtX, shY - 3.0, trigW, trigH + 3.0);
-    _rbBtn.frame = CGRectMake(rbX, shY, trigW, trigH);
-    _r3Btn.frame = CGRectMake(r3X, shY + 1.0, l3Sz, l3Sz);
+    CGRect baseRT = CGRectMake(rtX, shY - 3.0, trigW, trigH + 3.0);
+    CGRect baseRB = CGRectMake(rbX, shY, trigW, trigH);
+    CGRect baseR3 = CGRectMake(r3X, shY + 1.0, l3Sz, l3Sz);
 
-    // Bottom-right ABXY diamond + Right Stick
     CGFloat diaX = safeR - diaSz - 2.0;
     CGFloat diaY = safeB - diaSz - (compact ? 28.0 : 38.0);
     CGFloat halfD = (diaSz - btnSz) * 0.5;
-    _btnY.frame = CGRectMake(diaX + halfD, diaY, btnSz, btnSz);
-    _btnA.frame = CGRectMake(diaX + halfD, diaY + diaSz - btnSz, btnSz, btnSz);
-    _btnX.frame = CGRectMake(diaX, diaY + halfD, btnSz, btnSz);
-    _btnB.frame = CGRectMake(diaX + diaSz - btnSz, diaY + halfD, btnSz, btnSz);
+    CGRect baseY = CGRectMake(diaX + halfD, diaY, btnSz, btnSz);
+    CGRect baseA = CGRectMake(diaX + halfD, diaY + diaSz - btnSz, btnSz, btnSz);
+    CGRect baseX = CGRectMake(diaX, diaY + halfD, btnSz, btnSz);
+    CGRect baseB = CGRectMake(diaX + diaSz - btnSz, diaY + halfD, btnSz, btnSz);
+    CGRect baseRS = CGRectMake(diaX - rsSz - 8.0, safeB - rsSz - 2.0, rsSz, rsSz);
 
-    _rightStick.frame = CGRectMake(diaX - rsSz - 8.0, safeB - rsSz - 2.0, rsSz, rsSz);
-
-    // Bottom-center translucent Options / Menu capsules
     CGFloat sysW = compact ? 62.0 : 76.0;
     CGFloat sysH = compact ? 28.0 : 32.0;
     CGFloat midX = (safeL + safeR) * 0.5;
     CGFloat sysY = safeB - sysH;
-    _optBtn.frame  = CGRectMake(midX - sysW - 6.0, sysY, sysW, sysH);
-    _menuBtn.frame = CGRectMake(midX + 6.0, sysY, sysW, sysH);
+    CGRect baseOpt  = CGRectMake(midX - sysW - 6.0, sysY, sysW, sysH);
+    CGRect baseMenu = CGRectMake(midX + 6.0, sysY, sysW, sysH);
+
+    NSDictionary<NSString *, NSValue *> *baseRects = @{
+        @"lt": [NSValue valueWithCGRect:baseLT],
+        @"lb": [NSValue valueWithCGRect:baseLB],
+        @"l3": [NSValue valueWithCGRect:baseL3],
+        @"r3": [NSValue valueWithCGRect:baseR3],
+        @"rb": [NSValue valueWithCGRect:baseRB],
+        @"rt": [NSValue valueWithCGRect:baseRT],
+        @"ls": [NSValue valueWithCGRect:baseLS],
+        @"dpad": [NSValue valueWithCGRect:baseDP],
+        @"rs": [NSValue valueWithCGRect:baseRS],
+        @"y": [NSValue valueWithCGRect:baseY],
+        @"a": [NSValue valueWithCGRect:baseA],
+        @"x": [NSValue valueWithCGRect:baseX],
+        @"b": [NSValue valueWithCGRect:baseB],
+        @"opt": [NSValue valueWithCGRect:baseOpt],
+        @"menu": [NSValue valueWithCGRect:baseMenu],
+    };
+
+    NSDictionary<NSString *, UIView *> *map = [self controlViewMap];
+    for (NSString *key in [self orderedControlKeys]) {
+        UIView *ctrl = map[key];
+        CGRect br = [baseRects[key] CGRectValue];
+        NSDictionary *custom = _customControls[key];
+        CGFloat ctrlScale = ([custom[@"scale"] isKindOfClass:NSNumber.class]) ? [custom[@"scale"] doubleValue] : 1.0;
+        CGFloat effScale = fmin(1.85, fmax(0.55, _globalScale * ctrlScale));
+        CGFloat w = round(br.size.width * effScale);
+        CGFloat h = round(br.size.height * effScale);
+
+        CGFloat cx = CGRectGetMidX(br);
+        CGFloat cy = CGRectGetMidY(br);
+        if ([custom[@"cx"] isKindOfClass:NSNumber.class] && [custom[@"cy"] isKindOfClass:NSNumber.class]) {
+            cx = safeL + [custom[@"cx"] doubleValue] * safeW;
+            cy = safeT + [custom[@"cy"] doubleValue] * safeH;
+        }
+        CGFloat minX = MIN(safeL + w * 0.5, (safeL + safeR) * 0.5);
+        CGFloat maxX = MAX(safeR - w * 0.5, (safeL + safeR) * 0.5);
+        CGFloat minY = MIN(safeT + h * 0.5, (safeT + safeB) * 0.5);
+        CGFloat maxY = MAX(safeB - h * 0.5, (safeT + safeB) * 0.5);
+        cx = fmin(maxX, fmax(minX, cx));
+        cy = fmin(maxY, fmax(minY, cy));
+
+        ctrl.frame = CGRectMake(round(cx - w * 0.5), round(cy - h * 0.5), w, h);
+        ctrl.alpha = _padAlpha;
+    }
+
+    if (self.editMode) {
+        [self bringSubviewToFront:_editOverlayView];
+        [self refreshEditSelectionOverlay];
+    }
 }
 @end
 
@@ -1007,6 +1432,25 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
 @property (nonatomic, strong) UIButton *xboxBtn;
 @property (nonatomic, strong) UIButton *psBtn;
 @property (nonatomic, strong) UIButton *nsBtn;
+@property (nonatomic, strong) UIButton *panelScopeBtn;
+@property (nonatomic, strong) UIButton *hdrOffBtn;
+@property (nonatomic, strong) UIButton *hdrNhdrBtn;
+@property (nonatomic, strong) UIButton *hdrPumboBtn;
+@property (nonatomic, strong) UIButton *hdrBtBtn;
+@property (nonatomic, strong) UIButton *hapticsToggle;
+@property (nonatomic, strong) UIButton *editLayoutBtn;
+@property (nonatomic, strong) UIView *editBar;
+@property (nonatomic, strong) UIButton *editScopeBtn;
+@property (nonatomic, strong) UILabel *editInfoLbl;
+@property (nonatomic, strong) UIButton *editCtrlMinusBtn;
+@property (nonatomic, strong) UIButton *editCtrlPlusBtn;
+@property (nonatomic, strong) UIButton *editGlobalMinusBtn;
+@property (nonatomic, strong) UIButton *editGlobalPlusBtn;
+@property (nonatomic, strong) UIButton *editAlphaBtn;
+@property (nonatomic, strong) UIButton *editFollowGlobalBtn;
+@property (nonatomic, strong) UIButton *editResetBtn;
+@property (nonatomic, strong) UIButton *editDoneBtn;
+@property (nonatomic, strong) NSTimer *liveControlTimer;
 @property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, strong) UIView *kbmBar;
 @property (nonatomic, strong) UIButton *mouseBtn;
@@ -1018,6 +1462,7 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
 @property (nonatomic) BOOL panelOpen;
 @property (nonatomic) BOOL kbmOpen;
 @property (nonatomic) BOOL padOn;
+@property (nonatomic) BOOL editModeOn;
 @end
 
 @implementation ShimInputOverlayController
@@ -1027,6 +1472,11 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{ inst = [ShimInputOverlayController new]; });
     return inst;
+}
+
+- (void)dealloc {
+    [self.liveControlTimer invalidate];
+    self.liveControlTimer = nil;
 }
 
 - (UIButton *)makeChip:(NSString *)title action:(SEL)sel {
@@ -1054,26 +1504,12 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
     UIImageSymbolConfiguration *symCfg = [UIImageSymbolConfiguration configurationWithPointSize:14.5 weight:UIImageSymbolWeightSemibold];
     [b setImage:[UIImage systemImageNamed:symbol withConfiguration:symCfg] forState:UIControlStateNormal];
     b.tintColor = UIColor.whiteColor;
-    b.backgroundColor = [UIColor colorWithRed:0.06 green:0.08 blue:0.12 alpha:0.62];
+    b.backgroundColor = [UIColor colorWithRed:0.06 green:0.08 blue:0.13 alpha:0.68];
     b.clipsToBounds = YES;
     ShimApplyContinuousRadius(b, 18);
     b.layer.borderWidth = 0.75;
     b.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
     b.translatesAutoresizingMaskIntoConstraints = NO;
-    if (!UIAccessibilityIsReduceTransparencyEnabled()) {
-        UIVisualEffectView *bv = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
-        bv.translatesAutoresizingMaskIntoConstraints = NO;
-        bv.userInteractionEnabled = NO;
-        bv.alpha = 0.85;
-        [b insertSubview:bv atIndex:0];
-        [NSLayoutConstraint activateConstraints:@[
-            [bv.topAnchor constraintEqualToAnchor:b.topAnchor],
-            [bv.bottomAnchor constraintEqualToAnchor:b.bottomAnchor],
-            [bv.leadingAnchor constraintEqualToAnchor:b.leadingAnchor],
-            [bv.trailingAnchor constraintEqualToAnchor:b.trailingAnchor],
-        ]];
-        if (b.imageView) [b bringSubviewToFront:b.imageView];
-    }
     if (sel) [b addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
     return b;
 }
@@ -1113,6 +1549,9 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
         ShimPerfHUDAttachToContainer(self.container);
         [self refreshPerfButtons];
         [self refreshPadLayoutButtons];
+        [self refreshHdrButtons];
+        [self refreshHapticsButton];
+        [self refreshEditBar];
         return;
     }
 
@@ -1126,6 +1565,10 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
     ShimVirtualPadView *pv = [[ShimVirtualPadView alloc] initWithFrame:c.bounds];
     pv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     pv.hidden = YES;
+    __weak typeof(self) weakPadOwner = self;
+    pv.onEditStateChanged = ^{
+        [weakPadOwner refreshEditBar];
+    };
     [c addSubview:pv];
     self.padView = pv;
 
@@ -1160,10 +1603,40 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
     self.xboxBtn = [self makeChip:@"Xbox" action:@selector(selectXboxLayout)];
     self.psBtn = [self makeChip:@"PS" action:@selector(selectPSLayout)];
     self.nsBtn = [self makeChip:@"Switch" action:@selector(selectSwitchLayout)];
-    UIStackView *layoutRow = [[UIStackView alloc] initWithArrangedSubviews:@[layoutLbl, self.xboxBtn, self.psBtn, self.nsBtn]];
+    self.panelScopeBtn = [self makeChip:ShimOverlayLoc(@"全局", @"Global") action:@selector(togglePanelScope)];
+    if (self.panelScopeBtn.configuration) {
+        UIButtonConfiguration *scCfg = self.panelScopeBtn.configuration;
+        scCfg.contentInsets = NSDirectionalEdgeInsetsMake(4, 8, 4, 8);
+        self.panelScopeBtn.configuration = scCfg;
+    }
+    UIStackView *layoutRow = [[UIStackView alloc] initWithArrangedSubviews:@[layoutLbl, self.xboxBtn, self.psBtn, self.nsBtn, self.panelScopeBtn]];
     layoutRow.axis = UILayoutConstraintAxisHorizontal;
     layoutRow.alignment = UIStackViewAlignmentCenter;
     layoutRow.spacing = 6;
+
+    UILabel *hdrLbl = [UILabel new];
+    hdrLbl.text = @"HDR:";
+    hdrLbl.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold];
+    hdrLbl.textColor = [UIColor colorWithWhite:0.78 alpha:1.0];
+    self.hdrOffBtn = [self makeChip:ShimOverlayLoc(@"关", @"Off") action:@selector(selectHdrChip:)];
+    self.hdrNhdrBtn = [self makeChip:@"NHDR" action:@selector(selectHdrChip:)];
+    self.hdrPumboBtn = [self makeChip:@"Pumbo" action:@selector(selectHdrChip:)];
+    self.hdrBtBtn = [self makeChip:@"BT2446A" action:@selector(selectHdrChip:)];
+    self.hdrOffBtn.accessibilityIdentifier = @"off";
+    self.hdrNhdrBtn.accessibilityIdentifier = @"nhdr";
+    self.hdrPumboBtn.accessibilityIdentifier = @"pumbo";
+    self.hdrBtBtn.accessibilityIdentifier = @"bt2446a";
+    UIStackView *hdrRow = [[UIStackView alloc] initWithArrangedSubviews:@[hdrLbl, self.hdrOffBtn, self.hdrNhdrBtn, self.hdrPumboBtn, self.hdrBtBtn]];
+    hdrRow.axis = UILayoutConstraintAxisHorizontal;
+    hdrRow.alignment = UIStackViewAlignmentCenter;
+    hdrRow.spacing = 5;
+
+    self.hapticsToggle = [self makeChip:ShimOverlayLoc(@"震动: 自动", @"Haptics: Auto") action:@selector(toggleHapticsQuick)];
+    self.editLayoutBtn = [self makeChip:ShimOverlayLoc(@"编辑按键布局", @"Edit Pad Layout") action:@selector(enterPadEditMode)];
+    UIStackView *toolsRow = [[UIStackView alloc] initWithArrangedSubviews:@[self.hapticsToggle, self.editLayoutBtn]];
+    toolsRow.axis = UILayoutConstraintAxisHorizontal;
+    toolsRow.alignment = UIStackViewAlignmentCenter;
+    toolsRow.spacing = 6;
 
     UILabel *status = [UILabel new];
     status.font = [UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightRegular];
@@ -1173,11 +1646,67 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
     status.text = @(sum);
     self.statusLabel = status;
 
-    UIStackView *col = [[UIStackView alloc] initWithArrangedSubviews:@[row, layoutRow, status]];
+    UIStackView *col = [[UIStackView alloc] initWithArrangedSubviews:@[row, layoutRow, hdrRow, toolsRow, status]];
     col.axis = UILayoutConstraintAxisVertical;
     col.spacing = 7;
     col.translatesAutoresizingMaskIntoConstraints = NO;
     [panel addSubview:col];
+
+    // Floating Spatial Glass Virtual Pad Layout & Size Editor Bar
+    UIView *eb = [UIView new];
+    [self applyGlassChromeToPanel:eb cornerRadius:16];
+    eb.translatesAutoresizingMaskIntoConstraints = NO;
+    eb.hidden = YES;
+    [c addSubview:eb];
+    self.editBar = eb;
+
+    self.editScopeBtn = [self makeChip:ShimOverlayLoc(@"全局默认", @"Global") action:@selector(toggleEditScope)];
+    UILabel *eInfo = [UILabel new];
+    eInfo.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
+    eInfo.textColor = UIColor.whiteColor;
+    eInfo.adjustsFontSizeToFitWidth = YES;
+    eInfo.minimumScaleFactor = 0.72;
+    [eInfo setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    eInfo.text = ShimOverlayLoc(@"拖动调整按键 · 点击选中调大小", @"Drag to move · Tap to resize");
+    self.editInfoLbl = eInfo;
+    self.editDoneBtn = [self makeChip:ShimOverlayLoc(@"完成", @"Done") action:@selector(exitPadEditMode)];
+    [self refreshChip:self.editDoneBtn active:YES title:ShimOverlayLoc(@"完成", @"Done")];
+
+    UIStackView *ebTop = [[UIStackView alloc] initWithArrangedSubviews:@[self.editScopeBtn, eInfo, self.editDoneBtn]];
+    ebTop.axis = UILayoutConstraintAxisHorizontal;
+    ebTop.alignment = UIStackViewAlignmentCenter;
+    ebTop.spacing = 7;
+
+    self.editCtrlMinusBtn = [self makeChip:ShimOverlayLoc(@"键−", @"Key−") action:@selector(editSelectedSmaller)];
+    self.editCtrlPlusBtn = [self makeChip:ShimOverlayLoc(@"键+", @"Key+") action:@selector(editSelectedLarger)];
+    self.editGlobalMinusBtn = [self makeChip:ShimOverlayLoc(@"全−", @"All−") action:@selector(editGlobalSmaller)];
+    self.editGlobalPlusBtn = [self makeChip:ShimOverlayLoc(@"全+", @"All+") action:@selector(editGlobalLarger)];
+    self.editAlphaBtn = [self makeChip:ShimOverlayLoc(@"透100%", @"100%") action:@selector(editCycleAlpha)];
+    self.editFollowGlobalBtn = [self makeChip:ShimOverlayLoc(@"跟随全局", @"Use Global") action:@selector(editFollowGlobal)];
+    self.editResetBtn = [self makeChip:ShimOverlayLoc(@"重置", @"Reset") action:@selector(editResetLayout)];
+    for (UIButton *b in @[self.editScopeBtn, self.editCtrlMinusBtn, self.editCtrlPlusBtn, self.editGlobalMinusBtn, self.editGlobalPlusBtn, self.editAlphaBtn, self.editFollowGlobalBtn, self.editResetBtn, self.editDoneBtn]) {
+        if (b.configuration) {
+            UIButtonConfiguration *cCfg = b.configuration;
+            cCfg.contentInsets = NSDirectionalEdgeInsetsMake(4, 7, 4, 7);
+            b.configuration = cCfg;
+        }
+    }
+
+    UIStackView *ebActions = [[UIStackView alloc] initWithArrangedSubviews:@[
+        self.editCtrlMinusBtn, self.editCtrlPlusBtn,
+        self.editGlobalMinusBtn, self.editGlobalPlusBtn,
+        self.editAlphaBtn, self.editFollowGlobalBtn, self.editResetBtn
+    ]];
+    ebActions.axis = UILayoutConstraintAxisHorizontal;
+    ebActions.alignment = UIStackViewAlignmentCenter;
+    ebActions.spacing = 5;
+
+    UIStackView *ebCol = [[UIStackView alloc] initWithArrangedSubviews:@[ebTop, ebActions]];
+    ebCol.axis = UILayoutConstraintAxisVertical;
+    ebCol.alignment = UIStackViewAlignmentCenter;
+    ebCol.spacing = 6;
+    ebCol.translatesAutoresizingMaskIntoConstraints = NO;
+    [eb addSubview:ebCol];
 
     // Strategy KB/Mouse bottom spatial glass bar
     UIView *bar = [UIView new];
@@ -1246,11 +1775,29 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
         [barRow.bottomAnchor constraintEqualToAnchor:bar.bottomAnchor constant:-6],
         [barRow.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor constant:8],
         [barRow.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor constant:-8],
+
+        [eb.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8],
+        [eb.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
+        [eb.widthAnchor constraintLessThanOrEqualToAnchor:safe.widthAnchor constant:-12],
+        [ebCol.topAnchor constraintEqualToAnchor:eb.topAnchor constant:8],
+        [ebCol.bottomAnchor constraintEqualToAnchor:eb.bottomAnchor constant:-8],
+        [ebCol.leadingAnchor constraintEqualToAnchor:eb.leadingAnchor constant:10],
+        [ebCol.trailingAnchor constraintEqualToAnchor:eb.trailingAnchor constant:-10],
     ]];
 
     ShimPerfHUDAttachToContainer(c);
     [self refreshPerfButtons];
     [self refreshPadLayoutButtons];
+    [self refreshHdrButtons];
+    [self refreshHapticsButton];
+    [self refreshEditBar];
+
+    if (!self.liveControlTimer) {
+        __weak typeof(self) weakSelf = self;
+        self.liveControlTimer = [NSTimer scheduledTimerWithTimeInterval:0.35 repeats:YES block:^(__unused NSTimer *t) {
+            [weakSelf pollLiveControlFile];
+        }];
+    }
 
     static BOOL obsRegistered = NO;
     if (!obsRegistered) {
@@ -1305,24 +1852,235 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
 }
 
 - (void)refreshPadLayoutButtons {
-    ShimPadLayoutKind k = ShimParsePadLayout(ShimVirtualPadGetLayout());
+    BOOL globalScopeInEdit = (self.editModeOn && !self.padView.editingPerGameScope);
+    NSString *curStyle = globalScopeInEdit ? ShimVirtualPadGetGlobalLayout() : ShimVirtualPadGetLayout();
+    ShimPadLayoutKind k = ShimParsePadLayout(curStyle);
     if (self.xboxBtn) [self refreshChip:self.xboxBtn active:(k == ShimPadLayoutXbox) title:@"Xbox"];
     if (self.psBtn) [self refreshChip:self.psBtn active:(k == ShimPadLayoutPS) title:@"PS"];
     if (self.nsBtn) [self refreshChip:self.nsBtn active:(k == ShimPadLayoutSwitch) title:@"Switch"];
+    if (self.panelScopeBtn) {
+        BOOL hasGame = (gActivePadGameId.length > 0);
+        self.panelScopeBtn.hidden = !hasGame;
+        if (hasGame) {
+            BOOL hasOv = ShimVPadHasGameOverride(NSUserDefaults.standardUserDefaults, gActivePadGameId);
+            [self refreshChip:self.panelScopeBtn active:hasOv
+                        title:hasOv ? ShimOverlayLoc(@"仅此游戏", @"Per-Game")
+                                    : ShimOverlayLoc(@"全局", @"Global")];
+        }
+    }
 }
 
 - (void)applyPadLayoutChange {
-    ShimPadLayoutKind k = ShimParsePadLayout(ShimVirtualPadGetLayout());
+    if (!self.editModeOn) {
+        [self.padView reloadActiveProfilePrefs];
+    }
+    BOOL globalScopeInEdit = (self.editModeOn && !self.padView.editingPerGameScope);
+    NSString *curStyle = globalScopeInEdit ? ShimVirtualPadGetGlobalLayout() : ShimVirtualPadGetLayout();
+    ShimPadLayoutKind k = ShimParsePadLayout(curStyle);
     [self.padView applyLayoutKind:k];
     [self refreshPadLayoutButtons];
+    [self refreshEditBar];
     if (self.padOn) {
         ShimConnectVirtualGC(k);
     }
 }
 
-- (void)selectXboxLayout { ShimVirtualPadSetLayout(@"xbox"); }
-- (void)selectPSLayout { ShimVirtualPadSetLayout(@"ps"); }
-- (void)selectSwitchLayout { ShimVirtualPadSetLayout(@"ns"); }
+- (void)selectPadStyleByKey:(NSString *)key {
+    if (self.editModeOn && !self.padView.editingPerGameScope) {
+        ShimVirtualPadSetGlobalLayout(key);
+    } else {
+        ShimVirtualPadSetLayout(key);
+    }
+}
+
+- (void)selectXboxLayout { [self selectPadStyleByKey:@"xbox"]; }
+- (void)selectPSLayout { [self selectPadStyleByKey:@"ps"]; }
+- (void)selectSwitchLayout { [self selectPadStyleByKey:@"ns"]; }
+
+- (void)togglePanelScope {
+    if (!gActivePadGameId.length) return;
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    if (ShimVPadHasGameOverride(ud, gActivePadGameId)) {
+        ShimVirtualPadClearGameOverride(gActivePadGameId);
+    } else {
+        ShimVPadSaveGameProfile(ud, gActivePadGameId, gActivePadGameName,
+                                ShimVirtualPadGetLayout(), [self.padView currentGeometryDict]);
+        [NSNotificationCenter.defaultCenter postNotificationName:kShimPadLayoutNotif object:gActivePadGameId];
+    }
+}
+
+- (void)refreshHdrButtons {
+    NSString *cur = ([[NSUserDefaults standardUserDefaults] stringForKey:@"MCAutoHDRMode"] ?: @"pumbo").lowercaseString;
+    if (self.hdrOffBtn) [self refreshChip:self.hdrOffBtn active:[cur isEqualToString:@"off"] title:ShimOverlayLoc(@"关", @"Off")];
+    if (self.hdrNhdrBtn) [self refreshChip:self.hdrNhdrBtn active:[cur isEqualToString:@"nhdr"] title:@"NHDR"];
+    if (self.hdrPumboBtn) [self refreshChip:self.hdrPumboBtn active:[cur isEqualToString:@"pumbo"] title:@"Pumbo"];
+    if (self.hdrBtBtn) [self refreshChip:self.hdrBtBtn active:[cur isEqualToString:@"bt2446a"] title:@"BT2446A"];
+}
+
+- (void)applyLiveHdrMode:(NSString *)mode {
+    if (!mode.length) return;
+    NSString *norm = mode.lowercaseString;
+    if (!([norm isEqualToString:@"off"] || [norm isEqualToString:@"nhdr"] || [norm isEqualToString:@"pumbo"] || [norm isEqualToString:@"bt2446a"])) {
+        return;
+    }
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    [ud setObject:norm forKey:@"MCAutoHDRMode"];
+    [ud synchronize];
+    ShimEnhancerReloadSettings();
+    [self refreshHdrButtons];
+    NSLog(@"SHIM LIVE HDR switched -> %@", norm);
+}
+
+- (void)selectHdrChip:(UIButton *)sender {
+    [self applyLiveHdrMode:sender.accessibilityIdentifier ?: @"pumbo"];
+}
+
+- (NSString *)effectiveHapticsMode {
+    NSString *ud = [NSUserDefaults.standardUserDefaults stringForKey:@"MCHapticsMode"];
+    if (ud.length) return ud.lowercaseString;
+    NSString *rel = [[NSBundle.mainBundle.infoDictionary[@"MCReleaseChannel"] ?: @"beta" description] lowercaseString];
+    return [rel isEqualToString:@"stable"] ? @"off" : @"auto";
+}
+
+- (void)refreshHapticsButton {
+    if (!self.hapticsToggle) return;
+    NSString *m = [self effectiveHapticsMode];
+    BOOL on = ![m isEqualToString:@"off"];
+    NSString *title = on
+        ? ShimOverlayLoc(@"震动: 开", @"Haptics: On")
+        : ShimOverlayLoc(@"震动: 关", @"Haptics: Off");
+    [self refreshChip:self.hapticsToggle active:on title:title];
+}
+
+- (void)applyLiveHapticsMode:(NSString *)mode {
+    NSString *norm = mode.lowercaseString;
+    if (!([norm isEqualToString:@"auto"] || [norm isEqualToString:@"off"] ||
+          [norm isEqualToString:@"native"] || [norm isEqualToString:@"audio"])) {
+        return;
+    }
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    [ud setObject:norm forKey:@"MCHapticsMode"];
+    [ud synchronize];
+    ShimHapticsReloadSettings();
+    [self refreshHapticsButton];
+    if (![norm isEqualToString:@"off"]) {
+        ShimHapticsPlayButtonPress((int)SHIM_HBTN_STICK, 1.0f);
+    }
+    NSLog(@"SHIM LIVE HAPTICS switched -> %@", norm);
+}
+
+- (void)toggleHapticsQuick {
+    NSString *cur = [self effectiveHapticsMode];
+    [self applyLiveHapticsMode:[cur isEqualToString:@"off"] ? @"auto" : @"off"];
+}
+
+- (void)refreshEditBar {
+    if (!self.editBar) return;
+    self.editBar.hidden = !self.editModeOn;
+    if (self.editLayoutBtn) {
+        [self refreshChip:self.editLayoutBtn active:self.editModeOn
+                    title:self.editModeOn ? ShimOverlayLoc(@"退出布局编辑", @"Editing Layout")
+                                          : ShimOverlayLoc(@"编辑按键布局", @"Edit Pad Layout")];
+    }
+    if (!self.editModeOn) return;
+    BOOL canGame = [self.padView canUsePerGameScope];
+    BOOL perGame = self.padView.editingPerGameScope;
+    BOOL hasOv = [self.padView activeGameHasOverride];
+    if (self.editScopeBtn) {
+        self.editScopeBtn.hidden = !canGame;
+        if (canGame) {
+            [self refreshChip:self.editScopeBtn active:perGame
+                        title:perGame ? ShimOverlayLoc(@"仅此游戏", @"Per-Game")
+                                      : ShimOverlayLoc(@"全局默认", @"Global")];
+        }
+    }
+    if (self.editFollowGlobalBtn) {
+        self.editFollowGlobalBtn.hidden = !(canGame && hasOv);
+    }
+    NSString *selName = [self.padView selectedDisplayName];
+    NSInteger selPct = (NSInteger)llround([self.padView selectedScaleValue] * 100.0);
+    NSInteger globPct = (NSInteger)llround([self.padView globalScaleValue] * 100.0);
+    NSInteger alphaPct = (NSInteger)llround([self.padView padAlphaValue] * 100.0);
+    self.editInfoLbl.text = [NSString stringWithFormat:ShimOverlayLoc(@"选中[%@] %ld%% · 全 %ld%% · 拖挪", @"Sel[%@] %ld%% · All %ld%% · Drag"),
+                             selName, (long)selPct, (long)globPct];
+    [self refreshChip:self.editAlphaBtn active:NO
+                title:[NSString stringWithFormat:ShimOverlayLoc(@"透%ld%%", @"%ld%%"), (long)alphaPct]];
+}
+
+- (void)toggleEditScope {
+    [self.padView setEditingScopePerGame:!self.padView.editingPerGameScope];
+    [self refreshPadLayoutButtons];
+}
+
+- (void)editFollowGlobal {
+    [self.padView followGlobalProfile];
+    [self refreshPadLayoutButtons];
+}
+
+- (void)enterPadEditMode {
+    if (self.editModeOn) {
+        [self exitPadEditMode];
+        return;
+    }
+    if (!self.padOn) [self togglePad];
+    self.panelOpen = NO;
+    self.panel.hidden = YES;
+    self.editModeOn = YES;
+    self.padView.editMode = YES;
+    [self.container bringSubviewToFront:self.editBar];
+    [self refreshEditBar];
+}
+
+- (void)exitPadEditMode {
+    self.editModeOn = NO;
+    self.padView.editMode = NO;
+    [self refreshEditBar];
+}
+
+- (void)editSelectedSmaller { [self.padView adjustSelectedScaleBy:-0.10]; }
+- (void)editSelectedLarger  { [self.padView adjustSelectedScaleBy:0.10]; }
+- (void)editGlobalSmaller   { [self.padView adjustGlobalScaleBy:-0.05]; }
+- (void)editGlobalLarger    { [self.padView adjustGlobalScaleBy:0.05]; }
+- (void)editCycleAlpha      { [self.padView cyclePadAlpha]; }
+- (void)editResetLayout     { [self.padView resetCustomLayout]; }
+
+- (void)pollLiveControlFile {
+    NSString *ctrlPath = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/.mc_live_hdr"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![fm fileExistsAtPath:ctrlPath]) return;
+    NSString *raw = [NSString stringWithContentsOfFile:ctrlPath encoding:NSUTF8StringEncoding error:nil];
+    [fm removeItemAtPath:ctrlPath error:nil];
+    if (!raw.length) return;
+    NSArray<NSString *> *tokens = [raw componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    for (NSString *tok in tokens) {
+        if (!tok.length) continue;
+        NSString *low = tok.lowercaseString;
+        if ([low isEqualToString:@"hud=0"] || [low isEqualToString:@"hud=off"]) {
+            ShimPerfHUDSetEnabled(NO);
+            [self refreshPerfButtons];
+        } else if ([low isEqualToString:@"hud=1"] || [low isEqualToString:@"hud=on"]) {
+            ShimPerfHUDSetEnabled(YES);
+            [self refreshPerfButtons];
+        } else if ([low hasPrefix:@"haptics="]) {
+            [self applyLiveHapticsMode:[low substringFromIndex:8]];
+        } else if ([low hasPrefix:@"deband="]) {
+            NSString *db = [low substringFromIndex:7];
+            if ([db isEqualToString:@"off"] || [db isEqualToString:@"low"] || [db isEqualToString:@"medium"]) {
+                NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+                [ud setObject:db forKey:@"MCDebandMode"];
+                [ud synchronize];
+                ShimEnhancerReloadSettings();
+                NSLog(@"SHIM LIVE DEBAND switched -> %@", db);
+            }
+        } else if ([low isEqualToString:@"edit=1"] || [low isEqualToString:@"edit=on"]) {
+            [self enterPadEditMode];
+        } else if ([low isEqualToString:@"edit=0"] || [low isEqualToString:@"edit=off"]) {
+            [self exitPadEditMode];
+        } else {
+            [self applyLiveHdrMode:low];
+        }
+    }
+}
 
 - (void)refreshChip:(UIButton *)b active:(BOOL)on title:(NSString *)t {
     UIButtonConfiguration *cfg = b.configuration;
@@ -1351,6 +2109,7 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
         [self refreshPadLayoutButtons];
         NSLog(@"SHIM OVERLAY custom virtualPad connected (layout=%@)", ShimPadLayoutKeyName(k));
     } else {
+        if (self.editModeOn) [self exitPadEditMode];
         self.padView.hidden = YES;
         ShimDisconnectVirtualGC();
         self.padOn = NO;

@@ -47,6 +47,8 @@ extern UIViewController * _Nullable ShimGetRootVC(void);
 extern void ShimRegisterExternalAccessoryOnVC(UIViewController *vc);
 extern void MCRegisterGuestCxxDelete(void (*delFn)(void *), void (*delArrFn)(void *));
 extern void ShimPreviewVirtualPadInView(UIView *host, NSString * _Nullable layoutName) __attribute__((weak_import));
+extern void ShimVirtualPadConfigureGame(NSString * _Nullable gameId, NSString * _Nullable gameName) __attribute__((weak_import));
+extern void ShimEnhancerConfigureGame(NSString * _Nullable gameId, NSString * _Nullable gameName, NSDictionary * _Nullable hardwareProfile) __attribute__((weak_import));
 
 static __weak UIWindow *gMainIpadWindow = nil;
 
@@ -110,7 +112,11 @@ static MCGuestMainFn MCLoadAndResolveGuest(NSString *gameDir, NSDictionary *mani
                                redirects, parentRedirect ? parentRedirect.UTF8String : NULL);
     ShimRuntimeConfigureGame(macRoot, exeName, blockNet);
     NSString *gameId = [manifest[@"id"] isKindOfClass:NSString.class] ? manifest[@"id"] : gameDir.lastPathComponent;
+    NSString *gameDisplayName = [manifest[@"name"] isKindOfClass:NSString.class] ? manifest[@"name"] : gameId;
     ShimPSOCacheConfigureGame(gameId);
+    if (ShimVirtualPadConfigureGame) ShimVirtualPadConfigureGame(gameId, gameDisplayName);
+    NSDictionary *hwProf = [manifest[@"hardware_profile"] isKindOfClass:NSDictionary.class] ? manifest[@"hardware_profile"] : nil;
+    if (ShimEnhancerConfigureGame) ShimEnhancerConfigureGame(gameId, gameDisplayName, hwProf);
     BOOL bounded = [manifest[@"bounded_reservations"] boolValue];
     NSArray<NSDictionary *> *resSites = [manifest[@"reservation_sites"] isKindOfClass:NSArray.class] ? manifest[@"reservation_sites"] : nil;
     ShimReservationsConfigure(bounded, resSites);
@@ -1603,7 +1609,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
 
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
     NSString *uStr = ([ud objectForKey:@"MCUpscaleMode"] ? [ud stringForKey:@"MCUpscaleMode"] : @"auto").lowercaseString;
-    NSString *cStr = [ud stringForKey:@"MCFrameCap"] ?: @"0";
+    NSString *cStr = ([ud objectForKey:@"MCFrameCap"] ? [ud stringForKey:@"MCFrameCap"] : @"auto").lowercaseString;
     NSString *fStr = ([ud stringForKey:@"MCFrameGenMode"] ?: @"off").lowercaseString;
     NSDictionary *ht = ShimGetAutoHDRTelemetry() ?: @{};
     NSString *hStr = ([ht[@"mode"] isKindOfClass:NSString.class] ? ht[@"mode"] : @"off");
@@ -1681,11 +1687,21 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
         self.engMirrorValue.text = MCLoc(@"镜像待机", @"Mirror Standby");
         self.engMirrorValue.textColor = [UIColor colorWithWhite:0.76 alpha:1.0];
     }
-    BOOL cap60 = [cStr isEqualToString:@"60"];
+    long effCapVal = [ht[@"effective_frame_cap"] longValue];
+    BOOL capAuto = [cStr isEqualToString:@"auto"];
     BOOL cap30 = [cStr isEqualToString:@"30"];
+    BOOL cap60 = [cStr isEqualToString:@"60"];
+    BOOL cap80 = [cStr isEqualToString:@"80"];
+    BOOL cap120 = [cStr isEqualToString:@"120"];
     BOOL fgOn = ![fStr isEqualToString:@"off"];
+    NSString *capDisp = capAuto
+        ? [NSString stringWithFormat:MCLoc(@"智能(%ld)", @"Auto(%ld)"), effCapVal > 0 ? effCapVal : 60L]
+        : (cap30 ? MCLoc(@"锁30", @"Cap 30")
+        : (cap60 ? MCLoc(@"锁60", @"Cap 60")
+        : (cap80 ? MCLoc(@"锁80", @"Cap 80")
+        : (cap120 ? MCLoc(@"锁120", @"Cap 120") : MCLoc(@"不限", @"Unlim")))));
     self.engPacingValue.text = [NSString stringWithFormat:@"%@ · %@",
-        (cap30 ? MCLoc(@"锁30", @"Cap 30") : (cap60 ? MCLoc(@"锁60", @"Cap 60") : MCLoc(@"不限", @"Unlim"))),
+        capDisp,
         (fgOn ? MCLoc(@"光流2×", @"OF 2×") : MCLoc(@"无插帧", @"No FG"))];
     self.engHudValue.text = ShimPerfHUDIsEnabled() ? MCLoc(@"开启 (RB)", @"On (RB)") : MCLoc(@"关闭 (RB)", @"Off (RB)");
     self.engHudValue.textColor = ShimPerfHUDIsEnabled()
@@ -1758,7 +1774,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
 
     NSString *gid = g.gameId.length ? g.gameId : (g.manifest[@"bundle_id"] ?: @"macos");
     NSString *metaText = art.versionString.length
-        ? [NSString stringWithFormat:@"v%@ · %@", art.versionString, gid]
+        ? [NSString stringWithFormat:@"v%@", art.versionString]
         : gid;
     [self.heroMetaChip updateWithDotColor:nil symbolName:@"cpu" text:metaText textColor:[UIColor colorWithWhite:0.88 alpha:1.0]];
 
@@ -3036,6 +3052,10 @@ configurationForConnectingSceneSession:(UISceneSession *)connectingSceneSession
                                                                 sessionRole:connectingSceneSession.role];
     cfg.delegateClass = MCSceneDelegate.class;
     return cfg;
+}
+- (void)applicationWillTerminate:(UIApplication *)application {
+    (void)application;
+    MCCloudTriggerActiveGamePushIfNeeded("applicationWillTerminate");
 }
 @end
 

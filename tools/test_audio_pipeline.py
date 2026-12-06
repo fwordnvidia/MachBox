@@ -131,6 +131,49 @@ int test_normalize_and_downmix_and_fold(void) {
 
     return 0;
 }
+
+int test_channel_meter(void) {
+    float buf[8][64];
+    float *planes[8];
+    for (int c = 0; c < 8; c++) {
+        planes[c] = buf[c];
+        for (int i = 0; i < 64; i++) buf[c][i] = 0.0f;
+    }
+    ShimAudioChannelMeter m;
+    shim_audio_meter_reset(&m);
+    float dbfs[8];
+    uint8_t mask = 0;
+
+    /* 1. Stereo (L+R = 0.5, others silent) -> mask 0x03, L/R ~ -6.02 dBFS, others -96 dBFS */
+    for (int i = 0; i < 64; i++) {
+        buf[0][i] = 0.5f;
+        buf[1][i] = -0.5f;
+    }
+    shim_audio_meter_accumulate(&m, planes, 8, 64);
+    shim_audio_meter_snapshot(&m, dbfs, &mask);
+    if (mask != 0x03) return -30;
+    if (fabsf(dbfs[0] - (-6.0206f)) > 0.1f || fabsf(dbfs[1] - (-6.0206f)) > 0.1f) return -31;
+    if (dbfs[2] > -95.0f || dbfs[7] > -95.0f) return -32;
+
+    /* 2. 5.1 (ch 0..5 active) -> mask 0x3F */
+    for (int c = 2; c < 6; c++) {
+        for (int i = 0; i < 64; i++) buf[c][i] = 0.1f;
+    }
+    shim_audio_meter_accumulate(&m, planes, 6, 64);
+    shim_audio_meter_snapshot(&m, dbfs, &mask);
+    if (mask != 0x3F) return -33;
+    if (fabsf(dbfs[4] - (-20.0f)) > 0.1f || dbfs[6] > -95.0f) return -34;
+
+    /* 3. 7.1 (all 8 channels active) -> mask 0xFF */
+    for (int c = 6; c < 8; c++) {
+        for (int i = 0; i < 64; i++) buf[c][i] = 0.25f;
+    }
+    shim_audio_meter_accumulate(&m, planes, 8, 64);
+    shim_audio_meter_snapshot(&m, dbfs, &mask);
+    if (mask != 0xFF) return -35;
+    if (fabsf(dbfs[6] - (-12.0412f)) > 0.1f || fabsf(dbfs[7] - (-12.0412f)) > 0.1f) return -36;
+    return 0;
+}
 """
 
 
@@ -151,6 +194,7 @@ class AudioPipelineTests(unittest.TestCase):
         cls.lib.run_decide_route.restype = ctypes.c_int
         cls.lib.test_surround_detector_hysteresis.restype = ctypes.c_int
         cls.lib.test_normalize_and_downmix_and_fold.restype = ctypes.c_int
+        cls.lib.test_channel_meter.restype = ctypes.c_int
 
     @classmethod
     def tearDownClass(cls):
@@ -163,6 +207,10 @@ class AudioPipelineTests(unittest.TestCase):
     def test_pcm_normalize_downmix_and_fold(self):
         rc = self.lib.test_normalize_and_downmix_and_fold()
         self.assertEqual(rc, 0, f"PCM normalize/downmix/fold failed with rc={rc}")
+
+    def test_channel_meter_masks_and_dbfs(self):
+        rc = self.lib.test_channel_meter()
+        self.assertEqual(rc, 0, f"Channel meter failed with rc={rc}")
 
     def test_routing_decision_matrix(self):
         OFF, NATIVE, AUTO = 0, 1, 2

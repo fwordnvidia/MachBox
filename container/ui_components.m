@@ -1,4 +1,5 @@
 #import "ui_components.h"
+#import "cloud_saves.h"
 #import "lan_import.h"
 #import "mc_i18n.h"
 #import <QuartzCore/QuartzCore.h>
@@ -16,6 +17,13 @@ extern void ShimRefreshScreenSnapshotNow(void);
 extern BOOL ShimIsExternalMirrorAttached(void);
 extern NSString *ShimVirtualPadGetLayout(void);
 extern void ShimVirtualPadSetLayout(NSString *layout);
+extern NSString *ShimVirtualPadGetGlobalLayout(void);
+extern void ShimVirtualPadSetGlobalLayout(NSString *layout);
+extern BOOL ShimVirtualPadHasGlobalCustomGeometry(void);
+extern void ShimVirtualPadClearGlobalCustomLayout(void);
+extern NSArray<NSDictionary *> *ShimVirtualPadListGameOverrides(void);
+extern void ShimVirtualPadClearGameOverride(NSString *gameId);
+extern void ShimVirtualPadClearAllGameOverrides(void);
 
 void MCApplyContinuousRadius(UIView *view, CGFloat radius) {
     view.layer.cornerRadius = radius;
@@ -283,12 +291,9 @@ static UIColor *MCDefaultAccent(void) {
 }
 
 - (void)setTintBackgroundColor:(UIColor *)color {
-    if (self.blurView) {
-        self.blurView.backgroundColor = color;
-    } else if (self.fallbackView) {
+    self.backgroundColor = color;
+    if (self.fallbackView) {
         self.fallbackView.backgroundColor = color;
-    } else {
-        self.backgroundColor = color;
     }
 }
 
@@ -1185,6 +1190,7 @@ static UIColor *MCDefaultAccent(void) {
 @property (nonatomic, strong) UISwitch *temporalPassthroughSwitch;
 @property (nonatomic, strong) UILabel *temporalStatusLabel;
 @property (nonatomic, strong) UISegmentedControl *frameCapSeg;
+@property (nonatomic, strong) UILabel *frameCapDescLabel;
 @property (nonatomic, strong) UISegmentedControl *frameGenSeg;
 @property (nonatomic, strong) UISegmentedControl *autoHdrSeg;
 @property (nonatomic, strong) UILabel *hdrAlgoDescLabel;
@@ -1200,6 +1206,9 @@ static UIColor *MCDefaultAccent(void) {
 @property (nonatomic, strong) UILabel *headTrackingDescLabel;
 @property (nonatomic, strong) UISwitch *perfHudSwitch;
 @property (nonatomic, strong) UISegmentedControl *vpadLayoutSeg;
+@property (nonatomic, strong) UILabel *vpadProfileStatusLabel;
+@property (nonatomic, strong) MCGlassButton *vpadResetGlobalBtn;
+@property (nonatomic, strong) MCGlassButton *vpadManageOverridesBtn;
 @property (nonatomic, strong) UISegmentedControl *hapticsModeSeg;
 @property (nonatomic, strong) UILabel *hapticsDescLabel;
 @property (nonatomic, strong) UISegmentedControl *hapticsStrengthSeg;
@@ -1220,7 +1229,7 @@ static UIColor *MCDefaultAccent(void) {
 
 + (NSArray<NSString *> *)upscaleKeys { return @[@"auto", @"off", @"quality", @"balanced", @"performance"]; }
 + (NSArray<NSString *> *)sharpnessKeys { return @[@"off", @"medium", @"high"]; }
-+ (NSArray<NSString *> *)frameCapKeys { return @[@"0", @"30", @"60"]; }
++ (NSArray<NSString *> *)frameCapKeys { return @[@"auto", @"30", @"60", @"80", @"120"]; }
 + (NSArray<NSString *> *)frameGenKeys { return @[@"off", @"2x"]; }
 + (NSArray<NSString *> *)autoHdrKeys { return @[@"off", @"nhdr", @"pumbo", @"bt2446a"]; }
 + (NSArray<NSString *> *)debandKeys { return @[@"off", @"low", @"medium"]; }
@@ -1716,28 +1725,32 @@ static UIColor *MCDefaultAccent(void) {
     // === TAB 2: 帧率与监控 ===
     // Global Frame Cap
     UILabel *cTitle = [UILabel new];
-    cTitle.text = MCLoc(@"全局锁帧 (VSync 精准限帧)", @"Global Frame Cap (VSync)");
+    cTitle.text = MCLoc(@"全局锁帧 (VSync / 芯片算力感知)", @"Global Frame Cap (VSync / SoC-Aware)");
     cTitle.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
     cTitle.textColor = UIColor.whiteColor;
     UISegmentedControl *cSeg = [[UISegmentedControl alloc] initWithItems:@[
-        MCLoc(@"不限", @"Unlimited"),
-        @"30 FPS",
-        @"60 FPS",
+        MCLoc(@"自动", @"Auto"),
+        @"30",
+        @"60",
+        @"80",
+        @"120",
     ]];
     cSeg.selectedSegmentTintColor = [self effectiveAccent];
     [cSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:0.86 alpha:1.0]} forState:UIControlStateNormal];
     [cSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: UIColor.blackColor} forState:UIControlStateSelected];
-    NSString *curC = [NSUserDefaults.standardUserDefaults stringForKey:@"MCFrameCap"] ?: @"0";
+    NSString *curCRaw = [NSUserDefaults.standardUserDefaults stringForKey:@"MCFrameCap"];
+    NSString *curC = curCRaw ? ([curCRaw isEqualToString:@"0"] ? @"120" : curCRaw.lowercaseString) : @"auto";
     NSUInteger cIdx = [[self.class frameCapKeys] indexOfObject:curC];
     cSeg.selectedSegmentIndex = (cIdx != NSNotFound) ? (NSInteger)cIdx : 0;
     [cSeg addTarget:self action:@selector(settingsChanged) forControlEvents:UIControlEventValueChanged];
     self.frameCapSeg = cSeg;
     UILabel *cDesc = [UILabel new];
-    cDesc.text = MCLoc(@"单队列串行呈递 + 120Hz ProMotion 硬件控距，配合 2× 插帧实现稳定 30→60 / 60→120。",
-                       @"Single-owner serial queue + 120Hz ProMotion pacing; pairs with 2× Frame Gen for smooth 30→60 / 60→120.");
+    cDesc.text = MCLoc(@"默认 60 FPS 控温护航；若局内连续监测 GPU/CPU 宽松，顶部会轻提示一键升至 80 / 120 FPS（ProMotion 240Hz 原生均匀档位）。",
+                       @"Defaults to 60 FPS for thermal stability; suggests a one-tap 80 / 120 FPS ProMotion boost in-game when GPU headroom is plentiful.");
     cDesc.font = [UIFont systemFontOfSize:12];
     cDesc.textColor = [UIColor colorWithWhite:0.68 alpha:1.0];
     cDesc.numberOfLines = 0;
+    self.frameCapDescLabel = cDesc;
     UIStackView *cStack = [[UIStackView alloc] initWithArrangedSubviews:@[cTitle, cSeg, cDesc]];
     cStack.axis = UILayoutConstraintAxisVertical;
     cStack.spacing = 7;
@@ -1798,27 +1811,54 @@ static UIColor *MCDefaultAccent(void) {
     UIView *pRow = [self wrapGlassRow:pStack];
     [page2 addArrangedSubview:pRow];
 
-    // Virtual Gamepad Layout (Xbox / PlayStation / Switch)
+    // Global Virtual Gamepad Layout (Xbox / PlayStation / Switch) + Per-Game Profiles
     UILabel *vpTitle = [UILabel new];
-    vpTitle.text = MCLoc(@"虚拟手柄按键布局 (含 L1/L2/R1/R2/L3/R3/菜单)", @"Virtual Gamepad Layout (L1/L2/R1/R2/L3/R3/Menu)");
+    vpTitle.text = MCLoc(@"全局默认虚拟手柄布局 (未单独配置的游戏均继承)", @"Global Default Gamepad Layout (Inherited by Default)");
     vpTitle.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
     vpTitle.textColor = UIColor.whiteColor;
+    vpTitle.numberOfLines = 0;
     UISegmentedControl *vpSeg = [[UISegmentedControl alloc] initWithItems:@[@"Xbox (ABXY)", @"PS (✕○□△)", @"Switch (BAYX)"]];
     vpSeg.selectedSegmentTintColor = [self effectiveAccent];
     [vpSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:0.86 alpha:1.0]} forState:UIControlStateNormal];
     [vpSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: UIColor.blackColor} forState:UIControlStateSelected];
-    NSString *curVP = ShimVirtualPadGetLayout();
+    NSString *curVP = ShimVirtualPadGetGlobalLayout();
     NSUInteger vpIdx = [[self.class vpadKeys] indexOfObject:curVP.lowercaseString];
     vpSeg.selectedSegmentIndex = (vpIdx != NSNotFound) ? (NSInteger)vpIdx : 0;
     [vpSeg addTarget:self action:@selector(settingsChanged) forControlEvents:UIControlEventValueChanged];
     self.vpadLayoutSeg = vpSeg;
+
+    UILabel *vpProfLbl = [UILabel new];
+    vpProfLbl.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+    vpProfLbl.textColor = [UIColor colorWithWhite:0.82 alpha:1.0];
+    vpProfLbl.numberOfLines = 0;
+    self.vpadProfileStatusLabel = vpProfLbl;
+
+    MCGlassButton *vpResetBtn = [MCGlassButton buttonWithTitle:MCLoc(@"重置全局键位", @"Reset Global Keys")
+                                                    symbolName:@"arrow.counterclockwise"
+                                                         style:MCGlassButtonStyleGlass];
+    vpResetBtn.accentColor = [self effectiveAccent];
+    [vpResetBtn addTarget:self action:@selector(resetGlobalVPadTapped) forControlEvents:UIControlEventTouchUpInside];
+    self.vpadResetGlobalBtn = vpResetBtn;
+
+    MCGlassButton *vpManageBtn = [MCGlassButton buttonWithTitle:MCLoc(@"单独配置的游戏 (0)", @"Per-Game Layouts (0)")
+                                                     symbolName:@"slider.horizontal.3"
+                                                          style:MCGlassButtonStyleGlass];
+    vpManageBtn.accentColor = [self effectiveAccent];
+    [vpManageBtn addTarget:self action:@selector(manageVPadOverridesTapped) forControlEvents:UIControlEventTouchUpInside];
+    self.vpadManageOverridesBtn = vpManageBtn;
+
+    UIStackView *vpBtnRow = [[UIStackView alloc] initWithArrangedSubviews:@[vpResetBtn, vpManageBtn]];
+    vpBtnRow.axis = UILayoutConstraintAxisHorizontal;
+    vpBtnRow.spacing = 8;
+    vpBtnRow.distribution = UIStackViewDistributionFillEqually;
+
     UILabel *vpDesc = [UILabel new];
-    vpDesc.text = MCLoc(@"游戏内点右上角 🎮 → Pad 开启触控手柄，支持双摇杆、十字键、肩键与线性扳机多点触控；切布局可同步变更游戏内图标提示。",
-                        @"Tap 🎮 → Pad in-game to enable multi-touch sticks, cross D-pad, shoulders & triggers; layout updates button glyphs.");
+    vpDesc.text = MCLoc(@"游戏内点右上角 🎮 → 「编辑按键布局」可切换为「仅此游戏」或「全局默认」；已单独自定义的游戏不会随全局切换被覆盖。",
+                        @"Tap 🎮 → Edit Pad Layout in-game to customize per-game or global keys; per-game profiles stay independent from global changes.");
     vpDesc.font = [UIFont systemFontOfSize:12];
     vpDesc.textColor = [UIColor colorWithWhite:0.68 alpha:1.0];
     vpDesc.numberOfLines = 0;
-    UIStackView *vpStack = [[UIStackView alloc] initWithArrangedSubviews:@[vpTitle, vpSeg, vpDesc]];
+    UIStackView *vpStack = [[UIStackView alloc] initWithArrangedSubviews:@[vpTitle, vpSeg, vpProfLbl, vpBtnRow, vpDesc]];
     vpStack.axis = UILayoutConstraintAxisVertical;
     vpStack.spacing = 7;
     UIView *vpRow = [self wrapGlassRow:vpStack];
@@ -2065,8 +2105,8 @@ static UIColor *MCDefaultAccent(void) {
     self.spatialAudioSeg.selectedSegmentIndex = 0; // auto (recommended)
     long tgtHz = [ht[@"target_hz"] longValue];
     BOOL highHz = (tgtHz >= 100);
-    self.frameCapSeg.selectedSegmentIndex = highHz ? 0 : 2; // 120Hz: unlimited+Auto2x; 60Hz TV: lock 60
-    self.frameGenSeg.selectedSegmentIndex = highHz ? 1 : 0;
+    self.frameCapSeg.selectedSegmentIndex = highHz ? 0 : 2; // 120Hz: Auto (60 start + light boost prompt); 60Hz: lock 60
+    self.frameGenSeg.selectedSegmentIndex = 0; // off by default to avoid unnecessary optical flow load
     MCHapticImpact(UIImpactFeedbackStyleMedium);
     [self settingsChanged];
 }
@@ -2076,7 +2116,7 @@ static UIColor *MCDefaultAccent(void) {
     if (idx == 0) {
         self.upscaleSeg.selectedSegmentIndex = 1; // off (native)
         self.sharpnessSeg.selectedSegmentIndex = 0;
-        self.frameCapSeg.selectedSegmentIndex = 0; // unlim
+        self.frameCapSeg.selectedSegmentIndex = 4; // 120 FPS
         self.frameGenSeg.selectedSegmentIndex = 0; // off
     } else if (idx == 1) {
         self.upscaleSeg.selectedSegmentIndex = 1; // off
@@ -2168,11 +2208,19 @@ static UIColor *MCDefaultAccent(void) {
         : ([recHdr isEqualToString:@"pumbo"] ? MCLoc(@"Pumbo 均衡", @"Pumbo Bal") : MCLoc(@"关闭", @"Off")));
     NSString *fgHint = (tgtHz > 0 && tgtHz < 100) ? MCLoc(@"60Hz 自动旁路插帧", @"60Hz Auto-Bypass FG") : MCLoc(@"120Hz 支持自适应 2×", @"120Hz Auto 2× FG Ready");
 
-    self.deviceRecTitleLabel.text = [NSString stringWithFormat:MCLoc(@"本机设备画像: %@ · %@", @"Device Profile: %@ · %@"), hw, profLabel];
+    NSString *socName = [ht[@"soc_name"] isKindOfClass:NSString.class] ? ht[@"soc_name"] : @"Apple Silicon";
+    NSString *gpuEquiv = [ht[@"gpu_equiv"] isKindOfClass:NSString.class] ? ht[@"gpu_equiv"] : @"GTX 1050";
+    self.deviceRecTitleLabel.text = [NSString stringWithFormat:MCLoc(@"本机设备画像: %@ (%@ · ≈ %@) · %@", @"Device Profile: %@ (%@ · ≈ %@) · %@"), hw, socName, gpuEquiv, profLabel];
     self.deviceRecDescLabel.text = [NSString stringWithFormat:
         MCLoc(@"当前输出目标: %@ %ld×%ld @ %ldHz\n推荐组合: 超分 %@ (%ld×%ld) · HDR %@ · %@ · 优先透传原生 MFX-T",
               @"Target: %@ %ld×%ld @ %ldHz\nRecommended: Scale %@ (%ld×%ld) · HDR %@ · %@ · Prefer MFX-T"),
         (tgtExt ? MCLoc(@"外接电视", @"External TV") : MCLoc(@"本机内屏", @"Built-in Screen")), tgtW, tgtH, tgtHz, recName, recW, recH, recHdrName, fgHint];
+    if (self.frameCapDescLabel) {
+        self.frameCapDescLabel.text = [NSString stringWithFormat:
+            MCLoc(@"芯片: %@ (算力 ≈ %@) · 「自动」结合 Steam 配置与本机算力默认稳态 60 FPS，实测负载宽松时在局内轻提示 80 / 120 FPS（80Hz 下自动护航防插帧降半）。",
+                  @"SoC: %@ (≈ %@) · Auto starts at 60 FPS using SoC + Steam specs, then offers a quiet in-game 80 / 120 FPS boost toast when GPU headroom is high (auto-protects 80Hz from FG back-pressure)."),
+            socName, gpuEquiv];
+    }
 
     self.upscaleStatusLabel.text = [NSString stringWithFormat:
         MCLoc(@"当前目标屏: %@ %ld×%ld @ %ldHz · 智能推荐: %@ (%ld×%ld)。移动端优先原生清晰度；重度 3D 或 4K 外屏再降分辨率配合 RCAS 提锐。",
@@ -2335,6 +2383,72 @@ static UIColor *MCDefaultAccent(void) {
                   @"iPhone Taptic ready (Continuous L-bed + Transient R-texture + Audio-SNR hit gate%@ · Last: %@)."),
             fpInfo, lastSrc];
     }
+
+    [self refreshVPadProfileStatus];
+}
+
+- (void)refreshVPadProfileStatus {
+    if (!self.vpadProfileStatusLabel) return;
+    NSArray<NSDictionary *> *ovList = ShimVirtualPadListGameOverrides();
+    BOOL hasGlobalCustom = ShimVirtualPadHasGlobalCustomGeometry();
+    self.vpadProfileStatusLabel.text = [NSString stringWithFormat:
+        MCLoc(@"全局自定义键位：%@ · 单独配置的游戏：%lu 款",
+              @"Global custom keys: %@ · Per-game overrides: %lu"),
+        hasGlobalCustom ? MCLoc(@"已调整", @"Customized") : MCLoc(@"默认", @"Default"),
+        (unsigned long)ovList.count];
+    [self.vpadResetGlobalBtn setTitleText:MCLoc(@"重置全局键位", @"Reset Global Keys") symbolName:@"arrow.counterclockwise"];
+    self.vpadResetGlobalBtn.enabled = hasGlobalCustom;
+    self.vpadResetGlobalBtn.alpha = hasGlobalCustom ? 1.0 : 0.55;
+    [self.vpadManageOverridesBtn setTitleText:[NSString stringWithFormat:
+        MCLoc(@"单独配置的游戏 (%lu)", @"Per-Game Layouts (%lu)"), (unsigned long)ovList.count]
+                                   symbolName:@"slider.horizontal.3"];
+}
+
+- (void)resetGlobalVPadTapped {
+    ShimVirtualPadClearGlobalCustomLayout();
+    [self refreshVPadProfileStatus];
+    if (self.onSettingsChanged) self.onSettingsChanged();
+}
+
+- (void)manageVPadOverridesTapped {
+    NSArray<NSDictionary *> *ovList = ShimVirtualPadListGameOverrides();
+    UIAlertController *ac = [UIAlertController
+        alertControllerWithTitle:MCLoc(@"单独配置虚拟手柄的游戏", @"Per-Game Virtual Gamepad Layouts")
+                       message:ovList.count
+                           ? MCLoc(@"以下游戏拥有独立的手柄键位/风格（修改全局设置不会覆盖它们）。点击任意一项可恢复跟随全局默认：",
+                                   @"These games use their own independent gamepad layout/style. Tap one to restore global inheritance:")
+                           : MCLoc(@"暂无单独配置的游戏，目前所有游戏都继承上方全局默认布局。\n\n在游戏内打开「编辑按键布局」→ 点击左上角「全局默认」即可为当前游戏创建独立布局。",
+                                   @"No per-game overrides yet; all games currently follow the Global Default.\n\nOpen Edit Pad Layout inside any game and toggle to Per-Game to fork a custom layout.")
+                preferredStyle:UIAlertControllerStyleActionSheet];
+    for (NSDictionary *entry in ovList) {
+        NSString *gid = entry[@"gameId"] ?: @"";
+        NSString *gName = entry[@"gameName"] ?: gid;
+        NSString *st = [entry[@"layoutStyle"] ?: @"xbox" uppercaseString];
+        NSInteger cnt = [entry[@"customCount"] integerValue];
+        NSString *lbl = [NSString stringWithFormat:
+            MCLoc(@"%@ · %@ (%ld 键调整) → 恢复跟随全局", @"%@ · %@ (%ld custom) → Follow Global"),
+            gName, st, (long)cnt];
+        [ac addAction:[UIAlertAction actionWithTitle:lbl style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *act) {
+            ShimVirtualPadClearGameOverride(gid);
+            [self refreshVPadProfileStatus];
+            if (self.onSettingsChanged) self.onSettingsChanged();
+        }]];
+    }
+    if (ovList.count > 1) {
+        [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"全部恢复跟随全局", @"Clear All Overrides")
+                                               style:UIAlertActionStyleDestructive
+                                             handler:^(__unused UIAlertAction *act) {
+            ShimVirtualPadClearAllGameOverrides();
+            [self refreshVPadProfileStatus];
+            if (self.onSettingsChanged) self.onSettingsChanged();
+        }]];
+    }
+    [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"关闭", @"Close") style:UIAlertActionStyleCancel handler:nil]];
+    if (ac.popoverPresentationController && self.vpadManageOverridesBtn) {
+        ac.popoverPresentationController.sourceView = self.vpadManageOverridesBtn;
+        ac.popoverPresentationController.sourceRect = self.vpadManageOverridesBtn.bounds;
+    }
+    [self presentViewController:ac animated:YES completion:nil];
 }
 
 - (void)refreshFocusHighlight {
@@ -2569,7 +2683,7 @@ static UIColor *MCDefaultAccent(void) {
     [ud setObject:hapKeys[(NSUInteger)hmi] forKey:@"MCHapticsMode"];
     [ud setObject:hsKeys[(NSUInteger)hsi] forKey:@"MCHapticsStrength"];
     [ud synchronize];
-    ShimVirtualPadSetLayout(vKeys[(NSUInteger)vi]);
+    ShimVirtualPadSetGlobalLayout(vKeys[(NSUInteger)vi]);
     ShimEnhancerReloadSettings();
     ShimAudioReloadSettings();
     ShimHapticsReloadSettings();
@@ -2840,3 +2954,4 @@ static UIColor *MCDefaultAccent(void) {
 }
 
 @end
+

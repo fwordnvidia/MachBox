@@ -41,6 +41,7 @@ typedef struct {
     float triggerMotor;
     uint64_t triggerUntilMs;
 
+    float prevLeftMotor;
     float prevRightMotor;
     float prevTriggerMotor;
     uint64_t lastTexturePulseMs;
@@ -90,6 +91,22 @@ static inline float shim_haptics_strength_scale(ShimHapticsStrength strength) {
     }
 }
 
+/* Non-linear perceptual boost for slim Taptic Engine actuators:
+ * lifts subtle 0.15..0.45 console rumble into clear tactile feedback while staying strictly monotonic. */
+static inline float shim_haptics_perceptual_boost(float raw, ShimHapticsStrength strength) {
+    float x = shim_haptics_clamp01(raw);
+    if (x <= 0.01f) return 0.0f;
+    switch (strength) {
+        case SHIM_HAPTICS_STRENGTH_LOW:
+            return shim_haptics_clamp01(powf(x, 0.80f) * 0.65f);
+        case SHIM_HAPTICS_STRENGTH_HIGH:
+            return shim_haptics_clamp01(powf(x, 0.50f) * 1.15f);
+        case SHIM_HAPTICS_STRENGTH_MEDIUM:
+        default:
+            return shim_haptics_clamp01(powf(x, 0.62f));
+    }
+}
+
 static inline void shim_dual_motor_reset(ShimDualMotorState *s) {
     if (!s) return;
     memset(s, 0, sizeof(*s));
@@ -136,38 +153,49 @@ static inline void shim_dual_motor_step(ShimDualMotorState *s,
     float T = (s->triggerMotor >= 0.01f) ? s->triggerMotor : 0.0f;
     float hiFreq = (R > T) ? R : T;
 
-    float scale = shim_haptics_strength_scale(strength);
-
-    /* Layer 1: Low-frequency continuous bed (heavy left motor dominant) */
-    float rawBed = (L >= 0.01f) ? L : (hiFreq * 0.42f);
+    /* Layer 1: Low-frequency continuous bed (heavy left motor dominant + richer right motor carry) */
+    float hiCarry = hiFreq * 0.65f;
+    float rawBed = (L > hiCarry) ? L : hiCarry;
     if (rawBed > 0.01f) {
         float ratioHi = hiFreq / (L + hiFreq + 1e-4f);
-        float sharp = 0.20f + ratioHi * 0.35f;
-        outCmd->contIntensity = shim_haptics_clamp01(rawBed * scale);
+        float sharp = 0.22f + ratioHi * 0.28f;
+        outCmd->contIntensity = shim_haptics_perceptual_boost(rawBed, strength);
         outCmd->contSharpness = shim_haptics_clamp01(sharp);
         outCmd->anyActive = 1;
     }
 
-    /* Layer 2: High-sharpness transient texture for right/trigger impulses */
+    /* Layer 2: Rising-edge thump on heavy left motor + high-sharpness texture on right/trigger motors */
+    float leftDelta = L - s->prevLeftMotor;
     float rightDelta = R - s->prevRightMotor;
     float trigDelta = T - s->prevTriggerMotor;
-    int risingEdge = (rightDelta >= 0.12f) || (trigDelta >= 0.12f);
+    int risingRight = (rightDelta >= 0.12f) || (trigDelta >= 0.12f);
     int sustainedHi = (hiFreq >= 0.15f) && (s->lastTexturePulseMs == 0ULL || (nowMs >= s->lastTexturePulseMs + 36ULL));
+    int risingLeft = (leftDelta >= 0.16f) && (L >= 0.18f);
 
-    if (risingEdge || sustainedHi) {
-        float pulseAmp = hiFreq * scale;
-        if (risingEdge && pulseAmp < 0.30f * scale) {
-            pulseAmp = shim_haptics_clamp01(hiFreq * 1.15f * scale);
+    if (risingRight || sustainedHi) {
+        float pulseAmp = shim_haptics_perceptual_boost(hiFreq, strength);
+        if (risingRight) {
+            pulseAmp = shim_haptics_clamp01(pulseAmp * 1.12f);
         }
         if (pulseAmp >= 0.05f) {
             outCmd->emitTransient = 1;
-            outCmd->transientIntensity = shim_haptics_clamp01(pulseAmp);
-            outCmd->transientSharpness = risingEdge ? 0.96f : 0.86f;
+            outCmd->transientIntensity = pulseAmp;
+            outCmd->transientSharpness = risingRight ? 0.94f : 0.84f;
+            s->lastTexturePulseMs = nowMs;
+            outCmd->anyActive = 1;
+        }
+    } else if (risingLeft) {
+        float thumpAmp = shim_haptics_clamp01(shim_haptics_perceptual_boost(L, strength) * 1.05f);
+        if (thumpAmp >= 0.05f) {
+            outCmd->emitTransient = 1;
+            outCmd->transientIntensity = thumpAmp;
+            outCmd->transientSharpness = 0.35f;
             s->lastTexturePulseMs = nowMs;
             outCmd->anyActive = 1;
         }
     }
 
+    s->prevLeftMotor = L;
     s->prevRightMotor = R;
     s->prevTriggerMotor = T;
 }

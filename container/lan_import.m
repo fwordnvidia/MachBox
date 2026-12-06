@@ -186,7 +186,7 @@ static NSDictionary *MCBuildStatusPayload(void) {
         @"upscale": [ud objectForKey:@"MCUpscaleMode"] ? [ud stringForKey:@"MCUpscaleMode"] : @"auto",
         @"sharpness": [ud objectForKey:@"MCSharpnessMode"] ? [ud stringForKey:@"MCSharpnessMode"] : @"medium",
         @"temporal_passthrough": @([ud objectForKey:@"MCNativeMetalFXPassthrough"] ? [ud boolForKey:@"MCNativeMetalFXPassthrough"] : YES),
-        @"frame_cap": [ud stringForKey:@"MCFrameCap"] ?: @"0",
+        @"frame_cap": [ud stringForKey:@"MCFrameCap"] ?: @"auto",
         @"frame_gen": [ud stringForKey:@"MCFrameGenMode"] ?: @"off",
         @"auto_hdr": [ud objectForKey:@"MCAutoHDRMode"] ? [ud stringForKey:@"MCAutoHDRMode"] : ([(ShimGetAutoHDRTelemetry() ?: @{})[@"mode"] isKindOfClass:NSString.class] ? (ShimGetAutoHDRTelemetry() ?: @{})[@"mode"] : @"pumbo"),
         @"deband": [ud objectForKey:@"MCDebandMode"] ? [ud stringForKey:@"MCDebandMode"] : MCDefaultExperimentalModeForKey(@"MCDebandMode"),

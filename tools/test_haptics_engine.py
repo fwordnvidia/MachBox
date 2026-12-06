@@ -21,25 +21,38 @@ int test_dual_motor_layering_and_expiry(void) {
     ShimDualLayerCmd cmd;
     shim_dual_motor_reset(&s);
 
-    /* 1. Left heavy motor alone -> low-sharpness continuous bed, no transient */
+    /* 0. Perceptual boost curve: strictly monotonic, lifts gentle console values, zero stays zero */
+    if (shim_haptics_perceptual_boost(0.0f, SHIM_HAPTICS_STRENGTH_HIGH) != 0.0f) return -12;
+    float pLow = shim_haptics_perceptual_boost(0.30f, SHIM_HAPTICS_STRENGTH_LOW);
+    float pMed = shim_haptics_perceptual_boost(0.30f, SHIM_HAPTICS_STRENGTH_MEDIUM);
+    float pHigh = shim_haptics_perceptual_boost(0.30f, SHIM_HAPTICS_STRENGTH_HIGH);
+    if (!(pLow < pMed && pMed < pHigh)) return -13;
+    if (pMed <= 0.45f || pHigh <= 0.55f) return -14;
+
+    /* 1. Left heavy motor rising edge -> low-sharpness continuous bed + weighted low-sharpness impact thump */
     shim_dual_motor_set(&s, 0, 0, 0.80f, 150ULL, 1000ULL);
     shim_dual_motor_step(&s, SHIM_HAPTICS_STRENGTH_HIGH, 1000ULL, &cmd);
     if (!cmd.anyActive) return -1;
-    if (fabsf(cmd.contIntensity - 0.80f) > 1e-4f) return -2;
+    if (cmd.contIntensity < 0.95f) return -2;
     if (cmd.contSharpness > 0.25f) return -3;
-    if (cmd.emitTransient != 0) return -4;
+    if (cmd.emitTransient != 1 || cmd.transientSharpness > 0.45f) return -4;
+
+    /* Steady hold on left motor alone must NOT re-emit a rising thump */
+    shim_dual_motor_step(&s, SHIM_HAPTICS_STRENGTH_HIGH, 1008ULL, &cmd);
+    if (cmd.emitTransient != 0) return -15;
 
     /* 2. Right motor spike added -> emits crisp high-sharpness transient + keeps L bed */
     shim_dual_motor_set(&s, 1, 0, 0.70f, 120ULL, 1016ULL);
     shim_dual_motor_step(&s, SHIM_HAPTICS_STRENGTH_HIGH, 1016ULL, &cmd);
     if (!cmd.emitTransient) return -5;
     if (cmd.transientSharpness < 0.90f) return -6;
-    if (fabsf(cmd.transientIntensity - 0.70f) > 0.12f) return -7;
-    if (cmd.contIntensity < 0.75f) return -8;
+    if (cmd.transientIntensity < 0.80f) return -7;
+    if (cmd.contIntensity < 0.80f) return -8;
 
-    /* 3. Strength scaling (LOW = 0.55x) */
+    /* 3. Strength scaling (LOW < HIGH) */
+    float prevHiCont = cmd.contIntensity;
     shim_dual_motor_step(&s, SHIM_HAPTICS_STRENGTH_LOW, 1032ULL, &cmd);
-    if (fabsf(cmd.contIntensity - (0.80f * 0.55f)) > 1e-4f) return -9;
+    if (cmd.contIntensity >= prevHiCont * 0.70f) return -9;
 
     /* 4. Sustained right motor emits another texture pulse after >= 36ms */
     shim_dual_motor_step(&s, SHIM_HAPTICS_STRENGTH_MEDIUM, 1060ULL, &cmd);

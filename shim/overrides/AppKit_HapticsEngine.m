@@ -165,7 +165,7 @@ static NSString *ShimHapticsProfileDirPath(void) {
             return;
         }
         eng.playsHapticsOnly = YES;
-        eng.autoShutdownEnabled = YES;
+        eng.autoShutdownEnabled = NO;
         __weak typeof(self) weakSelf = self;
         eng.resetHandler = ^{
             dispatch_async(weakSelf.queue, ^{
@@ -202,8 +202,8 @@ static NSString *ShimHapticsProfileDirPath(void) {
     }
 
     if (self.engine && !self.bedPlayer) {
-        CHHapticEventParameter *pInt = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:0.5f];
-        CHHapticEventParameter *pShp = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:0.25f];
+        CHHapticEventParameter *pInt = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:1.0f];
+        CHHapticEventParameter *pShp = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:0.22f];
         CHHapticEvent *ev = [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous
                                                            parameters:@[pInt, pShp]
                                                          relativeTime:0.0
@@ -220,6 +220,20 @@ static NSString *ShimHapticsProfileDirPath(void) {
     }
 }
 
+static void ShimFireUIKitImpactFallback(float intensity, float sharpness) {
+    float clamped = shim_haptics_clamp01(intensity);
+    if (clamped < 0.03f) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIImpactFeedbackStyle style = UIImpactFeedbackStyleMedium;
+        if (clamped >= 0.72f) style = UIImpactFeedbackStyleHeavy;
+        else if (sharpness >= 0.76f) style = UIImpactFeedbackStyleRigid;
+        else if (clamped < 0.30f) style = UIImpactFeedbackStyleLight;
+        UIImpactFeedbackGenerator *gen = [[UIImpactFeedbackGenerator alloc] initWithStyle:style];
+        [gen prepare];
+        [gen impactOccurredWithIntensity:(CGFloat)fminf(1.0f, fmaxf(0.28f, clamped))];
+    });
+}
+
 - (void)playOneShotTransientLockedWithIntensity:(float)intensity sharpness:(float)sharpness {
     if (!self.supportsHardwareHaptics || self.mode == SHIM_HAPTICS_OFF) return;
     float amp = shim_haptics_clamp01(intensity);
@@ -227,7 +241,10 @@ static NSString *ShimHapticsProfileDirPath(void) {
     if (amp < 0.03f) return;
 
     [self ensureEngineReadyLocked];
-    if (!self.engine || !self.engineRunning) return;
+    if (!self.engine || !self.engineRunning) {
+        ShimFireUIKitImpactFallback(amp, shp);
+        return;
+    }
 
     CHHapticEventParameter *pInt = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:amp];
     CHHapticEventParameter *pShp = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:shp];
@@ -239,20 +256,53 @@ static NSString *ShimHapticsProfileDirPath(void) {
     if (pat && !err) {
         id<CHHapticPatternPlayer> p = [self.engine createPlayerWithPattern:pat error:&err];
         if (p && !err) {
-            [p startAtTime:CHHapticTimeImmediate error:nil];
+            NSError *pErr = nil;
+            if (![p startAtTime:CHHapticTimeImmediate error:&pErr]) {
+                NSLog(@"SHIM CoreHaptics transient start err (restarting): %@", pErr);
+                self.engineRunning = NO;
+                [self ensureEngineReadyLocked];
+                BOOL okRetry = NO;
+                if (self.engine && self.engineRunning) {
+                    id<CHHapticPatternPlayer> p2 = [self.engine createPlayerWithPattern:pat error:nil];
+                    okRetry = (p2 && [p2 startAtTime:CHHapticTimeImmediate error:nil]);
+                }
+                if (!okRetry) {
+                    ShimFireUIKitImpactFallback(amp, shp);
+                }
+            }
+            return;
         }
     }
+    ShimFireUIKitImpactFallback(amp, shp);
 }
 
 - (void)playPatternLocked:(CHHapticPattern *)pat {
     if (!pat || !self.supportsHardwareHaptics || self.mode == SHIM_HAPTICS_OFF) return;
     [self ensureEngineReadyLocked];
-    if (!self.engine || !self.engineRunning) return;
+    if (!self.engine || !self.engineRunning) {
+        ShimFireUIKitImpactFallback(0.65f, 0.75f);
+        return;
+    }
     NSError *err = nil;
     id<CHHapticPatternPlayer> p = [self.engine createPlayerWithPattern:pat error:&err];
     if (p && !err) {
-        [p startAtTime:CHHapticTimeImmediate error:nil];
+        NSError *pErr = nil;
+        if (![p startAtTime:CHHapticTimeImmediate error:&pErr]) {
+            NSLog(@"SHIM CoreHaptics pattern start err (restarting): %@", pErr);
+            self.engineRunning = NO;
+            [self ensureEngineReadyLocked];
+            BOOL okRetry = NO;
+            if (self.engine && self.engineRunning) {
+                id<CHHapticPatternPlayer> p2 = [self.engine createPlayerWithPattern:pat error:nil];
+                okRetry = (p2 && [p2 startAtTime:CHHapticTimeImmediate error:nil]);
+            }
+            if (!okRetry) {
+                ShimFireUIKitImpactFallback(0.65f, 0.75f);
+            }
+        }
+        return;
     }
+    ShimFireUIKitImpactFallback(0.65f, 0.75f);
 }
 
 - (void)stopBedLocked {
@@ -304,6 +354,9 @@ static NSString *ShimHapticsProfileDirPath(void) {
             [self playOneShotTransientLockedWithIntensity:tInt * scale sharpness:tSharp];
             self.totalAudioFires += 1ULL;
             self.lastTriggerSource = @"audio_transient";
+            if (self.totalAudioFires == 1ULL) {
+                NSLog(@"SHIM HAPTICS first audio-transient pulse fired (int=%.2f sharp=%.2f)", tInt * scale, tSharp);
+            }
         }
     }
 
@@ -316,14 +369,31 @@ static NSString *ShimHapticsProfileDirPath(void) {
             CHHapticDynamicParameter *dpInt = [[CHHapticDynamicParameter alloc] initWithParameterID:CHHapticDynamicParameterIDHapticIntensityControl
                                                                                               value:cmd.contIntensity
                                                                                        relativeTime:0.0];
+            float sharpDelta = fminf(0.50f, fmaxf(-0.22f, cmd.contSharpness - 0.22f));
             CHHapticDynamicParameter *dpShp = [[CHHapticDynamicParameter alloc] initWithParameterID:CHHapticDynamicParameterIDHapticSharpnessControl
-                                                                                              value:cmd.contSharpness
+                                                                                              value:sharpDelta
                                                                                        relativeTime:0.0];
+            NSError *bErr = nil;
+            BOOL okBed = YES;
             if (!self.bedPlaying) {
-                [self.bedPlayer startAtTime:CHHapticTimeImmediate error:nil];
-                self.bedPlaying = YES;
+                okBed = [self.bedPlayer startAtTime:CHHapticTimeImmediate error:&bErr];
+                self.bedPlaying = okBed;
             }
-            [self.bedPlayer sendParameters:@[dpInt, dpShp] atTime:CHHapticTimeImmediate error:nil];
+            NSError *sErr = nil;
+            BOOL okSend = okBed ? [self.bedPlayer sendParameters:@[dpInt, dpShp] atTime:CHHapticTimeImmediate error:&sErr] : NO;
+            if (!okBed || !okSend) {
+                NSLog(@"SHIM HAPTICS bedPlayer err (retrying): start=%@ send=%@", bErr, sErr);
+                self.bedPlaying = NO;
+                self.bedPlayer = nil;
+                self.engineRunning = NO;
+                [self ensureEngineReadyLocked];
+                if (self.bedPlayer && self.engineRunning) {
+                    if ([self.bedPlayer startAtTime:CHHapticTimeImmediate error:nil]) {
+                        self.bedPlaying = YES;
+                        [self.bedPlayer sendParameters:@[dpInt, dpShp] atTime:CHHapticTimeImmediate error:nil];
+                    }
+                }
+            }
         }
     } else {
         [self stopBedLocked];
@@ -414,6 +484,8 @@ static NSString *ShimHapticsProfileDirPath(void) {
         shim_dual_motor_reset(&_motorState);
         [self stopBedLocked];
     }
+    NSLog(@"SHIM HAPTICS config supports=%d mode=%d strength=%d fp=%u",
+          (int)self.supportsHardwareHaptics, (int)self.mode, (int)self.strength, (unsigned)_fpCount);
     pthread_mutex_unlock(&_lock);
 }
 
@@ -437,18 +509,20 @@ static NSString *ShimHapticsProfileDirPath(void) {
             }
         }
 
-        float baseInt = 0.45f;
-        float sharp = 0.75f;
-        switch (kind) {
-            case SHIM_HBTN_SHOULDER: baseInt = 0.62f; sharp = 0.92f; break;
-            case SHIM_HBTN_TRIGGER:  baseInt = 0.78f; sharp = 0.48f; break;
-            case SHIM_HBTN_STICK:    baseInt = 0.68f; sharp = 0.60f; break;
-            case SHIM_HBTN_FACE:     baseInt = 0.46f; sharp = 0.78f; break;
-            case SHIM_HBTN_DPAD:     baseInt = 0.42f; sharp = 0.72f; break;
-            case SHIM_HBTN_MENU:     baseInt = 0.45f; sharp = 0.65f; break;
+        if ([NSUserDefaults.standardUserDefaults boolForKey:@"MCVirtualPadButtonClick"]) {
+            float baseInt = 0.45f;
+            float sharp = 0.75f;
+            switch (kind) {
+                case SHIM_HBTN_SHOULDER: baseInt = 0.62f; sharp = 0.92f; break;
+                case SHIM_HBTN_TRIGGER:  baseInt = 0.78f; sharp = 0.48f; break;
+                case SHIM_HBTN_STICK:    baseInt = 0.68f; sharp = 0.60f; break;
+                case SHIM_HBTN_FACE:     baseInt = 0.46f; sharp = 0.78f; break;
+                case SHIM_HBTN_DPAD:     baseInt = 0.42f; sharp = 0.72f; break;
+                case SHIM_HBTN_MENU:     baseInt = 0.45f; sharp = 0.65f; break;
+            }
+            float v = shim_haptics_clamp01(value);
+            [self playOneShotTransientLockedWithIntensity:(baseInt * (0.45f + 0.55f * v) * scale) sharpness:sharp];
         }
-        float v = shim_haptics_clamp01(value);
-        [self playOneShotTransientLockedWithIntensity:(baseInt * (0.45f + 0.55f * v) * scale) sharpness:sharp];
     }
     pthread_mutex_unlock(&_lock);
 }
@@ -466,6 +540,10 @@ static NSString *ShimHapticsProfileDirPath(void) {
     if (intensity >= 0.02f) {
         self.lastNativeRumbleMs = nowMs;
         self.totalNativeFires += 1ULL;
+        if (self.totalNativeFires == 1ULL) {
+            NSLog(@"SHIM HAPTICS first native rumble (right=%d trig=%d int=%.2f dur=%llu)",
+                  (int)isRight, (int)isTrigger, intensity, (unsigned long long)durationMs);
+        }
 
         int fpIdx = shim_haptics_match_fingerprint(_fpRules, _fpCount, _motorState.leftMotor, _motorState.rightMotor, nowMs);
         if (fpIdx >= 0 && (NSUInteger)fpIdx < self.fpPatterns.count) {
@@ -602,7 +680,7 @@ static NSString *ShimHapticsProfileDirPath(void) {
         if ([dp.parameterID isEqualToString:CHHapticDynamicParameterIDHapticIntensityControl]) {
             self.baseIntensity = dp.value;
             if (self.playing && !self.isPaused && !self.isMuted) {
-                uint64_t extDur = (self.durationMs >= 600ULL) ? self.durationMs : 600ULL;
+                uint64_t extDur = (dp.value > 0.01f) ? 5000ULL : 0ULL;
                 [[ShimHapticsManager shared] submitMotorIsRight:self.isRightMotor
                                                       isTrigger:self.isTriggerMotor
                                                       intensity:dp.value
@@ -751,6 +829,12 @@ static NSString *ShimHapticsProfileDirPath(void) {
     proxy.isTriggerMotor = ([locality isEqualToString:GCHapticsLocalityTriggers] ||
                             [locality isEqualToString:GCHapticsLocalityLeftTrigger] ||
                             [locality isEqualToString:GCHapticsLocalityRightTrigger]);
+    static int sLogCount = 0;
+    if (sLogCount < 8) {
+        sLogCount++;
+        NSLog(@"SHIM HAPTICS virtual createEngineWithLocality:%@ (right=%d trig=%d)",
+              locality, (int)proxy.isRightMotor, (int)proxy.isTriggerMotor);
+    }
     return (CHHapticEngine *)proxy;
 }
 

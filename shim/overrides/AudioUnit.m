@@ -72,6 +72,10 @@ typedef struct ShimOutputUnitCtx {
     _Atomic int reconfigurePending;
 
     ShimSurroundDetector detector;
+    ShimAudioChannelMeter meter;
+    uint64_t lastMeterLogMs;
+    float lastChannelDbfs[SHIM_AUDIO_MAX_CHANNELS];
+    uint8_t lastActiveMask;
     _Atomic int lastAction;
     _Atomic int lastGameChannels;
     _Atomic int lastTrueMulti;
@@ -600,11 +604,12 @@ static OSStatus ShimRemoteIORenderCallback(void *inRefCon,
     shim_audio_normalize_to_planar_f32(srcPtrs, gABL->mNumberBuffers, gCh, nFrames,
                                        gFloat ? 1 : 0, gNonInt ? 1 : 0, (int)gBits,
                                        ctx->canonPlanes);
+    shim_audio_meter_accumulate(&ctx->meter, ctx->canonPlanes, gCh, nFrames);
     ctx->currentSliceFrames = nFrames;
 
     double gSR = (ctx->gameASBD.mSampleRate > 0.0) ? ctx->gameASBD.mSampleRate : ctx->hwSampleRate;
+    uint64_t nowMs = ShimAudioMonotonicMs();
     {
-        uint64_t nowMs = ShimAudioMonotonicMs();
         gTransientGate.lastButtonMs = atomic_load(&gLastActionButtonMs);
         float tInt = 0.0f, tSharp = 0.0f;
         if (shim_audio_transient_process(&gTransientGate,
@@ -630,6 +635,36 @@ static OSStatus ShimRemoteIORenderCallback(void *inRefCon,
 
     ShimAudioAction action = shim_audio_decide_route(mode, rk, maxHw, gCh, (int)isMulti);
     atomic_store(&ctx->lastAction, (int)action);
+
+    if (ctx->lastMeterLogMs == 0ULL) {
+        ctx->lastMeterLogMs = nowMs;
+    } else if (nowMs - ctx->lastMeterLogMs >= 3000ULL && ctx->meter.frames > 0u) {
+        ctx->lastMeterLogMs = nowMs;
+        float snapDbfs[SHIM_AUDIO_MAX_CHANNELS];
+        uint8_t snapMask = 0u;
+        shim_audio_meter_snapshot(&ctx->meter, snapDbfs, &snapMask);
+        memcpy(ctx->lastChannelDbfs, snapDbfs, sizeof(snapDbfs));
+        ctx->lastActiveMask = snapMask;
+        uint32_t logGameCh = gCh;
+        int logMulti = (int)isMulti;
+        ShimAudioAction logAct = action;
+        ShimAudioRouteKind logRoute = rk;
+        uint32_t logHwOut = ctx->hwOutChannels;
+        double logSr = gSR;
+        int logPers = atomic_load(&ctx->lastPersonalizedHRTF);
+        float d0 = snapDbfs[0], d1 = snapDbfs[1], d2 = snapDbfs[2], d3 = snapDbfs[3];
+        float d4 = snapDbfs[4], d5 = snapDbfs[5], d6 = snapDbfs[6], d7 = snapDbfs[7];
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            pthread_mutex_lock(&gGlobalLock);
+            double bufMs = gBufferDuration * 1000.0;
+            NSString *pName = gPortName[0] ? [NSString stringWithUTF8String:gPortName] : @"Speaker";
+            pthread_mutex_unlock(&gGlobalLock);
+            NSLog(@"SHIM AUDIO route=%s(%@) game_ch=%u true_multi=%d action=%s hw_out=%u sr=%.0f buf=%.1fms hrtf=%d active_mask=0x%02X dbfs=[FL:%.1f FR:%.1f C:%.1f LFE:%.1f SL:%.1f SR:%.1f RL:%.1f RR:%.1f]",
+                  shim_audio_route_name(logRoute), pName, logGameCh, logMulti,
+                  shim_audio_action_name(logAct), logHwOut, logSr, bufMs, logPers,
+                  (unsigned)snapMask, d0, d1, d2, d3, d4, d5, d6, d7);
+        });
+    }
 
     if (rk == SHIM_ROUTE_EXT_MULTICHANNEL && (int)isMulti != prevMulti) {
         ShimScheduleReconfigureCtx(ctx);
@@ -751,6 +786,10 @@ static ShimOutputUnitCtx *ShimAllocCtx(AudioUnit unit) {
     if (!ctx) return NULL;
     ctx->unit = unit;
     pthread_mutex_init(&ctx->graphLock, NULL);
+    shim_audio_meter_reset(&ctx->meter);
+    for (uint32_t c = 0u; c < SHIM_AUDIO_MAX_CHANNELS; c++) {
+        ctx->lastChannelDbfs[c] = -96.0f;
+    }
 
     size_t ablBytes = offsetof(AudioBufferList, mBuffers) + SHIM_AUDIO_MAX_CHANNELS * sizeof(AudioBuffer);
     ctx->gameScratchABL = (AudioBufferList *)calloc(1, ablBytes);
@@ -1153,6 +1192,9 @@ EXPORT NSDictionary *ShimGetAudioTelemetry(void) {
     int act = (int)shim_audio_decide_route(mode, rk, maxHw, 2u, 0);
     int persHRTF = 0;
     BOOL unitActive = NO;
+    float dbfsCopy[SHIM_AUDIO_MAX_CHANNELS];
+    for (uint32_t c = 0u; c < SHIM_AUDIO_MAX_CHANNELS; c++) dbfsCopy[c] = -96.0f;
+    uint8_t activeMask = 0u;
 
     pthread_mutex_lock(&gGlobalLock);
     ShimOutputUnitCtx *ctx = gCtxList;
@@ -1162,12 +1204,19 @@ EXPORT NSDictionary *ShimGetAudioTelemetry(void) {
         trueMulti = atomic_load(&ctx->lastTrueMulti);
         act = atomic_load(&ctx->lastAction);
         persHRTF = atomic_load(&ctx->lastPersonalizedHRTF);
+        memcpy(dbfsCopy, ctx->lastChannelDbfs, sizeof(dbfsCopy));
+        activeMask = ctx->lastActiveMask;
     }
     double sr = gSampleRate;
     double bufMs = gBufferDuration * 1000.0;
     NSString *pName = gPortName[0] ? [NSString stringWithUTF8String:gPortName] : @"Speaker";
     NSString *pType = gPortType[0] ? [NSString stringWithUTF8String:gPortType] : @"Speaker";
     pthread_mutex_unlock(&gGlobalLock);
+
+    NSMutableArray<NSNumber *> *dbfsArr = [NSMutableArray arrayWithCapacity:SHIM_AUDIO_MAX_CHANNELS];
+    for (uint32_t c = 0u; c < SHIM_AUDIO_MAX_CHANNELS; c++) {
+        [dbfsArr addObject:@(dbfsCopy[c])];
+    }
 
     BOOL ios18 = NO;
     if (@available(iOS 18.0, *)) {
@@ -1191,6 +1240,8 @@ EXPORT NSDictionary *ShimGetAudioTelemetry(void) {
         @"personalized_hrtf_active": @(persHRTF != 0),
         @"spatial_audio_capable": @(cap),
         @"ios18_head_tracking_supported": @(ios18),
+        @"channel_dbfs": dbfsArr,
+        @"active_channel_mask": @(activeMask),
     };
 }
 

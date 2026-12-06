@@ -427,3 +427,37 @@ EXPORT void (*signal(int sig, void (*h)(int)))(int) {
     sigemptyset(&act.sa_mask);
     return sigaction(sig, &act, &old) == 0 ? old.sa_handler : SIG_ERR;
 }
+
+typedef struct {
+    uint32_t platform;
+    uint32_t version;
+} shim_dyld_build_version_t;
+
+// macOS guest frameworks (e.g. SDL2 SDL_mfijoystick.m @available(macOS 11.0, *))
+// call __isPlatformVersionAtLeast -> _availability_version_check(1, {PLATFORM_MACOS=1, ver}).
+// iOS's libSystem returns false for PLATFORM_MACOS, silently disabling GCController.haptics
+// (SDL_RumbleMotor) and modern Xbox/DualSense profiles. Map current iOS to equivalent macOS.
+EXPORT bool _availability_version_check(uint32_t count, const shim_dyld_build_version_t versions[]) {
+    if (count == 0 || !versions) return false;
+    static bool (*real_check)(uint32_t, const shim_dyld_build_version_t *) = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        real_check = (bool (*)(uint32_t, const shim_dyld_build_version_t *))dlsym(RTLD_NEXT, "_availability_version_check");
+    });
+    NSOperatingSystemVersion os = NSProcessInfo.processInfo.operatingSystemVersion;
+    uint32_t macMaj = (os.majorVersion >= 26)
+        ? (uint32_t)os.majorVersion
+        : (uint32_t)((os.majorVersion > 3) ? (os.majorVersion - 3) : 15);
+    uint32_t macMin = (uint32_t)(os.minorVersion >= 0 ? os.minorVersion : 0);
+    uint32_t macPat = (uint32_t)(os.patchVersion >= 0 ? os.patchVersion : 0);
+    uint32_t curMacVer = (macMaj << 16) | ((macMin & 0xFFu) << 8) | (macPat & 0xFFu);
+
+    for (uint32_t i = 0; i < count; i++) {
+        if (versions[i].platform == 1u) {
+            if (curMacVer >= versions[i].version) return true;
+        } else if (real_check) {
+            if (real_check(1u, &versions[i])) return true;
+        }
+    }
+    return false;
+}

@@ -13,6 +13,8 @@
 #import <sys/utsname.h>
 #import <time.h>
 
+#import "DevicePerfProfile.h"
+
 #if !defined(SHIM_PACING_UNIT_TEST)
 #import <TargetConditionals.h>
 #import <dlfcn.h>
@@ -55,6 +57,9 @@ __attribute__((unused)) static double ShimOutputMinDuration(int cap, BOOL emitMi
     double hz = (maxHz >= 30.0) ? maxHz : 60.0;
     double vsync = 1.0 / hz;
     if (cap > 0) {
+        if (cap == 80 && !emitMid && hz >= 100.0) {
+            return 2.5 / 240.0; /* ~10.417ms: snaps onto 3/240s = 80Hz LTPO ProMotion bin */
+        }
         double targetOutHz = emitMid ? fmin((double)(cap * 2), hz) : fmin((double)cap, hz);
         int vsyncsPerOut = (int)llround(hz / fmax(targetOutHz, 1.0));
         if (vsyncsPerOut < 1) vsyncsPerOut = 1;
@@ -80,9 +85,14 @@ __attribute__((unused)) static uint64_t ShimComputeCapTargetTicks(uint64_t *ioNe
     if (cap <= 0 || !ioNextFrameMach) return nowTicks;
     double hz = (maxHz >= 30.0) ? maxHz : 60.0;
     double vsync = 1.0 / hz;
-    int capDiv = (int)llround(hz / (double)cap);
-    if (capDiv < 1) capDiv = 1;
-    double interval = (double)capDiv * vsync;
+    double interval;
+    if (cap == 80 && hz >= 100.0) {
+        interval = 1.0 / 80.0;
+    } else {
+        int capDiv = (int)llround(hz / (double)cap);
+        if (capDiv < 1) capDiv = 1;
+        interval = (double)capDiv * vsync;
+    }
     uint64_t intervalTicks = ShimSecToMachTicks(interval);
     uint64_t maxSlackTicks = intervalTicks / 6;
     uint64_t next = *ioNextFrameMach;
@@ -365,10 +375,17 @@ typedef struct {
 __attribute__((unused)) static ShimDisplayRecommendation ShimRecommendForDisplay(unsigned pxW, unsigned pxH, double hz) {
     unsigned longW = (pxW >= pxH) ? pxW : pxH;
     unsigned shortH = (pxW >= pxH) ? pxH : pxW;
+    uint64_t pixels = (uint64_t)longW * (uint64_t)shortH;
     ShimDisplayRecommendation rec = {0};
-    if (longW >= 3200) {
+    if (longW >= 3200 || pixels >= 6000000ULL) {
         rec.upscaleMode = ShimUpscalePerformance;
         rec.scale = 0.50;
+    } else if (pixels >= 4500000ULL) {
+        rec.upscaleMode = ShimUpscaleBalanced;
+        rec.scale = 0.67;
+    } else if (longW >= 2300 || pixels >= 2700000ULL) {
+        rec.upscaleMode = ShimUpscaleQuality;
+        rec.scale = 0.75;
     } else {
         rec.upscaleMode = ShimUpscaleOff;
         rec.scale = 1.0;
@@ -399,6 +416,7 @@ static const char *const kEnhancerMSLSource =
 "    uint algo;\n"
 "    float satBoost;\n"
 "    uint debandMode;\n"
+"    uint outputPQ;\n"
 "};\n"
 "\n"
 "struct RCASUniforms {\n"
@@ -434,7 +452,7 @@ static const char *const kEnhancerMSLSource =
 "\n"
 "static inline float3 enh_sample_percep(texture2d<half, access::sample> tex, float2 uv, uint inputIsLinear) {\n"
 "    float3 c = float3(tex.sample(kLinClamp, clamp(uv, 0.0f, 1.0f)).rgb);\n"
-"    return (inputIsLinear != 0u) ? enh_linear_to_srgb(c) : clamp(c, 0.0f, 1.0f);\n"
+"    return (inputIsLinear != 0u) ? sqrt(clamp(c, 0.0f, 1.0f)) : clamp(c, 0.0f, 1.0f);\n"
 "}\n"
 "\n"
 "static inline float3 enh_deband_perceptual(\n"
@@ -515,6 +533,24 @@ static const char *const kEnhancerMSLSource =
 "    return clamp(outRGB, float3(0.0f), float3(u.headroom));\n"
 "}\n"
 "\n"
+"static inline float3 enh_linear709_to_pq2020(float3 lin709) {\n"
+"    float3 lin = max(lin709, float3(0.0f));\n"
+"    float3 lin2020 = float3(\n"
+"        dot(lin, float3(0.6274040f, 0.3292820f, 0.0433136f)),\n"
+"        dot(lin, float3(0.0690970f, 0.9195400f, 0.0113612f)),\n"
+"        dot(lin, float3(0.0163916f, 0.0880132f, 0.8955950f))\n"
+"    );\n"
+"    float3 y = clamp(lin2020 * (203.0f / 10000.0f), 0.0f, 1.0f);\n"
+"    const float m1 = 2610.0f / 16384.0f;\n"
+"    const float m2 = 2523.0f / 32.0f;\n"
+"    const float c1 = 3424.0f / 4096.0f;\n"
+"    const float c2 = 2413.0f / 128.0f;\n"
+"    const float c3 = 2392.0f / 128.0f;\n"
+"    float3 ym1 = pow(max(y, 1e-7f), m1);\n"
+"    float3 pq = pow((c1 + c2 * ym1) / (1.0f + c3 * ym1), m2);\n"
+"    return select(float3(0.0f), pq, y > 1e-7f);\n"
+"}\n"
+"\n"
 "kernel void enh_autohdr_present(\n"
 "    texture2d<half, access::sample> inTex [[texture(0)]],\n"
 "    texture2d<half, access::write> outTex [[texture(1)]],\n"
@@ -532,10 +568,14 @@ static const char *const kEnhancerMSLSource =
 "        rgb = enh_srgb_to_linear(rgb);\n"
 "    }\n"
 "    if (u.engaged == 0) {\n"
-"        outTex.write(half4(half3(max(rgb, float3(0.0f))), 1.0h), gid);\n"
+"        float3 outLin = max(rgb, float3(0.0f));\n"
+"        float3 outC = (u.outputPQ != 0u) ? enh_linear709_to_pq2020(outLin) : outLin;\n"
+"        outTex.write(half4(half3(outC), 1.0h), gid);\n"
 "        return;\n"
 "    }\n"
-"    outTex.write(half4(half3(enh_apply_autohdr(rgb, u)), 1.0h), gid);\n"
+"    float3 hdrLin = enh_apply_autohdr(rgb, u);\n"
+"    float3 outC = (u.outputPQ != 0u) ? enh_linear709_to_pq2020(hdrLin) : hdrLin;\n"
+"    outTex.write(half4(half3(outC), 1.0h), gid);\n"
 "}\n"
 "\n"
 "kernel void enh_autohdr_mirror_fit(\n"
@@ -577,10 +617,14 @@ static const char *const kEnhancerMSLSource =
 "        rgb = enh_srgb_to_linear(rgb);\n"
 "    }\n"
 "    if (u.engaged == 0) {\n"
-"        outTex.write(half4(half3(max(rgb, float3(0.0f))), 1.0h), gid);\n"
+"        float3 outLin = max(rgb, float3(0.0f));\n"
+"        float3 outC = (u.outputPQ != 0u) ? enh_linear709_to_pq2020(outLin) : outLin;\n"
+"        outTex.write(half4(half3(outC), 1.0h), gid);\n"
 "        return;\n"
 "    }\n"
-"    outTex.write(half4(half3(enh_apply_autohdr(rgb, u)), 1.0h), gid);\n"
+"    float3 hdrLin = enh_apply_autohdr(rgb, u);\n"
+"    float3 outC = (u.outputPQ != 0u) ? enh_linear709_to_pq2020(hdrLin) : hdrLin;\n"
+"    outTex.write(half4(half3(outC), 1.0h), gid);\n"
 "}\n"
 "\n"
 "kernel void enh_rcas_sharpen(\n"
@@ -763,7 +807,7 @@ static const char *const kEnhancerMSLSource =
 "    half diff = dot(abs(mPrev.rgb - mCurr.rgb), half3(0.3333h));\n"
 "    half conf = clamp(1.0h - smoothstep(0.08h, 0.35h, diff), 0.0h, 1.0h);\n"
 "    half4 warped = (mPrev + mCurr) * 0.5h;\n"
-"    half4 blend = mix((cPrev + cCurr) * 0.5h, warped, conf);\n"
+"    half4 blend = mix(cCurr, warped, conf);\n"
 "    outTex.write(blend, gid);\n"
 "}\n";
 
@@ -789,10 +833,46 @@ static atomic_int gUpscaleMode = ShimUpscaleAuto;
 static atomic_int gSharpnessMode = ShimSharpnessMedium;
 static atomic_int gNativeMetalFXPassthrough = 1;
 static atomic_int gFrameGenMode = ShimFrameGenOff;
-static atomic_int gFrameCap = 0;
+static atomic_int gFrameCap = 60;
+static atomic_int gFrameCapRawSetting = -1; /* -1=auto, 0=unlim, 30/60/80/120 */
 static atomic_int gAutoHDRMode = ShimAutoHDROff;
 static atomic_int gDebandMode = ShimDebandLow;
 static atomic_int gExtDisplayMode = ShimExtDisplayTVOnly;
+
+static NSString *gActivePerfGameId = nil;
+static atomic_int gSteamDemandScore = 0;
+static char gSteamRecGpu[144] = "";
+static atomic_uint gGpuSampleCounter = 0;
+static atomic_uint gLastGuestGpuUs = 0;
+static atomic_uint gLastPostGpuUs = 0;
+static double gGpuMsEma = 0.0;
+static pthread_mutex_t gPerfAdvMu = PTHREAD_MUTEX_INITIALIZER;
+static CFAbsoluteTime gSessionStartAbsTime = 0;
+static int gQualifyingBoostSamples = 0;
+static BOOL gBoostPromptHandled = NO;
+static CFAbsoluteTime gLastAdvisorPollAbsTime = 0;
+
+typedef struct {
+    double fps;
+    double frameMs;
+    double cpuPercent;
+    double memMB;
+    double availMB;
+    double limitMB;
+    int threads;
+    int thermalState;
+    int controllers;
+} ShimEnhStatsSnap;
+
+extern void ShimGetStatsSnapshot(ShimEnhStatsSnap *outSnap) __attribute__((weak_import));
+
+static void ShimRecordGpuSampleTimes(double guestMs, double postMs) {
+    double total = guestMs + postMs;
+    if (total <= 0.01 || total >= 250.0) return;
+    pthread_mutex_lock(&gPerfAdvMu);
+    gGpuMsEma = (gGpuMsEma <= 0.0) ? total : (gGpuMsEma * 0.75 + total * 0.25);
+    pthread_mutex_unlock(&gPerfAdvMu);
+}
 
 static IMP gOrigNewTemporalScaler = NULL;
 static IMP gOrigTemporalEncode = NULL;
@@ -1034,6 +1114,21 @@ static const char *ShimMachineName(void) {
     return buf;
 }
 
+static double ShimEffectiveDisplayHz(double reportedHz) {
+    double hz = (reportedHz >= 30.0) ? reportedHz : 60.0;
+    NSProcessInfo *pi = NSProcessInfo.processInfo;
+    if (pi.isLowPowerModeEnabled || pi.thermalState >= NSProcessInfoThermalStateSerious) {
+        hz = fmin(hz, 60.0);
+    }
+    if (strncmp(ShimMachineName(), "iPhone", 6) == 0) {
+        id flag = NSBundle.mainBundle.infoDictionary[@"CADisableMinimumFrameDurationOnPhone"];
+        if (![flag respondsToSelector:@selector(boolValue)] || ![flag boolValue]) {
+            hz = fmin(hz, 60.0);
+        }
+    }
+    return hz;
+}
+
 static void ShimRefreshScreenSnapshotOnMain(void) {
     UIScreen *mainScr = UIScreen.mainScreen;
     UIScreen *activeScr = mainScr;
@@ -1137,7 +1232,7 @@ static void ShimRefreshScreenSnapshotOnMain(void) {
         next.activeIsExternal = (activeScr != mainScr);
         next.activePotentialEDR = activeScr.potentialEDRHeadroom;
         next.activeCurrentEDR = activeScr.currentEDRHeadroom;
-        next.activeMaxHz = MAX(30.0, (double)activeScr.maximumFramesPerSecond);
+        next.activeMaxHz = ShimEffectiveDisplayHz((double)activeScr.maximumFramesPerSecond);
         next.activeNativeBounds = activeScr.nativeBounds.size;
         next.activeNativeScale = (activeScr.nativeScale > 0.1) ? activeScr.nativeScale : 2.0;
     } else {
@@ -1206,6 +1301,19 @@ static CGColorSpaceRef ShimExtendedLinearSRGBColorspace(void) {
     return cs;
 }
 
+static CGColorSpaceRef ShimITUR2100PQColorspace(void) {
+    static CGColorSpaceRef cs = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        cs = CGColorSpaceCreateWithName(kCGColorSpaceITUR_2100_PQ);
+    });
+    return cs;
+}
+
+static inline BOOL ShimIsHDRDrawableFormat(MTLPixelFormat fmt) {
+    return fmt == MTLPixelFormatRGBA16Float || fmt == MTLPixelFormatBGR10A2Unorm;
+}
+
 typedef struct {
     Class cls;
     IMP present;
@@ -1237,19 +1345,20 @@ static const void *kPendingPresentKey = &kPendingPresentKey;
 static const void *kTelemetryAttachedKey = &kTelemetryAttachedKey;
 static const void *kCapCountedKey = &kCapCountedKey;
 
-// MARK: ProMotion 120Hz Anchor
+// MARK: ProMotion Dynamic Hz Anchor
 
 @interface ShimProMotionAnchor : NSObject
 @property (nonatomic, strong) CADisplayLink *displayLink;
 @property (nonatomic) BOOL shouldRun;
 @property (nonatomic) BOOL backgrounded;
+@property (nonatomic) float targetHz;
 @end
 
 @implementation ShimProMotionAnchor
 + (instancetype)shared {
     static ShimProMotionAnchor *inst;
     static dispatch_once_t once;
-    dispatch_once(&once, ^{ inst = [ShimProMotionAnchor new]; });
+    dispatch_once(&once, ^{ inst = [ShimProMotionAnchor new]; inst.targetHz = 120.0f; });
     return inst;
 }
 - (void)tick:(__unused CADisplayLink *)link {}
@@ -1257,9 +1366,10 @@ static const void *kCapCountedKey = &kCapCountedKey;
     if (self.shouldRun && !self.backgrounded) {
         if (!self.displayLink) {
             self.displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
-            self.displayLink.preferredFrameRateRange = CAFrameRateRangeMake(120, 120, 120);
             [self.displayLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
         }
+        float hz = (self.targetHz >= 100.0f) ? 120.0f : ((self.targetHz >= 70.0f) ? 80.0f : 60.0f);
+        self.displayLink.preferredFrameRateRange = CAFrameRateRangeMake(hz, hz, hz);
         self.displayLink.paused = NO;
     } else if (self.displayLink) {
         self.displayLink.paused = YES;
@@ -1268,12 +1378,18 @@ static const void *kCapCountedKey = &kCapCountedKey;
 @end
 
 static void ShimUpdateProMotionAnchor(void) {
-    BOOL want = (gMaxHz >= 100.0) &&
-                (atomic_load_explicit(&gFrameCap, memory_order_acquire) > 0 ||
-                 atomic_load_explicit(&gFrameGenMode, memory_order_acquire) != ShimFrameGenOff);
+    int cap = atomic_load_explicit(&gFrameCap, memory_order_acquire);
+    int fg = atomic_load_explicit(&gFrameGenMode, memory_order_acquire);
+    BOOL want = (gMaxHz >= 100.0) && (cap > 0 || fg != ShimFrameGenOff);
+    float hz = 120.0f;
+    if (fg == ShimFrameGenOff) {
+        if (cap == 80) hz = 80.0f;
+        else if (cap == 60 || cap == 30) hz = 60.0f;
+    }
     dispatch_async(dispatch_get_main_queue(), ^{
         ShimProMotionAnchor *a = [ShimProMotionAnchor shared];
         a.shouldRun = want;
+        a.targetHz = hz;
         [a syncOnMainThread];
     });
 }
@@ -1295,10 +1411,35 @@ static int ShimParseFrameGen(NSString *s) {
     return ShimFrameGenOff;
 }
 
+/* Returns: -1 = auto (device/Steam smart default), 0 = unlimited, or 30/60/80/120. */
 static int ShimParseFrameCap(NSString *s) {
-    int v = s ? s.intValue : 0;
-    if (v == 30 || v == 60) return v;
-    return 0;
+    if (!s || !s.length) return -1;
+    NSString *m = s.lowercaseString;
+    if ([m isEqualToString:@"auto"]) return -1;
+    if ([m isEqualToString:@"0"] || [m isEqualToString:@"off"] || [m isEqualToString:@"unlim"] || [m isEqualToString:@"unlimited"]) return 0;
+    int v = s.intValue;
+    if (v == 30 || v == 60 || v == 80 || v == 120) return v;
+    return -1;
+}
+
+static const char *ShimFrameCapRawName(int rawCap) {
+    if (rawCap < 0) return "auto";
+    switch (rawCap) {
+        case 30: return "30";
+        case 60: return "60";
+        case 80: return "80";
+        case 120: return "120";
+        default: return "0";
+    }
+}
+
+static int ShimResolveEffectiveFrameCap(int rawCap, const char *hwMachine, double screenHz, int steamDemand) {
+    if (rawCap >= 0) {
+        if (screenHz > 24.0 && screenHz < 100.0 && rawCap > 60) return 60;
+        return rawCap;
+    }
+    ShimDevicePerfProfile prof = shim_lookup_device_perf(hwMachine, screenHz);
+    return shim_recommend_initial_fps_cap(&prof, screenHz, steamDemand);
 }
 
 static int ShimParseAutoHDR(NSString *s) {
@@ -1448,14 +1589,37 @@ void ShimEnhancerReloadSettings(void) {
     }
 
     const char *fEnv = getenv("SHIM_FRAMEGEN_MODE");
-    NSString *fStr = (fEnv && fEnv[0]) ? @(fEnv) : [ud stringForKey:@"MCFrameGenMode"];
-    int fMode = ShimParseFrameGen(fStr);
-
-    const char *cEnv = getenv("SHIM_FRAME_CAP");
-    NSString *cStr = (cEnv && cEnv[0]) ? @(cEnv) : [ud stringForKey:@"MCFrameCap"];
-    int cMode = ShimParseFrameCap(cStr);
+    int fMode = ShimFrameGenOff;
+    if (fEnv && fEnv[0]) {
+        fMode = ShimParseFrameGen(@(fEnv));
+    } else if ([ud objectForKey:@"MCFrameGenMode"] != nil) {
+        fMode = ShimParseFrameGen([ud stringForKey:@"MCFrameGenMode"]);
+    }
 
     ShimScreenSnapshot snap = ShimGetScreenSnapshot();
+    unsigned twCap = 2388, thCap = 1668;
+    double thzCap = 120.0;
+    ShimEffectiveTargetScreen(snap, &twCap, &thCap, &thzCap, NULL);
+
+    NSString *gameCapOverride = nil;
+    pthread_mutex_lock(&gPerfAdvMu);
+    NSString *gid = gActivePerfGameId;
+    pthread_mutex_unlock(&gPerfAdvMu);
+    if (gid.length > 0) {
+        NSDictionary *perGameCaps = [ud dictionaryForKey:@"MCPerGameFrameCaps"];
+        id gVal = perGameCaps[gid];
+        if ([gVal isKindOfClass:NSString.class] && [gVal length] > 0) {
+            gameCapOverride = (NSString *)gVal;
+        }
+    }
+
+    const char *cEnv = getenv("SHIM_FRAME_CAP");
+    NSString *cStr = (cEnv && cEnv[0]) ? @(cEnv)
+        : (gameCapOverride ? gameCapOverride
+        : ([ud objectForKey:@"MCFrameCap"] != nil ? [ud stringForKey:@"MCFrameCap"] : @"auto"));
+    int rawCap = ShimParseFrameCap(cStr);
+    int steamDemand = atomic_load_explicit(&gSteamDemandScore, memory_order_acquire);
+    int cMode = ShimResolveEffectiveFrameCap(rawCap, snap.hwMachine, thzCap, steamDemand);
     int pProf = ShimDetectPanelProfile(snap.hwMachine, snap.activeIsExternal, snap.activePotentialEDR);
     int recHdr = ShimRecommendAutoHDRForPanel(pProf, snap.activePotentialEDR);
     const char *hEnv = getenv("SHIM_AUTO_HDR");
@@ -1463,8 +1627,7 @@ void ShimEnhancerReloadSettings(void) {
         ([ud objectForKey:@"MCAutoHDRMode"] != nil ? ShimParseAutoHDR([ud stringForKey:@"MCAutoHDRMode"]) : recHdr);
 
     const char *dbEnv = getenv("SHIM_DEBAND_MODE");
-    NSString *relCh = [[NSBundle.mainBundle.infoDictionary[@"MCReleaseChannel"] ?: @"beta" description] lowercaseString];
-    NSString *defaultDb = [relCh isEqualToString:@"stable"] ? @"off" : @"low";
+    NSString *defaultDb = @"off";
     NSString *dbStr = (dbEnv && dbEnv[0]) ? @(dbEnv) :
         ([ud objectForKey:@"MCDebandMode"] != nil ? [ud stringForKey:@"MCDebandMode"] : defaultDb);
     int dbMode = ShimParseDeband(dbStr);
@@ -1478,6 +1641,7 @@ void ShimEnhancerReloadSettings(void) {
     atomic_store_explicit(&gSharpnessMode, sharpMode, memory_order_release);
     atomic_store_explicit(&gNativeMetalFXPassthrough, tPass, memory_order_release);
     atomic_store_explicit(&gFrameGenMode, fMode, memory_order_release);
+    atomic_store_explicit(&gFrameCapRawSetting, rawCap, memory_order_release);
     atomic_store_explicit(&gFrameCap, cMode, memory_order_release);
     atomic_store_explicit(&gAutoHDRMode, hMode, memory_order_release);
     atomic_store_explicit(&gDebandMode, dbMode, memory_order_release);
@@ -1531,7 +1695,7 @@ NSString *ShimEnhancerSummary(void) {
         : resText;
     NSString *shText = (sh == ShimSharpnessHigh) ? ShimEnhLoc(@"·RCAS高", @"·RCAS Hi")
         : (sh == ShimSharpnessMedium ? ShimEnhLoc(@"·RCAS中", @"·RCAS Med") : @"");
-    NSString *capText = (c == 30) ? @"30" : (c == 60 ? @"60" : ShimEnhLoc(@"不限", @"Unlim"));
+    NSString *capText = (c > 0) ? [NSString stringWithFormat:@"%d", c] : ShimEnhLoc(@"不限", @"Unlim");
     NSString *fText = (f == ShimFrameGenOff) ? ShimEnhLoc(@"关闭", @"Off")
         : (f == ShimFrameGenForce2x ? ShimEnhLoc(@"强制2×", @"Force 2×") : ShimEnhLoc(@"开启2×", @"On 2×"));
     NSString *dbText = (h != ShimAutoHDROff && db != ShimDebandOff)
@@ -1890,6 +2054,7 @@ typedef struct {
     uint32_t algo;
     float satBoost;
     uint32_t debandMode;
+    uint32_t outputPQ;
 } ShimAutoHDRUniforms;
 
 typedef struct {
@@ -1946,7 +2111,7 @@ static void ShimEncodeOutputToDrawable(id<MTLCommandBuffer> cb,
                                        id<MTLTexture> dstTex,
                                        const ShimAutoHDRParams *hdr) {
     if (!cb || !srcTex || !dstTex) return;
-    BOOL useShader = (hdr && hdr->engaged && dstTex.pixelFormat == MTLPixelFormatRGBA16Float && gPSO_AutoHDR != nil) ||
+    BOOL useShader = (hdr && hdr->engaged && ShimIsHDRDrawableFormat(dstTex.pixelFormat) && gPSO_AutoHDR != nil) ||
                      (srcTex.pixelFormat != dstTex.pixelFormat ||
                       srcTex.width != dstTex.width ||
                       srcTex.height != dstTex.height);
@@ -1968,6 +2133,7 @@ static void ShimEncodeOutputToDrawable(id<MTLCommandBuffer> cb,
         u.satBoost = (hdr && hdr->engaged) ? hdr->satBoost : 0.0f;
         int dbMode = atomic_load_explicit(&gDebandMode, memory_order_acquire);
         u.debandMode = (u.engaged && ShimIs8BitColorFormat(sf)) ? (uint32_t)dbMode : 0u;
+        u.outputPQ = (dstTex.pixelFormat == MTLPixelFormatBGR10A2Unorm) ? 1u : 0u;
 
         id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
         [ce setComputePipelineState:gPSO_AutoHDR];
@@ -2138,6 +2304,13 @@ NSDictionary *ShimGetAutoHDRTelemetry(void) {
     const char *mName = ShimAutoHDRModeName(hMode);
     int dbMode = atomic_load_explicit(&gDebandMode, memory_order_acquire);
     const char *fgRec = (rec.frameGenMode == ShimFrameGenAuto2x) ? "2x" : "off";
+    ShimDevicePerfProfile devPerf = shim_lookup_device_perf(snap.hwMachine, targetHz);
+    int effCap = atomic_load_explicit(&gFrameCap, memory_order_acquire);
+    int rawCap = atomic_load_explicit(&gFrameCapRawSetting, memory_order_acquire);
+    int steamDem = atomic_load_explicit(&gSteamDemandScore, memory_order_acquire);
+    pthread_mutex_lock(&gPerfAdvMu);
+    double gpuMs = gGpuMsEma;
+    pthread_mutex_unlock(&gPerfAdvMu);
     return @{
         @"mode": @(mName),
         @"deband": @(ShimDebandModeName(dbMode)),
@@ -2145,6 +2318,12 @@ NSDictionary *ShimGetAutoHDRTelemetry(void) {
         @"state_name": @(ShimAutoHDRStateName(hState)),
         @"panel_profile": @(ShimPanelProfileName(profile)),
         @"hw_machine": @(snap.hwMachine),
+        @"soc_name": @(devPerf.socName),
+        @"gpu_equiv": @(devPerf.gpuEquiv),
+        @"effective_frame_cap": @(effCap),
+        @"frame_cap_mode": @(ShimFrameCapRawName(rawCap)),
+        @"gpu_ms": @(gpuMs),
+        @"steam_demand_score": @(steamDem),
         @"is_external": @(snap.activeIsExternal),
         @"has_external": @(snap.hasExternalScreen),
         @"screen_w": @(llround(snap.activeNativeBounds.width)),
@@ -2257,7 +2436,10 @@ static void ShimLogEnhanceTelemetryIfDue(void) {
     const char *hName = ShimAutoHDRModeName(hMode);
     const char *tState = tempAct ? "active" : (tempPass ? "on" : "off");
 
-    NSLog(@"SHIM ENHANCE upscale=%s(%lux%lu->%lux%lu scaler=%s rcas=%s temporal=%s) cap=%d fg=%s hdr=%s(%s profile=%s eff=%.2fx curEDR=%.2f potEDR=%.2f ext=%d mode=%s extEDR=%.2f/%.2f) mirror=%d(%uf extEff=%.2fx) render_fps=%.1f out_fps=%.1f hw_fps=%.1f p95=%.1fms mid=%u",
+    pthread_mutex_lock(&gPerfAdvMu);
+    double gpuMsNow = gGpuMsEma;
+    pthread_mutex_unlock(&gPerfAdvMu);
+    NSLog(@"SHIM ENHANCE upscale=%s(%lux%lu->%lux%lu scaler=%s rcas=%s temporal=%s) cap=%d fg=%s hdr=%s(%s profile=%s eff=%.2fx curEDR=%.2f potEDR=%.2f ext=%d mode=%s extEDR=%.2f/%.2f) mirror=%d(%uf extEff=%.2fx) render_fps=%.1f out_fps=%.1f hw_fps=%.1f p95=%.1fms gpu=%.1fms mid=%u",
           uBuf, (unsigned long)gLastInW, (unsigned long)gLastInH,
           (unsigned long)gLastOutW, (unsigned long)gLastOutH,
           sName, ShimSharpnessModeName(sharpMode), tState,
@@ -2265,7 +2447,163 @@ static void ShimLogEnhanceTelemetryIfDue(void) {
           effH, snap.activeCurrentEDR, snap.activePotentialEDR, snap.activeIsExternal ? 1 : 0,
           dName, snap.extCurrentEDR, snap.extPotentialEDR,
           mirReady ? 1 : 0, mfMir, extEffH,
-          rf / elapsed, of / elapsed, hwFps, p95Ms, mf);
+          rf / elapsed, of / elapsed, hwFps, p95Ms, gpuMsNow, mf);
+}
+
+// MARK: Per-Game Performance Profile & Non-Intrusive FPS Boost Advisor
+
+__attribute__((visibility("default")))
+void ShimEnhancerConfigureGame(NSString *gameId, NSString * _Nullable gameName, NSDictionary * _Nullable hardwareProfile) {
+    int dem = 0;
+    NSString *recGpu = @"";
+    if ([hardwareProfile isKindOfClass:NSDictionary.class]) {
+        id ds = hardwareProfile[@"demand_score"];
+        if ([ds respondsToSelector:@selector(intValue)]) dem = [ds intValue];
+        id rg = hardwareProfile[@"recommended_gpu"];
+        if ([rg isKindOfClass:NSString.class]) recGpu = (NSString *)rg;
+    }
+    pthread_mutex_lock(&gPerfAdvMu);
+    gActivePerfGameId = gameId.length ? [gameId copy] : nil;
+    gSessionStartAbsTime = CFAbsoluteTimeGetCurrent();
+    gLastAdvisorPollAbsTime = 0.0;
+    gQualifyingBoostSamples = 0;
+    gBoostPromptHandled = NO;
+    gGpuMsEma = 0.0;
+    snprintf(gSteamRecGpu, sizeof(gSteamRecGpu), "%s", recGpu.UTF8String ?: "");
+    pthread_mutex_unlock(&gPerfAdvMu);
+    atomic_store_explicit(&gSteamDemandScore, dem, memory_order_release);
+    atomic_store_explicit(&gLastPostGpuUs, 0u, memory_order_relaxed);
+    ShimEnhancerReloadSettings();
+
+    ShimScreenSnapshot snap = ShimGetScreenSnapshot();
+    unsigned tw = 2388, th = 1668;
+    double thz = 120.0;
+    ShimEffectiveTargetScreen(snap, &tw, &th, &thz, NULL);
+    ShimDevicePerfProfile dev = shim_lookup_device_perf(snap.hwMachine, thz);
+    int rawCap = atomic_load_explicit(&gFrameCapRawSetting, memory_order_acquire);
+    int effCap = atomic_load_explicit(&gFrameCap, memory_order_acquire);
+    NSLog(@"SHIM PERF PROFILE game=%@(%@) hw=%s soc=%s equiv=%s sustained=%.2f hz=%.0f steam_demand=%d(%s) cap_setting=%s effective_cap=%d",
+          gameId ?: @"-", gameName ?: @"-", snap.hwMachine, dev.socName, dev.gpuEquiv,
+          dev.sustainedFactor, thz, dem, gSteamRecGpu[0] ? gSteamRecGpu : "unknown",
+          ShimFrameCapRawName(rawCap), effCap);
+}
+
+__attribute__((visibility("default")))
+void ShimEnhancerSetGameFrameCap(int cap) {
+    NSString *capStr = @(cap).stringValue;
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    pthread_mutex_lock(&gPerfAdvMu);
+    NSString *gid = gActivePerfGameId;
+    gBoostPromptHandled = YES;
+    pthread_mutex_unlock(&gPerfAdvMu);
+
+    if (gid.length > 0) {
+        NSMutableDictionary *map = [[ud dictionaryForKey:@"MCPerGameFrameCaps"] mutableCopy] ?: [NSMutableDictionary new];
+        map[gid] = capStr;
+        [ud setObject:map forKey:@"MCPerGameFrameCaps"];
+    } else {
+        [ud setObject:capStr forKey:@"MCFrameCap"];
+    }
+    [ud synchronize];
+    ShimEnhancerReloadSettings();
+    NSLog(@"SHIM PERF ADVISOR switched cap -> %d FPS (game=%@)", cap, gid ?: @"global");
+}
+
+__attribute__((visibility("default")))
+void ShimEnhancerDismissFpsSuggestion(void) {
+    pthread_mutex_lock(&gPerfAdvMu);
+    gBoostPromptHandled = YES;
+    pthread_mutex_unlock(&gPerfAdvMu);
+}
+
+__attribute__((visibility("default")))
+int ShimEnhancerPollFpsUpgradeSuggestion(int *outPrimaryCap,
+                                         int *outSecondaryCap,
+                                         double *outGpuMs,
+                                         char *outHintBuf,
+                                         size_t hintBufLen) {
+    if (outPrimaryCap) *outPrimaryCap = 0;
+    if (outSecondaryCap) *outSecondaryCap = 0;
+    if (outGpuMs) *outGpuMs = 0.0;
+    if (outHintBuf && hintBufLen > 0) outHintBuf[0] = '\0';
+
+    int rawCap = atomic_load_explicit(&gFrameCapRawSetting, memory_order_acquire);
+    int effCap = atomic_load_explicit(&gFrameCap, memory_order_acquire);
+    if (rawCap != -1 || (effCap != 60 && effCap != 80)) {
+        return 0;
+    }
+
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    pthread_mutex_lock(&gPerfAdvMu);
+    if (gSessionStartAbsTime <= 0.0) {
+        gSessionStartAbsTime = now;
+        pthread_mutex_unlock(&gPerfAdvMu);
+        return 0;
+    }
+    if (gBoostPromptHandled || (now - gSessionStartAbsTime) < 22.0) {
+        pthread_mutex_unlock(&gPerfAdvMu);
+        return 0;
+    }
+    if (gLastAdvisorPollAbsTime > 0.0 && (now - gLastAdvisorPollAbsTime) < 0.85) {
+        pthread_mutex_unlock(&gPerfAdvMu);
+        return 0;
+    }
+    gLastAdvisorPollAbsTime = now;
+    double gpuMs = gGpuMsEma;
+    pthread_mutex_unlock(&gPerfAdvMu);
+
+    double mediaNow = CACurrentMediaTime();
+    double rFps = 0.0, p95Ms = 0.0;
+    pthread_mutex_lock(&gRingMu);
+    rFps = ShimTsRingFPS(&gRenderRing, mediaNow, 2.0, NULL, NULL);
+    (void)ShimTsRingFPS(&gHwPresentRing, mediaNow, 2.0, NULL, &p95Ms);
+    pthread_mutex_unlock(&gRingMu);
+
+    ShimEnhStatsSnap st = {0};
+    if (ShimGetStatsSnapshot) ShimGetStatsSnapshot(&st);
+    int thermal = (int)NSProcessInfo.processInfo.thermalState;
+    int lowPower = NSProcessInfo.processInfo.isLowPowerModeEnabled ? 1 : 0;
+
+    ShimScreenSnapshot snap = ShimGetScreenSnapshot();
+    unsigned tw = 2388, th = 1668;
+    double thz = 120.0;
+    ShimEffectiveTargetScreen(snap, &tw, &th, &thz, NULL);
+    ShimDevicePerfProfile dev = shim_lookup_device_perf(snap.hwMachine, thz);
+    int steamDem = atomic_load_explicit(&gSteamDemandScore, memory_order_acquire);
+
+    int priCap = 0, secCap = 0;
+    int ok = shim_evaluate_runtime_fps_upgrade(&dev, thz, effCap, steamDem,
+                                               rFps, gpuMs, p95Ms, st.cpuPercent,
+                                               thermal, lowPower, &priCap, &secCap);
+    pthread_mutex_lock(&gPerfAdvMu);
+    if (gBoostPromptHandled) {
+        pthread_mutex_unlock(&gPerfAdvMu);
+        return 0;
+    }
+    if (ok) {
+        gQualifyingBoostSamples++;
+        if (gQualifyingBoostSamples >= 8 && priCap > effCap) {
+            gBoostPromptHandled = YES;
+            pthread_mutex_unlock(&gPerfAdvMu);
+            if (outPrimaryCap) *outPrimaryCap = priCap;
+            if (outSecondaryCap) *outSecondaryCap = secCap;
+            if (outGpuMs) *outGpuMs = gpuMs;
+            if (outHintBuf && hintBufLen > 0) {
+                if (gpuMs > 0.05) {
+                    snprintf(outHintBuf, hintBufLen, "GPU %.1fms · %.0f FPS", gpuMs, rFps);
+                } else {
+                    snprintf(outHintBuf, hintBufLen, "CPU %.0f%% · %.0f FPS", st.cpuPercent, rFps);
+                }
+            }
+            NSLog(@"SHIM PERF ADVISOR triggered upgrade prompt: current=%d -> primary=%d secondary=%d (gpu=%.1fms cpu=%.0f%% fps=%.1f p95=%.1fms)",
+                  effCap, priCap, secCap, gpuMs, st.cpuPercent, rFps, p95Ms);
+            return 1;
+        }
+    } else if (gQualifyingBoostSamples > 0) {
+        gQualifyingBoostSamples--;
+    }
+    pthread_mutex_unlock(&gPerfAdvMu);
+    return 0;
 }
 
 typedef struct {
@@ -2358,7 +2696,7 @@ static void ShimRunMirrorQueueJob(id<MTLDevice> dev,
         [cbM encodeWaitForEvent:gExtMirrorSyncEvent value:waitSeq];
     }
 
-    BOOL dstIsLinear = (dMir.texture.pixelFormat == MTLPixelFormatRGBA16Float);
+    BOOL dstIsLinear = ShimIsHDRDrawableFormat(dMir.texture.pixelFormat);
     BOOL engaged = (extHdrParams.engaged && dstIsLinear);
     pthread_mutex_lock(&gHDRMetaMu);
     gLastExtEffHeadroom = engaged ? (double)extHdrParams.headroom : 1.0;
@@ -2379,6 +2717,7 @@ static void ShimRunMirrorQueueJob(id<MTLDevice> dev,
     u.satBoost = engaged ? extHdrParams.satBoost : 0.0f;
     int dbMode = atomic_load_explicit(&gDebandMode, memory_order_acquire);
     u.debandMode = (engaged && ShimIs8BitColorFormat(sf)) ? (uint32_t)dbMode : 0u;
+    u.outputPQ = (dMir.texture.pixelFormat == MTLPixelFormatBGR10A2Unorm) ? 1u : 0u;
 
     id<MTLComputeCommandEncoder> ceM = [cbM computeCommandEncoder];
     [ceM setComputePipelineState:gPSO_AutoHDRMirror];
@@ -2548,7 +2887,7 @@ static void ShimRunPresentJob(ShimPendingPresent *pending, uint64_t waitVal) {
     BOOL guestNativeHDR = NO;
     int hdrState = ShimAutoHDRStateOff;
     ShimAutoHDRParams hdrParams = ShimEvaluateAutoHDRForLayer(st, layer, NULL, &hdrProfile, &guestNativeHDR, &hdrState);
-    if (hdrParams.engaged && d1.texture.pixelFormat != MTLPixelFormatRGBA16Float) {
+    if (hdrParams.engaged && !ShimIsHDRDrawableFormat(d1.texture.pixelFormat)) {
         hdrParams.engaged = 0;
         hdrState = ShimAutoHDRStateSDRBypass;
     }
@@ -2577,22 +2916,52 @@ static void ShimRunPresentJob(ShimPendingPresent *pending, uint64_t waitVal) {
         st->emaFrameDt = (cap > 0) ? (1.0 / (double)cap) : gVsync;
     } else if (dt > 0.002 && dt < 0.12) {
         st->emaFrameDt = st->emaFrameDt * 0.85 + dt * 0.15;
+        double effHz = ShimEffectiveDisplayHz(gMaxHz);
+        BOOL thermalOrPowerCap = NSProcessInfo.processInfo.isLowPowerModeEnabled ||
+                                 (NSProcessInfo.processInfo.thermalState >= NSProcessInfoThermalStateSerious);
         if (cap == 0 && fgMode == ShimFrameGenAuto2x) {
-            double slowThresh = (gMaxHz >= 100.0) ? 0.0155 : 0.028; // <= ~64.5 FPS on 120Hz
-            if (now - st->firstFrameTime >= 5.0) {
-                if (st->emaFrameDt >= slowThresh) {
-                    if (st->stableSlowFrames < 1000) st->stableSlowFrames++;
-                    if (st->stableSlowFrames >= 45 && !st->autoActive) {
-                        st->autoActive = YES;
-                        st->probeCountdown = 180;
-                    }
-                } else {
+            if (thermalOrPowerCap) {
+                if (st->autoActive) {
+                    st->autoActive = NO;
                     st->stableSlowFrames = 0;
-                    if (st->emaFrameDt < 0.0135) st->autoActive = NO; // > 74 FPS recovers native
+                    st->probeCountdown = 0;
+                    st->probeRemaining = 0;
+                    NSLog(@"SHIM ENHANCE auto-2x paused (thermal/low-power guard)");
+                }
+            } else {
+                double slowThresh = (effHz >= 100.0) ? 0.0138 : 0.028; // <= ~72.5 FPS on 120Hz, <= ~35 FPS on 60Hz
+                if (now - st->firstFrameTime >= 5.0) {
+                    if (st->emaFrameDt >= slowThresh) {
+                        if (st->stableSlowFrames < 1000) st->stableSlowFrames++;
+                        if (st->stableSlowFrames >= 45 && !st->autoActive) {
+                            st->autoActive = YES;
+                            st->probeCountdown = 180;
+                        }
+                    } else {
+                        st->stableSlowFrames = 0;
+                        if (st->emaFrameDt < (effHz >= 100.0 ? 0.0112 : 0.024)) st->autoActive = NO;
+                    }
                 }
             }
             if (st->autoActive) {
-                if (st->probeRemaining > 0) {
+                double rFpsNow = 0.0, hwFpsNow = 0.0;
+                pthread_mutex_lock(&gRingMu);
+                rFpsNow = ShimTsRingFPS(&gRenderRing, now, 1.5, NULL, NULL);
+                hwFpsNow = ShimTsRingFPS(&gHwPresentRing, now, 1.5, NULL, NULL);
+                pthread_mutex_unlock(&gRingMu);
+                if (hwFpsNow > 10.0 && hwFpsNow <= 65.0 && rFpsNow > 5.0 && rFpsNow < 38.0) {
+                    st->autoActive = NO;
+                    st->stableSlowFrames = 0;
+                    st->probeCountdown = 0;
+                    st->probeRemaining = 0;
+                    NSLog(@"SHIM ENHANCE auto-2x paused (60Hz ceiling guard: render=%.1f hw=%.1f)", rFpsNow, hwFpsNow);
+                } else if (hwFpsNow >= 68.0 && hwFpsNow <= 85.0) {
+                    st->autoActive = NO;
+                    st->stableSlowFrames = 0;
+                    st->probeCountdown = 0;
+                    st->probeRemaining = 0;
+                    NSLog(@"SHIM ENHANCE auto-2x paused (80Hz ceiling guard: render=%.1f hw=%.1f)", rFpsNow, hwFpsNow);
+                } else if (st->probeRemaining > 0) {
                     st->probeRemaining--;
                 } else if (st->probeCountdown > 0) {
                     st->probeCountdown--;
@@ -2610,7 +2979,18 @@ static void ShimRunPresentJob(ShimPendingPresent *pending, uint64_t waitVal) {
     // Load-shed intermediate frame only when >= 2 jobs are queued; never drop a real frame.
     BOOL queueBusy = atomic_load_explicit(&gPendingPresentJobs, memory_order_relaxed) >= 2;
     BOOL probing = (cap == 0 && fgMode == ShimFrameGenAuto2x && st->probeRemaining > 0);
-    BOOL capMatchesRefresh = (cap > 0 && (double)cap >= gMaxHz - 2.0);
+    double ceilingFpsNow = 0.0;
+    double renderFpsNow = 0.0;
+    if (fgMode != ShimFrameGenOff && cap != 80) {
+        pthread_mutex_lock(&gRingMu);
+        ceilingFpsNow = ShimTsRingFPS(&gHwPresentRing, now, 1.5, NULL, NULL);
+        renderFpsNow = ShimTsRingFPS(&gRenderRing, now, 1.5, NULL, NULL);
+        pthread_mutex_unlock(&gRingMu);
+    }
+    BOOL ceiling80Hit = (cap == 80) ||
+                        (cap == 0 && ceilingFpsNow >= 68.0 && ceilingFpsNow <= 85.0) ||
+                        (cap == 60 && ceilingFpsNow >= 68.0 && ceilingFpsNow <= 85.0 && renderFpsNow <= 52.0);
+    BOOL capMatchesRefresh = (cap > 0 && (double)cap >= gMaxHz - 2.0) || ceiling80Hit;
     BOOL wantMid = !capMatchesRefresh && (fgMode != ShimFrameGenOff) && !probing &&
                    (fgMode == ShimFrameGenForce2x || cap > 0 || st->autoActive);
     BOOL needLuma = (fgMode != ShimFrameGenOff) && computeOk &&
@@ -2779,7 +3159,9 @@ static void ShimRunPresentJob(ShimPendingPresent *pending, uint64_t waitVal) {
         atomic_store_explicit(&gUsedMetalFX, 0, memory_order_relaxed);
     }
 
-    BOOL emitMid = wantMid && !queueBusy && computeOk && st->hasPrevFrame &&
+    id<MTLTexture> realSrcCheck = st->currColorView ?: st->currColor;
+    BOOL canConvertFmt = (realSrcCheck && d1.texture.pixelFormat == realSrcCheck.pixelFormat) || (gPSO_AutoHDR != nil);
+    BOOL emitMid = wantMid && !queueBusy && computeOk && canConvertFmt && st->hasPrevFrame &&
                    st->prevColor && st->midColor && st->currLuma && st->prevLuma;
     double outMinDur = ShimOutputMinDuration(cap, emitMid, st->emaFrameDt, gMaxHz);
 
@@ -2803,7 +3185,11 @@ static void ShimRunPresentJob(ShimPendingPresent *pending, uint64_t waitVal) {
 
     // Release proxy renderPool slot only after cb1 completes reading inRaw/inTex on the GPU.
     if (emitMid) {
-        [cb1 addCompletedHandler:^(__unused id<MTLCommandBuffer> b) {
+        [cb1 addCompletedHandler:^(id<MTLCommandBuffer> b) {
+            double gs = b.GPUStartTime, ge = b.GPUEndTime;
+            if (ge > gs && (ge - gs) < 0.25) {
+                atomic_store_explicit(&gLastPostGpuUs, (unsigned int)llround((ge - gs) * 1e6), memory_order_relaxed);
+            }
             [proxy markConsumed];
         }];
         // Synthesize interpolated mid frame on cb1 -> present d1 with outMinDur.
@@ -2835,8 +3221,7 @@ static void ShimRunPresentJob(ShimPendingPresent *pending, uint64_t waitVal) {
         id<MTLTexture> realSrcView = st->currColorView ?: st->currColor;
         id<CAMetalDrawable> d2 = ((id (*)(id, SEL))gOrigNextDrawable)(layer, @selector(nextDrawable));
         BOOL d2FmtOk = d2 && d2.texture &&
-                       (d2.texture.pixelFormat == realSrcView.pixelFormat ||
-                        (hdrParams.engaged && d2.texture.pixelFormat == MTLPixelFormatRGBA16Float && gPSO_AutoHDR != nil));
+                       (d2.texture.pixelFormat == realSrcView.pixelFormat || gPSO_AutoHDR != nil);
         if (d2FmtOk && !ShimBgGateIsBlocked() &&
             d2.texture.width == realSrcView.width &&
             d2.texture.height == realSrcView.height) {
@@ -2880,7 +3265,11 @@ static void ShimRunPresentJob(ShimPendingPresent *pending, uint64_t waitVal) {
         } else {
             ShimCallOriginalPresent(cb1, d1, pending.kind, pending.value);
         }
-        [cb1 addCompletedHandler:^(__unused id<MTLCommandBuffer> b) {
+        [cb1 addCompletedHandler:^(id<MTLCommandBuffer> b) {
+            double gs = b.GPUStartTime, ge = b.GPUEndTime;
+            if (ge > gs && (ge - gs) < 0.25) {
+                atomic_store_explicit(&gLastPostGpuUs, (unsigned int)llround((ge - gs) * 1e6), memory_order_relaxed);
+            }
             [proxy markConsumed];
         }];
         if (hk1 && hk1->commit) ((void (*)(id, SEL))hk1->commit)(cb1, @selector(commit));
@@ -3024,15 +3413,49 @@ static void ShimApplyLayerAutoHDRConfig(CAMetalLayer *layer, ShimLayerState *st,
     pthread_mutex_unlock(&st->mu);
 
     if (enableEDR) {
-        if (gOrigGetPixelFormat && ((MTLPixelFormat (*)(id, SEL))gOrigGetPixelFormat)(layer, @selector(pixelFormat)) != MTLPixelFormatRGBA16Float) {
-            if (gOrigSetPixelFormat) ((void (*)(id, SEL, MTLPixelFormat))gOrigSetPixelFormat)(layer, @selector(setPixelFormat:), MTLPixelFormatRGBA16Float);
+        BOOL usePQ = NO;
+        MTLPixelFormat finalFmt = MTLPixelFormatRGBA16Float;
+#if !TARGET_OS_SIMULATOR
+        CGColorSpaceRef pqCS = ShimITUR2100PQColorspace();
+        if (pqCS && gOrigGetPixelFormat && gOrigSetPixelFormat) {
+            MTLPixelFormat curFmt = ((MTLPixelFormat (*)(id, SEL))gOrigGetPixelFormat)(layer, @selector(pixelFormat));
+            if (curFmt != MTLPixelFormatBGR10A2Unorm) {
+                @try {
+                    ((void (*)(id, SEL, MTLPixelFormat))gOrigSetPixelFormat)(layer, @selector(setPixelFormat:), MTLPixelFormatBGR10A2Unorm);
+                    curFmt = ((MTLPixelFormat (*)(id, SEL))gOrigGetPixelFormat)(layer, @selector(pixelFormat));
+                } @catch (__unused NSException *e) {
+                    curFmt = MTLPixelFormatInvalid;
+                }
+            }
+            if (curFmt == MTLPixelFormatBGR10A2Unorm) {
+                usePQ = YES;
+                finalFmt = MTLPixelFormatBGR10A2Unorm;
+            }
+        }
+#endif
+        if (!usePQ) {
+            if (gOrigGetPixelFormat && ((MTLPixelFormat (*)(id, SEL))gOrigGetPixelFormat)(layer, @selector(pixelFormat)) != MTLPixelFormatRGBA16Float) {
+                if (gOrigSetPixelFormat) ((void (*)(id, SEL, MTLPixelFormat))gOrigSetPixelFormat)(layer, @selector(setPixelFormat:), MTLPixelFormatRGBA16Float);
+            }
+            finalFmt = MTLPixelFormatRGBA16Float;
         }
         if (gOrigGetWantsEDR && !((BOOL (*)(id, SEL))gOrigGetWantsEDR)(layer, @selector(wantsExtendedDynamicRangeContent))) {
             if (gOrigSetWantsEDR) ((void (*)(id, SEL, BOOL))gOrigSetWantsEDR)(layer, @selector(setWantsExtendedDynamicRangeContent:), YES);
         }
-        CGColorSpaceRef extLin = ShimExtendedLinearSRGBColorspace();
-        if (extLin && gOrigSetColorspace && layer.colorspace != extLin) {
-            ((void (*)(id, SEL, CGColorSpaceRef))gOrigSetColorspace)(layer, @selector(setColorspace:), extLin);
+        CGColorSpaceRef targetCS = usePQ ? ShimITUR2100PQColorspace() : ShimExtendedLinearSRGBColorspace();
+        if (targetCS && gOrigSetColorspace && layer.colorspace != targetCS) {
+            ((void (*)(id, SEL, CGColorSpaceRef))gOrigSetColorspace)(layer, @selector(setColorspace:), targetCS);
+        }
+        if (layer.framebufferOnly) layer.framebufferOnly = NO;
+
+        static __weak CAMetalLayer *sLastHdrLogLayer = nil;
+        static MTLPixelFormat sLastHdrLogFmt = MTLPixelFormatInvalid;
+        static BOOL sLastHdrLogPQ = NO;
+        if (sLastHdrLogLayer != layer || sLastHdrLogFmt != finalFmt || sLastHdrLogPQ != usePQ) {
+            sLastHdrLogLayer = layer;
+            sLastHdrLogFmt = finalFmt;
+            sLastHdrLogPQ = usePQ;
+            NSLog(@"SHIM HDR layer configured fmt=%lu pq=%d", (unsigned long)finalFmt, (int)usePQ);
         }
     } else if (currentlyApplied) {
         if (gOrigSetPixelFormat) ((void (*)(id, SEL, MTLPixelFormat))gOrigSetPixelFormat)(layer, @selector(setPixelFormat:), restoreFmt);
@@ -3226,6 +3649,24 @@ static id ShimEnhancerNextDrawable(CAMetalLayer *self, SEL _cmd) {
     return proxy;
 }
 
+static void ShimAttachGuestGpuTiming(id cbObj) {
+    id<MTLCommandBuffer> mcb = (id<MTLCommandBuffer>)cbObj;
+    if (!mcb) return;
+    unsigned int seq = atomic_fetch_add_explicit(&gGpuSampleCounter, 1u, memory_order_relaxed);
+    if ((seq & 3u) != 0u) return;
+    [mcb addCompletedHandler:^(id<MTLCommandBuffer> b) {
+        double gStart = b.GPUStartTime;
+        double gEnd = b.GPUEndTime;
+        if (gEnd > gStart && (gEnd - gStart) < 0.25) {
+            double guestMs = (gEnd - gStart) * 1000.0;
+            double postMs = ShimUpscaleOrFrameGenActive()
+                ? ((double)atomic_load_explicit(&gLastPostGpuUs, memory_order_relaxed) / 1000.0)
+                : 0.0;
+            ShimRecordGpuSampleTimes(guestMs, postMs);
+        }
+    }];
+}
+
 static void ShimRecordPendingPresent(id cb, id drawable, ShimPresentKind kind, CFTimeInterval val) {
     if ([drawable isKindOfClass:ShimProxyDrawable.class]) {
         ShimPendingPresent *p = [ShimPendingPresent new];
@@ -3240,6 +3681,7 @@ static void ShimRecordPendingPresent(id cb, id drawable, ShimPresentKind kind, C
 
 static void ShimEnhancerPresent(id self, SEL _cmd, id drawable) {
     if (![drawable isKindOfClass:ShimProxyDrawable.class]) {
+        ShimAttachGuestGpuTiming(self);
         ShimCBHook *hk = ShimHookForCB(self);
         int cap = atomic_load_explicit(&gFrameCap, memory_order_acquire);
         if (!ShimEnhancerIsActive() && cap > 0 && drawable && hk && hk->presentMinDur) {
@@ -3257,6 +3699,7 @@ static void ShimEnhancerPresent(id self, SEL _cmd, id drawable) {
 
 static void ShimEnhancerPresentAtTime(id self, SEL _cmd, id drawable, CFTimeInterval t) {
     if (![drawable isKindOfClass:ShimProxyDrawable.class]) {
+        ShimAttachGuestGpuTiming(self);
         ShimCBHook *hk = ShimHookForCB(self);
         int cap = atomic_load_explicit(&gFrameCap, memory_order_acquire);
         if (!ShimEnhancerIsActive() && cap > 0 && drawable && hk && hk->presentMinDur) {
@@ -3274,6 +3717,7 @@ static void ShimEnhancerPresentAtTime(id self, SEL _cmd, id drawable, CFTimeInte
 
 static void ShimEnhancerPresentMinDur(id self, SEL _cmd, id drawable, CFTimeInterval d) {
     if (![drawable isKindOfClass:ShimProxyDrawable.class]) {
+        ShimAttachGuestGpuTiming(self);
         ShimCBHook *hk = ShimHookForCB(self);
         int cap = atomic_load_explicit(&gFrameCap, memory_order_acquire);
         if (!ShimEnhancerIsActive() && cap > 0 && drawable && hk && hk->presentMinDur) {
@@ -3329,6 +3773,7 @@ static void ShimEnhancerCommit(id self, SEL _cmd) {
             [mcb encodeSignalEvent:gSyncEvent value:waitVal];
             pthread_mutex_unlock(&gSyncMu);
         }
+        ShimAttachGuestGpuTiming(self);
         if (hk && hk->commit) ((void (*)(id, SEL))hk->commit)(self, _cmd);
         pending.submitTime = CACurrentMediaTime();
         ShimEnqueuePresent(pending, waitVal);
@@ -3417,8 +3862,7 @@ __attribute__((constructor)) static void ShimMetalEnhancerInit(void) {
         return;
     }
 
-    double maxHz = UIScreen.mainScreen.maximumFramesPerSecond;
-    if (maxHz < 30.0) maxHz = 60.0;
+    double maxHz = ShimEffectiveDisplayHz(UIScreen.mainScreen.maximumFramesPerSecond);
     gMaxHz = maxHz;
     gVsync = 1.0 / maxHz;
 

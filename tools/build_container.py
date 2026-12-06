@@ -213,6 +213,7 @@ def main():
         LSSupportsOpeningDocumentsInPlace=True,
         NSLocalNetworkUsageDescription="Receive packed game bundles, signing certificates, and presets over your local network from the Companion app.",
         LSSupportsGameMode=True,
+        CADisableMinimumFrameDurationOnPhone=True,
         GCSupportsGameMode=True,
         GCSupportedGameControllers=[{"ProfileName": "ExtendedGamepad"}],
         GCSupportsControllerUserInteraction=True,

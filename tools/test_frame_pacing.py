@@ -26,6 +26,8 @@ int main(void) {
         assert(Near(ShimOutputMinDuration(60, YES, 1.0/60.0, 120.0), 0.5 / 120.0, 1e-5));   // 4.167ms (1 VSync)
         assert(Near(ShimOutputMinDuration(30, YES, 1.0/30.0, 120.0), 1.5 / 120.0, 1e-5));   // 12.500ms (2 VSyncs)
         assert(Near(ShimOutputMinDuration(60, NO,  1.0/60.0, 120.0), 1.5 / 120.0, 1e-5));   // 12.500ms (2 VSyncs)
+        assert(Near(ShimOutputMinDuration(80, NO,  1.0/80.0, 120.0), 2.5 / 240.0, 1e-5));   // 10.417ms (80Hz LTPO bin)
+        assert(Near(ShimOutputMinDuration(120, NO, 1.0/120.0, 120.0), 0.5 / 120.0, 1e-5));  // 4.167ms (120Hz)
         assert(Near(ShimOutputMinDuration(30, NO,  1.0/30.0, 120.0), 3.5 / 120.0, 1e-5));   // 29.167ms (4 VSyncs)
 
         assert(Near(ShimOutputMinDuration(30, YES, 1.0/30.0, 60.0),  0.5 / 60.0,  1e-5));   // 8.333ms (1 VSync)
@@ -61,6 +63,12 @@ int main(void) {
         uint64_t f3Now = target2 + ShimSecToMachTicks(0.0015);
         uint64_t target3 = ShimComputeCapTargetTicks(&nextMach, f3Now, 60, 120.0);
         assert(llabs((long long)(target3 - target2) - (long long)oneFrameTicks) <= (long long)ShimSecToMachTicks(0.0002));
+
+        // 80 FPS CPU limiter targets 12.5ms interval on 120Hz ProMotion
+        uint64_t next80 = 0;
+        uint64_t t80_0 = ShimComputeCapTargetTicks(&next80, 5000000ULL, 80, 120.0);
+        uint64_t t80_1 = ShimComputeCapTargetTicks(&next80, t80_0 + ShimSecToMachTicks(0.002), 80, 120.0);
+        assert(Near(ShimMachTicksToSec(t80_1 - t80_0), 1.0 / 80.0, 0.0003));
 
         // 3. Rolling 1.0s FPS window stability & p95 calculation
         ShimTsRing ring60 = {0};

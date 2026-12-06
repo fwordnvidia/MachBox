@@ -43,6 +43,81 @@ typedef struct {
     float lastSurroundPeak;
 } ShimSurroundDetector;
 
+typedef struct {
+    double sumSq[SHIM_AUDIO_MAX_CHANNELS];
+    float peak[SHIM_AUDIO_MAX_CHANNELS];
+    uint32_t frames;
+    float lastDbfs[SHIM_AUDIO_MAX_CHANNELS];
+    uint8_t lastActiveMask;
+} ShimAudioChannelMeter;
+
+static inline void shim_audio_meter_reset(ShimAudioChannelMeter *m) {
+    if (!m) return;
+    for (uint32_t c = 0u; c < SHIM_AUDIO_MAX_CHANNELS; c++) {
+        m->sumSq[c] = 0.0;
+        m->peak[c] = 0.0f;
+        m->lastDbfs[c] = -96.0f;
+    }
+    m->frames = 0u;
+    m->lastActiveMask = 0u;
+}
+
+static inline void shim_audio_meter_accumulate(ShimAudioChannelMeter *m,
+                                               float *const *planes,
+                                               uint32_t numChannels,
+                                               uint32_t numFrames) {
+    if (!m || !planes || numFrames == 0u) return;
+    uint32_t chCount = (numChannels > SHIM_AUDIO_MAX_CHANNELS) ? SHIM_AUDIO_MAX_CHANNELS : numChannels;
+    for (uint32_t c = 0u; c < chCount; c++) {
+        const float *p = planes[c];
+        if (!p) continue;
+        double sq = 0.0;
+        float pk = m->peak[c];
+        for (uint32_t i = 0u; i < numFrames; i++) {
+            float v = p[i];
+            float av = fabsf(v);
+            if (av > pk) pk = av;
+            sq += (double)v * (double)v;
+        }
+        m->sumSq[c] += sq;
+        m->peak[c] = pk;
+    }
+    if (UINT32_MAX - m->frames >= numFrames) {
+        m->frames += numFrames;
+    } else {
+        m->frames = UINT32_MAX;
+    }
+}
+
+static inline void shim_audio_meter_snapshot(ShimAudioChannelMeter *m,
+                                             float *outDbfs,
+                                             uint8_t *outActiveMask) {
+    if (!m) return;
+    uint32_t n = m->frames;
+    uint8_t mask = 0u;
+    for (uint32_t c = 0u; c < SHIM_AUDIO_MAX_CHANNELS; c++) {
+        float db = -96.0f;
+        if (n > 0u) {
+            double rms = sqrt(m->sumSq[c] / (double)n);
+            if (rms > 1.584893e-5) { /* -96 dBFS */
+                db = (float)(20.0 * log10(rms));
+                if (db > 0.0f) db = 0.0f;
+                if (db < -96.0f) db = -96.0f;
+            }
+            if (m->peak[c] >= SHIM_AUDIO_SURROUND_THRESHOLD) {
+                mask |= (uint8_t)(1u << c);
+            }
+        }
+        m->lastDbfs[c] = db;
+        if (outDbfs) outDbfs[c] = db;
+        m->sumSq[c] = 0.0;
+        m->peak[c] = 0.0f;
+    }
+    m->frames = 0u;
+    m->lastActiveMask = mask;
+    if (outActiveMask) *outActiveMask = mask;
+}
+
 static inline float shim_audio_soft_clamp(float x) {
     if (x > 1.0f) return 1.0f - 0.1f / (1.0f + (x - 1.0f) * 10.0f);
     if (x < -1.0f) return -1.0f + 0.1f / (1.0f + (-x - 1.0f) * 10.0f);
