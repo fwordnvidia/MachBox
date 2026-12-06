@@ -25,6 +25,7 @@ FOUNDATION_EXPORT void MCCheckUpdatesAsync(BOOL force, void (^ _Nullable complet
 @property (nonatomic, strong, readonly) UIView *contentContainer;
 - (instancetype)initWithBlurStyle:(UIBlurEffectStyle)style cornerRadius:(CGFloat)radius;
 - (void)setBorderColor:(UIColor *)color width:(CGFloat)width;
+- (void)setTintBackgroundColor:(UIColor *)color;
 @end
 
 typedef NS_ENUM(NSInteger, MCGlassButtonStyle) {
@@ -52,6 +53,7 @@ typedef NS_ENUM(NSInteger, MCGlassButtonStyle) {
                 symbolName:(nullable NSString *)symbol
                       text:(NSString *)text
                  textColor:(nullable UIColor *)textColor;
+- (void)setTintedAccent:(nullable UIColor *)accent;
 - (void)addTapTarget:(id)target action:(SEL)action;
 @end
 
@@ -61,6 +63,14 @@ typedef NS_ENUM(NSInteger, MCGlassButtonStyle) {
                   subtitle:(nullable NSString *)subtitle
                    artwork:(nullable UIImage *)artwork
                isWideCover:(BOOL)isWideCover
+               needsResign:(BOOL)needsResign
+               accentColor:(UIColor *)accent
+                   focused:(BOOL)focused;
+- (void)configureWithTitle:(NSString *)title
+                 badgeText:(nullable NSString *)badgeText
+                   artwork:(nullable UIImage *)artwork
+               isWideCover:(BOOL)isWideCover
+           isPortraitCover:(BOOL)isPortraitCover
                needsResign:(BOOL)needsResign
                accentColor:(UIColor *)accent
                    focused:(BOOL)focused;

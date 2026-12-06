@@ -3,6 +3,7 @@
 // plus compact KB/Mouse bar and live layout switcher.
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import <QuartzCore/QuartzCore.h>
 #import <GameController/GameController.h>
 #import <objc/runtime.h>
 #include <math.h>
@@ -288,9 +289,21 @@ static GCControllerButtonInput *ShimResolveButton(GCExtendedGamepad *gp, ShimPad
     }
 }
 
+static inline UIColor *ShimSpatialTeal(void) {
+    return [UIColor colorWithRed:0.18 green:0.88 blue:0.81 alpha:1.0];
+}
+
+static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
+    v.layer.cornerRadius = r;
+    v.layer.cornerCurve = kCACornerCurveContinuous;
+}
+
 @interface ShimVirtualButtonView : UIView
 @property (nonatomic) ShimPadControlID controlID;
 @property (nonatomic, strong) UILabel *label;
+@property (nonatomic, strong) UIView *glassClipView;
+@property (nonatomic, strong, nullable) UIVisualEffectView *blurView;
+@property (nonatomic, strong) CAGradientLayer *sheenLayer;
 @property (nonatomic, strong) UIColor *accentColor;
 @property (nonatomic) BOOL isCircular;
 @property (nonatomic) BOOL isDown;
@@ -302,21 +315,74 @@ static GCControllerButtonInput *ShimResolveButton(GCExtendedGamepad *gp, ShimPad
     if ((self = [super initWithFrame:CGRectZero])) {
         _controlID = cid;
         _isCircular = circular;
-        _accentColor = [UIColor colorWithRed:0.24 green:0.86 blue:0.82 alpha:1.0];
+        _accentColor = ShimSpatialTeal();
         self.multipleTouchEnabled = NO;
         self.exclusiveTouch = NO;
-        self.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.62];
-        self.layer.borderWidth = 1.2;
-        self.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.28].CGColor;
+        self.clipsToBounds = NO;
+        self.backgroundColor = UIColor.clearColor;
+        self.layer.shadowColor = UIColor.blackColor.CGColor;
+        self.layer.shadowOpacity = 0.34;
+        self.layer.shadowRadius = 8.0;
+        self.layer.shadowOffset = CGSizeMake(0, 3);
+
+        UIView *clip = [UIView new];
+        clip.translatesAutoresizingMaskIntoConstraints = NO;
+        clip.clipsToBounds = YES;
+        clip.userInteractionEnabled = NO;
+        clip.backgroundColor = [UIColor colorWithRed:0.06 green:0.08 blue:0.12 alpha:(UIAccessibilityIsReduceTransparencyEnabled() ? 0.86 : 0.44)];
+        clip.layer.borderWidth = 1.0;
+        clip.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.24].CGColor;
+        [self addSubview:clip];
+        _glassClipView = clip;
+
+        if (!UIAccessibilityIsReduceTransparencyEnabled()) {
+            UIVisualEffectView *bv = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
+            bv.translatesAutoresizingMaskIntoConstraints = NO;
+            bv.userInteractionEnabled = NO;
+            bv.alpha = 0.88;
+            [clip addSubview:bv];
+            [NSLayoutConstraint activateConstraints:@[
+                [bv.topAnchor constraintEqualToAnchor:clip.topAnchor],
+                [bv.bottomAnchor constraintEqualToAnchor:clip.bottomAnchor],
+                [bv.leadingAnchor constraintEqualToAnchor:clip.leadingAnchor],
+                [bv.trailingAnchor constraintEqualToAnchor:clip.trailingAnchor],
+            ]];
+            _blurView = bv;
+        }
+
+        CAGradientLayer *sheen = [CAGradientLayer layer];
+        sheen.startPoint = CGPointMake(0.5, 0.0);
+        sheen.endPoint = CGPointMake(0.5, 1.0);
+        sheen.colors = @[
+            (id)[UIColor colorWithWhite:1.0 alpha:0.20].CGColor,
+            (id)[UIColor colorWithWhite:1.0 alpha:0.04].CGColor,
+            (id)UIColor.clearColor.CGColor,
+        ];
+        sheen.locations = @[@0.0, @0.38, @0.72];
+        [clip.layer addSublayer:sheen];
+        _sheenLayer = sheen;
+
         _label = [UILabel new];
         _label.translatesAutoresizingMaskIntoConstraints = NO;
         _label.textAlignment = NSTextAlignmentCenter;
-        _label.textColor = [UIColor colorWithWhite:0.96 alpha:0.95];
-        _label.font = [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
+        _label.textColor = [UIColor colorWithWhite:0.97 alpha:0.96];
+        BOOL isMenu = (cid == ShimPadCtrlOptions || cid == ShimPadCtrlMenu);
+        _label.font = circular
+            ? [UIFont systemFontOfSize:16.0 weight:UIFontWeightSemibold]
+            : [UIFont systemFontOfSize:(isMenu ? 10.5 : 12.0) weight:UIFontWeightBold];
         _label.adjustsFontSizeToFitWidth = YES;
-        _label.minimumScaleFactor = 0.7;
+        _label.minimumScaleFactor = 0.68;
+        _label.layer.shadowColor = UIColor.blackColor.CGColor;
+        _label.layer.shadowOpacity = 0.72;
+        _label.layer.shadowRadius = 3.0;
+        _label.layer.shadowOffset = CGSizeMake(0, 1);
         [self addSubview:_label];
+
         [NSLayoutConstraint activateConstraints:@[
+            [clip.topAnchor constraintEqualToAnchor:self.topAnchor],
+            [clip.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
+            [clip.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
+            [clip.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
             [_label.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
             [_label.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
             [_label.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.leadingAnchor constant:3],
@@ -327,23 +393,39 @@ static GCControllerButtonInput *ShimResolveButton(GCExtendedGamepad *gp, ShimPad
 }
 - (void)layoutSubviews {
     [super layoutSubviews];
-    self.layer.cornerRadius = self.isCircular ? MIN(self.bounds.size.width, self.bounds.size.height) * 0.5 : 10.0;
+    CGFloat r = self.isCircular ? MIN(self.bounds.size.width, self.bounds.size.height) * 0.5 : MIN(self.bounds.size.height * 0.44, 14.0);
+    ShimApplyContinuousRadius(self, r);
+    ShimApplyContinuousRadius(self.glassClipView, r);
+    self.sheenLayer.frame = self.glassClipView.bounds;
 }
 - (void)setPressedState:(BOOL)down {
     if (_isDown == down) return;
     _isDown = down;
-    UIColor *ac = self.accentColor ?: [UIColor colorWithRed:0.24 green:0.86 blue:0.82 alpha:1.0];
-    self.backgroundColor = down ? [ac colorWithAlphaComponent:0.55] : [UIColor colorWithWhite:0.08 alpha:0.62];
-    self.layer.borderColor = down ? ac.CGColor : [ac colorWithAlphaComponent:0.42].CGColor;
-    self.transform = down ? CGAffineTransformMakeScale(0.93, 0.93) : CGAffineTransformIdentity;
+    UIColor *ac = self.accentColor ?: ShimSpatialTeal();
+    [UIView animateWithDuration:(down ? 0.07 : 0.22)
+                          delay:0
+                        options:(UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState)
+                     animations:^{
+        self.glassClipView.backgroundColor = down
+            ? [ac colorWithAlphaComponent:0.54]
+            : [UIColor colorWithRed:0.06 green:0.08 blue:0.12 alpha:(UIAccessibilityIsReduceTransparencyEnabled() ? 0.86 : 0.44)];
+        self.glassClipView.layer.borderColor = down
+            ? ac.CGColor
+            : [ac colorWithAlphaComponent:0.44].CGColor;
+        self.glassClipView.layer.borderWidth = down ? 1.5 : 1.0;
+        self.layer.shadowColor = down ? ac.CGColor : UIColor.blackColor.CGColor;
+        self.layer.shadowOpacity = down ? 0.65 : 0.34;
+        self.layer.shadowRadius = down ? 14.0 : 8.0;
+        self.transform = down ? CGAffineTransformMakeScale(0.90, 0.90) : CGAffineTransformIdentity;
+    } completion:nil];
     if (down) ShimPadHapticForControl(self.controlID);
     GCControllerButtonInput *btn = ShimResolveButton(gVirtualGC.extendedGamepad, self.controlID);
     ShimDispatchVirtualButton(btn, down ? 1.0f : 0.0f);
 }
 - (void)setAccentColor:(UIColor *)accentColor {
-    _accentColor = accentColor;
+    _accentColor = accentColor ?: ShimSpatialTeal();
     if (!_isDown) {
-        self.layer.borderColor = [accentColor colorWithAlphaComponent:0.42].CGColor;
+        self.glassClipView.layer.borderColor = [_accentColor colorWithAlphaComponent:0.44].CGColor;
     }
 }
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
@@ -367,38 +449,90 @@ static GCControllerButtonInput *ShimResolveButton(GCExtendedGamepad *gp, ShimPad
 
 @interface ShimVirtualStickView : UIView
 @property (nonatomic) BOOL isRightStick;
+@property (nonatomic, strong) UIView *wellClip;
+@property (nonatomic, strong, nullable) UIVisualEffectView *wellBlur;
+@property (nonatomic, strong) CAShapeLayer *ticksLayer;
 @property (nonatomic, strong) UIView *knob;
+@property (nonatomic, strong) UIView *knobInnerRing;
 @property (nonatomic, strong) UILabel *tagLabel;
 @property (nonatomic, strong) UITouch *trackedTouch;
 @property (nonatomic) CGPoint offset;
+@property (nonatomic) BOOL engaged;
 @end
 
 @implementation ShimVirtualStickView
 - (instancetype)initWithRightStick:(BOOL)rightStick {
     if ((self = [super initWithFrame:CGRectZero])) {
         _isRightStick = rightStick;
-        self.backgroundColor = [UIColor colorWithWhite:0.07 alpha:0.46];
-        self.layer.borderWidth = 1.25;
-        self.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.24].CGColor;
+        self.backgroundColor = UIColor.clearColor;
+        self.clipsToBounds = NO;
+
+        UIView *wc = [UIView new];
+        wc.translatesAutoresizingMaskIntoConstraints = NO;
+        wc.clipsToBounds = YES;
+        wc.userInteractionEnabled = NO;
+        wc.backgroundColor = [UIColor colorWithRed:0.05 green:0.07 blue:0.11 alpha:(UIAccessibilityIsReduceTransparencyEnabled() ? 0.78 : 0.34)];
+        wc.layer.borderWidth = 1.0;
+        wc.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.20].CGColor;
+        [self addSubview:wc];
+        _wellClip = wc;
+
+        if (!UIAccessibilityIsReduceTransparencyEnabled()) {
+            UIVisualEffectView *wb = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
+            wb.translatesAutoresizingMaskIntoConstraints = NO;
+            wb.alpha = 0.72;
+            [wc addSubview:wb];
+            [NSLayoutConstraint activateConstraints:@[
+                [wb.topAnchor constraintEqualToAnchor:wc.topAnchor],
+                [wb.bottomAnchor constraintEqualToAnchor:wc.bottomAnchor],
+                [wb.leadingAnchor constraintEqualToAnchor:wc.leadingAnchor],
+                [wb.trailingAnchor constraintEqualToAnchor:wc.trailingAnchor],
+            ]];
+            _wellBlur = wb;
+        }
+
+        CAShapeLayer *ticks = [CAShapeLayer layer];
+        ticks.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
+        ticks.fillColor = UIColor.clearColor.CGColor;
+        ticks.lineWidth = 1.0;
+        [wc.layer addSublayer:ticks];
+        _ticksLayer = ticks;
 
         _tagLabel = [UILabel new];
         _tagLabel.text = rightStick ? @"R" : @"L";
-        _tagLabel.font = [UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightBold];
-        _tagLabel.textColor = [UIColor colorWithWhite:0.75 alpha:0.50];
+        _tagLabel.font = [UIFont monospacedSystemFontOfSize:9.5 weight:UIFontWeightBold];
+        _tagLabel.textColor = [UIColor colorWithWhite:0.86 alpha:0.46];
         _tagLabel.textAlignment = NSTextAlignmentCenter;
         _tagLabel.translatesAutoresizingMaskIntoConstraints = NO;
-        [self addSubview:_tagLabel];
+        [wc addSubview:_tagLabel];
 
-        _knob = [UIView new];
-        _knob.backgroundColor = [UIColor colorWithWhite:0.86 alpha:0.38];
-        _knob.layer.borderWidth = 1.2;
-        _knob.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.55].CGColor;
-        _knob.userInteractionEnabled = NO;
-        [self addSubview:_knob];
+        UIView *k = [UIView new];
+        k.backgroundColor = [UIColor colorWithRed:0.14 green:0.18 blue:0.24 alpha:0.78];
+        k.layer.borderWidth = 1.35;
+        k.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.56].CGColor;
+        k.layer.shadowColor = UIColor.blackColor.CGColor;
+        k.layer.shadowOpacity = 0.48;
+        k.layer.shadowRadius = 8.0;
+        k.layer.shadowOffset = CGSizeMake(0, 3);
+        k.userInteractionEnabled = NO;
+        [self addSubview:k];
+        _knob = k;
+
+        UIView *ir = [UIView new];
+        ir.backgroundColor = [UIColor colorWithRed:0.06 green:0.08 blue:0.12 alpha:0.46];
+        ir.layer.borderWidth = 0.75;
+        ir.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
+        ir.userInteractionEnabled = NO;
+        [k addSubview:ir];
+        _knobInnerRing = ir;
 
         [NSLayoutConstraint activateConstraints:@[
-            [_tagLabel.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
-            [_tagLabel.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-5],
+            [wc.topAnchor constraintEqualToAnchor:self.topAnchor],
+            [wc.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
+            [wc.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
+            [wc.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
+            [_tagLabel.centerXAnchor constraintEqualToAnchor:wc.centerXAnchor],
+            [_tagLabel.bottomAnchor constraintEqualToAnchor:wc.bottomAnchor constant:-5],
         ]];
     }
     return self;
@@ -406,10 +540,23 @@ static GCControllerButtonInput *ShimResolveButton(GCExtendedGamepad *gp, ShimPad
 - (void)layoutSubviews {
     [super layoutSubviews];
     CGFloat w = self.bounds.size.width;
-    self.layer.cornerRadius = w * 0.5;
-    CGFloat kw = round(w * 0.44);
+    _wellClip.layer.cornerRadius = w * 0.5;
+    _ticksLayer.frame = _wellClip.bounds;
+    UIBezierPath *tp = [UIBezierPath bezierPath];
+    CGFloat cx = w * 0.5, cy = w * 0.5;
+    CGFloat rOut = w * 0.5 - 4.0, rIn = rOut - 5.0;
+    [tp moveToPoint:CGPointMake(cx, cy - rOut)]; [tp addLineToPoint:CGPointMake(cx, cy - rIn)];
+    [tp moveToPoint:CGPointMake(cx, cy + rOut)]; [tp addLineToPoint:CGPointMake(cx, cy + rIn)];
+    [tp moveToPoint:CGPointMake(cx - rOut, cy)]; [tp addLineToPoint:CGPointMake(cx - rIn, cy)];
+    [tp moveToPoint:CGPointMake(cx + rOut, cy)]; [tp addLineToPoint:CGPointMake(cx + rIn, cy)];
+    _ticksLayer.path = tp.CGPath;
+
+    CGFloat kw = round(w * 0.45);
     _knob.frame = CGRectMake((w - kw) * 0.5 + self.offset.x, (w - kw) * 0.5 + self.offset.y, kw, kw);
     _knob.layer.cornerRadius = kw * 0.5;
+    CGFloat iw = round(kw * 0.62);
+    _knobInnerRing.frame = CGRectMake((kw - iw) * 0.5, (kw - iw) * 0.5, iw, iw);
+    _knobInnerRing.layer.cornerRadius = iw * 0.5;
 }
 - (void)updateForPoint:(CGPoint)pt {
     CGFloat r = MAX(14.0, self.bounds.size.width * 0.36);
@@ -430,10 +577,22 @@ static GCControllerButtonInput *ShimResolveButton(GCExtendedGamepad *gp, ShimPad
     GCExtendedGamepad *gp = gVirtualGC.extendedGamepad;
     ShimDispatchVirtualPad(self.isRightStick ? gp.rightThumbstick : gp.leftThumbstick, nx, ny);
 }
+- (void)setStickEngaged:(BOOL)engaged {
+    if (_engaged == engaged) return;
+    _engaged = engaged;
+    UIColor *ac = ShimSpatialTeal();
+    _knob.backgroundColor = engaged
+        ? [ac colorWithAlphaComponent:0.56]
+        : [UIColor colorWithRed:0.14 green:0.18 blue:0.24 alpha:0.78];
+    _knob.layer.borderColor = engaged ? ac.CGColor : [UIColor colorWithWhite:1.0 alpha:0.56].CGColor;
+    _knob.layer.shadowColor = engaged ? ac.CGColor : UIColor.blackColor.CGColor;
+    _knob.layer.shadowOpacity = engaged ? 0.60 : 0.48;
+    _knob.transform = engaged ? CGAffineTransformMakeScale(1.06, 1.06) : CGAffineTransformIdentity;
+}
 - (void)resetStick {
     self.trackedTouch = nil;
     self.offset = CGPointZero;
-    _knob.backgroundColor = [UIColor colorWithWhite:0.86 alpha:0.38];
+    [self setStickEngaged:NO];
     [self setNeedsLayout];
     GCExtendedGamepad *gp = gVirtualGC.extendedGamepad;
     ShimDispatchVirtualPad(self.isRightStick ? gp.rightThumbstick : gp.leftThumbstick, 0.0f, 0.0f);
@@ -442,7 +601,7 @@ static GCControllerButtonInput *ShimResolveButton(GCExtendedGamepad *gp, ShimPad
     (void)event;
     if (!self.trackedTouch) {
         self.trackedTouch = touches.anyObject;
-        _knob.backgroundColor = [UIColor colorWithRed:0.26 green:0.88 blue:0.84 alpha:0.65];
+        [self setStickEngaged:YES];
         [self updateForPoint:[self.trackedTouch locationInView:self]];
     }
 }
@@ -462,10 +621,15 @@ static GCControllerButtonInput *ShimResolveButton(GCExtendedGamepad *gp, ShimPad
 @end
 
 @interface ShimVirtualDPadView : UIView
-@property (nonatomic, strong) UILabel *upLbl;
-@property (nonatomic, strong) UILabel *downLbl;
-@property (nonatomic, strong) UILabel *leftLbl;
-@property (nonatomic, strong) UILabel *rightLbl;
+@property (nonatomic, strong) UIView *crossGlassHost;
+@property (nonatomic, strong, nullable) UIVisualEffectView *crossBlurView;
+@property (nonatomic, strong) CAShapeLayer *crossMaskLayer;
+@property (nonatomic, strong) CAShapeLayer *crossStrokeLayer;
+@property (nonatomic, strong) UIView *centerDimple;
+@property (nonatomic, strong) UIImageView *upIv;
+@property (nonatomic, strong) UIImageView *downIv;
+@property (nonatomic, strong) UIImageView *leftIv;
+@property (nonatomic, strong) UIImageView *rightIv;
 @property (nonatomic, strong) UITouch *trackedTouch;
 @property (nonatomic) float lastX;
 @property (nonatomic) float lastY;
@@ -474,41 +638,137 @@ static GCControllerButtonInput *ShimResolveButton(GCExtendedGamepad *gp, ShimPad
 @implementation ShimVirtualDPadView
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
-        self.backgroundColor = [UIColor colorWithWhite:0.07 alpha:0.54];
-        self.layer.borderWidth = 1.2;
-        self.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.24].CGColor;
-        _upLbl = [self makeArrow:@"▲"];
-        _downLbl = [self makeArrow:@"▼"];
-        _leftLbl = [self makeArrow:@"◀"];
-        _rightLbl = [self makeArrow:@"▶"];
-        [self addSubview:_upLbl];
-        [self addSubview:_downLbl];
-        [self addSubview:_leftLbl];
-        [self addSubview:_rightLbl];
+        self.backgroundColor = [UIColor colorWithRed:0.04 green:0.06 blue:0.10 alpha:0.26];
+        self.layer.borderWidth = 0.75;
+        self.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.14].CGColor;
+        self.layer.shadowColor = UIColor.blackColor.CGColor;
+        self.layer.shadowOpacity = 0.36;
+        self.layer.shadowRadius = 10.0;
+        self.layer.shadowOffset = CGSizeMake(0, 3);
+
+        UIView *host = [UIView new];
+        host.translatesAutoresizingMaskIntoConstraints = NO;
+        host.userInteractionEnabled = NO;
+        host.backgroundColor = [UIColor colorWithRed:0.07 green:0.09 blue:0.14 alpha:(UIAccessibilityIsReduceTransparencyEnabled() ? 0.88 : 0.48)];
+        [self addSubview:host];
+        _crossGlassHost = host;
+
+        if (!UIAccessibilityIsReduceTransparencyEnabled()) {
+            UIVisualEffectView *bv = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
+            bv.translatesAutoresizingMaskIntoConstraints = NO;
+            bv.alpha = 0.90;
+            [host addSubview:bv];
+            [NSLayoutConstraint activateConstraints:@[
+                [bv.topAnchor constraintEqualToAnchor:host.topAnchor],
+                [bv.bottomAnchor constraintEqualToAnchor:host.bottomAnchor],
+                [bv.leadingAnchor constraintEqualToAnchor:host.leadingAnchor],
+                [bv.trailingAnchor constraintEqualToAnchor:host.trailingAnchor],
+            ]];
+            _crossBlurView = bv;
+        }
+
+        CAShapeLayer *mask = [CAShapeLayer layer];
+        host.layer.mask = mask;
+        _crossMaskLayer = mask;
+
+        CAShapeLayer *stroke = [CAShapeLayer layer];
+        stroke.fillColor = UIColor.clearColor.CGColor;
+        stroke.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.28].CGColor;
+        stroke.lineWidth = 1.0;
+        [self.layer addSublayer:stroke];
+        _crossStrokeLayer = stroke;
+
+        UIView *dimple = [UIView new];
+        dimple.translatesAutoresizingMaskIntoConstraints = NO;
+        dimple.backgroundColor = [UIColor colorWithRed:0.03 green:0.04 blue:0.07 alpha:0.42];
+        dimple.layer.cornerRadius = 6.0;
+        dimple.layer.borderWidth = 0.75;
+        dimple.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.14].CGColor;
+        dimple.userInteractionEnabled = NO;
+        [self addSubview:dimple];
+        _centerDimple = dimple;
+
+        _upIv = [self makeChevron:@"chevron.up"];
+        _downIv = [self makeChevron:@"chevron.down"];
+        _leftIv = [self makeChevron:@"chevron.left"];
+        _rightIv = [self makeChevron:@"chevron.right"];
+        [self addSubview:_upIv];
+        [self addSubview:_downIv];
+        [self addSubview:_leftIv];
+        [self addSubview:_rightIv];
+
         [NSLayoutConstraint activateConstraints:@[
-            [_upLbl.topAnchor constraintEqualToAnchor:self.topAnchor constant:4],
-            [_upLbl.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
-            [_downLbl.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-4],
-            [_downLbl.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
-            [_leftLbl.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:6],
-            [_leftLbl.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
-            [_rightLbl.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-6],
-            [_rightLbl.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+            [host.topAnchor constraintEqualToAnchor:self.topAnchor],
+            [host.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
+            [host.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
+            [host.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
+            [dimple.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
+            [dimple.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+            [dimple.widthAnchor constraintEqualToConstant:12],
+            [dimple.heightAnchor constraintEqualToConstant:12],
+            [_upIv.topAnchor constraintEqualToAnchor:self.topAnchor constant:8],
+            [_upIv.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
+            [_downIv.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-8],
+            [_downIv.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
+            [_leftIv.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:8],
+            [_leftIv.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+            [_rightIv.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-8],
+            [_rightIv.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
         ]];
     }
     return self;
 }
-- (UILabel *)makeArrow:(NSString *)txt {
-    UILabel *l = [UILabel new];
-    l.translatesAutoresizingMaskIntoConstraints = NO;
-    l.text = txt;
-    l.font = [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
-    l.textColor = [UIColor colorWithWhite:0.86 alpha:0.75];
-    return l;
+- (UIImageView *)makeChevron:(NSString *)sym {
+    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:11.5 weight:UIImageSymbolWeightBold];
+    UIImageView *iv = [[UIImageView alloc] initWithImage:[[UIImage systemImageNamed:sym withConfiguration:cfg] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate]];
+    iv.translatesAutoresizingMaskIntoConstraints = NO;
+    iv.tintColor = [UIColor colorWithWhite:0.90 alpha:0.78];
+    iv.userInteractionEnabled = NO;
+    return iv;
 }
 - (void)layoutSubviews {
     [super layoutSubviews];
-    self.layer.cornerRadius = MIN(self.bounds.size.width, self.bounds.size.height) * 0.5;
+    CGFloat w = self.bounds.size.width;
+    CGFloat h = self.bounds.size.height;
+    self.layer.cornerRadius = MIN(w, h) * 0.5;
+    _crossMaskLayer.frame = _crossGlassHost.bounds;
+    _crossStrokeLayer.frame = self.bounds;
+
+    // Sculpted Plus/Cross polygon inside pad bounds
+    CGFloat pad = 4.0;
+    CGFloat arm = round(w * 0.34);
+    CGFloat x0 = pad, x3 = w - pad;
+    CGFloat x1 = (w - arm) * 0.5, x2 = (w + arm) * 0.5;
+    CGFloat y0 = pad, y3 = h - pad;
+    CGFloat y1 = (h - arm) * 0.5, y2 = (h + arm) * 0.5;
+    CGFloat cr = 6.0;
+
+    UIBezierPath *p = [UIBezierPath bezierPath];
+    [p moveToPoint:CGPointMake(x1 + cr, y0)];
+    [p addLineToPoint:CGPointMake(x2 - cr, y0)];
+    [p addQuadCurveToPoint:CGPointMake(x2, y0 + cr) controlPoint:CGPointMake(x2, y0)];
+    [p addLineToPoint:CGPointMake(x2, y1)];
+    [p addLineToPoint:CGPointMake(x3 - cr, y1)];
+    [p addQuadCurveToPoint:CGPointMake(x3, y1 + cr) controlPoint:CGPointMake(x3, y1)];
+    [p addLineToPoint:CGPointMake(x3, y2 - cr)];
+    [p addQuadCurveToPoint:CGPointMake(x3 - cr, y2) controlPoint:CGPointMake(x3, y2)];
+    [p addLineToPoint:CGPointMake(x2, y2)];
+    [p addLineToPoint:CGPointMake(x2, y3 - cr)];
+    [p addQuadCurveToPoint:CGPointMake(x2 - cr, y3) controlPoint:CGPointMake(x2, y3)];
+    [p addLineToPoint:CGPointMake(x1 + cr, y3)];
+    [p addQuadCurveToPoint:CGPointMake(x1, y3 - cr) controlPoint:CGPointMake(x1, y3)];
+    [p addLineToPoint:CGPointMake(x1, y2)];
+    [p addLineToPoint:CGPointMake(x0 + cr, y2)];
+    [p addQuadCurveToPoint:CGPointMake(x0, y2 - cr) controlPoint:CGPointMake(x0, y2)];
+    [p addLineToPoint:CGPointMake(x0, y1 + cr)];
+    [p addQuadCurveToPoint:CGPointMake(x0 + cr, y1) controlPoint:CGPointMake(x0, y1)];
+    [p addLineToPoint:CGPointMake(x1, y1)];
+    [p addLineToPoint:CGPointMake(x1, y0 + cr)];
+    [p addQuadCurveToPoint:CGPointMake(x1 + cr, y0) controlPoint:CGPointMake(x1, y0)];
+    [p closePath];
+
+    _crossMaskLayer.path = p.CGPath;
+    _crossStrokeLayer.path = p.CGPath;
 }
 - (void)applyPoint:(CGPoint)pt {
     CGPoint c = CGPointMake(self.bounds.size.width * 0.5, self.bounds.size.height * 0.5);
@@ -523,12 +783,13 @@ static GCControllerButtonInput *ShimResolveButton(GCExtendedGamepad *gp, ShimPad
     if (nx != self.lastX || ny != self.lastY) {
         ShimHapticsPlayButtonPress((int)SHIM_HBTN_DPAD, 1.0f);
         self.lastX = nx; self.lastY = ny;
-        UIColor *hi = [UIColor colorWithRed:0.26 green:0.88 blue:0.84 alpha:1.0];
-        UIColor *dim = [UIColor colorWithWhite:0.86 alpha:0.75];
-        _upLbl.textColor = (ny > 0) ? hi : dim;
-        _downLbl.textColor = (ny < 0) ? hi : dim;
-        _leftLbl.textColor = (nx < 0) ? hi : dim;
-        _rightLbl.textColor = (nx > 0) ? hi : dim;
+        UIColor *hi = ShimSpatialTeal();
+        UIColor *dim = [UIColor colorWithWhite:0.90 alpha:0.78];
+        _upIv.tintColor = (ny > 0) ? hi : dim;
+        _downIv.tintColor = (ny < 0) ? hi : dim;
+        _leftIv.tintColor = (nx < 0) ? hi : dim;
+        _rightIv.tintColor = (nx > 0) ? hi : dim;
+        _crossStrokeLayer.strokeColor = [hi colorWithAlphaComponent:0.78].CGColor;
         ShimDispatchVirtualPad(gVirtualGC.extendedGamepad.dpad, nx, ny);
     }
 }
@@ -550,9 +811,10 @@ static GCControllerButtonInput *ShimResolveButton(GCExtendedGamepad *gp, ShimPad
     if (self.trackedTouch && [touches containsObject:self.trackedTouch]) {
         self.trackedTouch = nil;
         self.lastX = 0.0f; self.lastY = 0.0f;
-        UIColor *dim = [UIColor colorWithWhite:0.86 alpha:0.75];
-        _upLbl.textColor = dim; _downLbl.textColor = dim;
-        _leftLbl.textColor = dim; _rightLbl.textColor = dim;
+        UIColor *dim = [UIColor colorWithWhite:0.90 alpha:0.78];
+        _upIv.tintColor = dim; _downIv.tintColor = dim;
+        _leftIv.tintColor = dim; _rightIv.tintColor = dim;
+        _crossStrokeLayer.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.28].CGColor;
         ShimDispatchVirtualPad(gVirtualGC.extendedGamepad.dpad, 0.0f, 0.0f);
     }
 }
@@ -586,8 +848,8 @@ static GCControllerButtonInput *ShimResolveButton(GCExtendedGamepad *gp, ShimPad
         self.backgroundColor = UIColor.clearColor;
         _ltBtn = [[ShimVirtualButtonView alloc] initWithControlID:ShimPadCtrlL2 circular:NO];
         _lbBtn = [[ShimVirtualButtonView alloc] initWithControlID:ShimPadCtrlL1 circular:NO];
-        _l3Btn = [[ShimVirtualButtonView alloc] initWithControlID:ShimPadCtrlL3 circular:NO];
-        _r3Btn = [[ShimVirtualButtonView alloc] initWithControlID:ShimPadCtrlR3 circular:NO];
+        _l3Btn = [[ShimVirtualButtonView alloc] initWithControlID:ShimPadCtrlL3 circular:YES];
+        _r3Btn = [[ShimVirtualButtonView alloc] initWithControlID:ShimPadCtrlR3 circular:YES];
         _rbBtn = [[ShimVirtualButtonView alloc] initWithControlID:ShimPadCtrlR1 circular:NO];
         _rtBtn = [[ShimVirtualButtonView alloc] initWithControlID:ShimPadCtrlR2 circular:NO];
         _btnA = [[ShimVirtualButtonView alloc] initWithControlID:ShimPadCtrlA circular:YES];
@@ -616,7 +878,7 @@ static GCControllerButtonInput *ShimResolveButton(GCExtendedGamepad *gp, ShimPad
 }
 
 - (void)applyLayoutKind:(ShimPadLayoutKind)kind {
-    UIColor *teal = [UIColor colorWithRed:0.24 green:0.86 blue:0.82 alpha:1.0];
+    UIColor *teal = ShimSpatialTeal();
     if (kind == ShimPadLayoutPS) {
         _ltBtn.label.text = @"L2";  _lbBtn.label.text = @"L1";  _l3Btn.label.text = @"L3";
         _r3Btn.label.text = @"R3";  _rbBtn.label.text = @"R1";  _rtBtn.label.text = @"R2";
@@ -652,37 +914,37 @@ static GCControllerButtonInput *ShimResolveButton(GCExtendedGamepad *gp, ShimPad
     UIEdgeInsets ins = self.safeAreaInsets;
     CGFloat W = self.bounds.size.width;
     CGFloat H = self.bounds.size.height;
-    CGFloat safeL = ins.left + 8.0;
-    CGFloat safeR = W - ins.right - 8.0;
-    CGFloat safeB = H - MAX(ins.bottom, 6.0) - 6.0;
+    CGFloat safeL = ins.left + 10.0;
+    CGFloat safeR = W - ins.right - 10.0;
+    CGFloat safeB = H - MAX(ins.bottom, 6.0) - 8.0;
     BOOL compact = (W < 980.0 || H < 500.0);
 
-    CGFloat trigW = compact ? 56.0 : 72.0;
-    CGFloat trigH = compact ? 34.0 : 40.0;
-    CGFloat l3W   = compact ? 38.0 : 46.0;
+    CGFloat trigW = compact ? 58.0 : 74.0;
+    CGFloat trigH = compact ? 33.0 : 39.0;
+    CGFloat l3Sz  = compact ? 34.0 : 40.0;
     CGFloat lsSz  = compact ? 98.0 : 124.0;
-    CGFloat dpSz  = compact ? 86.0 : 110.0;
+    CGFloat dpSz  = compact ? 88.0 : 112.0;
     CGFloat rsSz  = compact ? 86.0 : 108.0;
-    CGFloat btnSz = compact ? 42.0 : 52.0;
-    CGFloat diaSz = compact ? 124.0 : 154.0;
+    CGFloat btnSz = compact ? 44.0 : 54.0;
+    CGFloat diaSz = compact ? 128.0 : 158.0;
 
-    // Left shoulders/triggers (well below top-left PerfHUD)
+    // Sculpted staggered shoulders/triggers (well clear of top-left PerfHUD)
     CGFloat shY = safeB - (compact ? 202.0 : 254.0);
-    _ltBtn.frame = CGRectMake(safeL, shY, trigW, trigH);
-    _lbBtn.frame = CGRectMake(safeL + trigW + 6.0, shY, trigW, trigH);
-    _l3Btn.frame = CGRectMake(safeL + (trigW + 6.0) * 2.0, shY + 2.0, l3W, trigH - 4.0);
+    _ltBtn.frame = CGRectMake(safeL, shY - 3.0, trigW, trigH + 3.0);
+    _lbBtn.frame = CGRectMake(safeL + trigW + 7.0, shY, trigW, trigH);
+    _l3Btn.frame = CGRectMake(safeL + (trigW + 7.0) * 2.0, shY + 1.0, l3Sz, l3Sz);
 
-    // Bottom-left Left Stick + D-Pad
+    // Bottom-left Left Stick + Cross D-Pad
     _leftStick.frame = CGRectMake(safeL + 2.0, safeB - lsSz - (compact ? 42.0 : 56.0), lsSz, lsSz);
     _dpad.frame = CGRectMake(safeL + lsSz + 8.0, safeB - dpSz - 2.0, dpSz, dpSz);
 
     // Right shoulders/triggers
     CGFloat rtX = safeR - trigW;
-    CGFloat rbX = rtX - 6.0 - trigW;
-    CGFloat r3X = rbX - 6.0 - l3W;
-    _rtBtn.frame = CGRectMake(rtX, shY, trigW, trigH);
+    CGFloat rbX = rtX - 7.0 - trigW;
+    CGFloat r3X = rbX - 7.0 - l3Sz;
+    _rtBtn.frame = CGRectMake(rtX, shY - 3.0, trigW, trigH + 3.0);
     _rbBtn.frame = CGRectMake(rbX, shY, trigW, trigH);
-    _r3Btn.frame = CGRectMake(r3X, shY + 2.0, l3W, trigH - 4.0);
+    _r3Btn.frame = CGRectMake(r3X, shY + 1.0, l3Sz, l3Sz);
 
     // Bottom-right ABXY diamond + Right Stick
     CGFloat diaX = safeR - diaSz - 2.0;
@@ -695,8 +957,8 @@ static GCControllerButtonInput *ShimResolveButton(GCExtendedGamepad *gp, ShimPad
 
     _rightStick.frame = CGRectMake(diaX - rsSz - 8.0, safeB - rsSz - 2.0, rsSz, rsSz);
 
-    // Bottom-center Options / Menu
-    CGFloat sysW = compact ? 58.0 : 72.0;
+    // Bottom-center translucent Options / Menu capsules
+    CGFloat sysW = compact ? 62.0 : 76.0;
     CGFloat sysH = compact ? 28.0 : 32.0;
     CGFloat midX = (safeL + safeR) * 0.5;
     CGFloat sysY = safeB - sysH;
@@ -771,20 +1033,69 @@ static GCControllerButtonInput *ShimResolveButton(GCExtendedGamepad *gp, ShimPad
     UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
     UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
     cfg.title = title;
-    cfg.contentInsets = NSDirectionalEdgeInsetsMake(5, 9, 5, 9);
-    cfg.baseForegroundColor = UIColor.whiteColor;
+    cfg.contentInsets = NSDirectionalEdgeInsetsMake(5, 11, 5, 11);
+    cfg.baseForegroundColor = [UIColor colorWithWhite:0.94 alpha:1.0];
     cfg.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *inAttrs) {
         NSMutableDictionary *m = [inAttrs mutableCopy];
-        m[NSFontAttributeName] = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightSemibold];
+        m[NSFontAttributeName] = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
         return m;
     };
     b.configuration = cfg;
-    b.backgroundColor = [UIColor colorWithWhite:0.16 alpha:0.88];
-    b.layer.cornerRadius = 8;
-    b.layer.borderWidth = 1;
+    b.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.08];
+    ShimApplyContinuousRadius(b, 14);
+    b.layer.borderWidth = 0.75;
     b.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.18].CGColor;
     if (sel) [b addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
     return b;
+}
+
+- (UIButton *)makeSpatialTopPill:(NSString *)symbol action:(SEL)sel {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIImageSymbolConfiguration *symCfg = [UIImageSymbolConfiguration configurationWithPointSize:14.5 weight:UIImageSymbolWeightSemibold];
+    [b setImage:[UIImage systemImageNamed:symbol withConfiguration:symCfg] forState:UIControlStateNormal];
+    b.tintColor = UIColor.whiteColor;
+    b.backgroundColor = [UIColor colorWithRed:0.06 green:0.08 blue:0.12 alpha:0.62];
+    b.clipsToBounds = YES;
+    ShimApplyContinuousRadius(b, 18);
+    b.layer.borderWidth = 0.75;
+    b.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
+    b.translatesAutoresizingMaskIntoConstraints = NO;
+    if (!UIAccessibilityIsReduceTransparencyEnabled()) {
+        UIVisualEffectView *bv = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
+        bv.translatesAutoresizingMaskIntoConstraints = NO;
+        bv.userInteractionEnabled = NO;
+        bv.alpha = 0.85;
+        [b insertSubview:bv atIndex:0];
+        [NSLayoutConstraint activateConstraints:@[
+            [bv.topAnchor constraintEqualToAnchor:b.topAnchor],
+            [bv.bottomAnchor constraintEqualToAnchor:b.bottomAnchor],
+            [bv.leadingAnchor constraintEqualToAnchor:b.leadingAnchor],
+            [bv.trailingAnchor constraintEqualToAnchor:b.trailingAnchor],
+        ]];
+        if (b.imageView) [b bringSubviewToFront:b.imageView];
+    }
+    if (sel) [b addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
+    return b;
+}
+
+- (void)applyGlassChromeToPanel:(UIView *)v cornerRadius:(CGFloat)radius {
+    v.backgroundColor = [UIColor colorWithRed:0.06 green:0.08 blue:0.13 alpha:(UIAccessibilityIsReduceTransparencyEnabled() ? 0.94 : 0.64)];
+    ShimApplyContinuousRadius(v, radius);
+    v.clipsToBounds = YES;
+    v.layer.borderWidth = 0.75;
+    v.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.20].CGColor;
+    if (!UIAccessibilityIsReduceTransparencyEnabled()) {
+        UIVisualEffectView *bv = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterialDark]];
+        bv.translatesAutoresizingMaskIntoConstraints = NO;
+        bv.userInteractionEnabled = NO;
+        [v insertSubview:bv atIndex:0];
+        [NSLayoutConstraint activateConstraints:@[
+            [bv.topAnchor constraintEqualToAnchor:v.topAnchor],
+            [bv.bottomAnchor constraintEqualToAnchor:v.bottomAnchor],
+            [bv.leadingAnchor constraintEqualToAnchor:v.leadingAnchor],
+            [bv.trailingAnchor constraintEqualToAnchor:v.trailingAnchor],
+        ]];
+    }
 }
 
 - (UIButton *)makeHoldKey:(NSString *)title tag:(NSInteger)keyCode {
@@ -795,21 +1106,20 @@ static GCControllerButtonInput *ShimResolveButton(GCExtendedGamepad *gp, ShimPad
     return b;
 }
 
-- (void)attachIfReady {
-    UIViewController *root = ShimGetRootVC();
-    if (!root || !root.view) return;
-    if (self.container && self.container.superview == root.view) {
-        [root.view bringSubviewToFront:self.container];
+- (void)attachToHostView:(UIView *)hostView {
+    if (!hostView) return;
+    if (self.container && self.container.superview == hostView) {
+        [hostView bringSubviewToFront:self.container];
         ShimPerfHUDAttachToContainer(self.container);
         [self refreshPerfButtons];
         [self refreshPadLayoutButtons];
         return;
     }
 
-    ShimOverlayContainerView *c = [[ShimOverlayContainerView alloc] initWithFrame:root.view.bounds];
+    ShimOverlayContainerView *c = [[ShimOverlayContainerView alloc] initWithFrame:hostView.bounds];
     c.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     c.backgroundColor = UIColor.clearColor;
-    [root.view addSubview:c];
+    [hostView addSubview:c];
     self.container = c;
 
     // Virtual Gamepad overlay (hidden until Pad: On or SHIM_VIRTUAL_PAD env)
@@ -819,37 +1129,18 @@ static GCControllerButtonInput *ShimResolveButton(GCExtendedGamepad *gp, ShimPad
     [c addSubview:pv];
     self.padView = pv;
 
-    // Collapsed pill buttons (top-right inside safe area: 📊 HUD toggle + 🎮 input menu)
-    UIButton *pill = [UIButton buttonWithType:UIButtonTypeSystem];
-    [pill setTitle:@"🎮" forState:UIControlStateNormal];
-    pill.titleLabel.font = [UIFont systemFontOfSize:17];
-    pill.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.78];
-    pill.layer.cornerRadius = 17;
-    pill.layer.borderWidth = 1;
-    pill.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
-    pill.translatesAutoresizingMaskIntoConstraints = NO;
-    [pill addTarget:self action:@selector(togglePanel) forControlEvents:UIControlEventTouchUpInside];
+    // Collapsed spatial glass pills (top-right inside safe area: HUD toggle + input menu)
+    UIButton *pill = [self makeSpatialTopPill:@"gamecontroller.fill" action:@selector(togglePanel)];
     [c addSubview:pill];
     self.pillButton = pill;
 
-    UIButton *perfPill = [UIButton buttonWithType:UIButtonTypeSystem];
-    [perfPill setTitle:@"📊" forState:UIControlStateNormal];
-    perfPill.titleLabel.font = [UIFont systemFontOfSize:15];
-    perfPill.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.78];
-    perfPill.layer.cornerRadius = 17;
-    perfPill.layer.borderWidth = 1;
-    perfPill.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
-    perfPill.translatesAutoresizingMaskIntoConstraints = NO;
-    [perfPill addTarget:self action:@selector(togglePerfHud) forControlEvents:UIControlEventTouchUpInside];
+    UIButton *perfPill = [self makeSpatialTopPill:@"gauge.with.dots.needle.67percent" action:@selector(togglePerfHud)];
     [c addSubview:perfPill];
     self.perfPillButton = perfPill;
 
     // Expanded panel
     UIView *panel = [UIView new];
-    panel.backgroundColor = [UIColor colorWithWhite:0.07 alpha:0.90];
-    panel.layer.cornerRadius = 12;
-    panel.layer.borderWidth = 1;
-    panel.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.2].CGColor;
+    [self applyGlassChromeToPanel:panel cornerRadius:16];
     panel.translatesAutoresizingMaskIntoConstraints = NO;
     panel.hidden = YES;
     [c addSubview:panel];
@@ -865,7 +1156,7 @@ static GCControllerButtonInput *ShimResolveButton(GCExtendedGamepad *gp, ShimPad
     UILabel *layoutLbl = [UILabel new];
     layoutLbl.text = ShimOverlayLoc(@"布局:", @"Layout:");
     layoutLbl.font = [UIFont systemFontOfSize:11 weight:UIFontWeightSemibold];
-    layoutLbl.textColor = [UIColor colorWithWhite:0.76 alpha:1.0];
+    layoutLbl.textColor = [UIColor colorWithWhite:0.78 alpha:1.0];
     self.xboxBtn = [self makeChip:@"Xbox" action:@selector(selectXboxLayout)];
     self.psBtn = [self makeChip:@"PS" action:@selector(selectPSLayout)];
     self.nsBtn = [self makeChip:@"Switch" action:@selector(selectSwitchLayout)];
@@ -876,7 +1167,7 @@ static GCControllerButtonInput *ShimResolveButton(GCExtendedGamepad *gp, ShimPad
 
     UILabel *status = [UILabel new];
     status.font = [UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightRegular];
-    status.textColor = [UIColor colorWithWhite:0.85 alpha:1.0];
+    status.textColor = [UIColor colorWithWhite:0.84 alpha:1.0];
     char sum[192] = "IML:unknown";
     if (ShimIMLSummary) ShimIMLSummary(sum, sizeof(sum));
     status.text = @(sum);
@@ -884,16 +1175,13 @@ static GCControllerButtonInput *ShimResolveButton(GCExtendedGamepad *gp, ShimPad
 
     UIStackView *col = [[UIStackView alloc] initWithArrangedSubviews:@[row, layoutRow, status]];
     col.axis = UILayoutConstraintAxisVertical;
-    col.spacing = 6;
+    col.spacing = 7;
     col.translatesAutoresizingMaskIntoConstraints = NO;
     [panel addSubview:col];
 
-    // Strategy KB/Mouse bottom bar
+    // Strategy KB/Mouse bottom spatial glass bar
     UIView *bar = [UIView new];
-    bar.backgroundColor = [UIColor colorWithWhite:0.07 alpha:0.82];
-    bar.layer.cornerRadius = 12;
-    bar.layer.borderWidth = 1;
-    bar.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.18].CGColor;
+    [self applyGlassChromeToPanel:bar cornerRadius:16];
     bar.translatesAutoresizingMaskIntoConstraints = NO;
     bar.hidden = YES;
     [c addSubview:bar];
@@ -906,7 +1194,14 @@ static GCControllerButtonInput *ShimResolveButton(GCExtendedGamepad *gp, ShimPad
     UIButton *ret = [self makeHoldKey:@"Enter" tag:36];
     self.shiftBtn = [self makeChip:@"Shift" action:@selector(toggleShift)];
     self.cmdBtn = [self makeChip:@"Cmd" action:@selector(toggleCmd)];
-    self.kbdBtn = [self makeChip:@"⌨️" action:@selector(toggleSoftKbd)];
+    self.kbdBtn = [self makeChip:@"KBD" action:@selector(toggleSoftKbd)];
+    [self.kbdBtn setImage:[UIImage systemImageNamed:@"keyboard" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:12 weight:UIImageSymbolWeightSemibold]] forState:UIControlStateNormal];
+    if (self.kbdBtn.configuration) {
+        UIButtonConfiguration *kCfg = self.kbdBtn.configuration;
+        kCfg.title = nil;
+        kCfg.image = [UIImage systemImageNamed:@"keyboard" withConfiguration:[UIImageSymbolConfiguration configurationWithPointSize:13 weight:UIImageSymbolWeightSemibold]];
+        self.kbdBtn.configuration = kCfg;
+    }
 
     UIStackView *barRow = [[UIStackView alloc] initWithArrangedSubviews:@[
         self.mouseBtn, esc, spc, tab, ret, self.shiftBtn, self.cmdBtn, self.kbdBtn
@@ -930,20 +1225,20 @@ static GCControllerButtonInput *ShimResolveButton(GCExtendedGamepad *gp, ShimPad
     [NSLayoutConstraint activateConstraints:@[
         [pill.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8],
         [pill.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-10],
-        [pill.widthAnchor constraintEqualToConstant:34],
-        [pill.heightAnchor constraintEqualToConstant:34],
+        [pill.widthAnchor constraintEqualToConstant:36],
+        [pill.heightAnchor constraintEqualToConstant:36],
 
         [perfPill.centerYAnchor constraintEqualToAnchor:pill.centerYAnchor],
         [perfPill.trailingAnchor constraintEqualToAnchor:pill.leadingAnchor constant:-8],
-        [perfPill.widthAnchor constraintEqualToConstant:34],
-        [perfPill.heightAnchor constraintEqualToConstant:34],
+        [perfPill.widthAnchor constraintEqualToConstant:36],
+        [perfPill.heightAnchor constraintEqualToConstant:36],
 
-        [panel.topAnchor constraintEqualToAnchor:pill.bottomAnchor constant:6],
+        [panel.topAnchor constraintEqualToAnchor:pill.bottomAnchor constant:8],
         [panel.trailingAnchor constraintEqualToAnchor:pill.trailingAnchor],
-        [col.topAnchor constraintEqualToAnchor:panel.topAnchor constant:8],
-        [col.bottomAnchor constraintEqualToAnchor:panel.bottomAnchor constant:-8],
-        [col.leadingAnchor constraintEqualToAnchor:panel.leadingAnchor constant:10],
-        [col.trailingAnchor constraintEqualToAnchor:panel.trailingAnchor constant:-10],
+        [col.topAnchor constraintEqualToAnchor:panel.topAnchor constant:10],
+        [col.bottomAnchor constraintEqualToAnchor:panel.bottomAnchor constant:-10],
+        [col.leadingAnchor constraintEqualToAnchor:panel.leadingAnchor constant:12],
+        [col.trailingAnchor constraintEqualToAnchor:panel.trailingAnchor constant:-12],
 
         [bar.bottomAnchor constraintEqualToAnchor:safe.bottomAnchor constant:-10],
         [bar.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
@@ -979,6 +1274,12 @@ static GCControllerButtonInput *ShimResolveButton(GCExtendedGamepad *gp, ShimPad
     NSLog(@"SHIM OVERLAY attached (%s)", sum);
 }
 
+- (void)attachIfReady {
+    UIViewController *root = ShimGetRootVC();
+    if (!root || !root.view) return;
+    [self attachToHostView:root.view];
+}
+
 - (void)togglePanel {
     self.panelOpen = !self.panelOpen;
     self.panel.hidden = !self.panelOpen;
@@ -991,9 +1292,12 @@ static GCControllerButtonInput *ShimResolveButton(GCExtendedGamepad *gp, ShimPad
 - (void)refreshPerfButtons {
     BOOL on = ShimPerfHUDIsEnabled();
     if (self.perfPillButton) {
+        UIColor *teal = ShimSpatialTeal();
         self.perfPillButton.backgroundColor = on
-            ? [UIColor colorWithRed:0.14 green:0.56 blue:0.68 alpha:0.90]
-            : [UIColor colorWithWhite:0.08 alpha:0.78];
+            ? [teal colorWithAlphaComponent:0.24]
+            : [UIColor colorWithRed:0.06 green:0.08 blue:0.12 alpha:0.62];
+        self.perfPillButton.tintColor = on ? teal : UIColor.whiteColor;
+        self.perfPillButton.layer.borderColor = (on ? [teal colorWithAlphaComponent:0.55] : [UIColor colorWithWhite:1.0 alpha:0.22]).CGColor;
     }
     if (self.perfToggle) {
         [self refreshChip:self.perfToggle active:on title:on ? @"HUD: On" : @"HUD: Off"];
@@ -1022,14 +1326,18 @@ static GCControllerButtonInput *ShimResolveButton(GCExtendedGamepad *gp, ShimPad
 
 - (void)refreshChip:(UIButton *)b active:(BOOL)on title:(NSString *)t {
     UIButtonConfiguration *cfg = b.configuration;
+    UIColor *teal = ShimSpatialTeal();
+    UIColor *fg = on ? [UIColor colorWithRed:0.02 green:0.07 blue:0.09 alpha:1.0] : [UIColor colorWithWhite:0.94 alpha:1.0];
     if (cfg) {
-        cfg.title = t;
+        if (t != nil) cfg.title = t;
+        cfg.baseForegroundColor = fg;
         b.configuration = cfg;
-    } else {
+    } else if (t != nil) {
         [b setTitle:t forState:UIControlStateNormal];
+        [b setTitleColor:fg forState:UIControlStateNormal];
     }
-    b.backgroundColor = on ? [UIColor colorWithRed:0.18 green:0.48 blue:0.88 alpha:0.9]
-                           : [UIColor colorWithWhite:0.16 alpha:0.88];
+    b.backgroundColor = on ? teal : [UIColor colorWithWhite:1.0 alpha:0.08];
+    b.layer.borderColor = on ? [UIColor colorWithWhite:1.0 alpha:0.52].CGColor : [UIColor colorWithWhite:1.0 alpha:0.18].CGColor;
 }
 
 - (void)togglePad {
@@ -1081,10 +1389,10 @@ static GCControllerButtonInput *ShimResolveButton(GCExtendedGamepad *gp, ShimPad
 - (void)toggleSoftKbd {
     if ([self.softKeyField isFirstResponder]) {
         [self.softKeyField resignFirstResponder];
-        [self refreshChip:self.kbdBtn active:NO title:@"⌨️"];
+        [self refreshChip:self.kbdBtn active:NO title:nil];
     } else {
         [self.softKeyField becomeFirstResponder];
-        [self refreshChip:self.kbdBtn active:YES title:@"⌨️"];
+        [self refreshChip:self.kbdBtn active:YES title:nil];
     }
 }
 
@@ -1106,6 +1414,17 @@ static GCControllerButtonInput *ShimResolveButton(GCExtendedGamepad *gp, ShimPad
 }
 
 @end
+
+__attribute__((visibility("default")))
+void ShimPreviewVirtualPadInView(UIView *host, NSString *layoutName) {
+    if (!host) return;
+    if (layoutName.length) {
+        ShimVirtualPadSetLayout(layoutName);
+    }
+    ShimInputOverlayController *ctrl = [ShimInputOverlayController shared];
+    [ctrl attachToHostView:host];
+    if (!ctrl.padOn) [ctrl togglePad];
+}
 
 __attribute__((constructor)) static void ShimInputOverlayInit(void) {
     NSNumber *flag = NSBundle.mainBundle.infoDictionary[@"SHIMInputOverlay"];

@@ -29,7 +29,7 @@ def _default_download_dir():
 
 
 def get_current_version(version_file=None):
-    """Read the active MachBox version string from VERSION (fallback 0.2.1)."""
+    """Read the active MachBox version string from VERSION (fallback 0.2.2)."""
     cands = []
     if version_file:
         cands.append(version_file)
@@ -46,7 +46,7 @@ def get_current_version(version_file=None):
                     return val.lstrip("vV")
             except OSError:
                 pass
-    return "0.2.1"
+    return "0.2.2"
 
 
 def parse_version(raw):

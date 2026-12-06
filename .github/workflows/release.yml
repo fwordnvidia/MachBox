@@ -89,18 +89,19 @@ jobs:
             cat > build/release/notes.md << 'EOF'
           ## 🧪 MachBox Early Access / Beta (`v${{ steps.meta.outputs.version }}`)
 
-          **Channel / 通道**: `beta` (**Pre-release**) — Experimental enhancements enabled by default for hardware & field testing:
+          **Channel / 通道**: `beta` (**Pre-release**) — Spatial Cinema UI + Experimental Enhancements Enabled by Default:
+          - **Spatial Cinema UI Redesign**: Full-bleed hero artwork backdrop with dual directional scrims, detached Spatial-Glass HUD pills, localized game logos, 2:3 cinema poster shelf, live telemetry card, VisionOS floating Control Center side-sheet, and redesigned Spatial Glass Virtual Gamepad (sculpted cross D-Pad, concave thumbsticks, specular ABXY/PS/Switch buttons)
           - Adaptive 7.1 Virtual Audio + Personalized HRTF + Head Tracking + HDMI/USB-C LPCM passthrough (`CoreAudio.m` / `AudioUnit.m`)
           - Core Haptics Dual-Layer Taptic Engine (iPhone L-bed + R-texture, shoulder clicks, local `.ahap` fingerprint rules, Audio-SNR fallback)
           - Auto HDR Inline Debanding (`Low`)
 
-          > Tested on unit tests & iOS Simulator; feedback from real hardware welcomed via GitHub Issues!
+          > Tested on unit tests & iOS Simulators; feedback from real hardware welcomed via GitHub Issues!
           EOF
           else
             cat > build/release/notes.md << 'EOF'
           ## ✅ MachBox Stable Release (`v${{ steps.meta.outputs.version }}`)
 
-          **Channel / 通道**: `stable` (**Recommended**) — Verified core container, MetalFX + Denoised RCAS, 3-Mode Auto HDR, 2× Optical-Flow Frame Gen, External TV Dock, Custom Virtual Gamepad, Zero-Xcode Steam/Epic Importer, 7-Day Auto-Resign, and Dual-Channel Auto-Updater.
+          **Channel / 通道**: `stable` (**Recommended**) — Includes the **Spatial Cinema UI Redesign** (full-bleed hero artwork + dual directional scrims, detached Spatial-Glass HUD pills, 2:3 cinema poster shelf, live telemetry card, VisionOS floating Control Center side-sheet, and redesigned Spatial Glass Virtual Gamepad), alongside MetalFX + Denoised RCAS, 3-Mode Auto HDR, 2× Optical-Flow Frame Gen, External TV Dock, Zero-Xcode Steam/Epic Importer, 7-Day Auto-Resign, and Dual-Channel Auto-Updater.
 
           Experimental audio spatializer, Taptic haptics synthesis, and debanding remain installed and **default to `Off`** on the Stable channel (you can toggle them anytime inside Control Center, or switch to the `Beta` channel).
           EOF
@@ -141,16 +142,18 @@ jobs:
           "$PY" - << 'PY'
           import json, os, re
           ver = os.environ["VER"]
+          # Windows WiX MSI only permits numeric prerelease identifiers (e.g. 0.3.0-2, not 0.3.0-beta.2)
+          tauri_ver = re.sub(r"-[A-Za-z]+(?:\.(\d+))?", lambda m: f"-{m.group(1)}" if m.group(1) else "", ver)
           with open("VERSION", "w", encoding="utf-8") as f:
               f.write(ver + "\n")
           with open("desktop/src-tauri/tauri.conf.json", encoding="utf-8") as f:
               conf = json.load(f)
-          conf["version"] = ver
+          conf["version"] = tauri_ver
           with open("desktop/src-tauri/tauri.conf.json", "w", encoding="utf-8") as f:
               json.dump(conf, f, indent=2)
           with open("desktop/src-tauri/Cargo.toml", encoding="utf-8") as f:
               cargo = f.read()
-          cargo = re.sub(r'(?m)^version\s*=\s*"[^"]+"', f'version = "{ver}"', cargo, count=1)
+          cargo = re.sub(r'(?m)^version\s*=\s*"[^"]+"', f'version = "{tauri_ver}"', cargo, count=1)
           with open("desktop/src-tauri/Cargo.toml", "w", encoding="utf-8") as f:
               f.write(cargo)
           PY

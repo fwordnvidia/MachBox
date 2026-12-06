@@ -46,6 +46,7 @@ extern void ShimRegisterExternalDisplayHost(UIWindow * _Nullable window, UIScree
 extern UIViewController * _Nullable ShimGetRootVC(void);
 extern void ShimRegisterExternalAccessoryOnVC(UIViewController *vc);
 extern void MCRegisterGuestCxxDelete(void (*delFn)(void *), void (*delArrFn)(void *));
+extern void ShimPreviewVirtualPadInView(UIView *host, NSString * _Nullable layoutName) __attribute__((weak_import));
 
 static __weak UIWindow *gMainIpadWindow = nil;
 
@@ -511,21 +512,24 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     UIDocumentPickerDelegate,
     MCGamepadNavTarget
 >
-// Backdrop (Studio Gradient + Dual Radial Accent Glows + Optional Wide Cover)
+// Backdrop (Full-bleed Hero Cinema + Dual Directional Scrims + Accent Bloom)
 @property (nonatomic, strong) CAGradientLayer *backdropBaseLayer;
-@property (nonatomic, strong) CAGradientLayer *glowPrimaryLayer;
-@property (nonatomic, strong) CAGradientLayer *glowSecondaryLayer;
 @property (nonatomic, strong) UIImageView *wideBackdropImageView;
 @property (nonatomic, strong) UIVisualEffectView *wideBackdropBlurView;
+@property (nonatomic, strong) CAGradientLayer *scrimHorizontalLayer;
+@property (nonatomic, strong) CAGradientLayer *scrimVerticalLayer;
+@property (nonatomic, strong) CAGradientLayer *glowPrimaryLayer;
 
-// Top Floating Glass HUD
-@property (nonatomic, strong) MCGlassSurfaceView *topBar;
+// Top Detached Spatial-Glass Pills HUD
+@property (nonatomic, strong) UIView *topBar;
 @property (nonatomic, strong) NSLayoutConstraint *topBarTopConstraint;
 @property (nonatomic, strong) NSLayoutConstraint *topBarHeightConstraint;
 @property (nonatomic, strong) MCStatusChipView *padTopChip;
 @property (nonatomic, strong) UISegmentedControl *viewModeSeg;
+@property (nonatomic, strong) MCGlassSurfaceView *viewModePill;
 @property (nonatomic, strong) MCGlassButton *gfxTopBtn;
 @property (nonatomic, strong) MCGlassButton *toolsTopBtn;
+@property (nonatomic, strong) MCGlassButton *importTopBtn;
 
 // Hero Spotlight Stage (Carousel Mode)
 @property (nonatomic, strong) UILayoutGuide *heroSpaceGuide;
@@ -542,16 +546,22 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
 @property (nonatomic, strong) NSArray<NSLayoutConstraint *> *heroWideIconInsets;
 @property (nonatomic, strong) NSLayoutConstraint *heroIconWidthConstraint;
 @property (nonatomic, strong) NSLayoutConstraint *heroIconHeightConstraint;
+@property (nonatomic, strong) UIImageView *heroLogoImageView;
+@property (nonatomic, strong) NSLayoutConstraint *heroLogoWidthConstraint;
+@property (nonatomic, strong) NSLayoutConstraint *heroLogoHeightConstraint;
 @property (nonatomic, strong) UILabel *heroTitleLabel;
 @property (nonatomic, strong) MCStatusChipView *heroStatusChip;
 @property (nonatomic, strong) MCStatusChipView *heroMetaChip;
+@property (nonatomic, strong) MCStatusChipView *heroEnhancerChip;
 @property (nonatomic, strong) MCGlassButton *heroPlayBtn;
 @property (nonatomic, strong) MCGlassButton *heroGfxBtn;
 @property (nonatomic, strong) MCGlassButton *heroMoreBtn;
 
-// Right-Side Engine Summary Card
+// Right-Side Engine Telemetry Card
 @property (nonatomic, strong) MCGlassSurfaceView *engineSummaryCard;
+@property (nonatomic, strong) NSLayoutConstraint *engineCardWidthConstraint;
 @property (nonatomic, strong) UILabel *engHdrLabel;
+@property (nonatomic, strong) UILabel *engVersionLabel;
 @property (nonatomic, strong) UILabel *engUpscaleTitle;
 @property (nonatomic, strong) UILabel *engPacingTitle;
 @property (nonatomic, strong) UILabel *engHdrTitle;
@@ -570,20 +580,17 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
 @property (nonatomic, strong) MCGlassButton *emptyImportBtn;
 @property (nonatomic, strong) MCGlassButton *emptyLanBtn;
 
-// Collection View (Carousel + Grid)
+// Shelf Header & Collection View (Carousel + Grid)
+@property (nonatomic, strong) UIView *shelfHeaderView;
+@property (nonatomic, strong) NSLayoutConstraint *shelfHeaderGridTopConstraint;
+@property (nonatomic, strong) UILabel *shelfCountLabel;
+@property (nonatomic, strong) MCStatusChipView *dockCertChip;
+@property (nonatomic, strong) UILabel *dockHintLabel;
 @property (nonatomic, strong) UICollectionView *collectionView;
 @property (nonatomic, strong) UICollectionViewFlowLayout *flowLayout;
 @property (nonatomic, strong) NSLayoutConstraint *carouselHeightConstraint;
-@property (nonatomic, strong) NSLayoutConstraint *gridTopConstraint;
 @property (nonatomic, strong) NSLayoutConstraint *cvBottomConstraint;
 @property (nonatomic) NSInteger gridColumnCount;
-
-// Bottom Floating Dock
-@property (nonatomic, strong) MCGlassSurfaceView *bottomDock;
-@property (nonatomic, strong) NSLayoutConstraint *dockBottomConstraint;
-@property (nonatomic, strong) NSLayoutConstraint *dockHeightConstraint;
-@property (nonatomic, strong) MCStatusChipView *dockCertChip;
-@property (nonatomic, strong) UILabel *dockHintLabel;
 
 // Data & 3-Zone Focus State
 @property (nonatomic, strong) NSMutableArray<MCGameEntry *> *games;
@@ -638,7 +645,6 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
 
     [self setupBackdrop];
     [self setupTopBar];
-    [self setupBottomDock];
     [self setupCollectionView];
     [self setupHeroStage];
     [self setupEmptyStateCard];
@@ -676,95 +682,116 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
 
     CAGradientLayer *baseGrad = [CAGradientLayer layer];
     baseGrad.colors = @[
-        (id)[UIColor colorWithRed:0.03 green:0.04 blue:0.06 alpha:1.0].CGColor,
-        (id)[UIColor colorWithRed:0.055 green:0.070 blue:0.105 alpha:1.0].CGColor,
-        (id)[UIColor colorWithRed:0.025 green:0.032 blue:0.048 alpha:1.0].CGColor,
+        (id)[UIColor colorWithRed:0.025 green:0.035 blue:0.055 alpha:1.0].CGColor,
+        (id)[UIColor colorWithRed:0.045 green:0.062 blue:0.095 alpha:1.0].CGColor,
+        (id)[UIColor colorWithRed:0.020 green:0.028 blue:0.044 alpha:1.0].CGColor,
     ];
     baseGrad.locations = @[@0.0, @0.48, @1.0];
     [bgHost.layer addSublayer:baseGrad];
     self.backdropBaseLayer = baseGrad;
 
-    CAGradientLayer *g1 = [CAGradientLayer layer];
-    g1.type = kCAGradientLayerRadial;
-    g1.startPoint = CGPointMake(0.22, 0.24);
-    g1.endPoint = CGPointMake(0.85, 0.88);
-    g1.locations = @[@0.0, @0.55, @1.0];
-    [bgHost.layer addSublayer:g1];
-    self.glowPrimaryLayer = g1;
-
-    CAGradientLayer *g2 = [CAGradientLayer layer];
-    g2.type = kCAGradientLayerRadial;
-    g2.startPoint = CGPointMake(0.86, 0.78);
-    g2.endPoint = CGPointMake(0.30, 0.26);
-    g2.locations = @[@0.0, @0.60, @1.0];
-    [bgHost.layer addSublayer:g2];
-    self.glowSecondaryLayer = g2;
-
     UIImageView *bgIv = [UIImageView new];
     bgIv.translatesAutoresizingMaskIntoConstraints = NO;
     bgIv.contentMode = UIViewContentModeScaleAspectFill;
     bgIv.clipsToBounds = YES;
-    bgIv.alpha = 0.42;
+    bgIv.alpha = 0.92;
     bgIv.hidden = YES;
     bgIv.userInteractionEnabled = NO;
-    [self.view addSubview:bgIv];
+    [bgHost addSubview:bgIv];
     [NSLayoutConstraint activateConstraints:@[
-        [bgIv.topAnchor constraintEqualToAnchor:self.view.topAnchor],
-        [bgIv.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
-        [bgIv.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
-        [bgIv.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        [bgIv.topAnchor constraintEqualToAnchor:bgHost.topAnchor],
+        [bgIv.bottomAnchor constraintEqualToAnchor:bgHost.bottomAnchor],
+        [bgIv.leadingAnchor constraintEqualToAnchor:bgHost.leadingAnchor],
+        [bgIv.trailingAnchor constraintEqualToAnchor:bgHost.trailingAnchor],
     ]];
     self.wideBackdropImageView = bgIv;
 
     if (!UIAccessibilityIsReduceTransparencyEnabled()) {
-        UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterialDark]];
+        UIVisualEffectView *blur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark]];
         blur.translatesAutoresizingMaskIntoConstraints = NO;
-        blur.alpha = 0.85;
+        blur.alpha = 0.58;
         blur.hidden = YES;
         blur.userInteractionEnabled = NO;
-        [self.view addSubview:blur];
+        [bgHost addSubview:blur];
         [NSLayoutConstraint activateConstraints:@[
-            [blur.topAnchor constraintEqualToAnchor:self.view.topAnchor],
-            [blur.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
-            [blur.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
-            [blur.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+            [blur.topAnchor constraintEqualToAnchor:bgHost.topAnchor],
+            [blur.bottomAnchor constraintEqualToAnchor:bgHost.bottomAnchor],
+            [blur.leadingAnchor constraintEqualToAnchor:bgHost.leadingAnchor],
+            [blur.trailingAnchor constraintEqualToAnchor:bgHost.trailingAnchor],
         ]];
         self.wideBackdropBlurView = blur;
     }
 
-    [self applyAmbientAccentColor:[UIColor colorWithRed:0.20 green:0.84 blue:0.78 alpha:1.0]];
+    // Dual directional Spatial Cinema scrims so hero art breathes on top-right while typography stays crisp on left/bottom
+    CAGradientLayer *scrimH = [CAGradientLayer layer];
+    scrimH.startPoint = CGPointMake(0.0, 0.5);
+    scrimH.endPoint = CGPointMake(1.0, 0.5);
+    scrimH.colors = @[
+        (id)[UIColor colorWithRed:0.024 green:0.035 blue:0.055 alpha:0.92].CGColor,
+        (id)[UIColor colorWithRed:0.024 green:0.035 blue:0.055 alpha:0.64].CGColor,
+        (id)[UIColor colorWithRed:0.024 green:0.035 blue:0.055 alpha:0.14].CGColor,
+        (id)[UIColor colorWithRed:0.024 green:0.035 blue:0.055 alpha:0.32].CGColor,
+    ];
+    scrimH.locations = @[@0.0, @0.38, @0.72, @1.0];
+    [bgHost.layer addSublayer:scrimH];
+    self.scrimHorizontalLayer = scrimH;
+
+    CAGradientLayer *scrimV = [CAGradientLayer layer];
+    scrimV.startPoint = CGPointMake(0.5, 0.0);
+    scrimV.endPoint = CGPointMake(0.5, 1.0);
+    scrimV.colors = @[
+        (id)[UIColor colorWithRed:0.024 green:0.035 blue:0.055 alpha:0.46].CGColor,
+        (id)UIColor.clearColor.CGColor,
+        (id)[UIColor colorWithRed:0.024 green:0.035 blue:0.055 alpha:0.58].CGColor,
+        (id)[UIColor colorWithRed:0.020 green:0.028 blue:0.044 alpha:0.96].CGColor,
+    ];
+    scrimV.locations = @[@0.0, @0.26, @0.66, @1.0];
+    [bgHost.layer addSublayer:scrimV];
+    self.scrimVerticalLayer = scrimV;
+
+    CAGradientLayer *g1 = [CAGradientLayer layer];
+    g1.type = kCAGradientLayerRadial;
+    g1.startPoint = CGPointMake(0.24, 0.72);
+    g1.endPoint = CGPointMake(0.75, 0.12);
+    g1.locations = @[@0.0, @0.55, @1.0];
+    [bgHost.layer addSublayer:g1];
+    self.glowPrimaryLayer = g1;
+
+    [self applyAmbientAccentColor:[UIColor colorWithRed:0.18 green:0.88 blue:0.81 alpha:1.0]];
 }
 
 - (void)applyAmbientAccentColor:(UIColor *)accent {
-    UIColor *c = accent ?: [UIColor colorWithRed:0.20 green:0.84 blue:0.78 alpha:1.0];
+    UIColor *c = accent ?: [UIColor colorWithRed:0.18 green:0.88 blue:0.81 alpha:1.0];
     self.glowPrimaryLayer.colors = @[
-        (id)[c colorWithAlphaComponent:0.28].CGColor,
-        (id)[c colorWithAlphaComponent:0.08].CGColor,
-        (id)[UIColor clearColor].CGColor,
-    ];
-    self.glowSecondaryLayer.colors = @[
-        (id)[c colorWithAlphaComponent:0.14].CGColor,
-        (id)[c colorWithAlphaComponent:0.03].CGColor,
+        (id)[c colorWithAlphaComponent:0.22].CGColor,
+        (id)[c colorWithAlphaComponent:0.06].CGColor,
         (id)[UIColor clearColor].CGColor,
     ];
 }
 
 - (void)setupTopBar {
-    MCGlassSurfaceView *bar = [[MCGlassSurfaceView alloc] initWithBlurStyle:UIBlurEffectStyleSystemUltraThinMaterialDark
-                                                               cornerRadius:26];
+    UIView *bar = [UIView new];
     bar.translatesAutoresizingMaskIntoConstraints = NO;
+    bar.backgroundColor = UIColor.clearColor;
     [self.view addSubview:bar];
     self.topBar = bar;
 
     UILayoutGuide *sg = self.view.safeAreaLayoutGuide;
-    self.topBarTopConstraint = [bar.topAnchor constraintEqualToAnchor:sg.topAnchor constant:10];
-    self.topBarHeightConstraint = [bar.heightAnchor constraintEqualToConstant:52];
+    self.topBarTopConstraint = [bar.topAnchor constraintEqualToAnchor:sg.topAnchor constant:8];
+    self.topBarHeightConstraint = [bar.heightAnchor constraintEqualToConstant:40];
     [NSLayoutConstraint activateConstraints:@[
         self.topBarTopConstraint,
         [bar.leadingAnchor constraintEqualToAnchor:sg.leadingAnchor constant:16],
         [bar.trailingAnchor constraintEqualToAnchor:sg.trailingAnchor constant:-16],
         self.topBarHeightConstraint,
     ]];
+
+    // Brand detached spatial-glass capsule
+    MCGlassSurfaceView *brandPill = [[MCGlassSurfaceView alloc] initWithBlurStyle:UIBlurEffectStyleSystemUltraThinMaterialDark
+                                                                     cornerRadius:18];
+    brandPill.translatesAutoresizingMaskIntoConstraints = NO;
+    [brandPill setTintBackgroundColor:[UIColor colorWithRed:0.06 green:0.08 blue:0.12 alpha:0.48]];
+    [brandPill setBorderColor:[UIColor colorWithWhite:1.0 alpha:0.18] width:0.75];
 
     UIImageView *emblem = [UIImageView new];
     emblem.translatesAutoresizingMaskIntoConstraints = NO;
@@ -773,37 +800,57 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
         emblem.image = brandImg;
         emblem.contentMode = UIViewContentModeScaleAspectFill;
         emblem.clipsToBounds = YES;
-        MCApplyContinuousRadius(emblem, 7);
+        MCApplyContinuousRadius(emblem, 6);
         emblem.layer.borderWidth = 0.5;
-        emblem.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
+        emblem.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.24].CGColor;
         [NSLayoutConstraint activateConstraints:@[
-            [emblem.widthAnchor constraintEqualToConstant:26],
-            [emblem.heightAnchor constraintEqualToConstant:26],
+            [emblem.widthAnchor constraintEqualToConstant:24],
+            [emblem.heightAnchor constraintEqualToConstant:24],
         ]];
     } else {
-        UIImageSymbolConfiguration *symCfg = [UIImageSymbolConfiguration configurationWithPointSize:19 weight:UIImageSymbolWeightSemibold];
+        UIImageSymbolConfiguration *symCfg = [UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightSemibold];
         emblem.image = [[UIImage systemImageNamed:@"macwindow.on.rectangle" withConfiguration:symCfg]
             imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
-        emblem.tintColor = [UIColor colorWithRed:0.22 green:0.86 blue:0.80 alpha:1.0];
+        emblem.tintColor = [UIColor colorWithRed:0.18 green:0.88 blue:0.81 alpha:1.0];
     }
 
     UILabel *appTitle = [UILabel new];
     appTitle.translatesAutoresizingMaskIntoConstraints = NO;
-    appTitle.font = [UIFont systemFontOfSize:17.5 weight:UIFontWeightBold];
+    appTitle.font = [UIFont systemFontOfSize:14.5 weight:UIFontWeightBold];
     appTitle.textColor = UIColor.whiteColor;
     appTitle.text = @"MachBox";
-    [appTitle setContentCompressionResistancePriority:UILayoutPriorityDefaultHigh forAxis:UILayoutConstraintAxisHorizontal];
+
+    UIStackView *brandRow = [[UIStackView alloc] initWithArrangedSubviews:@[emblem, appTitle]];
+    brandRow.axis = UILayoutConstraintAxisHorizontal;
+    brandRow.alignment = UIStackViewAlignmentCenter;
+    brandRow.spacing = 7;
+    brandRow.translatesAutoresizingMaskIntoConstraints = NO;
+    [brandPill.contentContainer addSubview:brandRow];
+    [NSLayoutConstraint activateConstraints:@[
+        [brandRow.topAnchor constraintEqualToAnchor:brandPill.contentContainer.topAnchor constant:6],
+        [brandRow.bottomAnchor constraintEqualToAnchor:brandPill.contentContainer.bottomAnchor constant:-6],
+        [brandRow.leadingAnchor constraintEqualToAnchor:brandPill.contentContainer.leadingAnchor constant:7],
+        [brandRow.trailingAnchor constraintEqualToAnchor:brandPill.contentContainer.trailingAnchor constant:-13],
+    ]];
 
     MCStatusChipView *padChip = [[MCStatusChipView alloc] initWithDotColor:[UIColor systemGrayColor]
                                                                 symbolName:@"gamecontroller"
                                                                       text:MCLoc(@"触控模式", @"Touch Mode")];
     self.padTopChip = padChip;
 
-    UIStackView *leftGroup = [[UIStackView alloc] initWithArrangedSubviews:@[emblem, appTitle, padChip]];
+    UIStackView *leftGroup = [[UIStackView alloc] initWithArrangedSubviews:@[brandPill, padChip]];
     leftGroup.axis = UILayoutConstraintAxisHorizontal;
     leftGroup.alignment = UIStackViewAlignmentCenter;
-    leftGroup.spacing = 9;
+    leftGroup.spacing = 8;
     leftGroup.translatesAutoresizingMaskIntoConstraints = NO;
+
+    // Right detached spatial-glass pills: ViewMode segmented capsule, Control Center, Tools, + Import
+    MCGlassSurfaceView *modePill = [[MCGlassSurfaceView alloc] initWithBlurStyle:UIBlurEffectStyleSystemUltraThinMaterialDark
+                                                                    cornerRadius:18];
+    modePill.translatesAutoresizingMaskIntoConstraints = NO;
+    [modePill setTintBackgroundColor:[UIColor colorWithRed:0.06 green:0.08 blue:0.12 alpha:0.48]];
+    [modePill setBorderColor:[UIColor colorWithWhite:1.0 alpha:0.18] width:0.75];
+    self.viewModePill = modePill;
 
     UISegmentedControl *seg = [[UISegmentedControl alloc] initWithItems:@[
         MCLoc(@"画廊", @"Gallery"),
@@ -811,104 +858,109 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     ]];
     seg.translatesAutoresizingMaskIntoConstraints = NO;
     seg.selectedSegmentIndex = (self.viewMode == MCLibraryViewModeGrid) ? 1 : 0;
-    seg.selectedSegmentTintColor = [UIColor colorWithWhite:1.0 alpha:0.22];
-    [seg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:0.80 alpha:1.0],
-                                  NSFontAttributeName: [UIFont systemFontOfSize:12.5 weight:UIFontWeightMedium]}
+    seg.selectedSegmentTintColor = [UIColor colorWithWhite:1.0 alpha:0.20];
+    [seg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:0.78 alpha:1.0],
+                                  NSFontAttributeName: [UIFont systemFontOfSize:12 weight:UIFontWeightMedium]}
                        forState:UIControlStateNormal];
     [seg setTitleTextAttributes:@{NSForegroundColorAttributeName: UIColor.whiteColor,
-                                  NSFontAttributeName: [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold]}
+                                  NSFontAttributeName: [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold]}
                        forState:UIControlStateSelected];
     [seg addTarget:self action:@selector(viewModeChanged:) forControlEvents:UIControlEventValueChanged];
-    MCApplyContinuousRadius(seg, 10);
+    [modePill.contentContainer addSubview:seg];
+    [NSLayoutConstraint activateConstraints:@[
+        [seg.topAnchor constraintEqualToAnchor:modePill.contentContainer.topAnchor constant:3],
+        [seg.bottomAnchor constraintEqualToAnchor:modePill.contentContainer.bottomAnchor constant:-3],
+        [seg.leadingAnchor constraintEqualToAnchor:modePill.contentContainer.leadingAnchor constant:3],
+        [seg.trailingAnchor constraintEqualToAnchor:modePill.contentContainer.trailingAnchor constant:-3],
+        [seg.widthAnchor constraintGreaterThanOrEqualToConstant:104],
+    ]];
     self.viewModeSeg = seg;
 
     MCGlassButton *gfxBtn = [MCGlassButton buttonWithTitle:MCLoc(@"控制中心", @"Control Center") symbolName:@"slider.horizontal.3" style:MCGlassButtonStyleGlass];
     [gfxBtn addTarget:self action:@selector(openGraphicsSettings) forControlEvents:UIControlEventTouchUpInside];
     self.gfxTopBtn = gfxBtn;
 
-    MCGlassButton *toolsBtn = [MCGlassButton buttonWithTitle:MCLoc(@"游戏与工具", @"Library & Tools") symbolName:@"square.grid.2x2" style:MCGlassButtonStyleGlass];
+    MCGlassButton *toolsBtn = [MCGlassButton buttonWithTitle:MCLoc(@"工具与存档", @"Tools") symbolName:@"square.grid.2x2" style:MCGlassButtonStyleGlass];
     [toolsBtn addTarget:self action:@selector(openQuickToolsMenu) forControlEvents:UIControlEventTouchUpInside];
     self.toolsTopBtn = toolsBtn;
 
-    UIStackView *rightGroup = [[UIStackView alloc] initWithArrangedSubviews:@[gfxBtn, toolsBtn]];
+    MCGlassButton *impBtn = [MCGlassButton buttonWithTitle:MCLoc(@"导入游戏", @"Import") symbolName:@"plus" style:MCGlassButtonStyleGlass];
+    [impBtn addTarget:self action:@selector(pickGame) forControlEvents:UIControlEventTouchUpInside];
+    self.importTopBtn = impBtn;
+
+    UIStackView *rightGroup = [[UIStackView alloc] initWithArrangedSubviews:@[modePill, gfxBtn, toolsBtn, impBtn]];
     rightGroup.axis = UILayoutConstraintAxisHorizontal;
     rightGroup.alignment = UIStackViewAlignmentCenter;
     rightGroup.spacing = 8;
     rightGroup.translatesAutoresizingMaskIntoConstraints = NO;
 
-    UIView *c = bar.contentContainer;
-    [c addSubview:leftGroup];
-    [c addSubview:seg];
-    [c addSubview:rightGroup];
+    [bar addSubview:leftGroup];
+    [bar addSubview:rightGroup];
 
-    NSLayoutConstraint *segCenter = [seg.centerXAnchor constraintEqualToAnchor:c.centerXAnchor];
-    segCenter.priority = 750;
     [NSLayoutConstraint activateConstraints:@[
-        [leftGroup.leadingAnchor constraintEqualToAnchor:c.leadingAnchor constant:14],
-        [leftGroup.centerYAnchor constraintEqualToAnchor:c.centerYAnchor],
-        [rightGroup.trailingAnchor constraintEqualToAnchor:c.trailingAnchor constant:-10],
-        [rightGroup.centerYAnchor constraintEqualToAnchor:c.centerYAnchor],
-        [seg.centerYAnchor constraintEqualToAnchor:c.centerYAnchor],
-        segCenter,
-        [seg.leadingAnchor constraintGreaterThanOrEqualToAnchor:leftGroup.trailingAnchor constant:10],
-        [rightGroup.leadingAnchor constraintGreaterThanOrEqualToAnchor:seg.trailingAnchor constant:10],
-        [seg.widthAnchor constraintGreaterThanOrEqualToConstant:112],
-    ]];
-}
-
-- (void)setupBottomDock {
-    MCGlassSurfaceView *dock = [[MCGlassSurfaceView alloc] initWithBlurStyle:UIBlurEffectStyleSystemUltraThinMaterialDark
-                                                                cornerRadius:18];
-    dock.translatesAutoresizingMaskIntoConstraints = NO;
-    [self.view addSubview:dock];
-    self.bottomDock = dock;
-
-    MCStatusChipView *certChip = [[MCStatusChipView alloc] initWithDotColor:[UIColor systemOrangeColor] symbolName:@"key.fill" text:MCLoc(@"导入 .p12 证书", @"Import .p12 Cert")];
-    [certChip addTapTarget:self action:@selector(pickCert)];
-    self.dockCertChip = certChip;
-
-    UIStackView *leftChips = [[UIStackView alloc] initWithArrangedSubviews:@[certChip]];
-    leftChips.axis = UILayoutConstraintAxisHorizontal;
-    leftChips.alignment = UIStackViewAlignmentCenter;
-    leftChips.spacing = 8;
-    leftChips.translatesAutoresizingMaskIntoConstraints = NO;
-
-    UILabel *hintLbl = [UILabel new];
-    hintLbl.translatesAutoresizingMaskIntoConstraints = NO;
-    hintLbl.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightMedium];
-    hintLbl.textColor = [UIColor colorWithWhite:0.72 alpha:1.0];
-    hintLbl.textAlignment = NSTextAlignmentRight;
-    hintLbl.lineBreakMode = NSLineBreakByTruncatingHead;
-    [hintLbl setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
-    hintLbl.text = MCLoc(@"←→ 选游 · ↑↓ 切区 · Enter 启动 · G 控制中心 · X 游戏与工具 · Tab 视图",
-                         @"←→ Select · ↑↓ Zone · Enter Launch · G Control Center · X Tools · Tab View");
-    self.dockHintLabel = hintLbl;
-
-    UIView *dc = dock.contentContainer;
-    [dc addSubview:leftChips];
-    [dc addSubview:hintLbl];
-
-    UILayoutGuide *sg = self.view.safeAreaLayoutGuide;
-    self.dockBottomConstraint = [dock.bottomAnchor constraintEqualToAnchor:sg.bottomAnchor constant:-10];
-    self.dockHeightConstraint = [dock.heightAnchor constraintEqualToConstant:40];
-    [NSLayoutConstraint activateConstraints:@[
-        [dock.leadingAnchor constraintEqualToAnchor:sg.leadingAnchor constant:16],
-        [dock.trailingAnchor constraintEqualToAnchor:sg.trailingAnchor constant:-16],
-        self.dockBottomConstraint,
-        self.dockHeightConstraint,
-        [leftChips.leadingAnchor constraintEqualToAnchor:dc.leadingAnchor constant:10],
-        [leftChips.centerYAnchor constraintEqualToAnchor:dc.centerYAnchor],
-        [hintLbl.trailingAnchor constraintEqualToAnchor:dc.trailingAnchor constant:-14],
-        [hintLbl.centerYAnchor constraintEqualToAnchor:dc.centerYAnchor],
-        [hintLbl.leadingAnchor constraintGreaterThanOrEqualToAnchor:leftChips.trailingAnchor constant:12],
+        [leftGroup.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor],
+        [leftGroup.centerYAnchor constraintEqualToAnchor:bar.centerYAnchor],
+        [rightGroup.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor],
+        [rightGroup.centerYAnchor constraintEqualToAnchor:bar.centerYAnchor],
+        [rightGroup.leadingAnchor constraintGreaterThanOrEqualToAnchor:leftGroup.trailingAnchor constant:10],
+        [modePill.heightAnchor constraintEqualToConstant:34],
+        [gfxBtn.heightAnchor constraintEqualToConstant:34],
+        [toolsBtn.heightAnchor constraintEqualToConstant:34],
+        [impBtn.heightAnchor constraintEqualToConstant:34],
     ]];
 }
 
 - (void)setupCollectionView {
+    // Shelf header strip (library count + missing cert chip + gamepad/keyboard hints)
+    UIView *shHdr = [UIView new];
+    shHdr.translatesAutoresizingMaskIntoConstraints = NO;
+    [self.view addSubview:shHdr];
+    self.shelfHeaderView = shHdr;
+
+    UILabel *cntLbl = [UILabel new];
+    cntLbl.translatesAutoresizingMaskIntoConstraints = NO;
+    cntLbl.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
+    cntLbl.textColor = [UIColor colorWithWhite:0.86 alpha:0.82];
+    cntLbl.text = MCLoc(@"我的原生游戏库 (0)", @"My Native Library (0)");
+    self.shelfCountLabel = cntLbl;
+
+    MCStatusChipView *certChip = [[MCStatusChipView alloc] initWithDotColor:[UIColor systemOrangeColor] symbolName:@"key.fill" text:MCLoc(@"导入 .p12 证书", @"Import .p12 Cert")];
+    [certChip setTintedAccent:[UIColor systemOrangeColor]];
+    [certChip addTapTarget:self action:@selector(pickCert)];
+    self.dockCertChip = certChip;
+
+    UIStackView *leftShelfInfo = [[UIStackView alloc] initWithArrangedSubviews:@[cntLbl, certChip]];
+    leftShelfInfo.axis = UILayoutConstraintAxisHorizontal;
+    leftShelfInfo.alignment = UIStackViewAlignmentCenter;
+    leftShelfInfo.spacing = 10;
+    leftShelfInfo.translatesAutoresizingMaskIntoConstraints = NO;
+
+    UILabel *hintLbl = [UILabel new];
+    hintLbl.translatesAutoresizingMaskIntoConstraints = NO;
+    hintLbl.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightMedium];
+    hintLbl.textColor = [UIColor colorWithWhite:0.78 alpha:0.70];
+    hintLbl.textAlignment = NSTextAlignmentRight;
+    hintLbl.lineBreakMode = NSLineBreakByTruncatingHead;
+    [hintLbl setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    hintLbl.text = MCLoc(@"←→ 选游 · ↑↓ 切区 · Enter 启动 · G 控制中心 · X 工具",
+                         @"←→ Select · ↑↓ Zone · Enter Launch · G Control Center · X Tools");
+    self.dockHintLabel = hintLbl;
+
+    [shHdr addSubview:leftShelfInfo];
+    [shHdr addSubview:hintLbl];
+    [NSLayoutConstraint activateConstraints:@[
+        [leftShelfInfo.leadingAnchor constraintEqualToAnchor:shHdr.leadingAnchor],
+        [leftShelfInfo.centerYAnchor constraintEqualToAnchor:shHdr.centerYAnchor],
+        [hintLbl.trailingAnchor constraintEqualToAnchor:shHdr.trailingAnchor],
+        [hintLbl.centerYAnchor constraintEqualToAnchor:shHdr.centerYAnchor],
+        [hintLbl.leadingAnchor constraintGreaterThanOrEqualToAnchor:leftShelfInfo.trailingAnchor constant:12],
+        [shHdr.heightAnchor constraintEqualToConstant:24],
+    ]];
+
     UICollectionViewFlowLayout *fl = [UICollectionViewFlowLayout new];
     fl.scrollDirection = UICollectionViewScrollDirectionHorizontal;
-    fl.minimumLineSpacing = 20;
-    fl.minimumInteritemSpacing = 16;
+    fl.minimumLineSpacing = 14;
+    fl.minimumInteritemSpacing = 14;
     self.flowLayout = fl;
 
     UICollectionView *cv = [[UICollectionView alloc] initWithFrame:CGRectZero collectionViewLayout:fl];
@@ -928,12 +980,15 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     self.collectionView = cv;
 
     UILayoutGuide *sg = self.view.safeAreaLayoutGuide;
-    self.carouselHeightConstraint = [cv.heightAnchor constraintEqualToConstant:268];
+    self.carouselHeightConstraint = [cv.heightAnchor constraintEqualToConstant:168];
     self.carouselHeightConstraint.priority = 999;
-    self.gridTopConstraint = [cv.topAnchor constraintEqualToAnchor:self.topBar.bottomAnchor constant:14];
-    self.cvBottomConstraint = [cv.bottomAnchor constraintEqualToAnchor:self.bottomDock.topAnchor constant:-12];
+    self.shelfHeaderGridTopConstraint = [shHdr.topAnchor constraintEqualToAnchor:self.topBar.bottomAnchor constant:10];
+    self.cvBottomConstraint = [cv.bottomAnchor constraintEqualToAnchor:sg.bottomAnchor constant:-2];
 
     [NSLayoutConstraint activateConstraints:@[
+        [shHdr.leadingAnchor constraintEqualToAnchor:sg.leadingAnchor constant:20],
+        [shHdr.trailingAnchor constraintEqualToAnchor:sg.trailingAnchor constant:-20],
+        [cv.topAnchor constraintEqualToAnchor:shHdr.bottomAnchor constant:4],
         [cv.leadingAnchor constraintEqualToAnchor:sg.leadingAnchor],
         [cv.trailingAnchor constraintEqualToAnchor:sg.trailingAnchor],
         self.cvBottomConstraint,
@@ -943,15 +998,19 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
 - (UIView *)makeEngineMetricRowWithTitle:(NSString *)title titleLabelOut:(UILabel * __strong *)outTitle valueLabelOut:(UILabel * __strong *)outLbl {
     UILabel *k = [UILabel new];
     k.text = title;
-    k.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
-    k.textColor = [UIColor colorWithWhite:0.64 alpha:1.0];
+    k.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightMedium];
+    k.textColor = [UIColor colorWithWhite:0.68 alpha:1.0];
+    [k setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [k setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     if (outTitle) *outTitle = k;
 
     UILabel *v = [UILabel new];
-    v.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightSemibold];
-    v.textColor = [UIColor colorWithWhite:0.94 alpha:1.0];
+    v.font = [UIFont monospacedSystemFontOfSize:11.5 weight:UIFontWeightSemibold];
+    v.textColor = [UIColor colorWithWhite:0.95 alpha:1.0];
     v.textAlignment = NSTextAlignmentRight;
     v.lineBreakMode = NSLineBreakByTruncatingTail;
+    v.adjustsFontSizeToFitWidth = YES;
+    v.minimumScaleFactor = 0.82;
     *outLbl = v;
 
     UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[k, v]];
@@ -967,46 +1026,46 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     self.heroSpaceGuide = heroGuide;
 
     UILayoutGuide *sg = self.view.safeAreaLayoutGuide;
-    self.heroGuideTopConstraint = [heroGuide.topAnchor constraintEqualToAnchor:self.topBar.bottomAnchor constant:10];
-    self.heroGuideBottomConstraint = [heroGuide.bottomAnchor constraintEqualToAnchor:self.collectionView.topAnchor constant:-8];
+    self.heroGuideTopConstraint = [heroGuide.topAnchor constraintEqualToAnchor:self.topBar.bottomAnchor constant:6];
+    self.heroGuideBottomConstraint = [heroGuide.bottomAnchor constraintEqualToAnchor:self.shelfHeaderView.topAnchor constant:-4];
     [NSLayoutConstraint activateConstraints:@[
         self.heroGuideTopConstraint,
         self.heroGuideBottomConstraint,
-        [heroGuide.leadingAnchor constraintEqualToAnchor:sg.leadingAnchor constant:24],
-        [heroGuide.trailingAnchor constraintEqualToAnchor:sg.trailingAnchor constant:-24],
+        [heroGuide.leadingAnchor constraintEqualToAnchor:sg.leadingAnchor constant:22],
+        [heroGuide.trailingAnchor constraintEqualToAnchor:sg.trailingAnchor constant:-22],
     ]];
 
     UIView *stage = [UIView new];
     stage.translatesAutoresizingMaskIntoConstraints = NO;
-    stage.clipsToBounds = YES;
+    stage.clipsToBounds = NO;
     [self.view addSubview:stage];
     self.heroStage = stage;
 
     UIView *iconFrame = [UIView new];
     iconFrame.translatesAutoresizingMaskIntoConstraints = NO;
     iconFrame.backgroundColor = [UIColor colorWithRed:0.08 green:0.09 blue:0.13 alpha:0.96];
-    MCApplyContinuousRadius(iconFrame, 30);
+    MCApplyContinuousRadius(iconFrame, 16);
     iconFrame.layer.borderWidth = 1.0;
     iconFrame.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.20].CGColor;
     iconFrame.layer.shadowColor = UIColor.blackColor.CGColor;
     iconFrame.layer.shadowOpacity = 0.50;
-    iconFrame.layer.shadowRadius = 24;
-    iconFrame.layer.shadowOffset = CGSizeMake(0, 12);
+    iconFrame.layer.shadowRadius = 18;
+    iconFrame.layer.shadowOffset = CGSizeMake(0, 10);
     self.heroIconFrame = iconFrame;
 
     UIImageView *iconIv = [UIImageView new];
     iconIv.translatesAutoresizingMaskIntoConstraints = NO;
     iconIv.contentMode = UIViewContentModeScaleAspectFit;
     iconIv.clipsToBounds = YES;
-    MCApplyContinuousRadius(iconIv, 20);
+    MCApplyContinuousRadius(iconIv, 12);
     [iconFrame addSubview:iconIv];
     self.heroIconView = iconIv;
 
     self.heroSquareIconInsets = @[
-        [iconIv.topAnchor constraintEqualToAnchor:iconFrame.topAnchor constant:12],
-        [iconIv.bottomAnchor constraintEqualToAnchor:iconFrame.bottomAnchor constant:-12],
-        [iconIv.leadingAnchor constraintEqualToAnchor:iconFrame.leadingAnchor constant:12],
-        [iconIv.trailingAnchor constraintEqualToAnchor:iconFrame.trailingAnchor constant:-12],
+        [iconIv.topAnchor constraintEqualToAnchor:iconFrame.topAnchor constant:8],
+        [iconIv.bottomAnchor constraintEqualToAnchor:iconFrame.bottomAnchor constant:-8],
+        [iconIv.leadingAnchor constraintEqualToAnchor:iconFrame.leadingAnchor constant:8],
+        [iconIv.trailingAnchor constraintEqualToAnchor:iconFrame.trailingAnchor constant:-8],
     ];
     self.heroWideIconInsets = @[
         [iconIv.topAnchor constraintEqualToAnchor:iconFrame.topAnchor],
@@ -1016,33 +1075,52 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     ];
     [NSLayoutConstraint activateConstraints:self.heroSquareIconInsets];
 
-    self.heroIconWidthConstraint = [iconFrame.widthAnchor constraintEqualToConstant:148];
-    self.heroIconHeightConstraint = [iconFrame.heightAnchor constraintEqualToConstant:148];
+    self.heroIconWidthConstraint = [iconFrame.widthAnchor constraintEqualToConstant:64];
+    self.heroIconHeightConstraint = [iconFrame.heightAnchor constraintEqualToConstant:64];
     [NSLayoutConstraint activateConstraints:@[self.heroIconWidthConstraint, self.heroIconHeightConstraint]];
+
+    UIImageView *logoIv = [UIImageView new];
+    logoIv.translatesAutoresizingMaskIntoConstraints = NO;
+    logoIv.contentMode = UIViewContentModeScaleAspectFit;
+    logoIv.layer.shadowColor = UIColor.blackColor.CGColor;
+    logoIv.layer.shadowOpacity = 0.72;
+    logoIv.layer.shadowRadius = 16;
+    logoIv.layer.shadowOffset = CGSizeMake(0, 6);
+    logoIv.hidden = YES;
+    self.heroLogoImageView = logoIv;
+    self.heroLogoWidthConstraint = [logoIv.widthAnchor constraintLessThanOrEqualToConstant:280];
+    self.heroLogoHeightConstraint = [logoIv.heightAnchor constraintLessThanOrEqualToConstant:68];
+    [NSLayoutConstraint activateConstraints:@[self.heroLogoWidthConstraint, self.heroLogoHeightConstraint]];
 
     UILabel *titleLbl = [UILabel new];
     titleLbl.translatesAutoresizingMaskIntoConstraints = NO;
-    titleLbl.font = [UIFont systemFontOfSize:34 weight:UIFontWeightBold];
+    titleLbl.font = [UIFont systemFontOfSize:32 weight:UIFontWeightBold];
     titleLbl.textColor = UIColor.whiteColor;
     titleLbl.numberOfLines = 1;
     titleLbl.lineBreakMode = NSLineBreakByTruncatingTail;
+    titleLbl.layer.shadowColor = UIColor.blackColor.CGColor;
+    titleLbl.layer.shadowOpacity = 0.72;
+    titleLbl.layer.shadowRadius = 10;
+    titleLbl.layer.shadowOffset = CGSizeMake(0, 3);
     self.heroTitleLabel = titleLbl;
 
     MCStatusChipView *stChip = [[MCStatusChipView alloc] initWithDotColor:[UIColor systemGreenColor] symbolName:nil text:MCLoc(@"就绪", @"Ready")];
     MCStatusChipView *metaChip = [[MCStatusChipView alloc] initWithDotColor:nil symbolName:@"cpu" text:@"ARM64"];
+    MCStatusChipView *enhChip = [[MCStatusChipView alloc] initWithDotColor:nil symbolName:@"sparkles" text:@"MetalFX · Auto HDR"];
     self.heroStatusChip = stChip;
     self.heroMetaChip = metaChip;
+    self.heroEnhancerChip = enhChip;
 
-    UIStackView *chipRow = [[UIStackView alloc] initWithArrangedSubviews:@[stChip, metaChip]];
+    UIStackView *chipRow = [[UIStackView alloc] initWithArrangedSubviews:@[stChip, metaChip, enhChip]];
     chipRow.axis = UILayoutConstraintAxisHorizontal;
     chipRow.alignment = UIStackViewAlignmentCenter;
-    chipRow.spacing = 8;
+    chipRow.spacing = 7;
 
     MCGlassButton *playBtn = [MCGlassButton buttonWithTitle:MCLoc(@"立即启动", @"Play Now") symbolName:@"play.fill" style:MCGlassButtonStylePrimary];
     [playBtn addTarget:self action:@selector(launchSelectedGame) forControlEvents:UIControlEventTouchUpInside];
     self.heroPlayBtn = playBtn;
 
-    MCGlassButton *gBtn = [MCGlassButton buttonWithTitle:MCLoc(@"控制中心", @"Control Center") symbolName:@"slider.horizontal.3" style:MCGlassButtonStyleGlass];
+    MCGlassButton *gBtn = [MCGlassButton buttonWithTitle:MCLoc(@"控制中心预设", @"Control Center") symbolName:@"slider.horizontal.3" style:MCGlassButtonStyleGlass];
     [gBtn addTarget:self action:@selector(openGraphicsSettings) forControlEvents:UIControlEventTouchUpInside];
     self.heroGfxBtn = gBtn;
 
@@ -1053,34 +1131,49 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     UIStackView *ctaRow = [[UIStackView alloc] initWithArrangedSubviews:@[playBtn, gBtn, moreBtn]];
     ctaRow.axis = UILayoutConstraintAxisHorizontal;
     ctaRow.alignment = UIStackViewAlignmentCenter;
-    ctaRow.spacing = 10;
+    ctaRow.spacing = 9;
 
-    UIStackView *heroInfoCol = [[UIStackView alloc] initWithArrangedSubviews:@[titleLbl, chipRow, ctaRow]];
+    UIStackView *heroInfoCol = [[UIStackView alloc] initWithArrangedSubviews:@[logoIv, titleLbl, chipRow, ctaRow]];
     heroInfoCol.axis = UILayoutConstraintAxisVertical;
     heroInfoCol.alignment = UIStackViewAlignmentLeading;
-    heroInfoCol.spacing = 11;
+    heroInfoCol.spacing = 8;
     self.heroInfoStack = heroInfoCol;
 
     UIStackView *leftWrap = [[UIStackView alloc] initWithArrangedSubviews:@[iconFrame, heroInfoCol]];
     leftWrap.axis = UILayoutConstraintAxisHorizontal;
-    leftWrap.alignment = UIStackViewAlignmentCenter;
-    leftWrap.spacing = 22;
+    leftWrap.alignment = UIStackViewAlignmentBottom;
+    leftWrap.spacing = 16;
     self.heroLeftWrap = leftWrap;
 
-    // Right column: compact Live Container & Engine Summary Card
+    // Right column: compact Spatial Cinema Telemetry Card
     MCGlassSurfaceView *engCard = [[MCGlassSurfaceView alloc] initWithBlurStyle:UIBlurEffectStyleSystemUltraThinMaterialDark
-                                                                   cornerRadius:20];
+                                                                   cornerRadius:18];
     engCard.translatesAutoresizingMaskIntoConstraints = NO;
-    [engCard.widthAnchor constraintEqualToConstant:288].active = YES;
+    [engCard setTintBackgroundColor:[UIColor colorWithRed:0.055 green:0.075 blue:0.11 alpha:0.54]];
+    [engCard setBorderColor:[UIColor colorWithWhite:1.0 alpha:0.17] width:0.75];
+    self.engineCardWidthConstraint = [engCard.widthAnchor constraintEqualToConstant:264];
+    self.engineCardWidthConstraint.active = YES;
     UITapGestureRecognizer *engTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(openGraphicsSettings)];
     [engCard addGestureRecognizer:engTap];
     self.engineSummaryCard = engCard;
 
     UILabel *engHdr = [UILabel new];
-    engHdr.text = MCLoc(@"图形与容器引擎", @"Graphics & Container Engine");
-    engHdr.font = [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
-    engHdr.textColor = [UIColor colorWithRed:0.46 green:0.92 blue:0.90 alpha:1.0];
+    engHdr.text = MCLoc(@"图形与声学画像", @"Engine Profile");
+    engHdr.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightBold];
+    engHdr.textColor = [UIColor colorWithRed:0.18 green:0.88 blue:0.81 alpha:1.0];
     self.engHdrLabel = engHdr;
+
+    UILabel *engVer = [UILabel new];
+    engVer.text = [NSString stringWithFormat:@"v%@", MCCurrentAppVersion()];
+    engVer.font = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightSemibold];
+    engVer.textColor = [UIColor colorWithRed:0.18 green:0.88 blue:0.81 alpha:0.92];
+    engVer.textAlignment = NSTextAlignmentRight;
+    self.engVersionLabel = engVer;
+
+    UIStackView *engTopRow = [[UIStackView alloc] initWithArrangedSubviews:@[engHdr, engVer]];
+    engTopRow.axis = UILayoutConstraintAxisHorizontal;
+    engTopRow.alignment = UIStackViewAlignmentCenter;
+    engTopRow.spacing = 6;
 
     UILabel *uTit = nil, *pTit = nil, *hdrTit = nil, *mirTit = nil, *hTit = nil;
     UILabel *uVal = nil, *pVal = nil, *hdrVal = nil, *mirVal = nil, *hVal = nil;
@@ -1100,39 +1193,39 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     self.engMirrorValue = mirVal;
     self.engHudValue = hVal;
 
-    UIStackView *engRows = [[UIStackView alloc] initWithArrangedSubviews:@[engHdr, r1, r2, rHdr, rMir, r3]];
+    UIStackView *engRows = [[UIStackView alloc] initWithArrangedSubviews:@[engTopRow, r1, r2, rHdr, rMir, r3]];
     engRows.axis = UILayoutConstraintAxisVertical;
-    engRows.spacing = 5;
+    engRows.spacing = 4;
     engRows.translatesAutoresizingMaskIntoConstraints = NO;
     [engCard.contentContainer addSubview:engRows];
     [NSLayoutConstraint activateConstraints:@[
-        [engRows.topAnchor constraintEqualToAnchor:engCard.contentContainer.topAnchor constant:11],
-        [engRows.bottomAnchor constraintEqualToAnchor:engCard.contentContainer.bottomAnchor constant:-11],
-        [engRows.leadingAnchor constraintEqualToAnchor:engCard.contentContainer.leadingAnchor constant:16],
-        [engRows.trailingAnchor constraintEqualToAnchor:engCard.contentContainer.trailingAnchor constant:-16],
+        [engRows.topAnchor constraintEqualToAnchor:engCard.contentContainer.topAnchor constant:10],
+        [engRows.bottomAnchor constraintEqualToAnchor:engCard.contentContainer.bottomAnchor constant:-10],
+        [engRows.leadingAnchor constraintEqualToAnchor:engCard.contentContainer.leadingAnchor constant:13],
+        [engRows.trailingAnchor constraintEqualToAnchor:engCard.contentContainer.trailingAnchor constant:-13],
     ]];
 
     UIStackView *outerStack = [[UIStackView alloc] initWithArrangedSubviews:@[leftWrap, engCard]];
     outerStack.axis = UILayoutConstraintAxisHorizontal;
-    outerStack.alignment = UIStackViewAlignmentCenter;
+    outerStack.alignment = UIStackViewAlignmentBottom;
     outerStack.distribution = UIStackViewDistributionFill;
-    outerStack.spacing = 24;
+    outerStack.spacing = 20;
     outerStack.translatesAutoresizingMaskIntoConstraints = NO;
     [stage addSubview:outerStack];
     self.heroOuterStack = outerStack;
 
-    NSLayoutConstraint *stageCenterY = [stage.centerYAnchor constraintEqualToAnchor:heroGuide.centerYAnchor];
-    stageCenterY.priority = 750;
-    NSLayoutConstraint *playH = [playBtn.heightAnchor constraintEqualToConstant:42];
-    NSLayoutConstraint *gH = [gBtn.heightAnchor constraintEqualToConstant:42];
-    NSLayoutConstraint *moreH = [moreBtn.heightAnchor constraintEqualToConstant:42];
+    NSLayoutConstraint *stageBottom = [stage.bottomAnchor constraintEqualToAnchor:heroGuide.bottomAnchor constant:-4];
+    stageBottom.priority = 750;
+    NSLayoutConstraint *playH = [playBtn.heightAnchor constraintEqualToConstant:38];
+    NSLayoutConstraint *gH = [gBtn.heightAnchor constraintEqualToConstant:38];
+    NSLayoutConstraint *moreH = [moreBtn.heightAnchor constraintEqualToConstant:38];
     self.heroBtnHeightConstraints = @[playH, gH, moreH];
     [NSLayoutConstraint activateConstraints:@[
         [stage.leadingAnchor constraintEqualToAnchor:heroGuide.leadingAnchor],
         [stage.trailingAnchor constraintEqualToAnchor:heroGuide.trailingAnchor],
         [stage.topAnchor constraintGreaterThanOrEqualToAnchor:heroGuide.topAnchor],
         [stage.bottomAnchor constraintLessThanOrEqualToAnchor:heroGuide.bottomAnchor],
-        stageCenterY,
+        stageBottom,
         [outerStack.topAnchor constraintEqualToAnchor:stage.topAnchor],
         [outerStack.bottomAnchor constraintEqualToAnchor:stage.bottomAnchor],
         [outerStack.leadingAnchor constraintEqualToAnchor:stage.leadingAnchor],
@@ -1202,7 +1295,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
         [card.centerXAnchor constraintEqualToAnchor:self.heroSpaceGuide.centerXAnchor],
         centerY,
         [card.topAnchor constraintGreaterThanOrEqualToAnchor:self.topBar.bottomAnchor constant:10],
-        [card.bottomAnchor constraintLessThanOrEqualToAnchor:self.bottomDock.topAnchor constant:-10],
+        [card.bottomAnchor constraintLessThanOrEqualToAnchor:self.shelfHeaderView.topAnchor constant:-10],
         [card.widthAnchor constraintLessThanOrEqualToConstant:460],
         [card.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.heroSpaceGuide.leadingAnchor],
         [card.trailingAnchor constraintLessThanOrEqualToAnchor:self.heroSpaceGuide.trailingAnchor],
@@ -1214,8 +1307,9 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
 - (void)viewDidLayoutSubviews {
     [super viewDidLayoutSubviews];
     self.backdropBaseLayer.frame = self.view.bounds;
+    self.scrimHorizontalLayer.frame = self.view.bounds;
+    self.scrimVerticalLayer.frame = self.view.bounds;
     self.glowPrimaryLayer.frame = self.view.bounds;
-    self.glowSecondaryLayer.frame = self.view.bounds;
 
     CGSize boundsSz = self.view.bounds.size;
     CGSize safeSz = self.view.safeAreaLayoutGuide.layoutFrame.size;
@@ -1223,32 +1317,39 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
 
     BOOL phoneLandscape = (safeSz.height < 500.0);
     BOOL compactH = (safeSz.height < 680.0);
-    BOOL compactW = (safeSz.width < 640.0);
+    BOOL compactW = (safeSz.width < 700.0);
 
-    self.topBarTopConstraint.constant = phoneLandscape ? 4.0 : 10.0;
-    self.topBarHeightConstraint.constant = phoneLandscape ? 42.0 : 52.0;
-    self.dockBottomConstraint.constant = phoneLandscape ? -4.0 : -10.0;
-    self.dockHeightConstraint.constant = phoneLandscape ? 32.0 : 40.0;
-    self.heroGuideTopConstraint.constant = phoneLandscape ? 6.0 : 10.0;
-    self.heroGuideBottomConstraint.constant = phoneLandscape ? -4.0 : -8.0;
-    self.cvBottomConstraint.constant = phoneLandscape ? -6.0 : -12.0;
+    self.topBarTopConstraint.constant = phoneLandscape ? 6.0 : 10.0;
+    self.topBarHeightConstraint.constant = phoneLandscape ? 36.0 : 42.0;
+    self.heroGuideTopConstraint.constant = phoneLandscape ? 6.0 : 12.0;
+    self.heroGuideBottomConstraint.constant = phoneLandscape ? -2.0 : -6.0;
+    self.cvBottomConstraint.constant = phoneLandscape ? -2.0 : -8.0;
 
     [self.gfxTopBtn setTitleText:(compactW ? nil : MCLoc(@"控制中心", @"Control Center")) symbolName:@"slider.horizontal.3"];
-    [self.toolsTopBtn setTitleText:(compactW ? nil : MCLoc(@"游戏与工具", @"Library & Tools")) symbolName:@"square.grid.2x2"];
-    self.padTopChip.hidden = compactW || (safeSz.width < 820.0);
-    self.dockHintLabel.hidden = (safeSz.width < 640.0);
+    [self.toolsTopBtn setTitleText:(compactW ? nil : MCLoc(@"工具与存档", @"Tools")) symbolName:@"square.grid.2x2"];
+    [self.importTopBtn setTitleText:(safeSz.width < 940.0 ? nil : MCLoc(@"导入游戏", @"Import")) symbolName:@"plus"];
+    self.padTopChip.hidden = compactW || (safeSz.width < 680.0);
+    self.dockHintLabel.hidden = (safeSz.width < 680.0);
     self.dockHintLabel.font = [UIFont systemFontOfSize:(phoneLandscape ? 10.5 : 11.5) weight:UIFontWeightMedium];
 
-    self.engineSummaryCard.hidden = (safeSz.width < 840.0 || safeSz.height < 520.0);
+    // Show Spatial Telemetry Card on iPhone Air landscape (~794x399) and iPad cleanly
+    self.engineSummaryCard.hidden = (safeSz.width < 700.0 || safeSz.height < 330.0);
+    self.engineCardWidthConstraint.constant = phoneLandscape ? 284.0 : 306.0;
+    self.shelfHeaderView.hidden = phoneLandscape && (self.viewMode == MCLibraryViewModeCarousel) && (self.games.count == 0) && self.hasCert;
     self.collectionView.hidden = phoneLandscape && (self.viewMode == MCLibraryViewModeCarousel) && (self.games.count == 0);
-    CGFloat iconSide = phoneLandscape ? 82.0 : (compactH ? 112.0 : 148.0);
+
+    CGFloat iconSide = phoneLandscape ? 54.0 : 68.0;
     self.heroIconWidthConstraint.constant = iconSide;
     self.heroIconHeightConstraint.constant = iconSide;
-    MCApplyContinuousRadius(self.heroIconFrame, phoneLandscape ? 18.0 : 30.0);
-    self.heroTitleLabel.font = [UIFont systemFontOfSize:(phoneLandscape ? 21.0 : (compactH ? 26.0 : 34.0)) weight:UIFontWeightBold];
-    self.heroInfoStack.spacing = phoneLandscape ? 5.0 : 11.0;
-    self.heroLeftWrap.spacing = phoneLandscape ? 14.0 : 22.0;
-    CGFloat btnH = phoneLandscape ? 34.0 : 42.0;
+    MCApplyContinuousRadius(self.heroIconFrame, phoneLandscape ? 14.0 : 18.0);
+    self.heroLogoWidthConstraint.constant = phoneLandscape ? 250.0 : 340.0;
+    self.heroLogoHeightConstraint.constant = phoneLandscape ? 62.0 : 96.0;
+    self.heroTitleLabel.font = [UIFont systemFontOfSize:(phoneLandscape ? 24.0 : (compactH ? 28.0 : 36.0)) weight:UIFontWeightBold];
+    self.heroInfoStack.spacing = phoneLandscape ? 6.0 : 10.0;
+    self.heroLeftWrap.spacing = phoneLandscape ? 12.0 : 16.0;
+    self.heroEnhancerChip.hidden = (safeSz.width < 740.0);
+
+    CGFloat btnH = phoneLandscape ? 34.0 : 40.0;
     for (NSLayoutConstraint *hc in self.heroBtnHeightConstraints) {
         hc.constant = btnH;
     }
@@ -1263,42 +1364,40 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
 - (void)updateCollectionLayoutMetrics {
     CGSize safeSz = self.view.safeAreaLayoutGuide.layoutFrame.size;
     if (safeSz.width < 100.0 || safeSz.height < 100.0) safeSz = self.view.bounds.size;
-    CGSize bounds = self.collectionView.bounds.size;
-    if (bounds.width < 100.0) bounds = safeSz;
 
     BOOL phoneLandscape = (safeSz.height < 500.0);
     BOOL compactH = (safeSz.height < 680.0);
 
     if (self.viewMode == MCLibraryViewModeCarousel) {
-        CGFloat insetV = phoneLandscape ? 8.0 : 11.0;
-        CGFloat insetH = phoneLandscape ? 20.0 : 28.0;
+        CGFloat insetV = phoneLandscape ? 6.0 : 8.0;
+        CGFloat insetH = phoneLandscape ? 20.0 : 24.0;
         CGFloat cardH;
         if (phoneLandscape) {
-            CGFloat maxCarouselH = MAX(142.0, floor(safeSz.height - 210.0));
-            cardH = MAX(124.0, floor(MIN(166.0, maxCarouselH - 2.0 * insetV - 2.0)));
+            CGFloat maxAvail = MAX(108.0, floor(safeSz.height * 0.32));
+            cardH = MAX(106.0, MIN(132.0, maxAvail));
         } else {
-            cardH = compactH ? 214.0 : 246.0;
+            cardH = compactH ? 168.0 : 196.0;
         }
-        CGFloat cardW = MAX(104.0, cardH - 50.0); // strict 1:1 artwork top + 50pt footer bar
-        self.carouselHeightConstraint.constant = cardH + 2.0 * insetV + 2.0;
+        CGFloat cardW = floor(cardH * 0.69); // true Steam 2:3 cinema poster proportion
+        self.carouselHeightConstraint.constant = cardH + 2.0 * insetV;
         self.flowLayout.scrollDirection = UICollectionViewScrollDirectionHorizontal;
         self.flowLayout.itemSize = CGSizeMake(cardW, cardH);
-        self.flowLayout.minimumLineSpacing = phoneLandscape ? 14.0 : 20.0;
+        self.flowLayout.minimumLineSpacing = phoneLandscape ? 12.0 : 16.0;
         self.flowLayout.sectionInset = UIEdgeInsetsMake(insetV, insetH, insetV, insetH);
         self.collectionView.alwaysBounceHorizontal = YES;
         self.collectionView.alwaysBounceVertical = NO;
     } else {
-        CGFloat availW = MAX(260.0, safeSz.width - 36.0);
-        NSInteger cols = (availW >= 1020.0) ? 5 : ((availW >= 740.0) ? 4 : ((availW >= 520.0) ? 3 : 2));
+        CGFloat availW = MAX(260.0, safeSz.width - 40.0);
+        NSInteger cols = (availW >= 1020.0) ? 6 : ((availW >= 740.0) ? 5 : ((availW >= 520.0) ? 4 : 2));
         self.gridColumnCount = cols;
         CGFloat gap = phoneLandscape ? 12.0 : 16.0;
         CGFloat cardW = floor((availW - gap * (CGFloat)(cols - 1)) / (CGFloat)cols);
-        CGFloat cardH = cardW + 50.0;
+        CGFloat cardH = floor(cardW * 1.36);
         self.flowLayout.scrollDirection = UICollectionViewScrollDirectionVertical;
         self.flowLayout.itemSize = CGSizeMake(cardW, cardH);
         self.flowLayout.minimumLineSpacing = gap;
         self.flowLayout.minimumInteritemSpacing = gap;
-        self.flowLayout.sectionInset = UIEdgeInsetsMake(8, 18, 18, 18);
+        self.flowLayout.sectionInset = UIEdgeInsetsMake(8, 20, 18, 20);
         self.collectionView.alwaysBounceHorizontal = NO;
         self.collectionView.alwaysBounceVertical = YES;
     }
@@ -1308,7 +1407,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
 - (void)applyViewModeLayoutAnimated:(BOOL)animated {
     BOOL isGrid = (self.viewMode == MCLibraryViewModeGrid);
     self.carouselHeightConstraint.active = !isGrid;
-    self.gridTopConstraint.active = isGrid;
+    self.shelfHeaderGridTopConstraint.active = isGrid;
     self.heroStage.hidden = isGrid || (self.games.count == 0);
     self.emptyCard.hidden = isGrid || (self.games.count > 0);
     CGSize safeSz = self.view.safeAreaLayoutGuide.layoutFrame.size;
@@ -1395,6 +1494,13 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
 
     [self reloadLibrary];
 
+    static BOOL vpadPreviewed;
+    const char *vpadPreviewEnv = getenv("MC_PREVIEW_VPAD");
+    if (vpadPreviewEnv && vpadPreviewEnv[0] && !vpadPreviewed && ShimPreviewVirtualPadInView) {
+        vpadPreviewed = YES;
+        ShimPreviewVirtualPadInView(self.view, @(vpadPreviewEnv));
+    }
+
     static BOOL autoRan;
     const char *autoId = getenv("MC_AUTO_LAUNCH");
     if (autoId && autoId[0] && !autoRan) {
@@ -1435,13 +1541,15 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     [self.viewModeSeg setTitle:MCLoc(@"画廊", @"Gallery") forSegmentAtIndex:0];
     [self.viewModeSeg setTitle:MCLoc(@"网格", @"Grid") forSegmentAtIndex:1];
     CGSize safeSz = self.view.safeAreaLayoutGuide.layoutFrame.size;
-    BOOL compactW = (safeSz.width > 1.0 && safeSz.width < 640.0);
+    BOOL compactW = (safeSz.width > 1.0 && safeSz.width < 700.0);
     [self.gfxTopBtn setTitleText:(compactW ? nil : MCLoc(@"控制中心", @"Control Center")) symbolName:@"slider.horizontal.3"];
-    [self.toolsTopBtn setTitleText:(compactW ? nil : MCLoc(@"游戏与工具", @"Library & Tools")) symbolName:@"square.grid.2x2"];
+    [self.toolsTopBtn setTitleText:(compactW ? nil : MCLoc(@"工具与存档", @"Tools")) symbolName:@"square.grid.2x2"];
+    [self.importTopBtn setTitleText:(safeSz.width < 940.0 ? nil : MCLoc(@"导入游戏", @"Import")) symbolName:@"plus"];
     [self.heroPlayBtn setTitleText:MCLoc(@"立即启动", @"Play Now") symbolName:@"play.fill"];
-    [self.heroGfxBtn setTitleText:MCLoc(@"控制中心", @"Control Center") symbolName:@"slider.horizontal.3"];
+    [self.heroGfxBtn setTitleText:MCLoc(@"控制中心预设", @"Control Center") symbolName:@"slider.horizontal.3"];
     [self.heroMoreBtn setTitleText:MCLoc(@"更多", @"More") symbolName:@"ellipsis"];
-    self.engHdrLabel.text = MCLoc(@"图形与容器引擎", @"Graphics & Container Engine");
+    self.engHdrLabel.text = MCLoc(@"图形与声学画像", @"Engine Profile");
+    self.engVersionLabel.text = [NSString stringWithFormat:@"v%@", MCCurrentAppVersion()];
     self.engUpscaleTitle.text = MCLoc(@"超分锐化", @"Scale & RCAS");
     self.engPacingTitle.text = MCLoc(@"锁帧插帧", @"Cap & FG");
     self.engHdrTitle.text = MCLoc(@"自动 HDR", @"Auto HDR");
@@ -1455,7 +1563,8 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     [self.dockCertChip updateWithDotColor:[UIColor systemOrangeColor]
                                symbolName:@"key.fill"
                                      text:MCLoc(@"导入 .p12 证书", @"Import .p12 Cert")
-                                textColor:[UIColor colorWithWhite:0.92 alpha:1.0]];
+                                textColor:[UIColor systemOrangeColor]];
+    self.shelfCountLabel.text = [NSString stringWithFormat:MCLoc(@"我的原生游戏库 (%lu)", @"My Native Library (%lu)"), (unsigned long)self.games.count];
 }
 
 #pragma mark - Library, Engine Summary & 3-Zone Focus
@@ -1485,10 +1594,11 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
         : (!self.hasCert ? [UIColor systemOrangeColor] : (cloudOn ? [UIColor systemTealColor] : nil));
 
     self.dockCertChip.hidden = self.hasCert;
+    self.shelfCountLabel.text = [NSString stringWithFormat:MCLoc(@"我的原生游戏库 (%lu)", @"My Native Library (%lu)"), (unsigned long)self.games.count];
     self.dockHintLabel.text = padConnected
-        ? MCLoc(@"十字键/摇杆 导航 · A 启动 · Y 控制中心 · X 游戏与工具 · LB 视图 · RB HUD · Menu 菜单",
-                @"D-Pad/Stick Nav · A Play · Y Control Center · X Tools · LB View · RB HUD · Menu")
-        : MCLoc(@"←→/WASD 选游 · ↑↓ 切区 · Enter 启动 · G 控制中心 · X 游戏与工具 · Tab 视图",
+        ? MCLoc(@"十字键/摇杆 导航 · A 启动 · Y 控制中心 · X 工具 · LB 视图 · RB HUD",
+                @"D-Pad/Stick Nav · A Play · Y Control Center · X Tools · LB View · RB HUD")
+        : MCLoc(@"←→/WASD 选游 · ↑↓ 切区 · Enter 启动 · G 控制中心 · X 工具 · Tab 视图",
                 @"←→/WASD Select · ↑↓ Zone · Enter Launch · G Control Center · X Tools · Tab View");
 
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
@@ -1597,6 +1707,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     if (!hasGames) {
         self.wideBackdropImageView.hidden = YES;
         self.wideBackdropBlurView.hidden = YES;
+        self.wideBackdropImageView.image = nil;
         [self applyAmbientAccentColor:nil];
         return;
     }
@@ -1604,44 +1715,75 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     NSInteger idx = MAX(0, MIN((NSInteger)self.games.count - 1, self.selectedIndex));
     MCGameEntry *g = self.games[(NSUInteger)idx];
     MCGameArtwork *art = g.artwork ?: MCLoadArtworkForGame(g.dirPath, g.manifest);
-    UIColor *accent = art.accentColor ?: [UIColor systemTealColor];
+    UIColor *accent = art.accentColor ?: [UIColor colorWithRed:0.18 green:0.88 blue:0.81 alpha:1.0];
 
+    BOOL hasLogo = (art.logoImage != nil);
+    BOOL hasHeroBackdrop = (art.heroImage != nil || art.isWideCover);
+    BOOL isPosterGame = hasHeroBackdrop || art.isPortraitCover;
+
+    self.heroLogoImageView.hidden = !hasLogo;
+    self.heroLogoImageView.image = art.logoImage;
+    self.heroTitleLabel.hidden = hasLogo;
+    self.heroTitleLabel.text = g.manifest[@"name"] ?: g.gameId;
+
+    // Show app icon emblem beside title only when game lacks hero/poster artwork
+    self.heroIconFrame.hidden = isPosterGame;
     self.heroIconView.image = art.image;
     if (art.isWideCover) {
         [NSLayoutConstraint deactivateConstraints:self.heroSquareIconInsets];
         [NSLayoutConstraint activateConstraints:self.heroWideIconInsets];
         self.heroIconView.contentMode = UIViewContentModeScaleAspectFill;
-        MCApplyContinuousRadius(self.heroIconView, 30);
+        MCApplyContinuousRadius(self.heroIconView, 14);
     } else {
         [NSLayoutConstraint deactivateConstraints:self.heroWideIconInsets];
         [NSLayoutConstraint activateConstraints:self.heroSquareIconInsets];
         self.heroIconView.contentMode = UIViewContentModeScaleAspectFit;
-        MCApplyContinuousRadius(self.heroIconView, 20);
+        MCApplyContinuousRadius(self.heroIconView, 12);
     }
 
     self.heroIconFrame.layer.shadowColor = accent.CGColor;
     self.heroPlayBtn.accentColor = accent;
-    self.heroTitleLabel.text = g.manifest[@"name"] ?: g.gameId;
+    self.engHdrLabel.textColor = accent;
+    self.engVersionLabel.textColor = [accent colorWithAlphaComponent:0.90];
 
     NSString *statusText = g.needsResign
         ? [NSString stringWithFormat:MCLoc(@"需签名 (%@)", @"Needs Sign (%@)"), g.signedTeam.length ? g.signedTeam : MCLoc(@"未签", @"Unsigned")]
-        : [NSString stringWithFormat:MCLoc(@"已签名 (%@)", @"Signed (%@)"), g.signedTeam.length ? g.signedTeam : @"ok"];
-    [self.heroStatusChip updateWithDotColor:(g.needsResign ? [UIColor systemOrangeColor] : [UIColor systemGreenColor])
+        : MCLoc(@"ARM64 原生就绪", @"ARM64 Native Ready");
+    UIColor *statusAccent = g.needsResign ? [UIColor systemOrangeColor] : accent;
+    [self.heroStatusChip updateWithDotColor:statusAccent
                                  symbolName:nil
                                        text:statusText
-                                  textColor:(g.needsResign ? [UIColor systemOrangeColor] : [UIColor colorWithRed:0.60 green:0.96 blue:0.72 alpha:1.0])];
+                                  textColor:(g.needsResign ? [UIColor systemOrangeColor] : [UIColor colorWithWhite:0.96 alpha:1.0])];
+    [self.heroStatusChip setTintedAccent:statusAccent];
 
     NSString *gid = g.gameId.length ? g.gameId : (g.manifest[@"bundle_id"] ?: @"macos");
     NSString *metaText = art.versionString.length
         ? [NSString stringWithFormat:@"v%@ · %@", art.versionString, gid]
         : gid;
-    [self.heroMetaChip updateWithDotColor:nil symbolName:@"cpu" text:metaText textColor:[UIColor colorWithWhite:0.86 alpha:1.0]];
+    [self.heroMetaChip updateWithDotColor:nil symbolName:@"cpu" text:metaText textColor:[UIColor colorWithWhite:0.88 alpha:1.0]];
+
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    BOOL mfxPassthrough = ([ud objectForKey:@"MCNativeMetalFXPassthrough"] == nil) || [ud boolForKey:@"MCNativeMetalFXPassthrough"];
+    NSString *hdrMode = ([ud stringForKey:@"MCAutoHDRMode"] ?: @"pumbo").lowercaseString;
+    NSString *enhSummary = [NSString stringWithFormat:@"%@ · %@",
+        mfxPassthrough ? @"MetalFX" : @"MFX Spatial",
+        [hdrMode isEqualToString:@"off"] ? @"SDR 120Hz" : @"Auto HDR"];
+    [self.heroEnhancerChip updateWithDotColor:nil symbolName:@"sparkles" text:enhSummary textColor:[UIColor colorWithWhite:0.88 alpha:1.0]];
 
     [self applyAmbientAccentColor:accent];
-    if (art.isWideCover) {
+    UIImage *bgTarget = art.heroImage ?: (art.isSynthesized ? nil : art.image);
+    if (bgTarget) {
+        BOOL needCrossfade = (self.wideBackdropImageView.hidden || self.wideBackdropImageView.image != bgTarget);
         self.wideBackdropImageView.hidden = NO;
-        self.wideBackdropBlurView.hidden = NO;
-        self.wideBackdropImageView.image = art.image;
+        self.wideBackdropBlurView.hidden = hasHeroBackdrop;
+        if (needCrossfade) {
+            [UIView transitionWithView:self.wideBackdropImageView
+                              duration:0.28
+                               options:UIViewAnimationOptionTransitionCrossDissolve | UIViewAnimationOptionAllowUserInteraction
+                            animations:^{
+                self.wideBackdropImageView.image = bgTarget;
+            } completion:nil];
+        }
     } else {
         self.wideBackdropImageView.hidden = YES;
         self.wideBackdropBlurView.hidden = YES;
@@ -1651,21 +1793,22 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
 
 - (UIColor *)currentAccentColor {
     if (self.selectedIndex >= 0 && self.selectedIndex < (NSInteger)self.games.count) {
-        return self.games[(NSUInteger)self.selectedIndex].artwork.accentColor ?: [UIColor systemTealColor];
+        return self.games[(NSUInteger)self.selectedIndex].artwork.accentColor ?: [UIColor colorWithRed:0.18 green:0.88 blue:0.81 alpha:1.0];
     }
-    return [UIColor systemTealColor];
+    return [UIColor colorWithRed:0.18 green:0.88 blue:0.81 alpha:1.0];
 }
 
 - (void)refreshAllFocusRingsAnimated:(BOOL)animated {
     UIColor *accent = [self currentAccentColor];
     BOOL hw = [[MCGamepadNavigator shared] isHardwareNavigationActive];
 
-    // Zone 0: Top Bar
+    // Zone 0: Top Detached Spatial-Glass Pills (ViewMode / Control Center / Tools / Import)
     BOOL inTop = hw && (self.focusZone == MCFocusZoneTopBar);
-    self.viewModeSeg.layer.borderWidth = (inTop && self.topBarFocusIndex == 0) ? 2.2 : 0.0;
-    self.viewModeSeg.layer.borderColor = (inTop && self.topBarFocusIndex == 0) ? accent.CGColor : UIColor.clearColor.CGColor;
+    [self.viewModePill setBorderColor:(inTop && self.topBarFocusIndex == 0) ? accent : [UIColor colorWithWhite:1.0 alpha:0.18]
+                                width:(inTop && self.topBarFocusIndex == 0) ? 2.0 : 0.75];
     [self.gfxTopBtn setKeyboardFocused:(inTop && self.topBarFocusIndex == 1) accentColor:accent];
     [self.toolsTopBtn setKeyboardFocused:(inTop && self.topBarFocusIndex == 2) accentColor:accent];
+    [self.importTopBtn setKeyboardFocused:(inTop && self.topBarFocusIndex == 3) accentColor:accent];
 
     // Zone 1: Hero Actions
     BOOL inHero = hw && (self.focusZone == MCFocusZoneHeroActions) && !self.heroStage.hidden;
@@ -1679,7 +1822,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
         MCGameCoverCardCell *cell = (MCGameCoverCardCell *)[self.collectionView cellForItemAtIndexPath:visibleIP];
         if (!cell) continue;
         BOOL isFocused = shelfActive && (visibleIP.item == self.selectedIndex);
-        UIColor *cellAccent = [UIColor systemTealColor];
+        UIColor *cellAccent = [UIColor colorWithRed:0.18 green:0.88 blue:0.81 alpha:1.0];
         if (visibleIP.item < (NSInteger)self.games.count) {
             cellAccent = self.games[(NSUInteger)visibleIP.item].artwork.accentColor ?: cellAccent;
         }
@@ -1769,15 +1912,16 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     if (indexPath.item < (NSInteger)self.games.count) {
         MCGameEntry *g = self.games[(NSUInteger)indexPath.item];
         NSString *title = g.manifest[@"name"] ?: g.gameId;
-        NSString *sub = g.artwork.versionString.length
-            ? [NSString stringWithFormat:@"v%@ · %@", g.artwork.versionString, g.gameId]
-            : (g.manifest[@"bundle_id"] ?: g.gameId);
+        NSString *badge = g.needsResign
+            ? MCLoc(@"待签", @"Sign")
+            : (g.artwork.versionString.length ? [NSString stringWithFormat:@"v%@", g.artwork.versionString] : @"ARM64");
         [cell configureWithTitle:title
-                        subtitle:sub
+                       badgeText:badge
                          artwork:g.artwork.image
                      isWideCover:g.artwork.isWideCover
+                 isPortraitCover:g.artwork.isPortraitCover
                      needsResign:g.needsResign
-                     accentColor:(g.artwork.accentColor ?: [UIColor systemTealColor])
+                     accentColor:(g.artwork.accentColor ?: [UIColor colorWithRed:0.18 green:0.88 blue:0.81 alpha:1.0])
                          focused:focused];
     } else {
         [cell configureAsImportCardWithFocused:focused];
@@ -1824,6 +1968,8 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
         [self openGraphicsSettings];
     } else if (idx == 2) {
         [self openQuickToolsMenu];
+    } else if (idx == 3) {
+        [self pickGame];
     }
 }
 
@@ -1874,7 +2020,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
             MCHapticSelection();
             [self refreshAllFocusRingsAnimated:YES];
         } else if (action == MCGamepadActionRight) {
-            self.topBarFocusIndex = MIN(2, self.topBarFocusIndex + 1);
+            self.topBarFocusIndex = MIN(3, self.topBarFocusIndex + 1);
             MCHapticSelection();
             [self refreshAllFocusRingsAnimated:YES];
         } else if (action == MCGamepadActionDown) {
@@ -2110,13 +2256,15 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     __weak typeof(self) weakSelf = self;
     vc.onSettingsChanged = ^{
         [weakSelf updateStatusUI];
+        [weakSelf refreshHeroSpotlight];
     };
     vc.onLanguageChanged = ^(NSInteger selectedTab) {
         [weakSelf dismissViewControllerAnimated:NO completion:^{
             [weakSelf openGraphicsSettingsAtTab:selectedTab];
         }];
     };
-    vc.modalPresentationStyle = UIModalPresentationFormSheet;
+    vc.modalPresentationStyle = UIModalPresentationOverFullScreen;
+    vc.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
     [self presentViewController:vc animated:(tabIdx == 0) completion:nil];
 }
 

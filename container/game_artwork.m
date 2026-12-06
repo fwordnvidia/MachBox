@@ -59,6 +59,7 @@ NSData *MCExtractBestImageDataFromICNSData(NSData *icnsData) {
 }
 
 #if !defined(MC_ARTWORK_UNIT_TEST)
+#import "mc_i18n.h"
 
 @implementation MCGameArtwork
 @end
@@ -266,12 +267,42 @@ MCGameArtwork *MCLoadArtworkForGame(NSString *gameDir, NSDictionary *manifest) {
         synthesized = YES;
     }
 
+    UIImage *heroImg = nil;
+    NSArray<NSString *> *heroNames = @[@"hero.jpg", @"hero.png", @"library_hero.jpg", @"library_hero.png", @"header.jpg"];
+    for (NSString *fn in heroNames) {
+        NSString *p = [gameDir stringByAppendingPathComponent:fn];
+        if ([fm fileExistsAtPath:p]) {
+            heroImg = [UIImage imageWithContentsOfFile:p];
+            if (heroImg) break;
+        }
+    }
+    BOOL isWide = fromCustomCover && decoded && (decoded.size.width / fmax(1.0, decoded.size.height) >= 1.35);
+    BOOL isPortrait = fromCustomCover && decoded && (decoded.size.height / fmax(1.0, decoded.size.width) >= 1.15);
+    if (!heroImg && isWide) {
+        heroImg = decoded;
+    }
+
+    UIImage *logoImg = nil;
+    NSArray<NSString *> *logoNames = MCIsChineseUI()
+        ? @[@"logo_zh.png", @"logo_schinese.png", @"logo.png", @"logo_en.png"]
+        : @[@"logo.png", @"logo_en.png", @"logo_zh.png", @"logo_schinese.png"];
+    for (NSString *fn in logoNames) {
+        NSString *p = [gameDir stringByAppendingPathComponent:fn];
+        if ([fm fileExistsAtPath:p]) {
+            logoImg = [UIImage imageWithContentsOfFile:p];
+            if (logoImg) break;
+        }
+    }
+
     MCGameArtwork *art = [MCGameArtwork new];
     art.image = decoded;
+    art.heroImage = heroImg;
+    art.logoImage = logoImg;
     art.isSynthesized = synthesized;
-    art.isWideCover = fromCustomCover && decoded && (decoded.size.width / fmax(1.0, decoded.size.height) >= 1.35);
+    art.isWideCover = isWide;
+    art.isPortraitCover = isPortrait;
     art.versionString = versionStr;
-    art.accentColor = synthesized ? MCDefaultTealAccent() : MCExtractAccentColor(decoded);
+    art.accentColor = synthesized ? MCDefaultTealAccent() : MCExtractAccentColor(heroImg ?: decoded);
 
     if (gameDir.length) {
         [MCArtworkCache() setObject:art forKey:gameDir];

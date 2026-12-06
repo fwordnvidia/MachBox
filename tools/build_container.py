@@ -78,7 +78,7 @@ def main():
 
     if not a.version:
         ver_file = os.path.join(ROOT, "VERSION")
-        a.version = open(ver_file, encoding="utf-8").read().strip() if os.path.isfile(ver_file) else "0.2.1"
+        a.version = open(ver_file, encoding="utf-8").read().strip() if os.path.isfile(ver_file) else "0.2.2"
     a.version = a.version.lstrip("vV")
     if not a.channel:
         a.channel = "beta" if "-" in a.version else "stable"
@@ -206,7 +206,7 @@ def main():
         CFBundleName="MachBox",
         CFBundleIdentifier=a.bundle_id,
         CFBundleShortVersionString=a.version,
-        CFBundleVersion="21",
+        CFBundleVersion="22",
         MCReleaseChannel=a.channel,
         MCUpdateRepo="fwordnvidia/MachBox",
         UIFileSharingEnabled=True,

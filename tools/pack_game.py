@@ -701,12 +701,25 @@ def pack_game_api(
             raise RuntimeError(f"Missing WWDR chain in {main_dylib}:\n{cs_text}")
         signed_team = eff_team
 
-    # Optional cover artwork copy into game package root (`cover.jpg` / `cover.png`)
+    # Optional cover, hero backdrop & title logo copy into game package root
     if artwork and os.path.isfile(artwork):
         ext = os.path.splitext(artwork)[1].lower()
         if ext in (".jpg", ".jpeg", ".png"):
             dst_ext = ".jpg" if ext in (".jpg", ".jpeg") else ".png"
             shutil.copy2(artwork, os.path.join(out, f"cover{dst_ext}"))
+        art_dir = os.path.dirname(os.path.abspath(artwork))
+        art_abs = os.path.abspath(artwork)
+        for cand_hero in ("hero.jpg", "hero.png", "library_hero.jpg", "library_hero.png"):
+            hp = os.path.join(art_dir, cand_hero)
+            if os.path.isfile(hp) and os.path.abspath(hp) != art_abs:
+                hext = ".jpg" if cand_hero.endswith(".jpg") else ".png"
+                shutil.copy2(hp, os.path.join(out, f"hero{hext}"))
+                break
+        for cand_logo in ("logo_schinese.png", "logo_zh.png", "logo.png"):
+            lp = os.path.join(art_dir, cand_logo)
+            if os.path.isfile(lp) and os.path.abspath(lp) != art_abs:
+                shutil.copy2(lp, os.path.join(out, "logo.png"))
+                break
 
     # 7. Write game_manifest.json
     redirects = dict(r.split("=", 1) for r in redirect)

@@ -26,7 +26,7 @@ NSString *const MCUpdateCheckDidFinishNotification = @"MCUpdateCheckDidFinishNot
 
 NSString *MCCurrentAppVersion(void) {
     NSString *v = NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"];
-    return v.length ? v : @"0.2.1";
+    return v.length ? v : @"0.2.2";
 }
 
 NSString *MCReleaseChannel(void) {
@@ -226,7 +226,7 @@ void MCHapticSelection(void) {
 }
 
 static UIColor *MCDefaultAccent(void) {
-    return [UIColor colorWithRed:0.20 green:0.84 blue:0.78 alpha:1.0];
+    return [UIColor colorWithRed:0.18 green:0.88 blue:0.81 alpha:1.0];
 }
 
 #pragma mark - MCGlassSurfaceView
@@ -280,6 +280,16 @@ static UIColor *MCDefaultAccent(void) {
 - (void)setBorderColor:(UIColor *)color width:(CGFloat)width {
     self.layer.borderColor = color.CGColor;
     self.layer.borderWidth = width;
+}
+
+- (void)setTintBackgroundColor:(UIColor *)color {
+    if (self.blurView) {
+        self.blurView.backgroundColor = color;
+    } else if (self.fallbackView) {
+        self.fallbackView.backgroundColor = color;
+    } else {
+        self.backgroundColor = color;
+    }
 }
 
 @end
@@ -344,7 +354,7 @@ static UIColor *MCDefaultAccent(void) {
     lbl.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
     lbl.lineBreakMode = NSLineBreakByTruncatingTail;
     [lbl setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-    [lbl setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [lbl setContentHuggingPriority:UILayoutPriorityDefaultHigh forAxis:UILayoutConstraintAxisHorizontal];
     _titleLabel = lbl;
     [self setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
 
@@ -375,8 +385,8 @@ static UIColor *MCDefaultAccent(void) {
 
 - (void)layoutSubviews {
     [super layoutSubviews];
-    CGFloat r = MIN(self.bounds.size.height * 0.5, 22.0);
-    if (r < 12.0) r = 18.0;
+    CGFloat r = self.bounds.size.height * 0.5;
+    if (r < 10.0) r = 18.0;
     MCApplyContinuousRadius(self, r);
     MCApplyContinuousRadius(self.blurView, r);
 }
@@ -415,13 +425,13 @@ static UIColor *MCDefaultAccent(void) {
     if (self.style == MCGlassButtonStylePrimary) {
         self.blurView.hidden = YES;
         self.backgroundColor = self.accentColor ?: MCDefaultAccent();
-        self.layer.borderWidth = self.kbdFocused ? 2.4 : 0.5;
-        self.layer.borderColor = self.kbdFocused ? focusRing.CGColor : [UIColor colorWithWhite:1.0 alpha:0.28].CGColor;
+        self.layer.borderWidth = self.kbdFocused ? 2.4 : 0.75;
+        self.layer.borderColor = self.kbdFocused ? focusRing.CGColor : [UIColor colorWithWhite:1.0 alpha:0.52].CGColor;
         self.layer.shadowColor = (self.accentColor ?: MCDefaultAccent()).CGColor;
-        self.layer.shadowOpacity = self.kbdFocused ? 0.58 : 0.36;
-        self.layer.shadowRadius = self.kbdFocused ? 16.0 : 12.0;
+        self.layer.shadowOpacity = self.kbdFocused ? 0.62 : 0.42;
+        self.layer.shadowRadius = self.kbdFocused ? 18.0 : 13.0;
         self.layer.shadowOffset = CGSizeMake(0, 4);
-        UIColor *fg = [UIColor colorWithRed:0.04 green:0.06 blue:0.08 alpha:1.0];
+        UIColor *fg = [UIColor colorWithRed:0.02 green:0.07 blue:0.09 alpha:1.0];
         self.titleLabel.textColor = fg;
         self.iconView.tintColor = fg;
     } else if (self.style == MCGlassButtonStyleDestructive) {
@@ -437,15 +447,15 @@ static UIColor *MCDefaultAccent(void) {
         self.blurView.hidden = reduceTrans;
         self.backgroundColor = reduceTrans
             ? [UIColor colorWithRed:0.15 green:0.16 blue:0.20 alpha:0.94]
-            : [UIColor colorWithWhite:1.0 alpha:(self.kbdFocused ? 0.16 : 0.08)];
-        self.layer.borderWidth = self.kbdFocused ? 2.2 : 0.5;
-        self.layer.borderColor = self.kbdFocused ? focusRing.CGColor : [UIColor colorWithWhite:1.0 alpha:0.20].CGColor;
-        self.layer.shadowColor = focusRing.CGColor;
-        self.layer.shadowOpacity = self.kbdFocused ? 0.40 : 0.0;
-        self.layer.shadowRadius = self.kbdFocused ? 10.0 : 0.0;
-        self.layer.shadowOffset = CGSizeZero;
-        self.titleLabel.textColor = UIColor.whiteColor;
-        self.iconView.tintColor = UIColor.whiteColor;
+            : [UIColor colorWithRed:0.06 green:0.08 blue:0.12 alpha:(self.kbdFocused ? 0.66 : 0.48)];
+        self.layer.borderWidth = self.kbdFocused ? 2.2 : 0.75;
+        self.layer.borderColor = self.kbdFocused ? focusRing.CGColor : [UIColor colorWithWhite:1.0 alpha:0.19].CGColor;
+        self.layer.shadowColor = self.kbdFocused ? focusRing.CGColor : UIColor.blackColor.CGColor;
+        self.layer.shadowOpacity = self.kbdFocused ? 0.44 : 0.28;
+        self.layer.shadowRadius = self.kbdFocused ? 12.0 : 10.0;
+        self.layer.shadowOffset = self.kbdFocused ? CGSizeZero : CGSizeMake(0, 4);
+        self.titleLabel.textColor = [UIColor colorWithRed:0.96 green:0.97 blue:0.99 alpha:1.0];
+        self.iconView.tintColor = [UIColor colorWithRed:0.96 green:0.97 blue:0.99 alpha:1.0];
     }
 }
 
@@ -510,10 +520,14 @@ static UIColor *MCDefaultAccent(void) {
 
 - (instancetype)initWithDotColor:(UIColor *)dotColor symbolName:(NSString *)symbol text:(NSString *)text {
     if ((self = [super initWithFrame:CGRectZero])) {
-        self.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.08];
-        self.layer.borderWidth = 0.5;
-        self.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.15].CGColor;
-        MCApplyContinuousRadius(self, 12);
+        self.backgroundColor = [UIColor colorWithRed:0.06 green:0.08 blue:0.12 alpha:0.52];
+        self.layer.borderWidth = 0.75;
+        self.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.16].CGColor;
+        self.layer.shadowColor = UIColor.blackColor.CGColor;
+        self.layer.shadowOpacity = 0.24;
+        self.layer.shadowRadius = 8.0;
+        self.layer.shadowOffset = CGSizeMake(0, 3);
+        MCApplyContinuousRadius(self, 14);
 
         UIView *dot = [UIView new];
         dot.translatesAutoresizingMaskIntoConstraints = NO;
@@ -531,26 +545,34 @@ static UIColor *MCDefaultAccent(void) {
         _iconView = iv;
 
         UILabel *lbl = [UILabel new];
-        lbl.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightMedium];
-        lbl.textColor = [UIColor colorWithWhite:0.90 alpha:1.0];
+        lbl.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
+        lbl.textColor = [UIColor colorWithWhite:0.93 alpha:1.0];
         lbl.lineBreakMode = NSLineBreakByTruncatingMiddle;
         _label = lbl;
 
         UIStackView *st = [[UIStackView alloc] initWithArrangedSubviews:@[dot, iv, lbl]];
         st.axis = UILayoutConstraintAxisHorizontal;
         st.alignment = UIStackViewAlignmentCenter;
-        st.spacing = 5;
+        st.spacing = 6;
         st.translatesAutoresizingMaskIntoConstraints = NO;
         [self addSubview:st];
         [NSLayoutConstraint activateConstraints:@[
-            [st.topAnchor constraintEqualToAnchor:self.topAnchor constant:4.5],
-            [self.bottomAnchor constraintEqualToAnchor:st.bottomAnchor constant:4.5],
-            [st.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:9],
-            [self.trailingAnchor constraintEqualToAnchor:st.trailingAnchor constant:9],
+            [st.topAnchor constraintEqualToAnchor:self.topAnchor constant:5.0],
+            [self.bottomAnchor constraintEqualToAnchor:st.bottomAnchor constant:5.0],
+            [st.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:11],
+            [self.trailingAnchor constraintEqualToAnchor:st.trailingAnchor constant:11],
         ]];
         [self updateWithDotColor:dotColor symbolName:symbol text:text textColor:nil];
     }
     return self;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat r = self.bounds.size.height * 0.5;
+    if (r >= 10.0) {
+        MCApplyContinuousRadius(self, r);
+    }
 }
 
 - (void)updateWithDotColor:(UIColor *)dotColor
@@ -563,13 +585,25 @@ static UIColor *MCDefaultAccent(void) {
         UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:11 weight:UIFontWeightSemibold];
         self.iconView.image = [[UIImage systemImageNamed:symbol withConfiguration:cfg]
             imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
-        self.iconView.tintColor = textColor ?: [UIColor colorWithWhite:0.88 alpha:1.0];
+        self.iconView.tintColor = textColor ?: [UIColor colorWithWhite:0.90 alpha:1.0];
         self.iconView.hidden = NO;
     } else {
         self.iconView.hidden = YES;
     }
     self.label.text = text ?: @"";
     if (textColor) self.label.textColor = textColor;
+}
+
+- (void)setTintedAccent:(UIColor *)accent {
+    if (accent) {
+        self.backgroundColor = [accent colorWithAlphaComponent:0.16];
+        self.layer.borderColor = [accent colorWithAlphaComponent:0.38].CGColor;
+        self.layer.borderWidth = 0.75;
+    } else {
+        self.backgroundColor = [UIColor colorWithRed:0.06 green:0.08 blue:0.12 alpha:0.52];
+        self.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.16].CGColor;
+        self.layer.borderWidth = 0.75;
+    }
 }
 
 - (void)addTapTarget:(id)target action:(SEL)action {
@@ -584,15 +618,19 @@ static UIColor *MCDefaultAccent(void) {
 
 @interface MCGameCoverCardCell ()
 @property (nonatomic, strong) UIView *cardBox;
-@property (nonatomic, strong) UIView *artworkFrame;
+@property (nonatomic, strong) CAGradientLayer *iconBgLayer;
 @property (nonatomic, strong) UIImageView *artworkView;
-@property (nonatomic, strong) UIView *footerBar;
+@property (nonatomic, strong) CAGradientLayer *bottomScrimLayer;
+@property (nonatomic, strong) UIView *badgePill;
 @property (nonatomic, strong) UIView *statusDot;
+@property (nonatomic, strong) UILabel *badgeLabel;
 @property (nonatomic, strong) UILabel *titleLabel;
-@property (nonatomic, strong) UILabel *subtitleLabel;
-@property (nonatomic, strong) UIImageView *importIconView;
+@property (nonatomic, strong) UIStackView *importStack;
+@property (nonatomic, strong) UIView *importPlusCircle;
+@property (nonatomic, strong) UILabel *importTitleLabel;
+@property (nonatomic, strong) CAShapeLayer *importDashLayer;
 @property (nonatomic, strong) NSArray<NSLayoutConstraint *> *squareArtInsets;
-@property (nonatomic, strong) NSArray<NSLayoutConstraint *> *wideArtInsets;
+@property (nonatomic, strong) NSArray<NSLayoutConstraint *> *fullArtInsets;
 @property (nonatomic) BOOL isImportCard;
 @end
 
@@ -607,11 +645,11 @@ static UIColor *MCDefaultAccent(void) {
 
         UIView *box = [UIView new];
         box.translatesAutoresizingMaskIntoConstraints = NO;
-        box.backgroundColor = [UIColor colorWithRed:0.08 green:0.09 blue:0.13 alpha:0.96];
+        box.backgroundColor = [UIColor colorWithRed:0.07 green:0.09 blue:0.13 alpha:0.96];
         box.clipsToBounds = YES;
-        MCApplyContinuousRadius(box, 20);
+        MCApplyContinuousRadius(box, 14);
         box.layer.borderWidth = 0.75;
-        box.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.16].CGColor;
+        box.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.15].CGColor;
         [self.contentView addSubview:box];
         [NSLayoutConstraint activateConstraints:@[
             [box.topAnchor constraintEqualToAnchor:self.contentView.topAnchor],
@@ -621,114 +659,169 @@ static UIColor *MCDefaultAccent(void) {
         ]];
         _cardBox = box;
 
-        UIView *artBox = [UIView new];
-        artBox.translatesAutoresizingMaskIntoConstraints = NO;
-        artBox.backgroundColor = [UIColor colorWithRed:0.07 green:0.08 blue:0.12 alpha:1.0];
-        artBox.clipsToBounds = YES;
-        [box addSubview:artBox];
-        _artworkFrame = artBox;
+        CAGradientLayer *bgGrad = [CAGradientLayer layer];
+        bgGrad.colors = @[
+            (id)[UIColor colorWithRed:0.09 green:0.12 blue:0.18 alpha:1.0].CGColor,
+            (id)[UIColor colorWithRed:0.05 green:0.07 blue:0.11 alpha:1.0].CGColor,
+        ];
+        bgGrad.startPoint = CGPointMake(0.0, 0.0);
+        bgGrad.endPoint = CGPointMake(1.0, 1.0);
+        [box.layer addSublayer:bgGrad];
+        _iconBgLayer = bgGrad;
 
         UIImageView *iv = [UIImageView new];
         iv.translatesAutoresizingMaskIntoConstraints = NO;
-        iv.contentMode = UIViewContentModeScaleAspectFit;
+        iv.contentMode = UIViewContentModeScaleAspectFill;
         iv.clipsToBounds = YES;
-        MCApplyContinuousRadius(iv, 14);
-        [artBox addSubview:iv];
+        [box addSubview:iv];
         _artworkView = iv;
 
         _squareArtInsets = @[
-            [iv.topAnchor constraintEqualToAnchor:artBox.topAnchor constant:12],
-            [iv.bottomAnchor constraintEqualToAnchor:artBox.bottomAnchor constant:-10],
-            [iv.leadingAnchor constraintEqualToAnchor:artBox.leadingAnchor constant:12],
-            [iv.trailingAnchor constraintEqualToAnchor:artBox.trailingAnchor constant:-12],
+            [iv.centerXAnchor constraintEqualToAnchor:box.centerXAnchor],
+            [iv.centerYAnchor constraintEqualToAnchor:box.centerYAnchor constant:-14],
+            [iv.widthAnchor constraintEqualToAnchor:box.widthAnchor multiplier:0.68],
+            [iv.heightAnchor constraintEqualToAnchor:iv.widthAnchor],
         ];
-        _wideArtInsets = @[
-            [iv.topAnchor constraintEqualToAnchor:artBox.topAnchor],
-            [iv.bottomAnchor constraintEqualToAnchor:artBox.bottomAnchor],
-            [iv.leadingAnchor constraintEqualToAnchor:artBox.leadingAnchor],
-            [iv.trailingAnchor constraintEqualToAnchor:artBox.trailingAnchor],
+        _fullArtInsets = @[
+            [iv.topAnchor constraintEqualToAnchor:box.topAnchor],
+            [iv.bottomAnchor constraintEqualToAnchor:box.bottomAnchor],
+            [iv.leadingAnchor constraintEqualToAnchor:box.leadingAnchor],
+            [iv.trailingAnchor constraintEqualToAnchor:box.trailingAnchor],
         ];
-        [NSLayoutConstraint activateConstraints:_squareArtInsets];
+        [NSLayoutConstraint activateConstraints:_fullArtInsets];
 
-        UIImageView *impIv = [UIImageView new];
-        impIv.translatesAutoresizingMaskIntoConstraints = NO;
-        UIImageSymbolConfiguration *symCfg = [UIImageSymbolConfiguration configurationWithPointSize:40 weight:UIImageSymbolWeightMedium];
-        impIv.image = [[UIImage systemImageNamed:@"plus.circle.fill" withConfiguration:symCfg]
-            imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
-        impIv.tintColor = MCDefaultAccent();
-        impIv.hidden = YES;
-        [artBox addSubview:impIv];
-        _importIconView = impIv;
+        CAGradientLayer *scrim = [CAGradientLayer layer];
+        scrim.colors = @[
+            (id)UIColor.clearColor.CGColor,
+            (id)[UIColor colorWithRed:0.02 green:0.03 blue:0.05 alpha:0.42].CGColor,
+            (id)[UIColor colorWithRed:0.02 green:0.03 blue:0.05 alpha:0.90].CGColor,
+        ];
+        scrim.locations = @[@0.0, @0.45, @1.0];
+        [box.layer addSublayer:scrim];
+        _bottomScrimLayer = scrim;
 
-        UIView *footer = [UIView new];
-        footer.translatesAutoresizingMaskIntoConstraints = NO;
-        footer.backgroundColor = [UIColor colorWithRed:0.06 green:0.07 blue:0.10 alpha:0.96];
-        [box addSubview:footer];
-        _footerBar = footer;
-
-        UIView *sep = [UIView new];
-        sep.translatesAutoresizingMaskIntoConstraints = NO;
-        sep.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.10];
-        [footer addSubview:sep];
+        // Compact bottom-left capsule badge (e.g. ARM64 / v1.0 / needs-sign dot)
+        UIView *pill = [UIView new];
+        pill.translatesAutoresizingMaskIntoConstraints = NO;
+        pill.backgroundColor = [UIColor colorWithRed:0.03 green:0.05 blue:0.08 alpha:0.78];
+        pill.layer.borderWidth = 0.5;
+        pill.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.15].CGColor;
+        MCApplyContinuousRadius(pill, 8);
+        [box addSubview:pill];
+        _badgePill = pill;
 
         UIView *dot = [UIView new];
         dot.translatesAutoresizingMaskIntoConstraints = NO;
-        dot.layer.cornerRadius = 4.0;
-        [footer addSubview:dot];
+        dot.layer.cornerRadius = 3.0;
+        [pill addSubview:dot];
         _statusDot = dot;
+
+        UILabel *bLbl = [UILabel new];
+        bLbl.translatesAutoresizingMaskIntoConstraints = NO;
+        bLbl.font = [UIFont monospacedSystemFontOfSize:9.5 weight:UIFontWeightBold];
+        bLbl.textColor = UIColor.whiteColor;
+        bLbl.numberOfLines = 1;
+        [pill addSubview:bLbl];
+        _badgeLabel = bLbl;
 
         UILabel *titleLbl = [UILabel new];
         titleLbl.translatesAutoresizingMaskIntoConstraints = NO;
-        titleLbl.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightBold];
+        titleLbl.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightBold];
         titleLbl.textColor = UIColor.whiteColor;
         titleLbl.numberOfLines = 1;
         titleLbl.lineBreakMode = NSLineBreakByTruncatingTail;
-        [footer addSubview:titleLbl];
+        titleLbl.layer.shadowColor = UIColor.blackColor.CGColor;
+        titleLbl.layer.shadowOpacity = 0.85;
+        titleLbl.layer.shadowRadius = 4.0;
+        titleLbl.layer.shadowOffset = CGSizeMake(0, 1);
+        [box addSubview:titleLbl];
         _titleLabel = titleLbl;
 
-        UILabel *subLbl = [UILabel new];
-        subLbl.translatesAutoresizingMaskIntoConstraints = NO;
-        subLbl.font = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightMedium];
-        subLbl.textColor = [UIColor colorWithWhite:0.66 alpha:1.0];
-        subLbl.numberOfLines = 1;
-        subLbl.lineBreakMode = NSLineBreakByTruncatingMiddle;
-        [footer addSubview:subLbl];
-        _subtitleLabel = subLbl;
+        // Dashed Import Card overlay
+        UIView *plusCircle = [UIView new];
+        plusCircle.translatesAutoresizingMaskIntoConstraints = NO;
+        plusCircle.backgroundColor = [MCDefaultAccent() colorWithAlphaComponent:0.16];
+        plusCircle.layer.cornerRadius = 17.0;
+        plusCircle.layer.borderWidth = 1.0;
+        plusCircle.layer.borderColor = MCDefaultAccent().CGColor;
+        [NSLayoutConstraint activateConstraints:@[
+            [plusCircle.widthAnchor constraintEqualToConstant:34],
+            [plusCircle.heightAnchor constraintEqualToConstant:34],
+        ]];
+        UIImageSymbolConfiguration *pCfg = [UIImageSymbolConfiguration configurationWithPointSize:16 weight:UIImageSymbolWeightBold];
+        UIImageView *pIv = [[UIImageView alloc] initWithImage:[[UIImage systemImageNamed:@"plus" withConfiguration:pCfg] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate]];
+        pIv.tintColor = MCDefaultAccent();
+        pIv.translatesAutoresizingMaskIntoConstraints = NO;
+        [plusCircle addSubview:pIv];
+        [NSLayoutConstraint activateConstraints:@[
+            [pIv.centerXAnchor constraintEqualToAnchor:plusCircle.centerXAnchor],
+            [pIv.centerYAnchor constraintEqualToAnchor:plusCircle.centerYAnchor],
+        ]];
+        _importPlusCircle = plusCircle;
+
+        UILabel *impLbl = [UILabel new];
+        impLbl.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
+        impLbl.textColor = [UIColor colorWithWhite:0.90 alpha:0.90];
+        impLbl.textAlignment = NSTextAlignmentCenter;
+        _importTitleLabel = impLbl;
+
+        UIStackView *impSt = [[UIStackView alloc] initWithArrangedSubviews:@[plusCircle, impLbl]];
+        impSt.axis = UILayoutConstraintAxisVertical;
+        impSt.alignment = UIStackViewAlignmentCenter;
+        impSt.spacing = 8;
+        impSt.translatesAutoresizingMaskIntoConstraints = NO;
+        impSt.hidden = YES;
+        [box addSubview:impSt];
+        _importStack = impSt;
+
+        CAShapeLayer *dash = [CAShapeLayer layer];
+        dash.fillColor = UIColor.clearColor.CGColor;
+        dash.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.24].CGColor;
+        dash.lineWidth = 1.25;
+        dash.lineDashPattern = @[@5, @4];
+        dash.hidden = YES;
+        [box.layer addSublayer:dash];
+        _importDashLayer = dash;
 
         [NSLayoutConstraint activateConstraints:@[
-            [artBox.topAnchor constraintEqualToAnchor:box.topAnchor],
-            [artBox.leadingAnchor constraintEqualToAnchor:box.leadingAnchor],
-            [artBox.trailingAnchor constraintEqualToAnchor:box.trailingAnchor],
-            [artBox.bottomAnchor constraintEqualToAnchor:footer.topAnchor],
+            [dot.leadingAnchor constraintEqualToAnchor:pill.leadingAnchor constant:6],
+            [dot.centerYAnchor constraintEqualToAnchor:pill.centerYAnchor],
+            [dot.widthAnchor constraintEqualToConstant:6],
+            [dot.heightAnchor constraintEqualToConstant:6],
 
-            [footer.leadingAnchor constraintEqualToAnchor:box.leadingAnchor],
-            [footer.trailingAnchor constraintEqualToAnchor:box.trailingAnchor],
-            [footer.bottomAnchor constraintEqualToAnchor:box.bottomAnchor],
-            [footer.heightAnchor constraintEqualToConstant:50],
+            [bLbl.topAnchor constraintEqualToAnchor:pill.topAnchor constant:2.5],
+            [bLbl.bottomAnchor constraintEqualToAnchor:pill.bottomAnchor constant:-2.5],
+            [bLbl.leadingAnchor constraintEqualToAnchor:dot.trailingAnchor constant:4],
+            [bLbl.trailingAnchor constraintEqualToAnchor:pill.trailingAnchor constant:-7],
 
-            [sep.topAnchor constraintEqualToAnchor:footer.topAnchor],
-            [sep.leadingAnchor constraintEqualToAnchor:footer.leadingAnchor],
-            [sep.trailingAnchor constraintEqualToAnchor:footer.trailingAnchor],
-            [sep.heightAnchor constraintEqualToConstant:0.5],
+            [pill.leadingAnchor constraintEqualToAnchor:box.leadingAnchor constant:7],
+            [pill.bottomAnchor constraintEqualToAnchor:box.bottomAnchor constant:-7],
+            [pill.trailingAnchor constraintLessThanOrEqualToAnchor:box.trailingAnchor constant:-7],
 
-            [dot.widthAnchor constraintEqualToConstant:8],
-            [dot.heightAnchor constraintEqualToConstant:8],
-            [dot.trailingAnchor constraintEqualToAnchor:footer.trailingAnchor constant:-10],
-            [dot.centerYAnchor constraintEqualToAnchor:titleLbl.centerYAnchor],
+            [titleLbl.leadingAnchor constraintEqualToAnchor:box.leadingAnchor constant:8],
+            [titleLbl.trailingAnchor constraintEqualToAnchor:box.trailingAnchor constant:-8],
+            [titleLbl.bottomAnchor constraintEqualToAnchor:pill.topAnchor constant:-4],
 
-            [titleLbl.topAnchor constraintEqualToAnchor:footer.topAnchor constant:7],
-            [titleLbl.leadingAnchor constraintEqualToAnchor:footer.leadingAnchor constant:10],
-            [titleLbl.trailingAnchor constraintLessThanOrEqualToAnchor:dot.leadingAnchor constant:-6],
-
-            [subLbl.topAnchor constraintEqualToAnchor:titleLbl.bottomAnchor constant:2],
-            [subLbl.leadingAnchor constraintEqualToAnchor:footer.leadingAnchor constant:10],
-            [subLbl.trailingAnchor constraintEqualToAnchor:footer.trailingAnchor constant:-10],
-
-            [impIv.centerXAnchor constraintEqualToAnchor:artBox.centerXAnchor],
-            [impIv.centerYAnchor constraintEqualToAnchor:artBox.centerYAnchor],
+            [impSt.centerXAnchor constraintEqualToAnchor:box.centerXAnchor],
+            [impSt.centerYAnchor constraintEqualToAnchor:box.centerYAnchor],
+            [impSt.leadingAnchor constraintGreaterThanOrEqualToAnchor:box.leadingAnchor constant:6],
+            [impSt.trailingAnchor constraintLessThanOrEqualToAnchor:box.trailingAnchor constant:-6],
         ]];
     }
     return self;
+}
+
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGRect b = self.cardBox.bounds;
+    self.iconBgLayer.frame = b;
+    CGFloat scrimH = round(b.size.height * 0.48);
+    self.bottomScrimLayer.frame = CGRectMake(0, b.size.height - scrimH, b.size.width, scrimH);
+    if (!self.importDashLayer.hidden) {
+        CGRect inset = CGRectInset(b, 1.0, 1.0);
+        self.importDashLayer.frame = b;
+        self.importDashLayer.path = [UIBezierPath bezierPathWithRoundedRect:inset cornerRadius:14.0].CGPath;
+    }
 }
 
 - (void)configureWithTitle:(NSString *)title
@@ -738,29 +831,55 @@ static UIColor *MCDefaultAccent(void) {
                needsResign:(BOOL)needsResign
                accentColor:(UIColor *)accent
                    focused:(BOOL)focused {
+    [self configureWithTitle:title
+                   badgeText:subtitle
+                     artwork:artwork
+                 isWideCover:isWideCover
+             isPortraitCover:NO
+                 needsResign:needsResign
+                 accentColor:accent
+                     focused:focused];
+}
+
+- (void)configureWithTitle:(NSString *)title
+                 badgeText:(NSString *)badgeText
+                   artwork:(UIImage *)artwork
+               isWideCover:(BOOL)isWideCover
+           isPortraitCover:(BOOL)isPortraitCover
+               needsResign:(BOOL)needsResign
+               accentColor:(UIColor *)accent
+                   focused:(BOOL)focused {
     self.isImportCard = NO;
-    self.importIconView.hidden = YES;
+    self.importStack.hidden = YES;
+    self.importDashLayer.hidden = YES;
     self.artworkView.hidden = NO;
     self.artworkView.image = artwork;
-    self.statusDot.hidden = NO;
+    self.badgePill.hidden = NO;
+    self.bottomScrimLayer.hidden = NO;
+    self.cardBox.backgroundColor = [UIColor colorWithRed:0.07 green:0.09 blue:0.13 alpha:0.96];
 
-    if (isWideCover) {
+    BOOL fullBleed = isPortraitCover || isWideCover;
+    if (fullBleed) {
+        self.iconBgLayer.hidden = YES;
         [NSLayoutConstraint deactivateConstraints:self.squareArtInsets];
-        [NSLayoutConstraint activateConstraints:self.wideArtInsets];
+        [NSLayoutConstraint activateConstraints:self.fullArtInsets];
         self.artworkView.contentMode = UIViewContentModeScaleAspectFill;
         MCApplyContinuousRadius(self.artworkView, 0);
     } else {
-        [NSLayoutConstraint deactivateConstraints:self.wideArtInsets];
+        self.iconBgLayer.hidden = NO;
+        [NSLayoutConstraint deactivateConstraints:self.fullArtInsets];
         [NSLayoutConstraint activateConstraints:self.squareArtInsets];
         self.artworkView.contentMode = UIViewContentModeScaleAspectFit;
         MCApplyContinuousRadius(self.artworkView, 14);
     }
 
     self.titleLabel.text = title ?: @"Untitled";
-    self.titleLabel.textAlignment = NSTextAlignmentLeft;
-    self.subtitleLabel.text = subtitle ?: @"";
-    self.subtitleLabel.textAlignment = NSTextAlignmentLeft;
-    self.statusDot.backgroundColor = needsResign ? [UIColor systemOrangeColor] : [UIColor systemGreenColor];
+    self.titleLabel.font = [UIFont systemFontOfSize:(self.compactGridMode ? 12.5 : 11.0) weight:UIFontWeightBold];
+    self.titleLabel.hidden = fullBleed && !self.compactGridMode;
+
+    NSString *tag = badgeText.length ? badgeText : (needsResign ? MCLoc(@"待签", @"Sign") : @"ARM64");
+    self.badgeLabel.text = tag;
+    self.statusDot.backgroundColor = needsResign ? [UIColor systemOrangeColor] : [UIColor colorWithRed:0.22 green:0.90 blue:0.72 alpha:1.0];
 
     [self setCardFocused:focused accentColor:accent animated:NO];
 }
@@ -769,13 +888,15 @@ static UIColor *MCDefaultAccent(void) {
     self.isImportCard = YES;
     self.artworkView.image = nil;
     self.artworkView.hidden = YES;
-    self.statusDot.hidden = YES;
-    self.importIconView.hidden = NO;
-
-    self.titleLabel.text = MCLoc(@"导入游戏", @"Import Game");
-    self.titleLabel.textAlignment = NSTextAlignmentCenter;
-    self.subtitleLabel.text = MCLoc(@".zip / 文件夹 / 局域网", @".zip / Folder / LAN");
-    self.subtitleLabel.textAlignment = NSTextAlignmentCenter;
+    self.iconBgLayer.hidden = YES;
+    self.bottomScrimLayer.hidden = YES;
+    self.badgePill.hidden = YES;
+    self.titleLabel.hidden = YES;
+    self.importStack.hidden = NO;
+    self.importDashLayer.hidden = NO;
+    self.cardBox.backgroundColor = [UIColor colorWithRed:0.08 green:0.11 blue:0.15 alpha:0.52];
+    self.importTitleLabel.text = MCLoc(@"导入游戏", @"Import");
+    [self setNeedsLayout];
 
     [self setCardFocused:focused accentColor:MCDefaultAccent() animated:NO];
 }
@@ -784,19 +905,27 @@ static UIColor *MCDefaultAccent(void) {
     UIColor *glow = accent ?: MCDefaultAccent();
     void (^apply)(void) = ^{
         CGFloat restScale = self.compactGridMode ? 1.0 : 0.96;
-        CGFloat focusScale = self.compactGridMode ? 1.03 : 1.04;
+        CGFloat focusScale = self.compactGridMode ? 1.03 : 1.05;
         CGFloat s = focused ? focusScale : restScale;
         self.cardBox.transform = CGAffineTransformMakeScale(s, s);
-        self.cardBox.alpha = focused ? 1.0 : (self.compactGridMode ? 0.92 : 0.85);
-        self.cardBox.layer.borderWidth = focused ? 2.5 : 0.75;
-        self.cardBox.layer.borderColor = focused ? glow.CGColor : [UIColor colorWithWhite:1.0 alpha:0.16].CGColor;
+        self.cardBox.alpha = focused ? 1.0 : (self.compactGridMode ? 0.90 : 0.80);
+        if (self.isImportCard) {
+            self.cardBox.layer.borderWidth = focused ? 2.0 : 0.0;
+            self.cardBox.layer.borderColor = focused ? glow.CGColor : UIColor.clearColor.CGColor;
+            self.importDashLayer.hidden = focused;
+            self.importPlusCircle.backgroundColor = [glow colorWithAlphaComponent:0.18];
+            self.importPlusCircle.layer.borderColor = glow.CGColor;
+        } else {
+            self.cardBox.layer.borderWidth = focused ? 2.0 : 0.75;
+            self.cardBox.layer.borderColor = focused ? glow.CGColor : [UIColor colorWithWhite:1.0 alpha:0.16].CGColor;
+        }
         self.contentView.layer.shadowColor = glow.CGColor;
-        self.contentView.layer.shadowOpacity = focused ? 0.48 : 0.0;
+        self.contentView.layer.shadowOpacity = focused ? 0.56 : 0.0;
         self.contentView.layer.shadowRadius = focused ? 18.0 : 0.0;
         self.contentView.layer.shadowOffset = CGSizeMake(0, 8);
     };
     if (animated) {
-        MCAnimateSpring(0.28, 0.84, apply, nil);
+        MCAnimateSpring(0.26, 0.82, apply, nil);
     } else {
         apply();
     }
@@ -809,7 +938,7 @@ static UIColor *MCDefaultAccent(void) {
                               delay:0
                             options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState
                          animations:^{
-            self.contentView.transform = CGAffineTransformMakeScale(0.96, 0.96);
+            self.contentView.transform = CGAffineTransformMakeScale(0.95, 0.95);
         } completion:nil];
     } else {
         MCAnimateSpring(0.28, 0.80, ^{
@@ -1040,6 +1169,10 @@ static UIColor *MCDefaultAccent(void) {
 #pragma mark - MCGraphicsSettingsViewController
 
 @interface MCGraphicsSettingsViewController ()
+@property (nonatomic, strong) UIView *dimScrimView;
+@property (nonatomic, strong) UIView *sheetShadowHost;
+@property (nonatomic, strong) MCGlassSurfaceView *sheetContainer;
+@property (nonatomic, strong) NSLayoutConstraint *sheetWidthConstraint;
 @property (nonatomic, strong) UISegmentedControl *tabSeg;
 @property (nonatomic, strong) UILabel *previewTitleLabel;
 @property (nonatomic, strong) UILabel *previewDetailLabel;
@@ -1109,13 +1242,15 @@ static UIColor *MCDefaultAccent(void) {
 - (UIView *)wrapGlassRow:(UIView *)inner {
     MCGlassSurfaceView *box = [[MCGlassSurfaceView alloc] initWithBlurStyle:UIBlurEffectStyleSystemUltraThinMaterialDark
                                                                cornerRadius:16];
+    [box setTintBackgroundColor:[UIColor colorWithWhite:1.0 alpha:0.05]];
+    [box setBorderColor:[UIColor colorWithWhite:1.0 alpha:0.12] width:0.75];
     inner.translatesAutoresizingMaskIntoConstraints = NO;
     [box.contentContainer addSubview:inner];
     [NSLayoutConstraint activateConstraints:@[
-        [inner.topAnchor constraintEqualToAnchor:box.contentContainer.topAnchor constant:12],
-        [inner.bottomAnchor constraintEqualToAnchor:box.contentContainer.bottomAnchor constant:-12],
-        [inner.leadingAnchor constraintEqualToAnchor:box.contentContainer.leadingAnchor constant:14],
-        [inner.trailingAnchor constraintEqualToAnchor:box.contentContainer.trailingAnchor constant:-14],
+        [inner.topAnchor constraintEqualToAnchor:box.contentContainer.topAnchor constant:11],
+        [inner.bottomAnchor constraintEqualToAnchor:box.contentContainer.bottomAnchor constant:-11],
+        [inner.leadingAnchor constraintEqualToAnchor:box.contentContainer.leadingAnchor constant:13],
+        [inner.trailingAnchor constraintEqualToAnchor:box.contentContainer.trailingAnchor constant:-13],
     ]];
     return box;
 }
@@ -1123,7 +1258,7 @@ static UIColor *MCDefaultAccent(void) {
 - (void)viewDidLoad {
     [super viewDidLoad];
     self.controllerUserInteractionEnabled = NO;
-    self.preferredContentSize = CGSizeMake(590, 680);
+    self.preferredContentSize = CGSizeMake(480, 680);
     [NSNotificationCenter.defaultCenter addObserver:self
                                            selector:@selector(refreshFocusHighlight)
                                                name:MCInputDeviceStateDidChangeNotification
@@ -1140,37 +1275,65 @@ static UIColor *MCDefaultAccent(void) {
                                            selector:@selector(onDisplaySnapshotChanged:)
                                                name:@"SHIMHapticsTelemetryDidChangeNotification"
                                              object:nil];
-    self.view.backgroundColor = [UIColor colorWithRed:0.06 green:0.07 blue:0.10 alpha:1.0];
+    self.view.backgroundColor = UIColor.clearColor;
 
-    if (!UIAccessibilityIsReduceTransparencyEnabled()) {
-        UIVisualEffectView *bg = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterialDark]];
-        bg.translatesAutoresizingMaskIntoConstraints = NO;
-        [self.view addSubview:bg];
-        [NSLayoutConstraint activateConstraints:@[
-            [bg.topAnchor constraintEqualToAnchor:self.view.topAnchor],
-            [bg.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
-            [bg.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
-            [bg.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
-        ]];
-    }
+    UIView *scrim = [UIView new];
+    scrim.translatesAutoresizingMaskIntoConstraints = NO;
+    scrim.backgroundColor = [UIColor colorWithRed:0.02 green:0.03 blue:0.05 alpha:0.46];
+    UITapGestureRecognizer *dismissTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(closeModal)];
+    [scrim addGestureRecognizer:dismissTap];
+    [self.view addSubview:scrim];
+    self.dimScrimView = scrim;
+
+    UIView *shadowHost = [UIView new];
+    shadowHost.translatesAutoresizingMaskIntoConstraints = NO;
+    shadowHost.backgroundColor = UIColor.clearColor;
+    shadowHost.layer.shadowColor = UIColor.blackColor.CGColor;
+    shadowHost.layer.shadowOpacity = 0.62;
+    shadowHost.layer.shadowRadius = 28.0;
+    shadowHost.layer.shadowOffset = CGSizeMake(0, 14);
+    [self.view addSubview:shadowHost];
+    self.sheetShadowHost = shadowHost;
+
+    MCGlassSurfaceView *sheet = [[MCGlassSurfaceView alloc] initWithBlurStyle:UIBlurEffectStyleSystemChromeMaterialDark
+                                                                 cornerRadius:26];
+    sheet.translatesAutoresizingMaskIntoConstraints = NO;
+    [sheet setTintBackgroundColor:[UIColor colorWithRed:0.06 green:0.08 blue:0.13 alpha:0.64]];
+    [sheet setBorderColor:[UIColor colorWithWhite:1.0 alpha:0.22] width:1.0];
+    [shadowHost addSubview:sheet];
+    self.sheetContainer = sheet;
+
+    [NSLayoutConstraint activateConstraints:@[
+        [scrim.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+        [scrim.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+        [scrim.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+        [scrim.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+
+        [sheet.topAnchor constraintEqualToAnchor:shadowHost.topAnchor],
+        [sheet.bottomAnchor constraintEqualToAnchor:shadowHost.bottomAnchor],
+        [sheet.leadingAnchor constraintEqualToAnchor:shadowHost.leadingAnchor],
+        [sheet.trailingAnchor constraintEqualToAnchor:shadowHost.trailingAnchor],
+    ]];
+
+    UIView *sc = sheet.contentContainer;
 
     UILabel *hdrTitle = [UILabel new];
     hdrTitle.translatesAutoresizingMaskIntoConstraints = NO;
-    hdrTitle.text = MCLoc(@"控制中心", @"Control Center");
-    hdrTitle.font = [UIFont systemFontOfSize:22 weight:UIFontWeightBold];
+    hdrTitle.text = MCLoc(@"MachBox 控制中心", @"MachBox Control Center");
+    hdrTitle.font = [UIFont systemFontOfSize:20 weight:UIFontWeightBold];
     hdrTitle.textColor = UIColor.whiteColor;
-    [self.view addSubview:hdrTitle];
+    [sc addSubview:hdrTitle];
 
     MCGlassButton *doneBtn = [MCGlassButton buttonWithTitle:MCLoc(@"完成", @"Done") symbolName:@"checkmark" style:MCGlassButtonStylePrimary];
     doneBtn.accentColor = [self effectiveAccent];
     doneBtn.translatesAutoresizingMaskIntoConstraints = NO;
     [doneBtn addTarget:self action:@selector(closeModal) forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:doneBtn];
+    [sc addSubview:doneBtn];
 
     UISegmentedControl *tSeg = [[UISegmentedControl alloc] initWithItems:@[
-        MCLoc(@"画质与超分", @"Graphics & Scale"),
-        MCLoc(@"显示与音频", @"Display & Audio"),
-        MCLoc(@"帧率与监控", @"FPS & System"),
+        MCLoc(@"画质超分", @"Graphics"),
+        MCLoc(@"显示音频", @"Display"),
+        MCLoc(@"震动更新", @"System"),
     ]];
     tSeg.translatesAutoresizingMaskIntoConstraints = NO;
     tSeg.selectedSegmentTintColor = [self effectiveAccent];
@@ -1178,37 +1341,48 @@ static UIColor *MCDefaultAccent(void) {
     [tSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: UIColor.blackColor} forState:UIControlStateSelected];
     tSeg.selectedSegmentIndex = 0;
     [tSeg addTarget:self action:@selector(tabChanged:) forControlEvents:UIControlEventValueChanged];
-    [self.view addSubview:tSeg];
+    [sc addSubview:tSeg];
     self.tabSeg = tSeg;
 
     UIScrollView *scroll = [UIScrollView new];
     scroll.translatesAutoresizingMaskIntoConstraints = NO;
     scroll.alwaysBounceVertical = YES;
-    [self.view addSubview:scroll];
+    [sc addSubview:scroll];
 
     UIStackView *stack = [UIStackView new];
     stack.translatesAutoresizingMaskIntoConstraints = NO;
     stack.axis = UILayoutConstraintAxisVertical;
-    stack.spacing = 12;
+    stack.spacing = 10;
     [scroll addSubview:stack];
 
     UILayoutGuide *sg = self.view.safeAreaLayoutGuide;
+    self.sheetWidthConstraint = [shadowHost.widthAnchor constraintEqualToConstant:440.0];
+    self.sheetWidthConstraint.priority = 999;
+    hdrTitle.adjustsFontSizeToFitWidth = YES;
+    hdrTitle.minimumScaleFactor = 0.78;
     [NSLayoutConstraint activateConstraints:@[
-        [hdrTitle.topAnchor constraintEqualToAnchor:sg.topAnchor constant:16],
-        [hdrTitle.leadingAnchor constraintEqualToAnchor:sg.leadingAnchor constant:20],
+        [shadowHost.topAnchor constraintEqualToAnchor:sg.topAnchor constant:10],
+        [shadowHost.bottomAnchor constraintEqualToAnchor:sg.bottomAnchor constant:-10],
+        [shadowHost.trailingAnchor constraintEqualToAnchor:sg.trailingAnchor constant:-14],
+        [shadowHost.leadingAnchor constraintGreaterThanOrEqualToAnchor:sg.leadingAnchor constant:14],
+        self.sheetWidthConstraint,
+
+        [hdrTitle.topAnchor constraintEqualToAnchor:sc.topAnchor constant:16],
+        [hdrTitle.leadingAnchor constraintEqualToAnchor:sc.leadingAnchor constant:18],
+        [hdrTitle.trailingAnchor constraintLessThanOrEqualToAnchor:doneBtn.leadingAnchor constant:-10],
         [doneBtn.centerYAnchor constraintEqualToAnchor:hdrTitle.centerYAnchor],
-        [doneBtn.trailingAnchor constraintEqualToAnchor:sg.trailingAnchor constant:-20],
-        [tSeg.topAnchor constraintEqualToAnchor:hdrTitle.bottomAnchor constant:12],
-        [tSeg.leadingAnchor constraintEqualToAnchor:sg.leadingAnchor constant:20],
-        [tSeg.trailingAnchor constraintEqualToAnchor:sg.trailingAnchor constant:-20],
-        [scroll.topAnchor constraintEqualToAnchor:tSeg.bottomAnchor constant:10],
-        [scroll.leadingAnchor constraintEqualToAnchor:sg.leadingAnchor],
-        [scroll.trailingAnchor constraintEqualToAnchor:sg.trailingAnchor],
-        [scroll.bottomAnchor constraintEqualToAnchor:sg.bottomAnchor],
+        [doneBtn.trailingAnchor constraintEqualToAnchor:sc.trailingAnchor constant:-18],
+        [tSeg.topAnchor constraintEqualToAnchor:hdrTitle.bottomAnchor constant:10],
+        [tSeg.leadingAnchor constraintEqualToAnchor:sc.leadingAnchor constant:18],
+        [tSeg.trailingAnchor constraintEqualToAnchor:sc.trailingAnchor constant:-18],
+        [scroll.topAnchor constraintEqualToAnchor:tSeg.bottomAnchor constant:8],
+        [scroll.leadingAnchor constraintEqualToAnchor:sc.leadingAnchor],
+        [scroll.trailingAnchor constraintEqualToAnchor:sc.trailingAnchor],
+        [scroll.bottomAnchor constraintEqualToAnchor:sc.bottomAnchor],
         [stack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor constant:4],
-        [stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-20],
-        [stack.leadingAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.leadingAnchor constant:20],
-        [stack.trailingAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.trailingAnchor constant:-20],
+        [stack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-16],
+        [stack.leadingAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.leadingAnchor constant:18],
+        [stack.trailingAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.trailingAnchor constant:-18],
     ]];
 
     UILabel *pTop = [UILabel new];
@@ -1253,6 +1427,8 @@ static UIColor *MCDefaultAccent(void) {
     recTitle.text = MCLoc(@"本机设备画像与推荐方案", @"Device Profile & Recommendation");
     recTitle.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
     recTitle.textColor = UIColor.whiteColor;
+    recTitle.adjustsFontSizeToFitWidth = YES;
+    recTitle.minimumScaleFactor = 0.80;
     self.deviceRecTitleLabel = recTitle;
 
     UILabel *recDesc = [UILabel new];
@@ -1800,11 +1976,31 @@ static UIColor *MCDefaultAccent(void) {
     [stack addArrangedSubview:footer];
 }
 
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    CGSize safeSz = self.view.safeAreaLayoutGuide.layoutFrame.size;
+    if (safeSz.width < 100.0) safeSz = self.view.bounds.size;
+    if (safeSz.width >= 600.0) {
+        CGFloat frac = (safeSz.height < 500.0) ? 0.56 : 0.48;
+        self.sheetWidthConstraint.constant = MIN(490.0, MAX(360.0, floor(safeSz.width * frac)));
+    } else {
+        self.sheetWidthConstraint.constant = MAX(280.0, safeSz.width - 24.0);
+    }
+}
+
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     ShimRefreshScreenSnapshotNow();
     [self refreshPreviewAndPresetHighlight];
     [[MCGamepadNavigator shared] pushTarget:self];
+    if (animated && self.sheetShadowHost) {
+        self.sheetShadowHost.transform = CGAffineTransformMakeTranslation(32.0, 0);
+        self.sheetShadowHost.alpha = 0.0;
+        MCAnimateSpring(0.32, 0.88, ^{
+            self.sheetShadowHost.transform = CGAffineTransformIdentity;
+            self.sheetShadowHost.alpha = 1.0;
+        }, nil);
+    }
 }
 
 - (void)onDisplaySnapshotChanged:(NSNotification *)n {
