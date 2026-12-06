@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Dual-channel (stable / beta) release checker and downloader for MatchBox."""
+"""Dual-channel (stable / beta) release checker and downloader for MachBox."""
 import json
 import os
 import platform
@@ -8,8 +8,8 @@ import time
 import urllib.error
 import urllib.request
 
-APP_NAME = "MatchBox"
-GITHUB_REPO = "fwordnvidia/MatchBox"
+APP_NAME = "MachBox"
+GITHUB_REPO = "fwordnvidia/MachBox"
 DEFAULT_CHANNEL = "stable"
 VALID_CHANNELS = ("stable", "beta")
 
@@ -21,15 +21,15 @@ _VERSION_RE = re.compile(r"^\s*v?(\d+(?:\.\d+)*)(?:-([0-9A-Za-z.-]+))?(?:\+[0-9A
 
 
 def _default_config_path():
-    return os.path.join(os.path.expanduser("~"), ".matchbox", "update_config.json")
+    return os.path.join(os.path.expanduser("~"), ".machbox", "update_config.json")
 
 
 def _default_download_dir():
-    return os.path.join(os.path.expanduser("~"), "Downloads", "MatchBox-Updates")
+    return os.path.join(os.path.expanduser("~"), "Downloads", "MachBox-Updates")
 
 
 def get_current_version(version_file=None):
-    """Read the active MatchBox version string from VERSION (fallback 0.2.1)."""
+    """Read the active MachBox version string from VERSION (fallback 0.2.1)."""
     cands = []
     if version_file:
         cands.append(version_file)
@@ -309,7 +309,7 @@ def check_for_updates(channel=None, current_version=None, repo=GITHUB_REPO,
 def _sanitize_filename(name):
     base = os.path.basename((name or "").strip())
     base = re.sub(r"[^A-Za-z0-9._-]+", "_", base).strip("._")
-    return base or "matchbox_update.bin"
+    return base or "machbox_update.bin"
 
 
 def download_update_asset(url, filename=None, dest_dir=None, progress_cb=None, timeout=60):

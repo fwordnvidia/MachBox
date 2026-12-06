@@ -202,13 +202,13 @@ def main():
 
     plist.update(
         CFBundleExecutable="MacContainer",
-        CFBundleDisplayName="MatchBox",
-        CFBundleName="MatchBox",
+        CFBundleDisplayName="MachBox",
+        CFBundleName="MachBox",
         CFBundleIdentifier=a.bundle_id,
         CFBundleShortVersionString=a.version,
         CFBundleVersion="21",
         MCReleaseChannel=a.channel,
-        MCUpdateRepo="fwordnvidia/MatchBox",
+        MCUpdateRepo="fwordnvidia/MachBox",
         UIFileSharingEnabled=True,
         LSSupportsOpeningDocumentsInPlace=True,
         NSLocalNetworkUsageDescription="Receive packed game bundles, signing certificates, and presets over your local network from the Companion app.",

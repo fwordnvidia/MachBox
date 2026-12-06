@@ -5,7 +5,7 @@ let LAST_UPDATE_RES = null;
 
 const I18N = {
   zh: {
-    app_title: "MatchBox Desktop",
+    app_title: "MachBox Desktop",
     app_sub: "零 Xcode 打包 · Win/Mac 拉取 Steam/Epic ARM64 · 7 天免费账号自动续签",
     btn_connect: "连接设备",
     tab_onboard: "1. 免费账号引导",
@@ -14,11 +14,11 @@ const I18N = {
     tab_remote: "4. 远程控制中心",
     tab_updates: "5. 更新与通道",
     ob_title: "免费 Apple ID 新手 3 步向导（7 天开发签名）",
-    ob_desc: "所有导入的游戏都运行在同一个 MatchBox 容器内，仅占用免费账号的 1 个安装名额与 1 个 App ID。",
+    ob_desc: "所有导入的游戏都运行在同一个 MachBox 容器内，仅占用免费账号的 1 个安装名额与 1 个 App ID。",
     ob_s1_title: "步骤 1 · 插入数据线 & 开启「开发者模式」",
     ob_s1_desc: "首次用数据线连接 iPhone / iPad 后，iOS 才会在「设置 → 隐私与安全性 → 开发者模式」显示开关；打开并按提示重启一次即可。",
     ob_s2_title: "步骤 2 · 信任开发者证书（仿 S2Arm 视觉引导）",
-    ob_s2_desc: "通过 Sideloadly / SideStore / Xcode 安装好 MatchBox 后，打开前请按下方路径点选信任：",
+    ob_s2_desc: "通过 Sideloadly / SideStore / Xcode 安装好 MachBox 后，打开前请按下方路径点选信任：",
     ob_crumb: "iOS 设置 → 通用 → VPN 与设备管理",
     ob_mock_r1: "开发者 App",
     ob_mock_r2: "信任 \"你的 Apple ID...\"",
@@ -73,7 +73,7 @@ const I18N = {
     lang_btn: "English"
   },
   en: {
-    app_title: "MatchBox Desktop",
+    app_title: "MachBox Desktop",
     app_sub: "Zero-Xcode Packager · Steam/Epic ARM64 Fetcher · 7-Day Auto-Resign",
     btn_connect: "Connect",
     tab_onboard: "1. Free Account Setup",
@@ -82,11 +82,11 @@ const I18N = {
     tab_remote: "4. Remote Control Center",
     tab_updates: "5. Updates & Channels",
     ob_title: "Free Apple Account Interactive Setup Guide (7-Day Developer Profile)",
-    ob_desc: "All imported games live inside the single MatchBox app, consuming only 1 App slot and 1 App ID on a free 7-day Apple ID.",
+    ob_desc: "All imported games live inside the single MachBox app, consuming only 1 App slot and 1 App ID on a free 7-day Apple ID.",
     ob_s1_title: "Step 1 · USB Connection & iOS Developer Mode",
     ob_s1_desc: "Connect your iPad/iPhone with USB so iOS reveals Settings → Privacy & Security → Developer Mode. Turn Developer Mode ON and reboot if prompted.",
     ob_s2_title: "Step 2 · Trust Developer App (VPN & Device Management Visual Guide)",
-    ob_s2_desc: "After installing MatchBox via Sideloadly, SideStore, or Xcode, trust your developer certificate on the iOS device before opening:",
+    ob_s2_desc: "After installing MachBox via Sideloadly, SideStore, or Xcode, trust your developer certificate on the iOS device before opening:",
     ob_crumb: "iOS Settings → General → VPN & Device Management",
     ob_mock_r1: "DEVELOPER APP",
     ob_mock_r2: "Trust \"your-apple-id@...\"",
@@ -115,7 +115,7 @@ const I18N = {
     manual_title: "Manual Push: .app Bundle / Packed Dir / .zip",
     btn_push_manual: "Pack / Push",
     rs_title: "7-Day Free Account Auto-Resign (USB Plug-in & Same-LAN Wi-Fi)",
-    rs_desc: "Runs quietly in the system tray and renews your MatchBox signature + syncs .p12 before the 7-day free certificate expires.",
+    rs_desc: "Runs quietly in the system tray and renews your MachBox signature + syncs .p12 before the 7-day free certificate expires.",
     rs_backend: "Signing Backend",
     rs_thresh: "Auto-Renew Threshold (Remaining Hours ≤)",
     rs_en: "Enable Tray Auto-Resign",
@@ -534,7 +534,7 @@ async function pollUpdateJob(id) {
 }
 
 function openUpdateReleasePage() {
-  const url = (LAST_UPDATE_RES && LAST_UPDATE_RES.release_url) || "https://github.com/fwordnvidia/MatchBox/releases";
+  const url = (LAST_UPDATE_RES && LAST_UPDATE_RES.release_url) || "https://github.com/fwordnvidia/MachBox/releases";
   openExternal(url);
 }
 

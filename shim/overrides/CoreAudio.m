@@ -1,4 +1,4 @@
-// CoreAudio macOS HAL shims on iOS: report an adaptive virtual 7.1 ("MacContainer 7.1 Audio")
+// CoreAudio macOS HAL shims on iOS: report an adaptive virtual 7.1 ("MachBox 7.1 Audio")
 // or stereo ("iPad Speakers") output device so engines like FMOD / SDL2 / Wwise initialize cleanly.
 #import <Foundation/Foundation.h>
 #import <AVFoundation/AVFoundation.h>
@@ -195,7 +195,7 @@ EXPORT OSStatus AudioObjectGetPropertyData(AudioObjectID inObjectID,
             return 0;
         case 0x6C6E616D: // 'lnam'
             if (outData && *ioDataSize >= sizeof(CFStringRef)) {
-                NSString *nm = (ShimCoreAudioTargetChannels() >= 6u) ? @"MacContainer 7.1 Audio" : @"iPad Speakers";
+                NSString *nm = (ShimCoreAudioTargetChannels() >= 6u) ? @"MachBox 7.1 Audio" : @"iPad Speakers";
                 *(CFStringRef *)outData = (CFStringRef)CFBridgingRetain(nm);
             }
             *ioDataSize = sizeof(CFStringRef);
@@ -207,14 +207,14 @@ EXPORT OSStatus AudioObjectGetPropertyData(AudioObjectID inObjectID,
             return 0;
         case 0x75696420: // 'uid '
             if (outData && *ioDataSize >= sizeof(CFStringRef)) {
-                NSString *uid = (ShimCoreAudioTargetChannels() >= 6u) ? @"maccontainer-audio-71" : @"ipad-speaker-0";
+                NSString *uid = (ShimCoreAudioTargetChannels() >= 6u) ? @"machbox-audio-71" : @"ipad-speaker-0";
                 *(CFStringRef *)outData = (CFStringRef)CFBridgingRetain(uid);
             }
             *ioDataSize = sizeof(CFStringRef);
             return 0;
         case 0x6E616D65: // 'name'
             if (outData && *ioDataSize > 0) {
-                const char *nm = (ShimCoreAudioTargetChannels() >= 6u) ? "MacContainer 7.1 Audio" : "iPad Speakers";
+                const char *nm = (ShimCoreAudioTargetChannels() >= 6u) ? "MachBox 7.1 Audio" : "iPad Speakers";
                 strlcpy((char *)outData, nm, *ioDataSize);
             }
             return 0;

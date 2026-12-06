@@ -1,6 +1,6 @@
 {
   "$schema": "https://schema.tauri.app/config/2",
-  "productName": "MatchBox Desktop",
+  "productName": "MachBox Desktop",
   "version": "0.2.1",
   "identifier": "com.macosgametoios.desktop",
   "build": {
@@ -10,7 +10,7 @@
     "withGlobalTauri": true,
     "windows": [
       {
-        "title": "MatchBox Desktop",
+        "title": "MachBox Desktop",
         "width": 1160,
         "height": 760,
         "minWidth": 900,

@@ -107,7 +107,7 @@ NSDictionary *MCCachedUpdateSnapshot(void) {
         @"latest_version": @"",
         @"latest_tag": @"",
         @"update_available": @NO,
-        @"release_url": @"https://github.com/fwordnvidia/MatchBox/releases"
+        @"release_url": @"https://github.com/fwordnvidia/MachBox/releases"
     };
 }
 
@@ -125,12 +125,12 @@ void MCCheckUpdatesAsync(BOOL force, void (^completion)(NSDictionary *result)) {
         return;
     }
 
-    NSString *repo = NSBundle.mainBundle.infoDictionary[@"MCUpdateRepo"] ?: @"fwordnvidia/MatchBox";
+    NSString *repo = NSBundle.mainBundle.infoDictionary[@"MCUpdateRepo"] ?: @"fwordnvidia/MachBox";
     NSString *urlStr = [NSString stringWithFormat:@"https://api.github.com/repos/%@/releases?per_page=20", repo];
     NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:[NSURL URLWithString:urlStr]];
     req.timeoutInterval = 8.0;
     [req setValue:@"application/vnd.github+json" forHTTPHeaderField:@"Accept"];
-    [req setValue:[NSString stringWithFormat:@"MatchBox/%@", MCCurrentAppVersion()] forHTTPHeaderField:@"User-Agent"];
+    [req setValue:[NSString stringWithFormat:@"MachBox/%@", MCCurrentAppVersion()] forHTTPHeaderField:@"User-Agent"];
 
     [[[NSURLSession sharedSession] dataTaskWithRequest:req completionHandler:^(NSData *data, NSURLResponse *resp, NSError *err) {
         (void)resp;
@@ -1737,9 +1737,9 @@ static UIColor *MCDefaultAccent(void) {
     UIView *langRow = [self wrapGlassRow:langStack];
     [page2 addArrangedSubview:langRow];
 
-    // MatchBox Version & Dual-Channel Auto-Update Checker
+    // MachBox Version & Dual-Channel Auto-Update Checker
     UILabel *updTitle = [UILabel new];
-    updTitle.text = [NSString stringWithFormat:MCLoc(@"MatchBox 版本与更新检测 (v%@)", @"MatchBox Version & Updates (v%@)"), MCCurrentAppVersion()];
+    updTitle.text = [NSString stringWithFormat:MCLoc(@"MachBox 版本与更新检测 (v%@)", @"MachBox Version & Updates (v%@)"), MCCurrentAppVersion()];
     updTitle.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
     updTitle.textColor = UIColor.whiteColor;
     UISegmentedControl *upSeg = [[UISegmentedControl alloc] initWithItems:@[
@@ -1814,7 +1814,7 @@ static UIColor *MCDefaultAccent(void) {
 
 - (void)openMirrorWindowTapped {
     NSUserActivity *act = [[NSUserActivity alloc] initWithActivityType:@"com.macosgametoios.maccontainer.externalMirror"];
-    act.title = MCLoc(@"MatchBox 外屏 HDR 镜像", @"MatchBox External HDR Mirror");
+    act.title = MCLoc(@"MachBox 外屏 HDR 镜像", @"MachBox External HDR Mirror");
     UISceneSessionActivationRequest *req = [UISceneSessionActivationRequest request];
     req.userActivity = act;
     [UIApplication.sharedApplication activateSceneSessionForRequest:req errorHandler:^(NSError *err) {
@@ -2271,7 +2271,7 @@ static UIColor *MCDefaultAccent(void) {
     NSString *chEn = [ch isEqualToString:@"beta"] ? @"Beta" : @"Stable";
     NSString *relUrl = [snap[@"release_url"] isKindOfClass:NSString.class]
         ? snap[@"release_url"]
-        : @"https://github.com/fwordnvidia/MatchBox/releases";
+        : @"https://github.com/fwordnvidia/MachBox/releases";
     self.cachedUpdateURL = relUrl;
 
     NSString *latestTag = [snap[@"latest_tag"] isKindOfClass:NSString.class] ? snap[@"latest_tag"] : @"";
@@ -2319,7 +2319,7 @@ static UIColor *MCDefaultAccent(void) {
 - (void)openUpdateDownloadTapped {
     NSString *urlStr = self.cachedUpdateURL.length
         ? self.cachedUpdateURL
-        : @"https://github.com/fwordnvidia/MatchBox/releases";
+        : @"https://github.com/fwordnvidia/MachBox/releases";
     NSURL *u = [NSURL URLWithString:urlStr];
     if (u) {
         [UIApplication.sharedApplication openURL:u options:@{} completionHandler:nil];

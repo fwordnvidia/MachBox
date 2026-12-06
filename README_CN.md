@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/icon.png" width="108" height="108" alt="MatchBox Logo" />
+  <img src="assets/icon.png" width="108" height="108" alt="MachBox Logo" />
 </p>
 
-# MatchBox
+# MachBox
 
 **[English](README.md)** | **简体中文**
 
@@ -10,11 +10,11 @@
 >
 > 非官方开源技术研究项目，与 Apple、Valve、Supergiant Games、CD PROJEKT、AMD、NVIDIA、Sony、Microsoft 或 Nintendo 均无任何关联或背书关系。使用前请阅读[法律与安全声明](#法律与安全声明)。
 
-无需修改游戏源码或重新编译，将**原生 Apple Silicon (`arm64`) macOS 游戏与应用**直接运行在 **iPad 和 iPhone** 上，并配套跨平台 **MatchBox Desktop** 桌面伴侣（Windows / macOS）。核心原理是在不破坏系统签名机制的前提下，对 Mach-O 平台标记、动态库路径与加载目录进行重定位，并通过自研 `UIKit`、`Metal`、`MetalFX` 与 `GameController` 垫片（Shim）桥接缺失的 macOS 系统框架（`AppKit`、`CoreGraphics`、`IOKit`、`AudioUnit`、`Carbon` 等）。
+无需修改游戏源码或重新编译，将**原生 Apple Silicon (`arm64`) macOS 游戏与应用**直接运行在 **iPad 和 iPhone** 上，并配套跨平台 **MachBox Desktop** 桌面伴侣（Windows / macOS）。核心原理是在不破坏系统签名机制的前提下，对 Mach-O 平台标记、动态库路径与加载目录进行重定位，并通过自研 `UIKit`、`Metal`、`MetalFX` 与 `GameController` 垫片（Shim）桥接缺失的 macOS 系统框架（`AppKit`、`CoreGraphics`、`IOKit`、`AudioUnit`、`Carbon` 等）。
 
 ## 双通道发布与自动更新检测
 
-MatchBox 在 GitHub Releases 提供**稳定版 / 抢先版**双通道，并在 iOS 控制中心与桌面端（**5. 更新与通道**）内置**通道切换 + 启动自动检测 + 一键下载**：
+MachBox 在 GitHub Releases 提供**稳定版 / 抢先版**双通道，并在 iOS 控制中心与桌面端（**5. 更新与通道**）内置**通道切换 + 启动自动检测 + 一键下载**：
 
 | 发布通道 | 版本号形式 | 适用人群 | 默认开关策略 |
 | :--- | :--- | :--- | :--- |
@@ -50,14 +50,14 @@ MatchBox 在 GitHub Releases 提供**稳定版 / 抢先版**双通道，并在 i
   - 支持在 **Xbox (`ABXY`)**、**PlayStation (`✕○□△`)**、**Nintendo Switch (`BAYX`)** 三种布局间实时切换，并完整保留苹果原生 `GameController.framework` 对物理蓝牙/有线手柄的即插即用支持。
   - **iPhone 单例 `CHHapticEngine` 触感引擎**：仅为虚拟手柄接管 `GCController.haptics`（外接物理手柄与 iPad 完全原路透传不干扰），以「**左马达低锐度连续底波 + 右马达高锐度瞬态纹理**」双层叠加精准还原双马达质感；升级 `L1/R1/L2/R2` 微动触发手感；支持本地 `(L, R)` `.ahap` 指纹波形替换；并为无原生震动游戏内置基于 `AudioUnit.m` 音频流的**按键+自适应 SNR 瞬态打击兜底**（可有效抗 BGM 误触）。
 - **零 Xcode 打包生态、Tauri 桌面应用、商店一键导入与 7 天自动续签**：
-  - **MacContainer Desktop 跨平台桌面端 (`desktop/` —— Tauri 2.0 原生 macOS `.dmg` & Windows `.exe`)**：
+  - **MachBox Desktop 跨平台桌面端 (`desktop/` —— Tauri 2.0 原生 macOS `.dmg` & Windows `.exe`)**：
     - **免费账号交互式 3 步新手向导（仿 S2Arm 视觉引导）**：自动检测 USB 开发者模式，提供清晰的 `设置 → 通用 → VPN 与设备管理` 图文引导、一键唤起 Sideloadly、自动检查 `IML (increased-memory-limit)` 并无缝同步 `.p12` 至手机端 `selfsign.c`。
     - **7 天免费账号托盘自动续签（`tools/auto_resign.py`）**：纯 Python 解析 `.mobileprovision` 精确剩余小时数，支持 **插线自动续签** 与 **同局域网 Wi-Fi 自动续签**（兼容 Xcode / Sideloadly / 局域网 `.p12` 同步）。
     - **Windows 跨平台识别并拉取 macOS ARM64 版本（`tools/store_fetcher.py`）**：自动检测 Steam / Epic 游戏是否提供 macOS 版本，基于玩家自有账号驱动 `DepotDownloader` / `SteamCMD` / `Legendary` 下载 macOS 包体，自动核验 `arm64` 切片后零 Xcode 打包推送。
   - **100% 纯 Python 零 Xcode 打包引擎 (`tools/macho.py`, `tools/stub_emitter.py`, `tools/pack_game.py`)**：完全不依赖 `clang`、`otool`、`lipo`、`vtool` 或 Xcode，纯 Python 即可完成 `arm64` 抽离、iOS 平台重标记、`MH_EXECUTE -> MH_DYLIB` 转换、加载命令重写、离线 iOS SDK 符号查漏（`tools/ios_sdk_index.txt.xz` + `tools/base_shims.json`）以及直接生成带 `MCStubObject` 继承与 ObjC/CFString/C 存根的 `libGameShim_*.dylib`，支持 macOS / Windows / Linux 直接打包！
   - **Steam & Epic / Heroic 一键扫描导入 (`tools/store_discovery.py`, `companion/maccontainer_companion.py`)**：自动只读扫描本机 Steam（`libraryfolders.vdf`、`appmanifest_*.acf`）、Epic Games Launcher（`.item` / `LauncherInstalled.dat`）与 Heroic / Legendary（`installed.json`）游戏库，检测 Apple Silicon (`arm64` / 通用二进制) 兼容性、自动抓取封面图并一键 ZIP64 打包无线推送至 iPad / iPhone；提供双语图形网页及双端一键启动脚本（`launch_mac.command` / `launch_windows.bat`）。
   - **端侧自签与 ZIP64 流式解包 (`container/selfsign.c`, `MCExtractZip`)**：导入 `.p12` 证书后直接在 iOS 设备端完成全量 Mach-O 递归重签，支持 >4 GB 大体积 ZIP64 游戏包流式解压。
-  - **GitHub Actions CI 与 Releases 预编直装包 (`.github/workflows/`)**：自动构建无签名 `MacContainer-iPad.ipa`、`MacContainer-iPhone.ipa`（可直接用 AltStore / SideStore / LiveContainer 侧载安装）、`MacContainer-Universal-Shims.zip` 与 `MacContainer-Companion.zip`。
+  - **GitHub Actions CI 与 Releases 预编直装包 (`.github/workflows/`)**：自动构建无签名 `MachBox-iPad.ipa`、`MachBox-iPhone.ipa`（可直接用 AltStore / SideStore / LiveContainer 侧载安装）、`MachBox-Universal-Shims.zip` 与 `MachBox-Companion.zip`。
   - **iCloud Drive / 文件夹存档同步 (`container/cloud_saves.m`)**：支持启动前自动拉取、退后台自动上传存档。
 
 ### 已实机验证环境
@@ -69,8 +69,8 @@ MatchBox 在 GitHub Releases 提供**稳定版 / 抢先版**双通道，并在 i
 ## 环境要求
 
 ### 普通玩家（直接侧载预编译 IPA + 免 Xcode 一键导游戏）
-- 从 GitHub Releases / Actions 下载预编译的 `MacContainer-iPad.ipa` 或 `MacContainer-iPhone.ipa`，使用 AltStore / SideStore / LiveContainer 直接侧载安装。
-- 下载 `MacContainer-Companion.zip`，**无需安装 Xcode**，仅需系统自带 Python 3 即可扫描本地 Steam / Epic 游戏库并一键打包无线推送至设备（Mac 双击 `companion/launch_mac.command`，Windows 双击 `companion/launch_windows.bat`）。
+- 从 GitHub Releases / Actions 下载预编译的 `MachBox-iPad.ipa` 或 `MachBox-iPhone.ipa`，使用 AltStore / SideStore / LiveContainer 直接侧载安装。
+- 下载 `MachBox-Companion.zip`，**无需安装 Xcode**，仅需系统自带 Python 3 即可扫描本地 Steam / Epic 游戏库并一键打包无线推送至设备（Mac 双击 `companion/launch_mac.command`，Windows 双击 `companion/launch_windows.bat`）。
 - 你自己合法拥有的原生 **`arm64` 或通用架构 (`x86_64 + arm64`)** macOS 游戏或应用。
 
 ### 从源码编译容器（开发者）
@@ -98,7 +98,7 @@ python3 companion/maccontainer_companion.py import-store --ipad 192.168.1.50:184
 python3 tools/pack_game.py "/path/to/MyGame.app" "./out/my_game" --unsigned --no-xcode --zip "./out/my_game.zip"
 ```
 
-### 方式二：从源码编译并安装 `MacContainer`（需 Xcode）
+### 方式二：从源码编译并安装 `MachBox`（需 Xcode）
 
 #### 1. 配置本地签名环境变量（请勿提交到仓库）
 

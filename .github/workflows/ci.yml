@@ -24,8 +24,8 @@ jobs:
         run: |
           mkdir -p build/ci
           VER=$(cat VERSION | tr -d '[:space:]')
-          python3 tools/build_container.py build/ci/iPad/MacContainer.app com.macosgametoios.maccontainer --unsigned --channel stable --version "$VER" --ipa build/ci/MatchBox-iPad.ipa
-          python3 tools/build_container.py build/ci/iPhone/MacContainer.app com.macosgametoios.maccontainer --unsigned --iphone --channel beta --version "${VER}-beta.ci" --ipa build/ci/MatchBox-iPhone-Beta.ipa
+          python3 tools/build_container.py build/ci/iPad/MacContainer.app com.macosgametoios.maccontainer --unsigned --channel stable --version "$VER" --ipa build/ci/MachBox-iPad.ipa
+          python3 tools/build_container.py build/ci/iPhone/MacContainer.app com.macosgametoios.maccontainer --unsigned --iphone --channel beta --version "${VER}-beta.ci" --ipa build/ci/MachBox-iPhone-Beta.ipa
 
       - name: Zero-Xcode pack_game smoke test
         run: |
@@ -54,10 +54,10 @@ jobs:
       - name: Upload unsigned IPA artifacts
         uses: actions/upload-artifact@v4
         with:
-          name: matchbox-unsigned-ipas
+          name: machbox-unsigned-ipas
           path: |
-            build/ci/MatchBox-iPad.ipa
-            build/ci/MatchBox-iPhone-Beta.ipa
+            build/ci/MachBox-iPad.ipa
+            build/ci/MachBox-iPhone-Beta.ipa
           if-no-files-found: error
 
   check-desktop:

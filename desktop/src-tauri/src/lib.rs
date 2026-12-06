@@ -168,7 +168,7 @@ pub fn run() {
                 }
             }
 
-            let show_item = MenuItem::with_id(app, "show", "Open MatchBox Desktop", true, None::<&str>)?;
+            let show_item = MenuItem::with_id(app, "show", "Open MachBox Desktop", true, None::<&str>)?;
             let resign_item = MenuItem::with_id(app, "resign_now", "Check 7-Day Auto-Resign Now", true, None::<&str>)?;
             let update_item = MenuItem::with_id(app, "check_updates", "Check for Updates", true, None::<&str>)?;
             let quit_item = MenuItem::with_id(app, "quit", "Quit", true, None::<&str>)?;
@@ -176,7 +176,7 @@ pub fn run() {
 
             let mut tray_builder = TrayIconBuilder::new()
                 .menu(&menu)
-                .tooltip("MatchBox Desktop (7-Day Auto-Resign & Updates)")
+                .tooltip("MachBox Desktop (7-Day Auto-Resign & Updates)")
                 .on_menu_event(move |app, event| {
                     match event.id.as_ref() {
                         "show" => {
@@ -235,7 +235,7 @@ pub fn run() {
             }
         })
         .build(tauri::generate_context!())
-        .expect("error while building MatchBox Desktop");
+        .expect("error while building MachBox Desktop");
 
     app.run(move |_app_handle, event| {
         if let RunEvent::Exit = event {

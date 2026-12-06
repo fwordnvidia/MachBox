@@ -129,7 +129,7 @@ def check_steam_macos_support(app_id, timeout=10):
     if not re.fullmatch(r"\d+", aid):
         return {"ok": False, "store": "steam", "app_id": aid, "mac_supported": False, "error": "Invalid numeric Steam AppID"}
     url = f"https://store.steampowered.com/api/appdetails?appids={aid}&l=english"
-    req = urllib.request.Request(url, headers={"User-Agent": "MacContainer-Desktop/1.0"})
+    req = urllib.request.Request(url, headers={"User-Agent": "MachBox-Desktop/1.0"})
     try:
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             raw = resp.read()

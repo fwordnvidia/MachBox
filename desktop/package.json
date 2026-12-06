@@ -1,8 +1,8 @@
 {
-  "name": "matchbox-desktop",
+  "name": "machbox-desktop",
   "version": "0.2.1",
   "private": true,
-  "description": "Cross-platform Tauri 2.0 Desktop Companion for MatchBox (Zero-Xcode Packager, Steam/Epic ARM64 Fetcher, 7-Day Auto-Resign, Free Account Onboarding)",
+  "description": "Cross-platform Tauri 2.0 Desktop Companion for MachBox (Zero-Xcode Packager, Steam/Epic ARM64 Fetcher, 7-Day Auto-Resign, Free Account Onboarding)",
   "scripts": {
     "build:cargo": "cargo build --release --manifest-path src-tauri/Cargo.toml",
     "test:cargo": "cargo test --manifest-path src-tauri/Cargo.toml"

@@ -1,8 +1,8 @@
 <p align="center">
-  <img src="assets/icon.png" width="108" height="108" alt="MatchBox Logo" />
+  <img src="assets/icon.png" width="108" height="108" alt="MachBox Logo" />
 </p>
 
-# MatchBox
+# MachBox
 
 **English** | **[简体中文](README_CN.md)**
 
@@ -10,11 +10,11 @@
 >
 > Unofficial open-source research project, not affiliated with or endorsed by Apple, Valve, Supergiant Games, CD PROJEKT, AMD, NVIDIA, Sony, Microsoft, or Nintendo. See [Legal & Safety](#legal-and-safety).
 
-Run **native Apple-silicon macOS games & apps on iPad and iPhone** without modifying their source code or recompiling the game, paired with a cross-platform **MatchBox Desktop** companion for Windows & macOS. Mach-O platform tags, dynamic library install names, and load paths are retargeted cleanly to iOS while macOS-only system frameworks (`AppKit`, `CoreGraphics`, `IOKit`, `AudioUnit`, `Carbon`, etc.) are bridged to iOS via `UIKit`, `Metal`, `MetalFX`, and `GameController`.
+Run **native Apple-silicon macOS games & apps on iPad and iPhone** without modifying their source code or recompiling the game, paired with a cross-platform **MachBox Desktop** companion for Windows & macOS. Mach-O platform tags, dynamic library install names, and load paths are retargeted cleanly to iOS while macOS-only system frameworks (`AppKit`, `CoreGraphics`, `IOKit`, `AudioUnit`, `Carbon`, etc.) are bridged to iOS via `UIKit`, `Metal`, `MetalFX`, and `GameController`.
 
 ## Dual-Channel Releases & Auto-Update
 
-MatchBox publishes two release tracks on GitHub Releases and includes built-in **channel selection + auto-update checks** in both the iOS Control Center and **MatchBox Desktop (`5. Updates & Channels`)**:
+MachBox publishes two release tracks on GitHub Releases and includes built-in **channel selection + auto-update checks** in both the iOS Control Center and **MachBox Desktop (`5. Updates & Channels`)**:
 
 | Channel | Tag Pattern | Target Audience | Default Behavior |
 | :--- | :--- | :--- | :--- |
@@ -25,7 +25,7 @@ MatchBox publishes two release tracks on GitHub Releases and includes built-in *
 
 ## Highlights & Enhancements Over Upstream
 
-- **Unified `MacContainer` Launcher (`container/`)**:
+- **Unified `MachBox` Launcher (`container/`)**:
   - Glassmorphic library launcher with **Gallery** & **Grid** modes, automatic `.icns` / asset icon extraction, ambient accent extraction, and adaptive **iPad + iPhone Landscape** layout with safe-area support.
   - Full **Bilingual UI (中文 / English)**: follows the iOS system language by default and includes an instant live language switcher in **Control Center → FPS & System → Language / 界面语言** as well as in the web dashboards.
   - Hardware **Gamepad & Keyboard navigation** alongside full multi-touch support.
@@ -40,7 +40,7 @@ MatchBox publishes two release tracks on GitHub Releases and includes built-in *
   - **2× Optical-Flow Frame Generation & Serial VSync Pacing**: luma optical-flow intermediate frame synthesis with static-UI anti-tear blending, monotonic CPU limiter, and `120 Hz` ProMotion pacing.
   - **External Display Support**: **TV-Only Console Dock** (1:1 external rendering with power-saving OLED blackout dock on device) and **Async HDR Mirror**.
   - **Adaptive 7.1 & Spatial Audio Pipeline (`CoreAudio.m`, `AudioUnit.m`, `AudioPipelineCore.h`)**:
-    - Reports an adaptive virtual 7.1 output device (`MacContainer 7.1 Audio` when enabled; `2.0 Stereo` when Off) so native surround engines (FMOD / Wwise / SDL2 / Unreal) output true 5.1/7.1 PCM.
+    - Reports an adaptive virtual 7.1 output device (`MachBox 7.1 Audio` when enabled; `2.0 Stereo` when Off) so native surround engines (FMOD / Wwise / SDL2 / Unreal) output true 5.1/7.1 PCM.
     - **Surround Silence Hysteresis Detector**: catches 8-channel games that only drive `L/R` (keeps stereo music/dialogue clean via phase-safe `Stereo AmbienceBed` or 2.0 passthrough without artificial matrix artifacts).
     - **Automatic Output Routing**: **AirPods / Headphones** feed Apple's native `AUSpatialMixer` (`AmbienceBed`) with iOS 18+ **Personalized HRTF** & toggleable **Head Tracking**; **HDMI / USB-C Multichannel TVs** bypass HRTF via `RouteChange` hot-swap for lossless, zero-latency **5.1 / 7.1 LPCM passthrough**.
     - **Low Latency & Anti-HFP Protection**: declares **`LSSupportsGameMode`** alongside `GCSupportsGameMode` to halve AirPods wireless latency, and locks `AVAudioSession` strictly to A2DP Playback (refusing RemoteIO mic input) to prevent accidental 16 kHz HFP degradation.
@@ -50,14 +50,14 @@ MatchBox publishes two release tracks on GitHub Releases and includes built-in *
   - Switchable **Xbox (`ABXY`)**, **PlayStation (`✕○□△`)**, and **Nintendo Switch (`BAYX`)** layouts — updates virtual button glyphs, vendor profile reporting, and supports native physical Bluetooth/USB controllers via Apple's `GameController.framework`.
   - **Singleton `CHHapticEngine` Taptic Synthesizer (iPhone)**: hooks virtual `GCController.haptics` (`Default / LeftHandle / RightHandle / Triggers`), synthesizing dual-motor rumble as a **low-sharpness Continuous rumble bed (Left) + high-sharpness Transient texture (Right)** without hijacking physical DualSense/Xbox/iPad controllers; upgrades shoulder/trigger micro-haptics; supports local `(L, R)` `.ahap` fingerprint remapping; and includes a **button-gated SNR Audio Transient Detector** fallback (`AudioUnit.m`) for titles lacking rumble support.
 - **Zero-Xcode Workflow, Desktop App & Store Ecosystem**:
-  - **MacContainer Desktop (`desktop/` — Tauri 2.0 Native App for macOS `.dmg` & Windows `.exe`)**:
+  - **MachBox Desktop (`desktop/` — Tauri 2.0 Native App for macOS `.dmg` & Windows `.exe`)**:
     - **Free Apple ID Interactive Setup (S2Arm-inspired Visual Guide)**: guides users through USB Developer Mode activation, `Settings → General → VPN & Device Management` trust steps, `increased-memory-limit` (`IML`) verification, and silent `.p12` sync into on-device `selfsign.c`.
     - **7-Day Auto-Resign Tray Daemon (`tools/auto_resign.py`)**: monitors CMS `.mobileprovision` expiry and triggers automatic renewal on **USB plug-in** or **Same-LAN Wi-Fi** (compatible with Xcode, Sideloadly, and LAN `.p12` sync).
     - **Windows / Cross-Platform macOS ARM64 Fetcher (`tools/store_fetcher.py`)**: checks Steam / Epic macOS support, downloads macOS depots via user-authenticated `DepotDownloader` / `SteamCMD` / `Legendary`, verifies `arm64` Mach-O slices automatically, and runs the Zero-Xcode packager.
   - **100% Pure-Python Zero-Xcode Game Packager (`tools/macho.py`, `tools/stub_emitter.py`, `tools/pack_game.py`)**: performs Mach-O slicing (`arm64`), iOS platform retagging, `MH_EXECUTE -> MH_DYLIB` conversion, load-command rewriting, offline iOS SDK symbol gap analysis (`tools/ios_sdk_index.txt.xz` + `tools/base_shims.json`), and dynamic ARM64 stub dylib synthesis (`MCStubObject`) directly in Python — zero `clang`, `otool`, `lipo`, `vtool`, or Xcode needed to pack games on macOS, Windows, or Linux!
-  - **Steam & Epic / Heroic One-Click Import (`tools/store_discovery.py`, `companion/maccontainer_companion.py`)**: automatically discovers installed Steam (`libraryfolders.vdf`, `appmanifest_*.acf`), Epic Games Launcher (`.item` / `LauncherInstalled.dat`), and Heroic / Legendary (`installed.json`) macOS libraries, checks `arm64` / Universal compatibility, grabs box-art covers, packs with zero Xcode, and streams ZIP64 packages wirelessly to `MacContainer` (or exports standalone `.zip`s). Double-click launchers included (`launch_mac.command`, `launch_windows.bat`).
+  - **Steam & Epic / Heroic One-Click Import (`tools/store_discovery.py`, `companion/maccontainer_companion.py`)**: automatically discovers installed Steam (`libraryfolders.vdf`, `appmanifest_*.acf`), Epic Games Launcher (`.item` / `LauncherInstalled.dat`), and Heroic / Legendary (`installed.json`) macOS libraries, checks `arm64` / Universal compatibility, grabs box-art covers, packs with zero Xcode, and streams ZIP64 packages wirelessly to `MachBox` (or exports standalone `.zip`s). Double-click launchers included (`launch_mac.command`, `launch_windows.bat`).
   - **On-device Mach-O self-signing (`container/selfsign.c`)** with imported `.p12` certificates and **ZIP64 streaming unpacker (`MCExtractZip`)**.
-  - **GitHub Actions CI & Prebuilt IPAs (`.github/workflows/`)**: builds unsigned `MacContainer-iPad.ipa`, `MacContainer-iPhone.ipa` (AltStore / SideStore / LiveContainer ready), `MacContainer-Universal-Shims.zip`, and `MacContainer-Companion.zip`.
+  - **GitHub Actions CI & Prebuilt IPAs (`.github/workflows/`)**: builds unsigned `MachBox-iPad.ipa`, `MachBox-iPhone.ipa` (AltStore / SideStore / LiveContainer ready), `MachBox-Universal-Shims.zip`, and `MachBox-Companion.zip`.
   - **Cloud / Folder Save Sync (`container/cloud_saves.m`)**: security-scoped iCloud Drive / Files folder bookmark sync before launch and on backgrounding.
 
 ### Proven Configurations
@@ -69,11 +69,11 @@ MatchBox publishes two release tracks on GitHub Releases and includes built-in *
 ## Prerequisites
 
 ### End-Users (Sideloading + Zero-Xcode Game Packing)
-- **GitHub Releases / CI** provides unsigned `MacContainer-iPad.ipa` / `MacContainer-iPhone.ipa` (install via AltStore, SideStore, or LiveContainer) and `MacContainer-Companion.zip`.
+- **GitHub Releases / CI** provides unsigned `MachBox-iPad.ipa` / `MachBox-iPhone.ipa` (install via AltStore, SideStore, or LiveContainer) and `MachBox-Companion.zip`.
 - **No Xcode required** to convert and push macOS `.app` / Steam / Epic games — Python 3 stdlib only (`companion/launch_mac.command` on macOS or `companion/launch_windows.bat` on Windows).
 - An owned **native `arm64` or Universal (`x86_64 + arm64`)** macOS game or app.
 
-### Building `MacContainer` From Source
+### Building `MachBox` From Source
 - Apple Silicon Mac with Xcode installed and signed in to an Apple Developer account (`brew install xcodegen`).
 - iPhone or iPad with Developer Mode enabled and paired (`xcrun devicectl list devices`).
 
@@ -146,7 +146,7 @@ python3 -m unittest discover -s tools -p 'test_*.py' -v
 
 ## Acknowledgements & Open-Source Credits
 
-This project stands on the shoulders of many open-source authors, researchers, and gaming communities. We deeply appreciate every contributor whose work made `MatchBox` possible:
+This project stands on the shoulders of many open-source authors, researchers, and gaming communities. We deeply appreciate every contributor whose work made `MachBox` possible:
 
 - **Upstream Foundation**
   - **Ross Fisher ([`zorrobyte/macos-on-ios-public`](https://github.com/zorrobyte/macos-on-ios-public))** — **Upstream Author & Core Foundation**. Designed and proved the original Mach-O iOS retagging pipeline, `gap.py` stub generation, reservation adapter, and UIKit-backed macOS shim architecture under the MIT License. All upstream attribution and commit history are preserved.

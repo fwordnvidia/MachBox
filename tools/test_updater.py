@@ -25,36 +25,36 @@ SAMPLE_RELEASES = [
         "prerelease": False,
         "draft": False,
         "published_at": "2026-12-05T10:00:00Z",
-        "html_url": "https://github.com/fwordnvidia/MatchBox/releases/tag/v0.1.0",
+        "html_url": "https://github.com/fwordnvidia/MachBox/releases/tag/v0.1.0",
         "body": "Initial release",
         "assets": [],
     },
     {
         "tag_name": "v0.2.1",
-        "name": "MatchBox v0.2.1 (Stable)",
+        "name": "MachBox v0.2.1 (Stable)",
         "prerelease": False,
         "draft": False,
         "published_at": "2026-12-06T04:00:00Z",
-        "html_url": "https://github.com/fwordnvidia/MatchBox/releases/tag/v0.2.1",
+        "html_url": "https://github.com/fwordnvidia/MachBox/releases/tag/v0.2.1",
         "body": "Stable release notes",
         "assets": [
-            {"name": "MatchBox-iPad.ipa", "size": 1000, "browser_download_url": "https://example.invalid/MatchBox-iPad.ipa"},
-            {"name": "MatchBox-iPhone.ipa", "size": 900, "browser_download_url": "https://example.invalid/MatchBox-iPhone.ipa"},
-            {"name": "MatchBox.Desktop_0.2.1_aarch64.dmg", "size": 2000, "browser_download_url": "https://example.invalid/MatchBox.dmg"},
-            {"name": "MatchBox.Desktop_0.2.1_x64-setup.exe", "size": 2500, "browser_download_url": "https://example.invalid/MatchBox.exe"},
+            {"name": "MachBox-iPad.ipa", "size": 1000, "browser_download_url": "https://example.invalid/MachBox-iPad.ipa"},
+            {"name": "MachBox-iPhone.ipa", "size": 900, "browser_download_url": "https://example.invalid/MachBox-iPhone.ipa"},
+            {"name": "MachBox.Desktop_0.2.1_aarch64.dmg", "size": 2000, "browser_download_url": "https://example.invalid/MachBox.dmg"},
+            {"name": "MachBox.Desktop_0.2.1_x64-setup.exe", "size": 2500, "browser_download_url": "https://example.invalid/MachBox.exe"},
         ],
     },
     {
         "tag_name": "v0.3.0-beta.1",
-        "name": "MatchBox v0.3.0-beta.1 (Early Access)",
+        "name": "MachBox v0.3.0-beta.1 (Early Access)",
         "prerelease": True,
         "draft": False,
         "published_at": "2026-12-06T04:30:00Z",
-        "html_url": "https://github.com/fwordnvidia/MatchBox/releases/tag/v0.3.0-beta.1",
+        "html_url": "https://github.com/fwordnvidia/MachBox/releases/tag/v0.3.0-beta.1",
         "body": "Spatial Audio + Haptics + Deband early access",
         "assets": [
-            {"name": "MatchBox-iPad.ipa", "size": 1200, "browser_download_url": "https://example.invalid/MatchBox-iPad-beta.ipa"},
-            {"name": "MatchBox-Companion.zip", "size": 500, "browser_download_url": "https://example.invalid/MatchBox-Companion.zip"},
+            {"name": "MachBox-iPad.ipa", "size": 1200, "browser_download_url": "https://example.invalid/MachBox-iPad-beta.ipa"},
+            {"name": "MachBox-Companion.zip", "size": 500, "browser_download_url": "https://example.invalid/MachBox-Companion.zip"},
         ],
     },
     {
@@ -90,9 +90,9 @@ class UpdaterTests(unittest.TestCase):
             self.assertEqual(st_res["latest_tag"], "v0.2.1")
             self.assertFalse(st_res["is_prerelease"])
             self.assertTrue(st_res["update_available"])
-            self.assertEqual(st_res["assets"]["ipad_ipa"]["name"], "MatchBox-iPad.ipa")
-            self.assertEqual(st_res["assets"]["macos_dmg"]["name"], "MatchBox.Desktop_0.2.1_aarch64.dmg")
-            self.assertEqual(st_res["assets"]["windows_installer"]["name"], "MatchBox.Desktop_0.2.1_x64-setup.exe")
+            self.assertEqual(st_res["assets"]["ipad_ipa"]["name"], "MachBox-iPad.ipa")
+            self.assertEqual(st_res["assets"]["macos_dmg"]["name"], "MachBox.Desktop_0.2.1_aarch64.dmg")
+            self.assertEqual(st_res["assets"]["windows_installer"]["name"], "MachBox.Desktop_0.2.1_x64-setup.exe")
 
             # On stable channel with 0.2.1, v0.3.0-beta.1 is ignored
             st_cur = updater.check_for_updates(
@@ -124,7 +124,7 @@ class UpdaterTests(unittest.TestCase):
             loaded = updater.load_update_config(config_path=cfg_path)
             self.assertEqual(loaded["skipped_version"], "0.3.0-beta.1")
 
-            payload = b"PK\x03\x04MockMatchBoxIPA" * 128
+            payload = b"PK\x03\x04MockMachBoxIPA" * 128
 
             class Handler(http.server.BaseHTTPRequestHandler):
                 def do_GET(self):
@@ -143,7 +143,7 @@ class UpdaterTests(unittest.TestCase):
             try:
                 dl_dir = os.path.join(td, "downloads")
                 res = updater.download_update_asset(
-                    f"http://127.0.0.1:{port}/MatchBox-iPad.ipa",
+                    f"http://127.0.0.1:{port}/MachBox-iPad.ipa",
                     dest_dir=dl_dir,
                 )
                 self.assertTrue(res["ok"])
@@ -170,7 +170,7 @@ class UpdaterTests(unittest.TestCase):
                     with urllib.request.urlopen(f"http://127.0.0.1:{port}/local/update/config") as r:
                         data = json.loads(r.read().decode("utf-8"))
                     self.assertTrue(data["ok"])
-                    self.assertEqual(data["app_name"], "MatchBox")
+                    self.assertEqual(data["app_name"], "MachBox")
 
                     req = urllib.request.Request(
                         f"http://127.0.0.1:{port}/local/update/config",

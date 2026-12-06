@@ -791,7 +791,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     appTitle.translatesAutoresizingMaskIntoConstraints = NO;
     appTitle.font = [UIFont systemFontOfSize:17.5 weight:UIFontWeightBold];
     appTitle.textColor = UIColor.whiteColor;
-    appTitle.text = @"MatchBox";
+    appTitle.text = @"MachBox";
     [appTitle setContentCompressionResistancePriority:UILayoutPriorityDefaultHigh forAxis:UILayoutConstraintAxisHorizontal];
 
     MCStatusChipView *padChip = [[MCStatusChipView alloc] initWithDotColor:[UIColor systemGrayColor]
@@ -1158,7 +1158,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     iv.tintColor = [UIColor colorWithRed:0.22 green:0.86 blue:0.80 alpha:1.0];
 
     UILabel *t = [UILabel new];
-    t.text = MCLoc(@"欢迎使用 MatchBox", @"Welcome to MatchBox");
+    t.text = MCLoc(@"欢迎使用 MachBox", @"Welcome to MachBox");
     t.font = [UIFont systemFontOfSize:22 weight:UIFontWeightBold];
     t.textColor = UIColor.whiteColor;
     self.emptyTitleLabel = t;
@@ -1447,7 +1447,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     self.engHdrTitle.text = MCLoc(@"自动 HDR", @"Auto HDR");
     self.engMirrorTitle.text = MCLoc(@"外屏输出", @"External");
     self.engHudTitle.text = MCLoc(@"实时 HUD", @"PerfHUD");
-    self.emptyTitleLabel.text = MCLoc(@"欢迎使用 MatchBox", @"Welcome to MatchBox");
+    self.emptyTitleLabel.text = MCLoc(@"欢迎使用 MachBox", @"Welcome to MachBox");
     self.emptySubLabel.text = MCLoc(@"从电脑或文件 App 导入经过打包的 macOS 原生 ARM64 游戏，即可在 iPad / iPhone 上直接运行。",
                                     @"Import packed native ARM64 macOS games from Files or via LAN Companion to run directly on iPad / iPhone.");
     [self.emptyImportBtn setTitleText:MCLoc(@"导入第一个游戏", @"Import First Game") symbolName:@"plus.circle.fill"];
@@ -2367,8 +2367,8 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
             NSData *jd = [NSJSONSerialization dataWithJSONObject:pending options:0 error:nil];
             [jd writeToFile:MCPendingLaunchPath() atomically:YES];
             [self showAlert:MCLoc(@"冷启动已就绪", @"Cold Boot Armed")
-                    message:MCLoc(@"请上滑关闭 MatchBox 并重新打开，将直接冷启动该游戏。",
-                                  @"Force-quit MatchBox and reopen it to cold-boot this game.")];
+                    message:MCLoc(@"请上滑关闭 MachBox 并重新打开，将直接冷启动该游戏。",
+                                  @"Force-quit MachBox and reopen it to cold-boot this game.")];
             return;
         }
 
@@ -2475,7 +2475,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
 
     UILabel *title = [UILabel new];
     title.translatesAutoresizingMaskIntoConstraints = NO;
-    title.text = self.gameTitle.length ? self.gameTitle : @"MatchBox";
+    title.text = self.gameTitle.length ? self.gameTitle : @"MachBox";
     title.font = [UIFont systemFontOfSize:26 weight:UIFontWeightBold];
     title.textColor = UIColor.whiteColor;
     title.textAlignment = NSTextAlignmentCenter;
@@ -2664,7 +2664,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     t.font = [UIFont systemFontOfSize:26 weight:UIFontWeightBold];
     t.textColor = [UIColor colorWithRed:0.42 green:0.94 blue:0.88 alpha:1.0];
     t.textAlignment = NSTextAlignmentCenter;
-    t.text = MCLoc(@"MatchBox 外屏 HDR 镜像已就绪", @"MatchBox External HDR Mirror Ready");
+    t.text = MCLoc(@"MachBox 外屏 HDR 镜像已就绪", @"MachBox External HDR Mirror Ready");
     self.standbyTitleLabel = t;
 
     UILabel *d = [UILabel new];
@@ -2746,8 +2746,8 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     NSString *mode = ht[@"mode"] ?: @"standard";
     BOOL tvOnly = (ShimGetExternalDisplayMode() == 2);
     self.standbyTitleLabel.text = tvOnly
-        ? MCLoc(@"MatchBox 电视独占输出已就绪", @"MatchBox TV-Only Output Ready")
-        : MCLoc(@"MatchBox 外屏 HDR 镜像已就绪", @"MatchBox External HDR Mirror Ready");
+        ? MCLoc(@"MachBox 电视独占输出已就绪", @"MachBox TV-Only Output Ready")
+        : MCLoc(@"MachBox 外屏 HDR 镜像已就绪", @"MachBox External HDR Mirror Ready");
     NSString *text = [NSString stringWithFormat:
         MCLoc(@"外屏分辨率: %.0f×%.0f @ %ldHz\n"
               "外屏 EDR 净空: %.2fx (峰值上限 %.2fx) · Auto HDR: %@\n"
