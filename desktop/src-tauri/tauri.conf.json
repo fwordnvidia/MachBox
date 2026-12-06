@@ -1,0 +1,49 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "MacContainer Desktop",
+  "version": "0.2.0",
+  "identifier": "com.macosgametoios.desktop",
+  "build": {
+    "frontendDist": "../ui"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "title": "MacContainer Desktop",
+        "width": 1160,
+        "height": 760,
+        "minWidth": 900,
+        "minHeight": 640,
+        "resizable": true
+      }
+    ],
+    "security": {
+      "csp": null
+    }
+  },
+  "bundle": {
+    "active": true,
+    "targets": ["dmg", "nsis", "msi"],
+    "icon": [
+      "icons/32x32.png",
+      "icons/128x128.png",
+      "icons/128x128@2x.png",
+      "icons/icon.icns",
+      "icons/icon.ico"
+    ],
+    "resources": {
+      "../../companion/maccontainer_companion.py": "companion/maccontainer_companion.py",
+      "../../tools/pack_game.py": "tools/pack_game.py",
+      "../../tools/macho.py": "tools/macho.py",
+      "../../tools/stub_emitter.py": "tools/stub_emitter.py",
+      "../../tools/gap.py": "tools/gap.py",
+      "../../tools/scan_reservations.py": "tools/scan_reservations.py",
+      "../../tools/store_discovery.py": "tools/store_discovery.py",
+      "../../tools/store_fetcher.py": "tools/store_fetcher.py",
+      "../../tools/auto_resign.py": "tools/auto_resign.py",
+      "../../tools/base_shims.json": "tools/base_shims.json",
+      "../../tools/ios_sdk_index.txt.xz": "tools/ios_sdk_index.txt.xz"
+    }
+  }
+}

@@ -188,6 +188,12 @@ enum {
     ShimSharpnessHigh = 2,
 };
 
+enum {
+    ShimDebandOff = 0,
+    ShimDebandLow = 1,
+    ShimDebandMedium = 2,
+};
+
 typedef struct {
     int engaged;
     int algo;
@@ -389,6 +395,7 @@ static const char *const kEnhancerMSLSource =
 "    uint engaged;\n"
 "    uint algo;\n"
 "    float satBoost;\n"
+"    uint debandMode;\n"
 "};\n"
 "\n"
 "struct RCASUniforms {\n"
@@ -399,6 +406,74 @@ static const char *const kEnhancerMSLSource =
 "static inline float enh_srgb_to_linear_ch(float c) {\n"
 "    c = clamp(c, 0.0f, 1.0f);\n"
 "    return (c <= 0.04045f) ? (c / 12.92f) : pow((c + 0.055f) / 1.055f, 2.4f);\n"
+"}\n"
+"\n"
+"static inline float3 enh_srgb_to_linear(float3 c) {\n"
+"    return float3(enh_srgb_to_linear_ch(c.r),\n"
+"                  enh_srgb_to_linear_ch(c.g),\n"
+"                  enh_srgb_to_linear_ch(c.b));\n"
+"}\n"
+"\n"
+"static inline float enh_linear_to_srgb_ch(float c) {\n"
+"    c = clamp(c, 0.0f, 1.0f);\n"
+"    return (c <= 0.0031308f) ? (c * 12.92f) : (1.055f * pow(c, 1.0f / 2.4f) - 0.055f);\n"
+"}\n"
+"\n"
+"static inline float3 enh_linear_to_srgb(float3 c) {\n"
+"    return float3(enh_linear_to_srgb_ch(c.r),\n"
+"                  enh_linear_to_srgb_ch(c.g),\n"
+"                  enh_linear_to_srgb_ch(c.b));\n"
+"}\n"
+"\n"
+"static inline float enh_ign(float2 p) {\n"
+"    return fract(52.9829189f * fract(dot(p, float2(0.06711056f, 0.00583715f))));\n"
+"}\n"
+"\n"
+"static inline float3 enh_sample_percep(texture2d<half, access::sample> tex, float2 uv, uint inputIsLinear) {\n"
+"    float3 c = float3(tex.sample(kLinClamp, clamp(uv, 0.0f, 1.0f)).rgb);\n"
+"    return (inputIsLinear != 0u) ? enh_linear_to_srgb(c) : clamp(c, 0.0f, 1.0f);\n"
+"}\n"
+"\n"
+"static inline float3 enh_deband_perceptual(\n"
+"    texture2d<half, access::sample> tex,\n"
+"    float2 uv,\n"
+"    uint2 gid,\n"
+"    float3 origPercep,\n"
+"    uint debandMode,\n"
+"    uint inputIsLinear) {\n"
+"    float blackKeep = smoothstep(0.0f, 1.5f / 255.0f, max(origPercep.r, max(origPercep.g, origPercep.b)));\n"
+"    if (blackKeep <= 1e-4f) return origPercep;\n"
+"    float2 invTex = 1.0f / float2(max(1u, tex.get_width()), max(1u, tex.get_height()));\n"
+"    uint nIter = (debandMode >= 2u) ? 2u : 1u;\n"
+"    float thresh = (debandMode >= 2u) ? 0.032f : 0.018f;\n"
+"    float ditherAmp = (debandMode >= 2u) ? (0.65f / 255.0f) : (0.45f / 255.0f);\n"
+"    float3 cur = origPercep;\n"
+"    for (uint it = 0u; it < nIter; it++) {\n"
+"        float rPx = (debandMode >= 2u) ? ((it == 0u) ? 10.0f : 18.0f) : 12.0f;\n"
+"        float h1 = enh_ign(float2(gid) + float2(float(it) * 17.0f, float(it) * 31.0f));\n"
+"        float h2 = enh_ign(float2(gid.yx) + float2(float(it) * 29.0f + 5.0f, 13.0f));\n"
+"        float ang = h1 * 6.2831853f;\n"
+"        float dist = (0.35f + 0.65f * h2) * rPx;\n"
+"        float2 pxDir = float2(cos(ang), sin(ang)) * dist;\n"
+"        float2 d1 = pxDir * invTex;\n"
+"        float2 d2 = float2(-pxDir.y, pxDir.x) * invTex;\n"
+"        float3 s0 = enh_sample_percep(tex, uv + d1, inputIsLinear);\n"
+"        float3 s1 = enh_sample_percep(tex, uv - d1, inputIsLinear);\n"
+"        float3 s2 = enh_sample_percep(tex, uv + d2, inputIsLinear);\n"
+"        float3 s3 = enh_sample_percep(tex, uv - d2, inputIsLinear);\n"
+"        float3 avg = 0.25f * (s0 + s1 + s2 + s3);\n"
+"        float3 dAvg = abs(cur - avg);\n"
+"        float3 dMax = max(max(abs(cur - s0), abs(cur - s1)), max(abs(cur - s2), abs(cur - s3)));\n"
+"        float3 midDiff = 0.5f * max(abs(s0 + s1 - 2.0f * avg), abs(s2 + s3 - 2.0f * avg));\n"
+"        float diffScore = max(max(dAvg.r, max(dAvg.g, dAvg.b)),\n"
+"                              max(max(dMax.r, max(dMax.g, dMax.b)) * 0.65f,\n"
+"                                  max(midDiff.r, max(midDiff.g, midDiff.b)) * 0.80f));\n"
+"        float w = (1.0f - smoothstep(thresh * 0.65f, thresh * 1.15f, diffScore)) * blackKeep;\n"
+"        cur = mix(cur, avg, w);\n"
+"    }\n"
+"    float n = enh_ign(float2(gid) + float2(7.0f, 19.0f));\n"
+"    cur = clamp(cur + (n - 0.5f) * ditherAmp * blackKeep, 0.0f, 1.0f);\n"
+"    return cur;\n"
 "}\n"
 "\n"
 "static inline float3 enh_apply_autohdr(float3 rgb, constant AutoHDRUniforms &u) {\n"
@@ -446,10 +521,12 @@ static const char *const kEnhancerMSLSource =
 "    if (gid.x >= ow || gid.y >= oh) return;\n"
 "    float2 uv = (float2(gid) + 0.5f) / float2(ow, oh);\n"
 "    float3 rgb = float3(inTex.sample(kLinClamp, uv).rgb);\n"
-"    if (u.inputIsLinear == 0) {\n"
-"        rgb = float3(enh_srgb_to_linear_ch(rgb.r),\n"
-"                     enh_srgb_to_linear_ch(rgb.g),\n"
-"                     enh_srgb_to_linear_ch(rgb.b));\n"
+"    if (u.debandMode != 0u && u.engaged != 0u) {\n"
+"        float3 percep = (u.inputIsLinear != 0u) ? enh_linear_to_srgb(rgb) : clamp(rgb, 0.0f, 1.0f);\n"
+"        percep = enh_deband_perceptual(inTex, uv, gid, percep, u.debandMode, u.inputIsLinear);\n"
+"        rgb = enh_srgb_to_linear(percep);\n"
+"    } else if (u.inputIsLinear == 0u) {\n"
+"        rgb = enh_srgb_to_linear(rgb);\n"
 "    }\n"
 "    if (u.engaged == 0) {\n"
 "        outTex.write(half4(half3(max(rgb, float3(0.0f))), 1.0h), gid);\n"
@@ -489,10 +566,12 @@ static const char *const kEnhancerMSLSource =
 "        float3 blur = (n + s + e + w) * 0.25f;\n"
 "        rgb = max(rgb + (rgb - blur) * 0.22f, float3(0.0f));\n"
 "    }\n"
-"    if (u.inputIsLinear == 0) {\n"
-"        rgb = float3(enh_srgb_to_linear_ch(rgb.r),\n"
-"                     enh_srgb_to_linear_ch(rgb.g),\n"
-"                     enh_srgb_to_linear_ch(rgb.b));\n"
+"    if (u.debandMode != 0u && u.engaged != 0u) {\n"
+"        float3 percep = (u.inputIsLinear != 0u) ? enh_linear_to_srgb(rgb) : clamp(rgb, 0.0f, 1.0f);\n"
+"        percep = enh_deband_perceptual(inTex, uv, gid, percep, u.debandMode, u.inputIsLinear);\n"
+"        rgb = enh_srgb_to_linear(percep);\n"
+"    } else if (u.inputIsLinear == 0u) {\n"
+"        rgb = enh_srgb_to_linear(rgb);\n"
 "    }\n"
 "    if (u.engaged == 0) {\n"
 "        outTex.write(half4(half3(max(rgb, float3(0.0f))), 1.0h), gid);\n"
@@ -709,6 +788,7 @@ static atomic_int gNativeMetalFXPassthrough = 1;
 static atomic_int gFrameGenMode = ShimFrameGenOff;
 static atomic_int gFrameCap = 0;
 static atomic_int gAutoHDRMode = ShimAutoHDROff;
+static atomic_int gDebandMode = ShimDebandLow;
 static atomic_int gExtDisplayMode = ShimExtDisplayTVOnly;
 
 static IMP gOrigNewTemporalScaler = NULL;
@@ -1250,6 +1330,28 @@ static const char *ShimSharpnessModeName(int mode) {
     }
 }
 
+static int ShimParseDeband(NSString *s) {
+    NSString *m = s.lowercaseString;
+    if ([m isEqualToString:@"off"] || [m isEqualToString:@"0"] || [m isEqualToString:@"false"]) return ShimDebandOff;
+    if ([m isEqualToString:@"medium"] || [m isEqualToString:@"med"] || [m isEqualToString:@"high"] || [m isEqualToString:@"2"]) return ShimDebandMedium;
+    return ShimDebandLow;
+}
+
+static const char *ShimDebandModeName(int mode) {
+    switch (mode) {
+        case ShimDebandMedium: return "medium";
+        case ShimDebandLow: return "low";
+        default: return "off";
+    }
+}
+
+static BOOL ShimIs8BitColorFormat(MTLPixelFormat fmt) {
+    return fmt == MTLPixelFormatBGRA8Unorm ||
+           fmt == MTLPixelFormatBGRA8Unorm_sRGB ||
+           fmt == MTLPixelFormatRGBA8Unorm ||
+           fmt == MTLPixelFormatRGBA8Unorm_sRGB;
+}
+
 static BOOL ShimIsGuestTemporalPassthroughActive(void) {
     if (atomic_load_explicit(&gNativeMetalFXPassthrough, memory_order_acquire) == 0) return NO;
     if (atomic_load_explicit(&gGuestTemporalActive, memory_order_acquire) == 0) return NO;
@@ -1357,6 +1459,11 @@ void ShimEnhancerReloadSettings(void) {
     int hMode = (hEnv && hEnv[0]) ? ShimParseAutoHDR(@(hEnv)) :
         ([ud objectForKey:@"MCAutoHDRMode"] != nil ? ShimParseAutoHDR([ud stringForKey:@"MCAutoHDRMode"]) : recHdr);
 
+    const char *dbEnv = getenv("SHIM_DEBAND_MODE");
+    NSString *dbStr = (dbEnv && dbEnv[0]) ? @(dbEnv) :
+        ([ud objectForKey:@"MCDebandMode"] != nil ? [ud stringForKey:@"MCDebandMode"] : @"low");
+    int dbMode = ShimParseDeband(dbStr);
+
     const char *mEnv = getenv("SHIM_EXT_MIRROR");
     NSString *mStr = (mEnv && mEnv[0]) ? @(mEnv) :
         ([ud objectForKey:@"MCExternalMirrorMode"] != nil ? [ud stringForKey:@"MCExternalMirrorMode"] : @"tv_only");
@@ -1368,6 +1475,7 @@ void ShimEnhancerReloadSettings(void) {
     atomic_store_explicit(&gFrameGenMode, fMode, memory_order_release);
     atomic_store_explicit(&gFrameCap, cMode, memory_order_release);
     atomic_store_explicit(&gAutoHDRMode, hMode, memory_order_release);
+    atomic_store_explicit(&gDebandMode, dbMode, memory_order_release);
     atomic_store_explicit(&gExtDisplayMode, mMode, memory_order_release);
     BOOL wantAccessory = (mMode != ShimExtDisplayOff);
     if (NSThread.isMainThread) {
@@ -1406,6 +1514,7 @@ NSString *ShimEnhancerSummary(void) {
     int f = atomic_load_explicit(&gFrameGenMode, memory_order_acquire);
     int c = atomic_load_explicit(&gFrameCap, memory_order_acquire);
     int h = atomic_load_explicit(&gAutoHDRMode, memory_order_acquire);
+    int db = atomic_load_explicit(&gDebandMode, memory_order_acquire);
     int m = atomic_load_explicit(&gExtDisplayMode, memory_order_acquire);
     NSString *resText = ShimEnhLoc(@"原生", @"Native");
     if (ShimIsGuestTemporalPassthroughActive()) resText = ShimEnhLoc(@"原生时间超分透传", @"Native MFX-T Pass");
@@ -1420,12 +1529,15 @@ NSString *ShimEnhancerSummary(void) {
     NSString *capText = (c == 30) ? @"30" : (c == 60 ? @"60" : ShimEnhLoc(@"不限", @"Unlim"));
     NSString *fText = (f == ShimFrameGenOff) ? ShimEnhLoc(@"关闭", @"Off")
         : (f == ShimFrameGenForce2x ? ShimEnhLoc(@"强制2×", @"Force 2×") : ShimEnhLoc(@"开启2×", @"On 2×"));
+    NSString *dbText = (h != ShimAutoHDROff && db != ShimDebandOff)
+        ? ((db == ShimDebandMedium) ? ShimEnhLoc(@"·去色带中", @"·Deband Med") : ShimEnhLoc(@"·去色带低", @"·Deband Low"))
+        : @"";
     NSString *hText = (h == ShimAutoHDRNHDR) ? @"NHDR" : (h == ShimAutoHDRPumbo ? @"Pumbo" : (h == ShimAutoHDRBT2446A ? @"BT2446A" : ShimEnhLoc(@"关闭", @"Off")));
     NSString *mText = (m == ShimExtDisplayTVOnly) ? ShimEnhLoc(@"电视独占", @"TV-Only")
         : (m == ShimExtDisplayMirror ? ShimEnhLoc(@"镜像外屏", @"Mirror") : ShimEnhLoc(@"关闭", @"Off"));
-    return [NSString stringWithFormat:ShimEnhLoc(@"超分:%@%@ | 锁帧:%@ | 插帧:%@ | HDR:%@ | 外屏:%@",
-                                                 @"Scale:%@%@ | Cap:%@ | FG:%@ | HDR:%@ | Ext:%@"),
-                                      uText, shText, capText, fText, hText, mText];
+    return [NSString stringWithFormat:ShimEnhLoc(@"超分:%@%@ | 锁帧:%@ | 插帧:%@ | HDR:%@%@ | 外屏:%@",
+                                                 @"Scale:%@%@ | Cap:%@ | FG:%@ | HDR:%@%@ | Ext:%@"),
+                                      uText, shText, capText, fText, hText, dbText, mText];
 }
 
 static BOOL ShimEnhancerIsActive(void) {
@@ -1759,6 +1871,7 @@ typedef struct {
     uint32_t engaged;
     uint32_t algo;
     float satBoost;
+    uint32_t debandMode;
 } ShimAutoHDRUniforms;
 
 typedef struct {
@@ -1835,6 +1948,8 @@ static void ShimEncodeOutputToDrawable(id<MTLCommandBuffer> cb,
         u.engaged = (hdr && hdr->engaged) ? 1u : 0u;
         u.algo = (hdr && hdr->engaged) ? (uint32_t)hdr->algo : 0u;
         u.satBoost = (hdr && hdr->engaged) ? hdr->satBoost : 0.0f;
+        int dbMode = atomic_load_explicit(&gDebandMode, memory_order_acquire);
+        u.debandMode = (u.engaged && ShimIs8BitColorFormat(sf)) ? (uint32_t)dbMode : 0u;
 
         id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
         [ce setComputePipelineState:gPSO_AutoHDR];
@@ -2003,9 +2118,11 @@ NSDictionary *ShimGetAutoHDRTelemetry(void) {
         extEffH = ep.engaged ? (double)ep.headroom : 1.0;
     }
     const char *mName = ShimAutoHDRModeName(hMode);
+    int dbMode = atomic_load_explicit(&gDebandMode, memory_order_acquire);
     const char *fgRec = (rec.frameGenMode == ShimFrameGenAuto2x) ? "2x" : "off";
     return @{
         @"mode": @(mName),
+        @"deband": @(ShimDebandModeName(dbMode)),
         @"state": @(hState),
         @"state_name": @(ShimAutoHDRStateName(hState)),
         @"panel_profile": @(ShimPanelProfileName(profile)),
@@ -2242,6 +2359,8 @@ static void ShimRunMirrorQueueJob(id<MTLDevice> dev,
     u.engaged = engaged ? 1u : 0u;
     u.algo = engaged ? (uint32_t)extHdrParams.algo : 0u;
     u.satBoost = engaged ? extHdrParams.satBoost : 0.0f;
+    int dbMode = atomic_load_explicit(&gDebandMode, memory_order_acquire);
+    u.debandMode = (engaged && ShimIs8BitColorFormat(sf)) ? (uint32_t)dbMode : 0u;
 
     id<MTLComputeCommandEncoder> ceM = [cbM computeCommandEncoder];
     [ceM setComputePipelineState:gPSO_AutoHDRMirror];

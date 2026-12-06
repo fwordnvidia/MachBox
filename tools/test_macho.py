@@ -1,10 +1,28 @@
+import platform
+import re
 import subprocess
 import struct
 import tempfile
 import unittest
 from pathlib import Path
 
-from macho import align_string_pool, convert_execute_to_dylib, fix_zerofill_offsets, patch_metallib_header
+from macho import (
+    align_string_pool,
+    convert_execute_to_dylib,
+    fix_zerofill_offsets,
+    get_dependents,
+    get_exported_symbols,
+    get_imports,
+    get_indirect_stubs,
+    get_install_name,
+    get_rpaths,
+    is_macho_binary,
+    macho_archs,
+    patch_metallib_header,
+    rewrite_load_commands,
+    set_build_version_ios,
+    thin_to_arm64,
+)
 
 
 class StringPoolAlignmentTests(unittest.TestCase):
@@ -166,6 +184,96 @@ class ZerofillOffsetTests(unittest.TestCase):
             self.assertEqual(struct.unpack_from("<I", out, 184 + 48)[0], 0)
             self.assertEqual(struct.unpack_from("<I", out, 264 + 48)[0], 0)
             self.assertEqual(fix_zerofill_offsets(p), 0)
+
+
+@unittest.skipUnless(platform.system() == "Darwin", "needs macOS clang/dyld_info/otool")
+class PurePythonMachoOpsTests(unittest.TestCase):
+    def test_fat_thin_retag_rewrite_imports_exports_and_stubs(self):
+        with tempfile.TemporaryDirectory() as td:
+            td = Path(td)
+            src = td / "lib.c"
+            fat = td / "libdemo.dylib"
+            non_macho = td / "notes.txt"
+            non_macho.write_text("hello")
+            self.assertFalse(is_macho_binary(non_macho))
+            self.assertEqual(macho_archs(non_macho), [])
+
+            src.write_text(
+                "#include <stdio.h>\n"
+                "#include <stdlib.h>\n"
+                "__attribute__((visibility(\"default\"))) int demo_add(int a, int b) {\n"
+                "    printf(\"%d\", a + b);\n"
+                "    return a + b;\n"
+                "}\n"
+            )
+            subprocess.run([
+                "clang", "-arch", "x86_64", "-arch", "arm64", "-dynamiclib",
+                "-Wl,-headerpad_max_install_names",
+                "-install_name", "@executable_path/../Frameworks/demo.framework/Versions/A/demo",
+                "-rpath", "@executable_path/../Frameworks",
+                str(src), "-o", str(fat),
+            ], check=True)
+
+            self.assertTrue(is_macho_binary(fat))
+            self.assertEqual(set(macho_archs(fat)), {"x86_64", "arm64"})
+            self.assertIn("@executable_path/../Frameworks/demo.framework/Versions/A/demo", [get_install_name(fat)])
+            self.assertIn("@executable_path/../Frameworks", get_rpaths(fat))
+            self.assertIn("/usr/lib/libSystem.B.dylib", get_dependents(fat))
+
+            # Thin to arm64 & retag iOS
+            self.assertTrue(thin_to_arm64(fat))
+            self.assertFalse(thin_to_arm64(fat))
+            self.assertEqual(macho_archs(fat), ["arm64"])
+            set_build_version_ios(fat, (17, 0, 0), (18, 0, 0))
+            otool_l = subprocess.check_output(["otool", "-l", str(fat)], text=True)
+            self.assertIn("platform 2", otool_l)
+
+            # Rewrite deps, rpaths, install name, strip signature
+            self.assertTrue(rewrite_load_commands(
+                fat,
+                change_deps={"/usr/lib/libSystem.B.dylib": "@executable_path/Frameworks/libShim_libSystem.dylib"},
+                change_rpaths={"@executable_path/../Frameworks": "@loader_path/../Frameworks"},
+                add_rpaths=["@loader_path", "@loader_path"],
+                new_id="@rpath/libdemo.dylib",
+                strip_codesign=True,
+            ))
+            self.assertEqual(get_install_name(fat), "@rpath/libdemo.dylib")
+            self.assertIn("@executable_path/Frameworks/libShim_libSystem.dylib", get_dependents(fat))
+            rpaths = get_rpaths(fat)
+            self.assertEqual(rpaths, ["@loader_path/../Frameworks", "@loader_path"])
+
+            # Cross-check exports vs nm -gUj
+            py_exp = get_exported_symbols(fat)
+            nm_exp = set(subprocess.check_output(["nm", "-gUj", str(fat)], text=True).split())
+            self.assertEqual(py_exp, nm_exp)
+            self.assertIn("_demo_add", py_exp)
+
+            # Cross-check imports vs dyld_info -imports
+            py_imps = {(l, s) for l, s, _ in get_imports(fat) if not l.startswith("<")}
+            xc_imp_out = subprocess.check_output(["xcrun", "dyld_info", "-arch", "arm64", "-imports", str(fat)], text=True)
+            xc_imps = {
+                (m.group(2), m.group(1))
+                for m in re.finditer(r"^[ \t]+(?:0x[0-9A-F]+\s+)?(\S+)\s+\(from (.+?)\)(.*)$", xc_imp_out, re.M)
+                if not m.group(2).startswith("<")
+            }
+            self.assertEqual(py_imps, xc_imps)
+
+            # Cross-check indirect stubs vs otool -Iv
+            py_stubs = get_indirect_stubs(fat)
+            iv_out = subprocess.check_output(["xcrun", "otool", "-Iv", "-arch", "arm64", str(fat)], text=True)
+            xc_stubs = {}
+            in_ts = False
+            for line in iv_out.splitlines():
+                if line.startswith("Indirect symbols for "):
+                    in_ts = "(__TEXT," in line and "stub" in line
+                    continue
+                if in_ts:
+                    m = re.match(r"^\s*0x([0-9a-fA-F]+)\s+\d+\s+(\S+)\s*$", line)
+                    if m:
+                        xc_stubs[int(m.group(1), 16)] = m.group(2)
+            self.assertEqual(py_stubs, xc_stubs)
+
+            subprocess.run(["codesign", "-f", "-s", "-", str(fat)], check=True)
 
 
 if __name__ == "__main__":

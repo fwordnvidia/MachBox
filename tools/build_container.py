@@ -7,6 +7,7 @@ import plistlib
 import shutil
 import subprocess
 import sys
+import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, ".."))
@@ -14,8 +15,9 @@ SHIM_DIR = os.path.join(ROOT, "shim")
 CONTAINER_DIR = os.path.join(ROOT, "container")
 sys.path.insert(0, HERE)
 import gap  # noqa: E402
+import macho  # noqa: E402
 
-SDK = gap.SDK
+SDK = gap.get_sdk_path()
 
 
 def run(*cmd):
@@ -31,17 +33,50 @@ def overrides(name):
                   if f == f"{name}.m" or (f.startswith(f"{name}_") and f.endswith(".m")))
 
 
+def package_ipa(app_dir, ipa_path):
+    """Package a .app bundle into Payload/<AppName>.app inside an .ipa ZIP archive."""
+    app_dir = os.path.abspath(app_dir)
+    ipa_path = os.path.abspath(ipa_path)
+    app_name = os.path.basename(app_dir.rstrip(os.sep))
+    os.makedirs(os.path.dirname(ipa_path), exist_ok=True)
+    with zipfile.ZipFile(ipa_path, "w", compression=zipfile.ZIP_DEFLATED, allowZip64=True) as zf:
+        for root, dirs, files in os.walk(app_dir):
+            dirs.sort()
+            files.sort()
+            for fn in files:
+                if fn == ".DS_Store" or fn.startswith("._"):
+                    continue
+                full = os.path.join(root, fn)
+                if os.path.islink(full):
+                    continue
+                rel = os.path.relpath(full, app_dir).replace(os.sep, "/")
+                arc = f"Payload/{app_name}/{rel}"
+                zinfo = zipfile.ZipInfo(arc)
+                zinfo.compress_type = zipfile.ZIP_DEFLATED
+                st = os.stat(full)
+                zinfo.external_attr = (st.st_mode & 0xFFFF) << 16
+                with open(full, "rb") as f:
+                    zf.writestr(zinfo, f.read())
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("out_app")
     ap.add_argument("bundle_id")
-    ap.add_argument("--profile", required=True)
-    ap.add_argument("--identity", default=os.environ.get("IDENTITY"), required="IDENTITY" not in os.environ)
-    ap.add_argument("--team", default=os.environ.get("TEAM"), required="TEAM" not in os.environ)
+    ap.add_argument("--profile", default=None, help="Path to .mobileprovision (required unless --unsigned)")
+    ap.add_argument("--identity", default=os.environ.get("IDENTITY"))
+    ap.add_argument("--team", default=os.environ.get("TEAM", ""))
+    ap.add_argument("--unsigned", action="store_true", help="Build ad-hoc/unsigned bundle for CI & AltStore/SideStore")
+    ap.add_argument("--iphone", action="store_true", help="Configure Info.plist for iPhone full-screen landscape mode")
+    ap.add_argument("--ipa", default=None, help="Also package Payload/MacContainer.app into an .ipa archive")
     ap.add_argument("--no-increased-memory-limit", action="store_true")
     ap.add_argument("--overflow-margin-mb", type=int, default=512)
     a = ap.parse_args()
 
+    if not a.unsigned and (not a.profile or not a.identity or not a.team):
+        sys.exit("Pass --profile, --identity (or env IDENTITY), and --team (or env TEAM), or pass --unsigned")
+
+    sdk = SDK or gap.get_sdk_path(required=True)
     out = os.path.abspath(a.out_app)
     tmp = os.path.dirname(out)
     fw_dir = os.path.join(out, "Frameworks")
@@ -60,19 +95,19 @@ def main():
     ]
 
     specs = [
-        ("AppKit", overrides("AppKit"), []),
+        ("AppKit", overrides("AppKit"), ["-I", os.path.join(SHIM_DIR, "overrides"), "-framework", "CoreHaptics"]),
         ("Cocoa", [empty_c], ["-Wl,-reexport_library," + os.path.join(fw_dir, "libShim_AppKit.dylib")]),
-        ("libSystem", overrides("libSystem"), ["-Wl,-reexport_library," + SDK + "/usr/lib/libSystem.B.tbd"]),
-        ("CoreGraphics", overrides("CoreGraphics"), ["-F" + SDK + "/System/Library/Frameworks", "-Wl,-reexport_framework,CoreGraphics"]),
-        ("CoreVideo", overrides("CoreVideo"), ["-F" + SDK + "/System/Library/Frameworks", "-Wl,-reexport_framework,CoreVideo", "-framework", "CoreVideo"]),
-        ("CoreAudio", overrides("CoreAudio"), ["-F" + SDK + "/System/Library/Frameworks", "-Wl,-reexport_framework,CoreAudio", "-framework", "AVFoundation"]),
-        ("AudioUnit", overrides("AudioUnit"), ["-F" + SDK + "/System/Library/Frameworks", "-Wl,-reexport_framework,AudioToolbox", "-framework", "AudioToolbox", "-framework", "AVFoundation"]),
-        ("IOKit", overrides("IOKit"), ["-F" + SDK + "/System/Library/Frameworks", "-Wl,-reexport_framework,IOKit"]),
-        ("Security", overrides("Security"), ["-F" + SDK + "/System/Library/Frameworks", "-Wl,-reexport_framework,Security"]),
-        ("Metal", overrides("Metal"), ["-F" + SDK + "/System/Library/Frameworks", "-Wl,-reexport_framework,Metal"]),
+        ("libSystem", overrides("libSystem"), ["-Wl,-reexport_library," + sdk + "/usr/lib/libSystem.B.tbd"]),
+        ("CoreGraphics", overrides("CoreGraphics"), ["-F" + sdk + "/System/Library/Frameworks", "-Wl,-reexport_framework,CoreGraphics"]),
+        ("CoreVideo", overrides("CoreVideo"), ["-F" + sdk + "/System/Library/Frameworks", "-Wl,-reexport_framework,CoreVideo", "-framework", "CoreVideo"]),
+        ("CoreAudio", overrides("CoreAudio"), ["-Wall", "-Werror", "-F" + sdk + "/System/Library/Frameworks", "-Wl,-reexport_framework,CoreAudio", "-framework", "AVFoundation"]),
+        ("AudioUnit", overrides("AudioUnit"), ["-Wall", "-Werror", "-I", os.path.join(SHIM_DIR, "overrides"), "-F" + sdk + "/System/Library/Frameworks", "-Wl,-reexport_framework,AudioToolbox", "-framework", "AudioToolbox", "-framework", "AVFoundation"]),
+        ("IOKit", overrides("IOKit"), ["-F" + sdk + "/System/Library/Frameworks", "-Wl,-reexport_framework,IOKit"]),
+        ("Security", overrides("Security"), ["-F" + sdk + "/System/Library/Frameworks", "-Wl,-reexport_framework,Security"]),
+        ("Metal", overrides("Metal"), ["-F" + sdk + "/System/Library/Frameworks", "-Wl,-reexport_framework,Metal"]),
         ("Carbon", overrides("Carbon"), []),
         ("libcurl", overrides("libcurl"), []),
-        ("libswiftCore", overrides("libswiftCore"), ["-Wl,-reexport_library," + SDK + "/usr/lib/swift/libswiftCore.tbd"]),
+        ("libswiftCore", overrides("libswiftCore"), ["-Wl,-reexport_library," + sdk + "/usr/lib/swift/libswiftCore.tbd"]),
     ]
 
     exported = {}
@@ -80,7 +115,7 @@ def main():
         dylib = os.path.join(fw_dir, f"libShim_{name}.dylib")
         cmd = [*common_flags, "-install_name", f"@rpath/libShim_{name}.dylib", *extra, *srcs, "-o", dylib]
         run(*cmd)
-        syms = sorted(set(run("nm", "-gUj", dylib).split()))
+        syms = sorted(macho.get_exported_symbols(dylib))
         exported[name] = syms
         print(f"base shim {name}: {len(syms)} exports")
 
@@ -110,6 +145,7 @@ def main():
         "-Wl,-export_dynamic",
         "-Wl,-rpath,@executable_path/Frameworks",
         os.path.join(fw_dir, "libShim_AppKit.dylib"),
+        os.path.join(fw_dir, "libShim_AudioUnit.dylib"),
         os.path.join(fw_dir, "libShim_libSystem.dylib"),
         "-lc++",
         "-lz",
@@ -120,7 +156,15 @@ def main():
     )
 
     plist = plistlib.load(open(os.path.join(SHIM_DIR, "Info-ios.plist"), "rb"))
-    plist["UIRequiresFullScreen"] = False
+    if a.iphone:
+        plist["UIRequiresFullScreen"] = True
+        plist["UISupportedInterfaceOrientations"] = [
+            "UIInterfaceOrientationLandscapeLeft",
+            "UIInterfaceOrientationLandscapeRight",
+        ]
+        plist.pop("UISupportedInterfaceOrientations~ipad", None)
+    else:
+        plist["UIRequiresFullScreen"] = False
     plist["UIApplicationSceneManifest"]["UIApplicationSupportsMultipleScenes"] = True
     plist["UIApplicationSceneManifest"]["UISceneConfigurations"]["UIWindowSceneSessionRoleApplication"][0]["UISceneDelegateClassName"] = "MCSceneDelegate"
     plist["UIApplicationSceneManifest"]["UISceneConfigurations"]["UIWindowSceneSessionRoleExternalDisplayNonInteractive"] = [{
@@ -137,6 +181,7 @@ def main():
         UIFileSharingEnabled=True,
         LSSupportsOpeningDocumentsInPlace=True,
         NSLocalNetworkUsageDescription="Receive packed game bundles, signing certificates, and presets over your local network from the Companion app.",
+        LSSupportsGameMode=True,
         GCSupportsGameMode=True,
         GCSupportedGameControllers=[{"ProfileName": "ExtendedGamepad"}],
         GCSupportsControllerUserInteraction=True,
@@ -151,28 +196,46 @@ def main():
     )
     plistlib.dump(plist, open(os.path.join(out, "Info.plist"), "wb"))
 
-    shutil.copy(a.profile, os.path.join(out, "embedded.mobileprovision"))
-    prof_res = subprocess.run(["security", "cms", "-D", "-i", a.profile], capture_output=True)
-    prof_ents = plistlib.loads(prof_res.stdout).get("Entitlements", {}) if prof_res.returncode == 0 else {}
+    if a.unsigned:
+        ent_path = os.path.join(tmp, "mc_entitlements.plist")
+        ents = plistlib.loads(
+            open(os.path.join(SHIM_DIR, "entitlements.plist")).read()
+            .replace("TEAM", "UNSIGNED").replace("BID", a.bundle_id).encode()
+        )
+        if not a.no_increased_memory_limit:
+            ents["com.apple.developer.kernel.increased-memory-limit"] = True
+        plistlib.dump(ents, open(ent_path, "wb"))
+        for f in sorted(os.listdir(fw_dir)):
+            run("codesign", "-f", "-s", "-", os.path.join(fw_dir, f))
+        run("codesign", "-f", "-s", "-", "--entitlements", ent_path, out)
+        print(f"built unsigned (ad-hoc) {out}")
+    else:
+        shutil.copy(a.profile, os.path.join(out, "embedded.mobileprovision"))
+        prof_res = subprocess.run(["security", "cms", "-D", "-i", a.profile], capture_output=True)
+        prof_ents = plistlib.loads(prof_res.stdout).get("Entitlements", {}) if prof_res.returncode == 0 else {}
 
-    ent_path = os.path.join(tmp, "mc_entitlements.plist")
-    ents = plistlib.loads(
-        open(os.path.join(SHIM_DIR, "entitlements.plist")).read()
-        .replace("TEAM", a.team).replace("BID", a.bundle_id).encode()
-    )
-    iml_key = "com.apple.developer.kernel.increased-memory-limit"
-    if not a.no_increased_memory_limit:
-        if iml_key in prof_ents:
-            ents[iml_key] = True
-            print(f"auto-enabled {iml_key}")
-        else:
-            print(f"WARNING: profile lacks {iml_key}; signing without it")
-    plistlib.dump(ents, open(ent_path, "wb"))
+        ent_path = os.path.join(tmp, "mc_entitlements.plist")
+        ents = plistlib.loads(
+            open(os.path.join(SHIM_DIR, "entitlements.plist")).read()
+            .replace("TEAM", a.team).replace("BID", a.bundle_id).encode()
+        )
+        iml_key = "com.apple.developer.kernel.increased-memory-limit"
+        if not a.no_increased_memory_limit:
+            if iml_key in prof_ents:
+                ents[iml_key] = True
+                print(f"auto-enabled {iml_key}")
+            else:
+                print(f"WARNING: profile lacks {iml_key}; signing without it")
+        plistlib.dump(ents, open(ent_path, "wb"))
 
-    for f in sorted(os.listdir(fw_dir)):
-        run("codesign", "-f", "-s", a.identity, os.path.join(fw_dir, f))
-    run("codesign", "-f", "-s", a.identity, "--entitlements", ent_path, out)
-    print(f"built and signed {out}")
+        for f in sorted(os.listdir(fw_dir)):
+            run("codesign", "-f", "-s", a.identity, os.path.join(fw_dir, f))
+        run("codesign", "-f", "-s", a.identity, "--entitlements", ent_path, out)
+        print(f"built and signed {out}")
+
+    if a.ipa:
+        package_ipa(out, a.ipa)
+        print(f"packaged IPA {a.ipa}")
 
 
 if __name__ == "__main__":

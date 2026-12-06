@@ -3,13 +3,18 @@
 import http.server
 import json
 import os
+import plistlib
+import platform
 import shutil
 import socketserver
+import subprocess
 import sys
 import tempfile
 import threading
+import time
 import unittest
 import urllib.parse
+import urllib.request
 import zipfile
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -128,12 +133,91 @@ class CompanionTests(unittest.TestCase):
             self.assertEqual(received["p12"], b"P12BYTES")
             self.assertEqual(received["p12_pw"], "secret")
 
-            cfg_res = companion.set_config(ipad_url, upscale="balanced", frame_cap="60", frame_gen="2x", perf_hud=True)
+            cfg_res = companion.set_config(
+                ipad_url,
+                upscale="balanced",
+                frame_cap="60",
+                frame_gen="2x",
+                spatial_audio="auto",
+                head_tracking=True,
+                haptics_mode="auto",
+                haptics_strength="high",
+                perf_hud=True,
+            )
             self.assertTrue(cfg_res["ok"])
-            self.assertEqual(received["config"], {"upscale": "balanced", "frame_cap": "60", "frame_gen": "2x", "perf_hud": True})
+            self.assertEqual(
+                received["config"],
+                {
+                    "upscale": "balanced",
+                    "frame_cap": "60",
+                    "frame_gen": "2x",
+                    "spatial_audio": "auto",
+                    "head_tracking": True,
+                    "haptics_mode": "auto",
+                    "haptics_strength": "high",
+                    "perf_hud": True,
+                },
+            )
         finally:
             httpd.shutdown()
             httpd.server_close()
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    @unittest.skipUnless(platform.system() == "Darwin", "needs macOS clang for mock .app fixture")
+    def test_store_scan_and_one_click_pack_only_routes_and_cli(self):
+        tmp = tempfile.mkdtemp(prefix="mc_test_store_comp_")
+        try:
+            steam_root = os.path.join(tmp, "SteamLib")
+            steamapps = os.path.join(steam_root, "steamapps")
+            game_dir = os.path.join(steamapps, "common", "MiniGame")
+            app_dir = os.path.join(game_dir, "MiniGame.app")
+            macos_dir = os.path.join(app_dir, "Contents", "MacOS")
+            os.makedirs(macos_dir, exist_ok=True)
+            c_src = os.path.join(tmp, "mini.c")
+            with open(c_src, "w", encoding="utf-8") as f:
+                f.write("int main(void) { return 0; }\n")
+            subprocess.run(["clang", "-arch", "arm64", c_src, "-o", os.path.join(macos_dir, "MiniGame")], check=True)
+            with open(os.path.join(app_dir, "Contents", "Info.plist"), "wb") as f:
+                plistlib.dump({
+                    "CFBundleExecutable": "MiniGame",
+                    "CFBundleIdentifier": "com.example.minigame",
+                    "CFBundleShortVersionString": "1.2",
+                    "CFBundleName": "MiniGame",
+                }, f)
+            with open(os.path.join(steamapps, "appmanifest_55555.acf"), "w", encoding="utf-8") as f:
+                f.write('"AppState"\n{\n\t"appid"\t"55555"\n\t"name"\t"MiniGame"\n\t"installdir"\t"MiniGame"\n\t"SizeOnDisk"\t"123456"\n}\n')
+
+            # Start companion web server on ephemeral port via serve_web or test CLI directly:
+            out_zip = os.path.join(tmp, "MiniGame.zip")
+            companion.main([
+                "import-store",
+                "--pack-only",
+                "--game", "MiniGame",
+                "--extra-steam-dir", steam_root,
+                "--out", out_zip,
+            ])
+            self.assertTrue(os.path.isfile(out_zip))
+            with zipfile.ZipFile(out_zip, "r") as zf:
+                names = set(zf.namelist())
+                self.assertIn("game_manifest.json", names)
+                self.assertIn("Mac/Contents/MacOS/MiniGame.dylib", names)
+
+            # Test async job helper directly as used by Web UI /local/import-store + /local/job/<id>
+            jid = companion._start_import_job({
+                "app_path": app_dir,
+                "pack_only": True,
+                "out_zip": os.path.join(tmp, "MiniGameJob.zip"),
+            })
+            for _ in range(80):
+                with companion._JOBS_LOCK:
+                    job = dict(companion._JOBS[jid])
+                if job["done"]:
+                    break
+                time.sleep(0.1)
+            self.assertTrue(job["done"])
+            self.assertTrue(job["ok"], f"job failed: {job}")
+            self.assertTrue(os.path.isfile(os.path.join(tmp, "MiniGameJob.zip")))
+        finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
 

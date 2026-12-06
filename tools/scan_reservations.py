@@ -12,10 +12,13 @@ Outputs JSON site descriptors consumed by MacContainer / libSystem_Reservations.
 import argparse
 import json
 import os
-import re
 import struct
-import subprocess
 import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
+import macho  # noqa: E402
 
 
 def _sbits(val, bits):
@@ -82,29 +85,19 @@ def parse_macho_text(path):
 
 
 def find_mmap_targets(path, mmap_syms=None):
-    """Discover VM addresses of mmap stubs/functions in a thin arm64 Mach-O."""
+    """Discover VM addresses of mmap stubs/functions in a thin arm64 Mach-O (pure Python)."""
     wanted = set(mmap_syms or {"_mmap"})
     targets = set()
 
     # 1. Indirect stubs (__TEXT,__stubs / __TEXT,__auth_stubs)
-    r = subprocess.run(["xcrun", "otool", "-Iv", "-arch", "arm64", path],
-                       capture_output=True, text=True)
-    in_text_stubs = False
-    for line in r.stdout.splitlines():
-        if line.startswith("Indirect symbols for "):
-            in_text_stubs = "(__TEXT," in line and "stub" in line
-            continue
-        if in_text_stubs:
-            m = re.match(r"^\s*0x([0-9a-fA-F]+)\s+\d+\s+(\S+)\s*$", line)
-            if m and m.group(2) in wanted:
-                targets.add(int(m.group(1), 16))
+    for addr, sym in macho.get_indirect_stubs(path).items():
+        if sym in wanted:
+            targets.add(addr)
 
     # 2. Direct symbol table entries (useful for unit tests & internal wrappers)
-    r2 = subprocess.run(["xcrun", "nm", "-arch", "arm64", "-n", path], capture_output=True, text=True)
-    for line in r2.stdout.splitlines():
-        m = re.match(r"^([0-9a-fA-F]+)\s+[tT]\s+(\S+)\s*$", line)
-        if m and m.group(2) in wanted:
-            targets.add(int(m.group(1), 16))
+    for sym, addr in macho.get_defined_text_symbols(path).items():
+        if sym in wanted:
+            targets.add(addr)
 
     return targets
 

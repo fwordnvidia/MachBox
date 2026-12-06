@@ -1,0 +1,331 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width,initial-scale=1" />
+  <title>MacContainer Desktop</title>
+  <link rel="stylesheet" href="styles.css" />
+</head>
+<body>
+  <div class="app-shell">
+    <div class="topbar">
+      <div class="brand">
+        <div class="brand-dot">MC</div>
+        <div>
+          <h1 data-i18n="app_title">MacContainer Desktop</h1>
+          <small data-i18n="app_sub">Zero-Xcode Packager · Steam/Epic ARM64 Fetcher · 7-Day Auto-Resign</small>
+        </div>
+      </div>
+      <div class="conn-bar">
+        <input id="ipadUrl" style="width:195px;margin-top:0" placeholder="192.168.1.50:18420" />
+        <button class="btn sm" onclick="refreshAll()" data-i18n="btn_connect">Connect</button>
+        <span class="pill" id="lanPill">LAN: --</span>
+        <span class="pill" id="usbPill">USB: --</span>
+        <span class="pill" id="certPill">Cert: --</span>
+        <button class="btn sec sm" id="langBtn" onclick="toggleLang()">中文</button>
+      </div>
+    </div>
+
+    <div class="tabs">
+      <button class="tab-btn active" data-tab="onboarding" onclick="switchTab('onboarding')" data-i18n="tab_onboard">1. Free Account Setup</button>
+      <button class="tab-btn" data-tab="games" onclick="switchTab('games')" data-i18n="tab_games">2. Steam / Epic &amp; ARM64 Fetch</button>
+      <button class="tab-btn" data-tab="resign" onclick="switchTab('resign')" data-i18n="tab_resign">3. 7-Day Auto-Resign</button>
+      <button class="tab-btn" data-tab="remote" onclick="switchTab('remote')" data-i18n="tab_remote">4. Remote Control Center</button>
+    </div>
+
+    <!-- TAB 1: S2Arm-Inspired Free Account Onboarding -->
+    <section id="tab-onboarding" class="tab-panel active">
+      <div class="card">
+        <h2 data-i18n="ob_title">Free Apple Account Interactive Setup Guide (7-Day Developer Profile)</h2>
+        <div class="muted" data-i18n="ob_desc">All imported games live inside the single MacContainer app, consuming only 1 App slot and 1 App ID on a free 7-day Apple ID.</div>
+
+        <div class="step-card">
+          <div class="step-head">
+            <span class="step-title" data-i18n="ob_s1_title">Step 1 · USB Connection &amp; iOS Developer Mode</span>
+            <span class="pill" id="obStep1Pill">--</span>
+          </div>
+          <div class="muted" data-i18n="ob_s1_desc">Connect your iPad/iPhone with USB so iOS reveals Settings → Privacy &amp; Security → Developer Mode. Turn Developer Mode ON and reboot if prompted.</div>
+          <div id="usbListText" class="muted" style="margin-top:6px;"></div>
+        </div>
+
+        <div class="step-card">
+          <div class="step-head">
+            <span class="step-title" data-i18n="ob_s2_title">Step 2 · Trust Developer App (VPN &amp; Device Management Visual Guide)</span>
+            <span class="pill" id="obStep2Pill">--</span>
+          </div>
+          <div class="muted" data-i18n="ob_s2_desc">After installing MacContainer via Sideloadly, SideStore, or Xcode, trust your developer certificate on the iOS device before opening:</div>
+
+          <div class="ios-mock">
+            <div class="ios-crumb" data-i18n="ob_crumb">iOS Settings → General → VPN &amp; Device Management</div>
+            <div class="ios-row"><span data-i18n="ob_mock_r1">DEVELOPER APP</span><span class="muted">Apple Development</span></div>
+            <div class="ios-row highlight"><span class="ios-action" data-i18n="ob_mock_r2">Trust "your-apple-id@..."</span><span class="pill ok" data-i18n="ob_mock_tap">Tap &amp; Trust</span></div>
+            <div class="ios-row"><span>MacContainer</span><span style="color:#3cd483;font-weight:700" data-i18n="ob_mock_r3">Verified ✓</span></div>
+          </div>
+
+          <div class="inline-row">
+            <button class="btn sec" onclick="openSideloadly()" data-i18n="ob_btn_sideloadly">Launch Sideloadly with IPA</button>
+            <button class="btn" onclick="checkOnboarding()" data-i18n="ob_btn_verify">I Trusted It · Verify Connection</button>
+          </div>
+        </div>
+
+        <div class="step-card">
+          <div class="step-head">
+            <span class="step-title" data-i18n="ob_s3_title">Step 3 · High Memory (IML) &amp; Zero-Friction .p12 Sync</span>
+            <span class="pill" id="obStep3Pill">--</span>
+          </div>
+          <div class="muted" data-i18n="ob_s3_desc">Checks whether increased-memory-limit (IML) is active on your profile and syncs your signing certificate to on-device selfsign.c so every imported game matches the container signature.</div>
+          <div class="inline-row" style="margin-top:8px;">
+            <button class="btn sec" onclick="syncP12Now()" data-i18n="ob_btn_syncp12">Sync .p12 Certificate to Device</button>
+            <button class="btn sec" onclick="openExternal('https://sideloadly.io/')" data-i18n="ob_btn_dl_sl">Get Sideloadly</button>
+            <button class="btn sec" onclick="openExternal('https://sidestore.io/')" data-i18n="ob_btn_dl_ss">Get SideStore</button>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 2: Steam/Epic Scan & Windows ARM64 Fetch -->
+    <section id="tab-games" class="tab-panel">
+      <div class="card">
+        <h2 data-i18n="g_local_title">Local Steam &amp; Epic / Heroic One-Click Import (Zero Xcode)</h2>
+        <div class="grid2">
+          <select id="storeFilter">
+            <option value="all" data-i18n="st_all">All Stores (Steam + Epic)</option>
+            <option value="steam">Steam</option>
+            <option value="epic">Epic / Heroic</option>
+          </select>
+          <input id="extraDir" data-i18n-ph="extra_ph" placeholder="Optional custom SteamLibrary / Epic path" />
+        </div>
+        <div class="inline-row" style="margin-top:8px;">
+          <label class="chk-row" style="margin-top:0"><input type="checkbox" id="compatOnly" checked /> <span data-i18n="compat_only">Show Apple Silicon arm64 compatible only</span></label>
+          <button class="btn" onclick="scanLocalStores()" data-i18n="btn_scan">Scan Local Libraries</button>
+        </div>
+        <div id="scanSummary" class="muted" style="margin-top:8px;"></div>
+        <div id="gamesGrid" class="games-grid"></div>
+      </div>
+
+      <div class="card">
+        <h2 data-i18n="fetch_title">Cross-Platform macOS ARM64 Fetcher (Windows &amp; Mac)</h2>
+        <div class="muted" data-i18n="fetch_desc">On Windows, native Steam/Epic clients only download Windows binaries. Check whether a game has a macOS version, download its macOS depot with your own account, verify arm64 slices automatically, pack with Zero Xcode, and push to iOS.</div>
+
+        <div id="fetchToolsRow" class="inline-row" style="margin-top:10px;"></div>
+
+        <div class="grid3" style="margin-top:8px;">
+          <div>
+            <label class="lbl" data-i18n="lbl_store">Store</label>
+            <select id="fetchStore">
+              <option value="steam">Steam (DepotDownloader / SteamCMD)</option>
+              <option value="epic">Epic Games (Legendary --platform Mac)</option>
+            </select>
+          </div>
+          <div>
+            <label class="lbl" data-i18n="lbl_appid">Steam AppID / Epic App Name</label>
+            <input id="fetchAppId" placeholder="e.g. 1145350 (Hades II) or 2379780 (Balatro)" />
+          </div>
+          <div>
+            <label class="lbl" data-i18n="lbl_user">Account Username (for Steam fetch)</label>
+            <input id="fetchUser" placeholder="Steam account name" />
+          </div>
+        </div>
+        <div class="inline-row" style="margin-top:8px;">
+          <button class="btn sec" onclick="checkMacSupport()" data-i18n="btn_check_mac">1. Check macOS Support</button>
+          <button class="btn" onclick="startFetchJob(false)" data-i18n="btn_fetch_push">2. Fetch macOS ARM64 + Pack &amp; Push</button>
+          <button class="btn sec" onclick="startFetchJob(true)" data-i18n="btn_fetch_zip">Fetch &amp; Pack ZIP Only</button>
+        </div>
+        <div id="fetchCheckResult" class="muted" style="margin-top:8px;"></div>
+      </div>
+
+      <div class="card">
+        <h2 data-i18n="manual_title">Manual Push: .app Bundle / Packed Dir / .zip</h2>
+        <div class="inline-row">
+          <input id="manualPath" style="flex:1;margin-top:0" placeholder="/path/to/Game.app or packed.zip" />
+          <button class="btn sm" onclick="pushManualPath()" data-i18n="btn_push_manual">Pack / Push</button>
+        </div>
+        <div id="jobWrap" class="prog-wrap" style="display:none;">
+          <div id="jobText" class="muted"></div>
+          <div class="prog-bar"><div id="jobFill" class="prog-fill"></div></div>
+          <pre id="jobLog"></pre>
+        </div>
+      </div>
+    </section>
+
+    <!-- TAB 3: 7-Day Free Account Auto-Resign -->
+    <section id="tab-resign" class="tab-panel">
+      <div class="card">
+        <h2 data-i18n="rs_title">7-Day Free Account Auto-Resign (USB Plug-in &amp; Same-LAN Wi-Fi)</h2>
+        <div class="muted" data-i18n="rs_desc">Minimizes to the system tray and automatically renews your MacContainer signature + syncs .p12 before the 7-day free certificate expires.</div>
+        <pre id="profileInspectPre">No profile configured.</pre>
+
+        <div class="grid2" style="margin-top:10px;">
+          <div>
+            <label class="lbl" data-i18n="rs_backend">Signing Backend</label>
+            <select id="rsBackend">
+              <option value="auto">Auto (Xcode / LAN .p12 / Sideloadly)</option>
+              <option value="xcode">Xcode + devicectl (macOS)</option>
+              <option value="sideloadly">Sideloadly (macOS &amp; Windows)</option>
+              <option value="lan_p12">LAN .p12 Cert Sync Only</option>
+            </select>
+          </div>
+          <div>
+            <label class="lbl" data-i18n="rs_thresh">Auto-Renew When Remaining Hours ≤</label>
+            <select id="rsThresh">
+              <option value="24">24h (1 day)</option>
+              <option value="48" selected>48h (2 days · Recommended)</option>
+              <option value="72">72h (3 days)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="grid2">
+          <div>
+            <label class="lbl">.mobileprovision Path</label>
+            <input id="rsProfilePath" placeholder="/path/to/com.example.maccontainer.mobileprovision" />
+          </div>
+          <div>
+            <label class="lbl">.p12 Certificate Path</label>
+            <input id="rsP12Path" placeholder="/path/to/dev_cert.p12" />
+          </div>
+          <div>
+            <label class="lbl">Bundle Identifier</label>
+            <input id="rsBundleId" placeholder="com.example.maccontainer" />
+          </div>
+          <div>
+            <label class="lbl">Unsigned IPA Path (for Sideloadly)</label>
+            <input id="rsIpaPath" placeholder="/path/to/MacContainer-iPad.ipa" />
+          </div>
+          <div>
+            <label class="lbl">Apple Team ID (Optional for Xcode)</label>
+            <input id="rsTeamId" placeholder="10-char Team ID" />
+          </div>
+          <div>
+            <label class="lbl">Signing Identity (Optional for Xcode)</label>
+            <input id="rsIdentity" placeholder="Apple Development: ..." />
+          </div>
+        </div>
+
+        <div class="inline-row" style="margin-top:10px;">
+          <label class="chk-row"><input type="checkbox" id="rsEnabled" checked /> <span data-i18n="rs_en">Enable Tray Auto-Resign</span></label>
+          <label class="chk-row"><input type="checkbox" id="rsUsb" checked /> <span data-i18n="rs_usb">Trigger on USB Plug-in</span></label>
+          <label class="chk-row"><input type="checkbox" id="rsLan" checked /> <span data-i18n="rs_lan">Trigger on Same-LAN Wi-Fi</span></label>
+          <label class="chk-row"><input type="checkbox" id="rsIphone" /> <span data-i18n="rs_iphone">iPhone Landscape Build</span></label>
+        </div>
+
+        <div class="inline-row" style="margin-top:10px;">
+          <button class="btn" onclick="saveResignCfg()" data-i18n="rs_save">Save Auto-Resign Policy</button>
+          <button class="btn sec" onclick="runResignTick(false)" data-i18n="rs_check">Check Auto-Resign Now</button>
+          <button class="btn sec" onclick="runResignTick(true)" data-i18n="rs_force">Force Renew Now</button>
+        </div>
+        <pre id="resignLogPre" style="display:none;"></pre>
+      </div>
+    </section>
+
+    <!-- TAB 4: Remote Control Center -->
+    <section id="tab-remote" class="tab-panel">
+      <div class="card">
+        <h2 data-i18n="rc_title">Remote Graphics, Audio &amp; Core Haptics Presets</h2>
+        <div class="grid3">
+          <div>
+            <label class="lbl">MetalFX Upscaling</label>
+            <select id="rcUpscale">
+              <option value="auto">Auto (Per-Device)</option>
+              <option value="off">Native 100%</option>
+              <option value="quality">Quality 75%</option>
+              <option value="balanced">Balanced 67%</option>
+              <option value="performance">Performance 50%</option>
+            </select>
+          </div>
+          <div>
+            <label class="lbl">AMD RCAS Sharpening</label>
+            <select id="rcSharp">
+              <option value="off">Off</option>
+              <option value="medium" selected>Medium (Scaled)</option>
+              <option value="high">High (Global)</option>
+            </select>
+          </div>
+          <div>
+            <label class="lbl">Auto HDR (Inverse Tone Mapping)</label>
+            <select id="rcHdr">
+              <option value="off">Off</option>
+              <option value="nhdr">NHDR Pure</option>
+              <option value="pumbo" selected>Pumbo Balanced</option>
+              <option value="bt2446a">BT.2446A Vivid</option>
+            </select>
+          </div>
+          <div>
+            <label class="lbl">Inline Debanding</label>
+            <select id="rcDeband">
+              <option value="off">Off</option>
+              <option value="low" selected>Low (Rec)</option>
+              <option value="medium">Medium</option>
+            </select>
+          </div>
+          <div>
+            <label class="lbl">Frame Cap</label>
+            <select id="rcFps">
+              <option value="0">Unlimited</option>
+              <option value="30">30 FPS</option>
+              <option value="60">60 FPS</option>
+            </select>
+          </div>
+          <div>
+            <label class="lbl">Optical Flow 2× Frame Gen</label>
+            <select id="rcFg">
+              <option value="off">Off</option>
+              <option value="2x">On 2×</option>
+            </select>
+          </div>
+          <div>
+            <label class="lbl">External Display Dock</label>
+            <select id="rcExt">
+              <option value="tv_only" selected>TV-Only (Rec)</option>
+              <option value="mirror">Async Mirror</option>
+              <option value="off">Off</option>
+            </select>
+          </div>
+          <div>
+            <label class="lbl">Spatial Audio &amp; 7.1</label>
+            <select id="rcAudio">
+              <option value="auto" selected>Auto 7.1 / Personalized HRTF</option>
+              <option value="native">Native 7.1 Only</option>
+              <option value="off">Off (2.0 Stereo)</option>
+            </select>
+          </div>
+          <div>
+            <label class="lbl">AirPods Head Tracking</label>
+            <select id="rcHt">
+              <option value="false" selected>Off (Fixed Soundstage)</option>
+              <option value="true">On</option>
+            </select>
+          </div>
+          <div>
+            <label class="lbl">Core Haptics (iPhone Taptic)</label>
+            <select id="rcHap">
+              <option value="auto" selected>Auto (Dual-Layer + Audio Gate)</option>
+              <option value="native">Native Rumble Only</option>
+              <option value="audio">Audio Transient Assist</option>
+              <option value="off">Off</option>
+            </select>
+          </div>
+          <div>
+            <label class="lbl">Haptics Strength</label>
+            <select id="rcHapStr">
+              <option value="low">Low (55%)</option>
+              <option value="medium" selected>Medium (85%)</option>
+              <option value="high">High (100%)</option>
+            </select>
+          </div>
+          <div>
+            <label class="lbl">PerfHUD Overlay</label>
+            <select id="rcHud">
+              <option value="true" selected>On</option>
+              <option value="false">Off</option>
+            </select>
+          </div>
+        </div>
+        <button class="btn" onclick="applyRemoteConfig()" data-i18n="rc_apply">Apply Presets to Connected Device</button>
+        <pre id="remoteStatusPre">Not connected.</pre>
+      </div>
+    </section>
+  </div>
+  <script src="app.js"></script>
+</body>
+</html>

@@ -6,6 +6,10 @@
 extern NSString *ShimEnhancerSummary(void);
 extern void ShimEnhancerReloadSettings(void);
 extern NSDictionary *ShimGetAutoHDRTelemetry(void);
+extern NSDictionary *ShimGetAudioTelemetry(void);
+extern void ShimAudioReloadSettings(void);
+extern NSDictionary *ShimGetHapticsTelemetry(void);
+extern void ShimHapticsReloadSettings(void);
 extern BOOL ShimPerfHUDIsEnabled(void);
 extern void ShimPerfHUDSetEnabled(BOOL enabled);
 extern void ShimRefreshScreenSnapshotNow(void);
@@ -883,11 +887,20 @@ static UIColor *MCDefaultAccent(void) {
 @property (nonatomic, strong) UISegmentedControl *autoHdrSeg;
 @property (nonatomic, strong) UILabel *hdrAlgoDescLabel;
 @property (nonatomic, strong) UILabel *hdrStatusLabel;
+@property (nonatomic, strong) UISegmentedControl *debandSeg;
+@property (nonatomic, strong) UILabel *debandDescLabel;
 @property (nonatomic, strong) UISegmentedControl *extMirrorSeg;
 @property (nonatomic, strong) UILabel *extMirrorStatusLabel;
 @property (nonatomic, strong) MCGlassButton *openMirrorWindowBtn;
+@property (nonatomic, strong) UISegmentedControl *spatialAudioSeg;
+@property (nonatomic, strong) UILabel *spatialAudioDescLabel;
+@property (nonatomic, strong) UISwitch *headTrackingSwitch;
+@property (nonatomic, strong) UILabel *headTrackingDescLabel;
 @property (nonatomic, strong) UISwitch *perfHudSwitch;
 @property (nonatomic, strong) UISegmentedControl *vpadLayoutSeg;
+@property (nonatomic, strong) UISegmentedControl *hapticsModeSeg;
+@property (nonatomic, strong) UILabel *hapticsDescLabel;
+@property (nonatomic, strong) UISegmentedControl *hapticsStrengthSeg;
 @property (nonatomic, strong) UISegmentedControl *languageSeg;
 @property (nonatomic, strong) NSArray<UIView *> *tabPages;
 @property (nonatomic, strong) NSArray<NSArray<UIView *> *> *tabFocusRows;
@@ -903,8 +916,12 @@ static UIColor *MCDefaultAccent(void) {
 + (NSArray<NSString *> *)frameCapKeys { return @[@"0", @"30", @"60"]; }
 + (NSArray<NSString *> *)frameGenKeys { return @[@"off", @"2x"]; }
 + (NSArray<NSString *> *)autoHdrKeys { return @[@"off", @"nhdr", @"pumbo", @"bt2446a"]; }
++ (NSArray<NSString *> *)debandKeys { return @[@"off", @"low", @"medium"]; }
 + (NSArray<NSString *> *)extMirrorKeys { return @[@"off", @"mirror", @"tv_only"]; }
++ (NSArray<NSString *> *)spatialAudioKeys { return @[@"auto", @"native", @"off"]; }
 + (NSArray<NSString *> *)vpadKeys { return @[@"xbox", @"ps", @"ns"]; }
++ (NSArray<NSString *> *)hapticsModeKeys { return @[@"auto", @"native", @"audio", @"off"]; }
++ (NSArray<NSString *> *)hapticsStrengthKeys { return @[@"low", @"medium", @"high"]; }
 + (NSArray<NSString *> *)langKeys { return @[@"auto", @"zh", @"en"]; }
 
 - (void)dealloc {
@@ -941,6 +958,14 @@ static UIColor *MCDefaultAccent(void) {
                                            selector:@selector(onDisplaySnapshotChanged:)
                                                name:@"SHIMDisplaySnapshotDidChangeNotification"
                                              object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self
+                                           selector:@selector(onDisplaySnapshotChanged:)
+                                               name:@"SHIMAudioTelemetryDidChangeNotification"
+                                             object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self
+                                           selector:@selector(onDisplaySnapshotChanged:)
+                                               name:@"SHIMHapticsTelemetryDidChangeNotification"
+                                             object:nil];
     self.view.backgroundColor = [UIColor colorWithRed:0.06 green:0.07 blue:0.10 alpha:1.0];
 
     if (!UIAccessibilityIsReduceTransparencyEnabled()) {
@@ -970,7 +995,7 @@ static UIColor *MCDefaultAccent(void) {
 
     UISegmentedControl *tSeg = [[UISegmentedControl alloc] initWithItems:@[
         MCLoc(@"画质与超分", @"Graphics & Scale"),
-        MCLoc(@"HDR 与显示", @"HDR & Display"),
+        MCLoc(@"显示与音频", @"Display & Audio"),
         MCLoc(@"帧率与监控", @"FPS & System"),
     ]];
     tSeg.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1218,6 +1243,36 @@ static UIColor *MCDefaultAccent(void) {
     UIView *hRow = [self wrapGlassRow:hStack];
     [page1 addArrangedSubview:hRow];
 
+    UILabel *dbTitle = [UILabel new];
+    dbTitle.text = MCLoc(@"去色带 (Auto HDR 暗场防断层)", @"Debanding (Anti-Banding for Auto HDR)");
+    dbTitle.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    dbTitle.textColor = UIColor.whiteColor;
+    UISegmentedControl *dbSeg = [[UISegmentedControl alloc] initWithItems:@[
+        MCLoc(@"关闭", @"Off"),
+        MCLoc(@"低 (推荐)", @"Low (Rec)"),
+        MCLoc(@"中", @"Medium"),
+    ]];
+    dbSeg.selectedSegmentTintColor = [self effectiveAccent];
+    [dbSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:0.86 alpha:1.0]} forState:UIControlStateNormal];
+    [dbSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: UIColor.blackColor} forState:UIControlStateSelected];
+    NSString *curDb = ([ud objectForKey:@"MCDebandMode"] != nil) ? [ud stringForKey:@"MCDebandMode"] : @"low";
+    NSString *dbLow = curDb.lowercaseString;
+    if ([dbLow isEqualToString:@"med"] || [dbLow isEqualToString:@"high"]) dbLow = @"medium";
+    NSUInteger dbIdx = [[self.class debandKeys] indexOfObject:dbLow];
+    dbSeg.selectedSegmentIndex = (dbIdx != NSNotFound) ? (NSInteger)dbIdx : 1;
+    [dbSeg addTarget:self action:@selector(settingsChanged) forControlEvents:UIControlEventValueChanged];
+    self.debandSeg = dbSeg;
+    UILabel *dbDesc = [UILabel new];
+    dbDesc.font = [UIFont systemFontOfSize:12];
+    dbDesc.textColor = [UIColor colorWithWhite:0.75 alpha:1.0];
+    dbDesc.numberOfLines = 0;
+    self.debandDescLabel = dbDesc;
+    UIStackView *dbStack = [[UIStackView alloc] initWithArrangedSubviews:@[dbTitle, dbSeg, dbDesc]];
+    dbStack.axis = UILayoutConstraintAxisVertical;
+    dbStack.spacing = 7;
+    UIView *dbRow = [self wrapGlassRow:dbStack];
+    [page1 addArrangedSubview:dbRow];
+
     UILabel *mTitle = [UILabel new];
     mTitle.text = MCLoc(@"外接显示与电视主机模式", @"External Display & TV Dock");
     mTitle.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
@@ -1254,6 +1309,59 @@ static UIColor *MCDefaultAccent(void) {
     mStack.spacing = 7;
     UIView *mRow = [self wrapGlassRow:mStack];
     [page1 addArrangedSubview:mRow];
+
+    UILabel *saTitle = [UILabel new];
+    saTitle.text = MCLoc(@"自适应空间音频 (虚拟 7.1 / HDMI LPCM)", @"Spatial Audio & 7.1 (Adaptive Pipeline)");
+    saTitle.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    saTitle.textColor = UIColor.whiteColor;
+    UISegmentedControl *saSeg = [[UISegmentedControl alloc] initWithItems:@[
+        MCLoc(@"自动 (推荐)", @"Auto (Rec)"),
+        MCLoc(@"仅原生", @"Native Only"),
+        MCLoc(@"关闭 (2.0)", @"Off (2.0)"),
+    ]];
+    saSeg.selectedSegmentTintColor = [self effectiveAccent];
+    [saSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:0.86 alpha:1.0]} forState:UIControlStateNormal];
+    [saSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: UIColor.blackColor} forState:UIControlStateSelected];
+    NSString *curSA = ([ud objectForKey:@"MCSpatialAudioMode"] != nil) ? [ud stringForKey:@"MCSpatialAudioMode"] : @"auto";
+    NSString *saLow = curSA.lowercaseString;
+    if ([saLow isEqualToString:@"native_only"]) saLow = @"native";
+    NSUInteger saIdx = [[self.class spatialAudioKeys] indexOfObject:saLow];
+    saSeg.selectedSegmentIndex = (saIdx != NSNotFound) ? (NSInteger)saIdx : 0;
+    [saSeg addTarget:self action:@selector(settingsChanged) forControlEvents:UIControlEventValueChanged];
+    self.spatialAudioSeg = saSeg;
+    UILabel *saDesc = [UILabel new];
+    saDesc.font = [UIFont systemFontOfSize:12];
+    saDesc.textColor = [UIColor colorWithWhite:0.75 alpha:1.0];
+    saDesc.numberOfLines = 0;
+    self.spatialAudioDescLabel = saDesc;
+    UIStackView *saStack = [[UIStackView alloc] initWithArrangedSubviews:@[saTitle, saSeg, saDesc]];
+    saStack.axis = UILayoutConstraintAxisVertical;
+    saStack.spacing = 7;
+    UIView *saRow = [self wrapGlassRow:saStack];
+    [page1 addArrangedSubview:saRow];
+
+    UILabel *htTitle = [UILabel new];
+    htTitle.text = MCLoc(@"AirPods 头部追踪 (Head Tracking)", @"AirPods Head Tracking");
+    htTitle.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    htTitle.textColor = UIColor.whiteColor;
+    UISwitch *htSw = [UISwitch new];
+    htSw.on = ([ud objectForKey:@"MCHeadTrackingEnabled"] != nil) ? [ud boolForKey:@"MCHeadTrackingEnabled"] : NO;
+    htSw.onTintColor = [self effectiveAccent];
+    [htSw addTarget:self action:@selector(settingsChanged) forControlEvents:UIControlEventValueChanged];
+    self.headTrackingSwitch = htSw;
+    UIStackView *htTop = [[UIStackView alloc] initWithArrangedSubviews:@[htTitle, htSw]];
+    htTop.axis = UILayoutConstraintAxisHorizontal;
+    htTop.alignment = UIStackViewAlignmentCenter;
+    UILabel *htDesc = [UILabel new];
+    htDesc.font = [UIFont systemFontOfSize:12];
+    htDesc.textColor = [UIColor colorWithWhite:0.72 alpha:1.0];
+    htDesc.numberOfLines = 0;
+    self.headTrackingDescLabel = htDesc;
+    UIStackView *htStack = [[UIStackView alloc] initWithArrangedSubviews:@[htTop, htDesc]];
+    htStack.axis = UILayoutConstraintAxisVertical;
+    htStack.spacing = 7;
+    UIView *htRow = [self wrapGlassRow:htStack];
+    [page1 addArrangedSubview:htRow];
 
     // === TAB 2: 帧率与监控 ===
     // Global Frame Cap
@@ -1366,6 +1474,66 @@ static UIColor *MCDefaultAccent(void) {
     UIView *vpRow = [self wrapGlassRow:vpStack];
     [page2 addArrangedSubview:vpRow];
 
+    // Core Haptics Taptic Engine (iPhone Virtual Pad)
+    UILabel *hapTitle = [UILabel new];
+    hapTitle.text = MCLoc(@"Taptic 触感引擎 (iPhone 线性马达模拟双震动)", @"Taptic Engine (Core Haptics)");
+    hapTitle.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    hapTitle.textColor = UIColor.whiteColor;
+    UISegmentedControl *hapSeg = [[UISegmentedControl alloc] initWithItems:@[
+        MCLoc(@"自动 (推荐)", @"Auto (Rec)"),
+        MCLoc(@"仅原生", @"Native"),
+        MCLoc(@"音频辅助", @"Audio"),
+        MCLoc(@"关闭", @"Off"),
+    ]];
+    hapSeg.selectedSegmentTintColor = [self effectiveAccent];
+    [hapSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:0.86 alpha:1.0]} forState:UIControlStateNormal];
+    [hapSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: UIColor.blackColor} forState:UIControlStateSelected];
+    NSString *curHap = ([ud objectForKey:@"MCHapticsMode"] != nil) ? [ud stringForKey:@"MCHapticsMode"] : @"auto";
+    NSUInteger hapIdx = [[self.class hapticsModeKeys] indexOfObject:curHap.lowercaseString];
+    hapSeg.selectedSegmentIndex = (hapIdx != NSNotFound) ? (NSInteger)hapIdx : 0;
+    [hapSeg addTarget:self action:@selector(settingsChanged) forControlEvents:UIControlEventValueChanged];
+    self.hapticsModeSeg = hapSeg;
+    UILabel *hapDesc = [UILabel new];
+    hapDesc.font = [UIFont systemFontOfSize:12];
+    hapDesc.textColor = [UIColor colorWithWhite:0.74 alpha:1.0];
+    hapDesc.numberOfLines = 0;
+    self.hapticsDescLabel = hapDesc;
+    UIStackView *hapStack = [[UIStackView alloc] initWithArrangedSubviews:@[hapTitle, hapSeg, hapDesc]];
+    hapStack.axis = UILayoutConstraintAxisVertical;
+    hapStack.spacing = 7;
+    UIView *hapRow = [self wrapGlassRow:hapStack];
+    [page2 addArrangedSubview:hapRow];
+
+    // Core Haptics Strength
+    UILabel *hsTitle = [UILabel new];
+    hsTitle.text = MCLoc(@"触感反馈强度 (震动与按键微动)", @"Haptics Strength (Rumble & Buttons)");
+    hsTitle.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    hsTitle.textColor = UIColor.whiteColor;
+    UISegmentedControl *hsSeg = [[UISegmentedControl alloc] initWithItems:@[
+        MCLoc(@"弱 (55%)", @"Low"),
+        MCLoc(@"中 (85% 推荐)", @"Med (Rec)"),
+        MCLoc(@"强 (100%)", @"High"),
+    ]];
+    hsSeg.selectedSegmentTintColor = [self effectiveAccent];
+    [hsSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:0.86 alpha:1.0]} forState:UIControlStateNormal];
+    [hsSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: UIColor.blackColor} forState:UIControlStateSelected];
+    NSString *curHs = ([ud objectForKey:@"MCHapticsStrength"] != nil) ? [ud stringForKey:@"MCHapticsStrength"] : @"medium";
+    NSUInteger hsIdx = [[self.class hapticsStrengthKeys] indexOfObject:curHs.lowercaseString];
+    hsSeg.selectedSegmentIndex = (hsIdx != NSNotFound) ? (NSInteger)hsIdx : 1;
+    [hsSeg addTarget:self action:@selector(settingsChanged) forControlEvents:UIControlEventValueChanged];
+    self.hapticsStrengthSeg = hsSeg;
+    UILabel *hsDesc = [UILabel new];
+    hsDesc.text = MCLoc(@"调控双层混振与 L1/R1/L2/R2 肩键微动强度；外接物理手柄（DualSense/Xbox）直接透传原生震动。",
+                        @"Scales dual-layer Taptic synthesis and L1/R1/L2/R2 micro-clicks; external controllers retain native hardware haptics.");
+    hsDesc.font = [UIFont systemFontOfSize:12];
+    hsDesc.textColor = [UIColor colorWithWhite:0.68 alpha:1.0];
+    hsDesc.numberOfLines = 0;
+    UIStackView *hsStack = [[UIStackView alloc] initWithArrangedSubviews:@[hsTitle, hsSeg, hsDesc]];
+    hsStack.axis = UILayoutConstraintAxisVertical;
+    hsStack.spacing = 7;
+    UIView *hapStrRow = [self wrapGlassRow:hsStack];
+    [page2 addArrangedSubview:hapStrRow];
+
     // App Language Switcher
     UILabel *langTitle = [UILabel new];
     langTitle.text = MCLoc(@"界面语言 / Language", @"Language / 界面语言");
@@ -1397,8 +1565,8 @@ static UIColor *MCDefaultAccent(void) {
 
     self.tabFocusRows = @[
         @[preRow, uRow, shRow, tmpRow],
-        @[hRow, mRow],
-        @[cRow, fRow, pRow, vpRow, langRow],
+        @[hRow, dbRow, mRow, saRow, htRow],
+        @[cRow, fRow, pRow, vpRow, hapRow, hapStrRow, langRow],
     ];
     NSInteger initTab = MAX(0, MIN(2, self.initialTabIndex));
     self.activeTab = initTab;
@@ -1481,6 +1649,8 @@ static UIColor *MCDefaultAccent(void) {
     NSString *recHdr = ht[@"rec_auto_hdr"] ?: @"pumbo";
     NSUInteger hIdx = [[self.class autoHdrKeys] indexOfObject:recHdr];
     self.autoHdrSeg.selectedSegmentIndex = (hIdx != NSNotFound) ? (NSInteger)hIdx : 2;
+    self.debandSeg.selectedSegmentIndex = 1; // low (recommended)
+    self.spatialAudioSeg.selectedSegmentIndex = 0; // auto (recommended)
     long tgtHz = [ht[@"target_hz"] longValue];
     BOOL highHz = (tgtHz >= 100);
     self.frameCapSeg.selectedSegmentIndex = highHz ? 0 : 2; // 120Hz: unlimited+Auto2x; 60Hz TV: lock 60
@@ -1542,8 +1712,10 @@ static UIColor *MCDefaultAccent(void) {
     NSString *cTxt = (c == 1) ? MCLoc(@"锁 30 帧", @"Cap 30") : (c == 2 ? MCLoc(@"锁 60 帧", @"Cap 60") : MCLoc(@"不限帧", @"Uncapped"));
     NSString *fTxt = (f == 1) ? (c == 1 ? MCLoc(@"光流2×→60", @"OF 2×→60") : (c == 2 ? MCLoc(@"光流2×→120", @"OF 2×→120") : MCLoc(@"自适应2×", @"Auto 2×"))) : MCLoc(@"插帧关", @"FG Off");
     NSString *hTxt = (h == 1) ? @"NHDR" : (h == 2 ? @"Pumbo" : (h == 3 ? @"BT.2446A" : MCLoc(@"HDR关", @"HDR Off")));
+    NSInteger sa = self.spatialAudioSeg.selectedSegmentIndex;
+    NSString *saTxt = (sa == 0) ? MCLoc(@"空间自动", @"Spatial Auto") : (sa == 1 ? MCLoc(@"原生7.1", @"7.1 Native") : @"2.0");
     NSString *hudTxt = self.perfHudSwitch.isOn ? MCLoc(@"HUD开", @"HUD On") : MCLoc(@"HUD关", @"HUD Off");
-    self.previewTitleLabel.text = [NSString stringWithFormat:@"%@%@ · %@ · %@ · %@ · %@", uTxt, shTxt, cTxt, fTxt, hTxt, hudTxt];
+    self.previewTitleLabel.text = [NSString stringWithFormat:@"%@%@ · %@ · %@ · %@ · %@ · %@", uTxt, shTxt, cTxt, fTxt, hTxt, saTxt, hudTxt];
     self.previewDetailLabel.text = ShimEnhancerSummary();
 
     NSDictionary *ht = ShimGetAutoHDRTelemetry() ?: @{};
@@ -1636,6 +1808,21 @@ static UIColor *MCDefaultAccent(void) {
                                                                     @"%@ (%ld×%ld @ %ldHz) · Headroom %.2fx/%.2fx · No hardware EDR headroom"), profLabel, scrW, scrH, scrHz, curEDR, potEDR];
     }
 
+    NSInteger dbIdx = self.debandSeg.selectedSegmentIndex;
+    if (h == 0) {
+        self.debandDescLabel.text = MCLoc(@"当前 Auto HDR 已关闭；去色带仅在开启 Auto HDR 且输入为 8-bit SDR 时生效（原生 HDR 自动旁路）。",
+                                          @"Auto HDR is Off; Debanding activates automatically only when Auto HDR stretches 8-bit SDR input.");
+    } else if (dbIdx == 0) {
+        self.debandDescLabel.text = MCLoc(@"【关闭】保留 8-bit 原始色彩分布，适合本身已有精细颗粒或无渐变断层的画面。",
+                                          @"[Off] Keeps raw 8-bit pixel values untouched.");
+    } else if (dbIdx == 1) {
+        self.debandDescLabel.text = MCLoc(@"【低（推荐）】单轮对称 4 点边缘保护采样 + OLED 纯黑防抬升抖动，平滑暗场/雾效断层同时几乎不虚化文字与 UI。",
+                                          @"[Low (Rec)] 1-pass symmetric 4-tap edge-aware debanding + OLED-safe IGN dither; smooths dark/fog banding while keeping text crisp.");
+    } else {
+        self.debandDescLabel.text = MCLoc(@"【中】双环更宽阈值采样，针对电视独占大屏下的明显天空/雾效/暗调渐变断层加强柔化（保留纯黑与高对比边缘）。",
+                                          @"[Medium] 2-pass wider-radius debanding for heavy sky/fog/shadow banding on large HDR TVs while preserving hard edges and pure blacks.");
+    }
+
     NSInteger mirSegIdx = self.extMirrorSeg.selectedSegmentIndex;
     self.openMirrorWindowBtn.hidden = !UIApplication.sharedApplication.supportsMultipleScenes || isExt || (mirSegIdx == 0);
     if (mirSegIdx == 0) {
@@ -1662,6 +1849,79 @@ static UIColor *MCDefaultAccent(void) {
             self.extMirrorStatusLabel.text = MCLoc(@"电视独占模式（推荐）：接入外接电视后启动游戏，直接原生 4K 输出至电视，本机自动停止双倍渲染，零抖动更省电。",
                                                    @"TV-Only Mode (Recommended): Connect a TV and launch to render directly at native TV res with zero double-render overhead.");
         }
+    }
+
+    NSDictionary *at = ShimGetAudioTelemetry() ?: @{};
+    NSString *aPort = at[@"port_name"] ?: MCLoc(@"默认输出", @"Audio Output");
+    NSString *aRoute = at[@"route_kind"] ?: @"built_in";
+    NSString *aAct = at[@"active_action"] ?: @"stereo_passthrough";
+    long aMaxCh = [at[@"hw_max_channels"] longValue];
+    long aGameCh = [at[@"game_channels"] longValue];
+    double aBufMs = [at[@"buffer_ms"] doubleValue];
+    BOOL aPers = [at[@"personalized_hrtf_active"] boolValue];
+    BOOL aIos18 = [at[@"ios18_head_tracking_supported"] boolValue];
+
+    NSString *routeBadge = [aRoute isEqualToString:@"ext_multichannel"]
+        ? [NSString stringWithFormat:MCLoc(@"HDMI/USB-C %ld 声道 LPCM 硬件直通", @"HDMI/USB-C %ldch LPCM Hardware"), aMaxCh]
+        : ([aRoute isEqualToString:@"headphones"]
+           ? MCLoc(@"耳机/AirPods 个性化空间音频就绪", @"Headphones/AirPods Spatial Ready")
+           : ([aRoute isEqualToString:@"ext_stereo"] ? MCLoc(@"外接 2.0 显示器/音响", @"External 2.0 Audio") : MCLoc(@"本机扬声器", @"Built-in Speakers")));
+    NSString *gameInfo = (aGameCh > 0)
+        ? [NSString stringWithFormat:MCLoc(@"游戏=%ldch → %@%@", @"Game=%ldch → %@%@"), aGameCh, aAct, aPers ? @" (Personalized HRTF)" : @""]
+        : MCLoc(@"纯 Playback 防 HFP 降采样 · LSSupportsGameMode 已启用", @"A2DP Playback anti-HFP lock · LSSupportsGameMode active");
+
+    if (sa == 0) {
+        self.spatialAudioDescLabel.text = [NSString stringWithFormat:
+            MCLoc(@"【自动（推荐）】当前路由: %@ (%@, %.1fms)\n%@。支持 7.1 真多声道直通/HRTF、8ch 空声道自动退回 Stereo AmbienceBed 无失真空间化。",
+                  @"[Auto (Rec)] Route: %@ (%@, %.1fms)\n%@. Passes true 7.1 to HDMI LPCM or Apple AmbienceBed HRTF; stereo streams get phase-safe Stereo AmbienceBed on AirPods."),
+            aPort, routeBadge, aBufMs > 0 ? aBufMs : 10.7, gameInfo];
+    } else if (sa == 1) {
+        self.spatialAudioDescLabel.text = [NSString stringWithFormat:
+            MCLoc(@"【仅原生】当前路由: %@ (%@, %.1fms)\n仅当游戏输出真 5.1/7.1 环绕信号时启用空间音频或 LPCM 直通；纯 2.0 游戏保持原始双声道。",
+                  @"[Native Only] Route: %@ (%@, %.1fms)\nEngages Spatial Audio / HDMI LPCM only for games actively outputting true 5.1/7.1; stereo games remain raw 2.0."),
+            aPort, routeBadge, aBufMs > 0 ? aBufMs : 10.7];
+    } else {
+        self.spatialAudioDescLabel.text = MCLoc(@"【关闭 (2.0)】HAL 垫片直接上报双声道设备，适合假设必须为 2.0 的老旧游戏兼容。",
+                                                @"[Off (2.0)] Reports a classic 2.0 stereo device at the HAL shim for maximum compatibility with legacy stereo-only titles.");
+    }
+
+    if (sa == 2) {
+        self.headTrackingDescLabel.text = MCLoc(@"空间音频已关闭；开启「自动」或「仅原生」并佩戴支持头部追踪的 AirPods 时生效。",
+                                                @"Spatial Audio is Off; enable Auto or Native Only with compatible AirPods to use Head Tracking.");
+    } else if (!aIos18) {
+        self.headTrackingDescLabel.text = MCLoc(@"需要 iOS / iPadOS 18+ 原生 AUSpatialMixer API 支持 AirPods 头部追踪（当前为固定头位空间声场）。",
+                                                @"Requires iOS / iPadOS 18+ AUSpatialMixer Head Tracking API (currently using Head-Fixed Spatial Audio).");
+    } else if ([aRoute isEqualToString:@"ext_multichannel"] || [aRoute isEqualToString:@"ext_stereo"]) {
+        self.headTrackingDescLabel.text = MCLoc(@"当前为 HDMI / 外接音频输出，系统已自动旁路耳机 HRTF 与头部追踪以实现零延迟 LPCM 直通。",
+                                                @"External HDMI/USB-C route active; HRTF & Head Tracking are automatically bypassed for zero-latency LPCM.");
+    } else {
+        self.headTrackingDescLabel.text = self.headTrackingSwitch.isOn
+            ? MCLoc(@"【开启】随头部转动实时旋转声场坐标（推荐坐姿/桌面游玩，移动途中建议关闭以防声场漂移）。",
+                    @"[On] Rotates the 7.1 soundstage dynamically with head motion via AirPods IMU.")
+            : MCLoc(@"【关闭（固定声场）】锁定 7.1 声场面向屏幕中心，动作/竞技游戏方向定位更稳定，零声像漂移。",
+                    @"[Off (Fixed)] Locks the 7.1 soundstage centered to the screen for consistent directional cues.");
+    }
+
+    NSDictionary *htap = ShimGetHapticsTelemetry() ?: @{};
+    BOOL hasTaptic = [htap[@"supports_taptic"] boolValue];
+    long fpRules = [htap[@"fingerprint_rules"] longValue];
+    NSString *fpName = htap[@"profile_loaded"] ?: @"";
+    NSString *lastSrc = htap[@"last_source"] ?: @"idle";
+    NSInteger hapSel = self.hapticsModeSeg.selectedSegmentIndex;
+    if (!hasTaptic) {
+        self.hapticsDescLabel.text = MCLoc(@"当前设备无内置 Taptic Engine（如 iPad），外接物理蓝牙手柄直接走原生 GCDeviceHaptics。",
+                                           @"No built-in Taptic Engine detected (e.g. iPad); external Bluetooth controllers use native GCDeviceHaptics directly.");
+    } else if (hapSel == 3) {
+        self.hapticsDescLabel.text = MCLoc(@"【关闭】已禁用虚拟手柄 Taptic 震动合成与按键微动（外接物理手柄不受影响）。",
+                                           @"[Off] Disables virtual controller Taptic synthesis and button clicks (physical controllers unaffected).");
+    } else {
+        NSString *fpInfo = (fpRules > 0)
+            ? [NSString stringWithFormat:MCLoc(@" · 已加载 %ld 条 .ahap 指纹 (%@)", @" · %ld .ahap rules (%@)"), fpRules, fpName]
+            : @"";
+        self.hapticsDescLabel.text = [NSString stringWithFormat:
+            MCLoc(@"iPhone Taptic Engine 就绪（左低频连续底波 + 右高频瞬态纹理 + 按键瞬态音频窗口兜底%@ · 最近触发: %@）。",
+                  @"iPhone Taptic ready (Continuous L-bed + Transient R-texture + Audio-SNR hit gate%@ · Last: %@)."),
+            fpInfo, lastSrc];
     }
 }
 
@@ -1729,8 +1989,16 @@ static UIColor *MCDefaultAccent(void) {
                 NSInteger n = self.autoHdrSeg.numberOfSegments;
                 self.autoHdrSeg.selectedSegmentIndex = (self.autoHdrSeg.selectedSegmentIndex + step + n) % n;
             } else if (self.focusedRow == 1) {
+                NSInteger n = self.debandSeg.numberOfSegments;
+                self.debandSeg.selectedSegmentIndex = (self.debandSeg.selectedSegmentIndex + step + n) % n;
+            } else if (self.focusedRow == 2) {
                 NSInteger n = self.extMirrorSeg.numberOfSegments;
                 self.extMirrorSeg.selectedSegmentIndex = (self.extMirrorSeg.selectedSegmentIndex + step + n) % n;
+            } else if (self.focusedRow == 3) {
+                NSInteger n = self.spatialAudioSeg.numberOfSegments;
+                self.spatialAudioSeg.selectedSegmentIndex = (self.spatialAudioSeg.selectedSegmentIndex + step + n) % n;
+            } else if (self.focusedRow == 4) {
+                self.headTrackingSwitch.on = !self.headTrackingSwitch.on;
             }
         } else if (self.activeTab == 2) {
             if (self.focusedRow == 0) {
@@ -1745,6 +2013,12 @@ static UIColor *MCDefaultAccent(void) {
                 NSInteger n = self.vpadLayoutSeg.numberOfSegments;
                 self.vpadLayoutSeg.selectedSegmentIndex = (self.vpadLayoutSeg.selectedSegmentIndex + step + n) % n;
             } else if (self.focusedRow == 4) {
+                NSInteger n = self.hapticsModeSeg.numberOfSegments;
+                self.hapticsModeSeg.selectedSegmentIndex = (self.hapticsModeSeg.selectedSegmentIndex + step + n) % n;
+            } else if (self.focusedRow == 5) {
+                NSInteger n = self.hapticsStrengthSeg.numberOfSegments;
+                self.hapticsStrengthSeg.selectedSegmentIndex = (self.hapticsStrengthSeg.selectedSegmentIndex + step + n) % n;
+            } else if (self.focusedRow == 6) {
                 NSInteger n = self.languageSeg.numberOfSegments;
                 self.languageSeg.selectedSegmentIndex = (self.languageSeg.selectedSegmentIndex + step + n) % n;
                 MCHapticSelection();
@@ -1775,15 +2049,23 @@ static UIColor *MCDefaultAccent(void) {
     NSArray<NSString *> *cKeys = [self.class frameCapKeys];
     NSArray<NSString *> *fKeys = [self.class frameGenKeys];
     NSArray<NSString *> *hKeys = [self.class autoHdrKeys];
+    NSArray<NSString *> *dbKeys = [self.class debandKeys];
     NSArray<NSString *> *mKeys = [self.class extMirrorKeys];
+    NSArray<NSString *> *saKeys = [self.class spatialAudioKeys];
     NSArray<NSString *> *vKeys = [self.class vpadKeys];
+    NSArray<NSString *> *hapKeys = [self.class hapticsModeKeys];
+    NSArray<NSString *> *hsKeys = [self.class hapticsStrengthKeys];
     NSInteger ui = MAX(0, MIN((NSInteger)uKeys.count - 1, self.upscaleSeg.selectedSegmentIndex));
     NSInteger si = MAX(0, MIN((NSInteger)sKeys.count - 1, self.sharpnessSeg.selectedSegmentIndex));
     NSInteger ci = MAX(0, MIN((NSInteger)cKeys.count - 1, self.frameCapSeg.selectedSegmentIndex));
     NSInteger fi = MAX(0, MIN((NSInteger)fKeys.count - 1, self.frameGenSeg.selectedSegmentIndex));
     NSInteger hi = MAX(0, MIN((NSInteger)hKeys.count - 1, self.autoHdrSeg.selectedSegmentIndex));
+    NSInteger dbi = MAX(0, MIN((NSInteger)dbKeys.count - 1, self.debandSeg.selectedSegmentIndex));
     NSInteger mi = MAX(0, MIN((NSInteger)mKeys.count - 1, self.extMirrorSeg.selectedSegmentIndex));
+    NSInteger sai = MAX(0, MIN((NSInteger)saKeys.count - 1, self.spatialAudioSeg.selectedSegmentIndex));
     NSInteger vi = MAX(0, MIN((NSInteger)vKeys.count - 1, self.vpadLayoutSeg.selectedSegmentIndex));
+    NSInteger hmi = MAX(0, MIN((NSInteger)hapKeys.count - 1, self.hapticsModeSeg.selectedSegmentIndex));
+    NSInteger hsi = MAX(0, MIN((NSInteger)hsKeys.count - 1, self.hapticsStrengthSeg.selectedSegmentIndex));
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
     [ud setObject:uKeys[(NSUInteger)ui] forKey:@"MCUpscaleMode"];
     [ud setObject:sKeys[(NSUInteger)si] forKey:@"MCSharpnessMode"];
@@ -1791,10 +2073,17 @@ static UIColor *MCDefaultAccent(void) {
     [ud setObject:cKeys[(NSUInteger)ci] forKey:@"MCFrameCap"];
     [ud setObject:fKeys[(NSUInteger)fi] forKey:@"MCFrameGenMode"];
     [ud setObject:hKeys[(NSUInteger)hi] forKey:@"MCAutoHDRMode"];
+    [ud setObject:dbKeys[(NSUInteger)dbi] forKey:@"MCDebandMode"];
     [ud setObject:mKeys[(NSUInteger)mi] forKey:@"MCExternalMirrorMode"];
+    [ud setObject:saKeys[(NSUInteger)sai] forKey:@"MCSpatialAudioMode"];
+    [ud setBool:self.headTrackingSwitch.isOn forKey:@"MCHeadTrackingEnabled"];
+    [ud setObject:hapKeys[(NSUInteger)hmi] forKey:@"MCHapticsMode"];
+    [ud setObject:hsKeys[(NSUInteger)hsi] forKey:@"MCHapticsStrength"];
     [ud synchronize];
     ShimVirtualPadSetLayout(vKeys[(NSUInteger)vi]);
     ShimEnhancerReloadSettings();
+    ShimAudioReloadSettings();
+    ShimHapticsReloadSettings();
     ShimPerfHUDSetEnabled(self.perfHudSwitch.isOn);
     [self refreshPreviewAndPresetHighlight];
     if (self.onSettingsChanged) self.onSettingsChanged();

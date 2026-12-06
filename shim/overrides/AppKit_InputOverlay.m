@@ -7,6 +7,7 @@
 #import <objc/runtime.h>
 #include <math.h>
 #include <string.h>
+#include "HapticsCore.h"
 
 extern UIViewController *ShimGetRootVC(void);
 extern void ShimSetRightClickMode(BOOL on);
@@ -18,6 +19,8 @@ extern void ShimIMLSummary(char *buf, size_t n) __attribute__((weak_import));
 extern BOOL ShimPerfHUDIsEnabled(void);
 extern void ShimPerfHUDToggle(void);
 extern void ShimPerfHUDAttachToContainer(UIView *container);
+extern id ShimHapticsCreateVirtualDeviceHaptics(void);
+extern void ShimHapticsPlayButtonPress(int buttonKind, float value);
 
 typedef NS_ENUM(NSInteger, ShimPadLayoutKind) {
     ShimPadLayoutXbox = 0,
@@ -110,6 +113,7 @@ static IMP gOrigGCControllers = NULL;
 static IMP gOrigGCCurrent = NULL;
 static IMP gOrigGCVendorName = NULL;
 static IMP gOrigGCProductCategory = NULL;
+static IMP gOrigGCHaptics = NULL;
 
 static NSArray<GCController *> *ShimGCControllers(Class self, SEL _cmd) {
     NSArray<GCController *> *orig = gOrigGCControllers
@@ -150,6 +154,14 @@ static NSString *ShimGCProductCategory(id self, SEL _cmd) {
     return gOrigGCProductCategory ? ((NSString *(*)(id, SEL))gOrigGCProductCategory)(self, _cmd) : nil;
 }
 
+static GCDeviceHaptics *ShimGCHaptics(id self, SEL _cmd) {
+    if (self == gVirtualGC) {
+        id vh = ShimHapticsCreateVirtualDeviceHaptics();
+        if (vh) return (GCDeviceHaptics *)vh;
+    }
+    return gOrigGCHaptics ? ((GCDeviceHaptics *(*)(id, SEL))gOrigGCHaptics)(self, _cmd) : nil;
+}
+
 static void ShimEnsureGCControllerHooks(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -161,6 +173,8 @@ static void ShimEnsureGCControllerHooks(void) {
         if (mVend) gOrigGCVendorName = method_setImplementation(mVend, (IMP)ShimGCVendorName);
         Method mCat = class_getInstanceMethod(GCController.class, @selector(productCategory));
         if (mCat) gOrigGCProductCategory = method_setImplementation(mCat, (IMP)ShimGCProductCategory);
+        Method mHap = class_getInstanceMethod(GCController.class, @selector(haptics));
+        if (mHap) gOrigGCHaptics = method_setImplementation(mHap, (IMP)ShimGCHaptics);
     });
 }
 
@@ -224,11 +238,6 @@ static void ShimDisconnectVirtualGC(void) {
 
 // MARK: Multi-Touch Custom Virtual Gamepad Controls
 
-static void ShimPadHaptic(UIImpactFeedbackStyle style) {
-    UIImpactFeedbackGenerator *g = [[UIImpactFeedbackGenerator alloc] initWithStyle:style];
-    [g impactOccurred];
-}
-
 typedef NS_ENUM(NSInteger, ShimPadControlID) {
     ShimPadCtrlA = 1,
     ShimPadCtrlB,
@@ -243,6 +252,22 @@ typedef NS_ENUM(NSInteger, ShimPadControlID) {
     ShimPadCtrlOptions,
     ShimPadCtrlMenu,
 };
+
+static void ShimPadHapticForControl(ShimPadControlID cid) {
+    ShimHapticsButtonKind hk = SHIM_HBTN_FACE;
+    switch (cid) {
+        case ShimPadCtrlL1:
+        case ShimPadCtrlR1: hk = SHIM_HBTN_SHOULDER; break;
+        case ShimPadCtrlL2:
+        case ShimPadCtrlR2: hk = SHIM_HBTN_TRIGGER; break;
+        case ShimPadCtrlL3:
+        case ShimPadCtrlR3: hk = SHIM_HBTN_STICK; break;
+        case ShimPadCtrlOptions:
+        case ShimPadCtrlMenu: hk = SHIM_HBTN_MENU; break;
+        default: hk = SHIM_HBTN_FACE; break;
+    }
+    ShimHapticsPlayButtonPress((int)hk, 1.0f);
+}
 
 static GCControllerButtonInput *ShimResolveButton(GCExtendedGamepad *gp, ShimPadControlID cid) {
     if (!gp) return nil;
@@ -311,7 +336,7 @@ static GCControllerButtonInput *ShimResolveButton(GCExtendedGamepad *gp, ShimPad
     self.backgroundColor = down ? [ac colorWithAlphaComponent:0.55] : [UIColor colorWithWhite:0.08 alpha:0.62];
     self.layer.borderColor = down ? ac.CGColor : [ac colorWithAlphaComponent:0.42].CGColor;
     self.transform = down ? CGAffineTransformMakeScale(0.93, 0.93) : CGAffineTransformIdentity;
-    if (down) ShimPadHaptic(UIImpactFeedbackStyleLight);
+    if (down) ShimPadHapticForControl(self.controlID);
     GCControllerButtonInput *btn = ShimResolveButton(gVirtualGC.extendedGamepad, self.controlID);
     ShimDispatchVirtualButton(btn, down ? 1.0f : 0.0f);
 }
@@ -496,7 +521,7 @@ static GCControllerButtonInput *ShimResolveButton(GCExtendedGamepad *gp, ShimPad
         else ny = (dy <= 0 ? 1.0f : -1.0f);
     }
     if (nx != self.lastX || ny != self.lastY) {
-        ShimPadHaptic(UIImpactFeedbackStyleLight);
+        ShimHapticsPlayButtonPress((int)SHIM_HBTN_DPAD, 1.0f);
         self.lastX = nx; self.lastY = ny;
         UIColor *hi = [UIColor colorWithRed:0.26 green:0.88 blue:0.84 alpha:1.0];
         UIColor *dim = [UIColor colorWithWhite:0.86 alpha:0.75];

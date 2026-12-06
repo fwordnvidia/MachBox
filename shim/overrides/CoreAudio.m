@@ -1,5 +1,5 @@
-// CoreAudio macOS HAL shims on iOS: report one virtual stereo output device ("iPad Speakers")
-// so engines like FMOD initialize RemoteIO output instead of falling back to NoSound.
+// CoreAudio macOS HAL shims on iOS: report an adaptive virtual 7.1 ("MacContainer 7.1 Audio")
+// or stereo ("iPad Speakers") output device so engines like FMOD / SDL2 / Wwise initialize cleanly.
 #import <Foundation/Foundation.h>
 #import <AVFoundation/AVFoundation.h>
 #import <CoreAudio/CoreAudioTypes.h>
@@ -14,9 +14,34 @@ enum {
     kShimScopeInput   = 0x696E7074,  // 'inpt'
 };
 
+static BOOL ShimCoreAudioSpatialOff(void) {
+    const char *env = getenv("SHIM_SPATIAL_AUDIO_MODE");
+    NSString *mode = nil;
+    if (env && env[0]) {
+        mode = [[NSString stringWithUTF8String:env] lowercaseString];
+    } else {
+        NSString *udVal = [NSUserDefaults.standardUserDefaults stringForKey:@"MCSpatialAudioMode"];
+        mode = udVal ? [udVal lowercaseString] : @"auto";
+    }
+    return ([mode isEqualToString:@"off"] || [mode isEqualToString:@"0"] || [mode isEqualToString:@"false"]);
+}
+
+static uint32_t ShimCoreAudioTargetChannels(void) {
+    return ShimCoreAudioSpatialOff() ? 2u : 8u;
+}
+
 static double ShimSampleRate(void) {
     double sr = AVAudioSession.sharedInstance.sampleRate;
     return sr > 0 ? sr : 48000.0;
+}
+
+static uint32_t ShimBufferFrameSize(void) {
+    double dur = AVAudioSession.sharedInstance.IOBufferDuration;
+    if (dur <= 0.0) return 512u;
+    double frames = dur * ShimSampleRate() + 0.5;
+    if (frames < 256.0) return 256u;
+    if (frames > 2048.0) return 2048u;
+    return (uint32_t)frames;
 }
 
 static uint32_t ShimStreamFormatSize(void) { return sizeof(AudioStreamBasicDescription); }
@@ -158,8 +183,10 @@ EXPORT OSStatus AudioObjectGetPropertyData(AudioObjectID inObjectID,
             *ioDataSize = sizeof(UInt32);
             return 0;
         case 0x6C6E616D: // 'lnam'
-            if (outData && *ioDataSize >= sizeof(CFStringRef))
-                *(CFStringRef *)outData = (CFStringRef)CFBridgingRetain(@"iPad Speakers");
+            if (outData && *ioDataSize >= sizeof(CFStringRef)) {
+                NSString *nm = (ShimCoreAudioTargetChannels() >= 6u) ? @"MacContainer 7.1 Audio" : @"iPad Speakers";
+                *(CFStringRef *)outData = (CFStringRef)CFBridgingRetain(nm);
+            }
             *ioDataSize = sizeof(CFStringRef);
             return 0;
         case 0x6C6D616B: // 'lmak'
@@ -168,12 +195,17 @@ EXPORT OSStatus AudioObjectGetPropertyData(AudioObjectID inObjectID,
             *ioDataSize = sizeof(CFStringRef);
             return 0;
         case 0x75696420: // 'uid '
-            if (outData && *ioDataSize >= sizeof(CFStringRef))
-                *(CFStringRef *)outData = (CFStringRef)CFBridgingRetain(@"ipad-speaker-0");
+            if (outData && *ioDataSize >= sizeof(CFStringRef)) {
+                NSString *uid = (ShimCoreAudioTargetChannels() >= 6u) ? @"maccontainer-audio-71" : @"ipad-speaker-0";
+                *(CFStringRef *)outData = (CFStringRef)CFBridgingRetain(uid);
+            }
             *ioDataSize = sizeof(CFStringRef);
             return 0;
         case 0x6E616D65: // 'name'
-            if (outData && *ioDataSize > 0) strlcpy((char *)outData, "iPad Speakers", *ioDataSize);
+            if (outData && *ioDataSize > 0) {
+                const char *nm = (ShimCoreAudioTargetChannels() >= 6u) ? "MacContainer 7.1 Audio" : "iPad Speakers";
+                strlcpy((char *)outData, nm, *ioDataSize);
+            }
             return 0;
         case 0x736C6179: // 'slay'
             if (isInput) {
@@ -184,7 +216,7 @@ EXPORT OSStatus AudioObjectGetPropertyData(AudioObjectID inObjectID,
             if (outData && *ioDataSize >= sizeof(AudioBufferList)) {
                 AudioBufferList *abl = (AudioBufferList *)outData;
                 abl->mNumberBuffers = 1;
-                abl->mBuffers[0].mNumberChannels = 2;
+                abl->mBuffers[0].mNumberChannels = ShimCoreAudioTargetChannels();
                 abl->mBuffers[0].mDataByteSize = 0;
                 abl->mBuffers[0].mData = NULL;
             }
@@ -202,7 +234,7 @@ EXPORT OSStatus AudioObjectGetPropertyData(AudioObjectID inObjectID,
             *ioDataSize = sizeof(AudioValueRange);
             return 0;
         case 0x6673697A: // 'fsiz'
-            if (outData && *ioDataSize >= sizeof(UInt32)) *(UInt32 *)outData = 512;
+            if (outData && *ioDataSize >= sizeof(UInt32)) *(UInt32 *)outData = ShimBufferFrameSize();
             *ioDataSize = sizeof(UInt32);
             return 0;
         case 0x66737A23: // 'fsz#'
@@ -228,7 +260,7 @@ EXPORT OSStatus AudioObjectGetPropertyData(AudioObjectID inObjectID,
                 asbd->mBytesPerPacket = 4;
                 asbd->mFramesPerPacket = 1;
                 asbd->mBytesPerFrame = 4;
-                asbd->mChannelsPerFrame = 2;
+                asbd->mChannelsPerFrame = ShimCoreAudioTargetChannels();
                 asbd->mBitsPerChannel = 32;
             }
             *ioDataSize = sizeof(AudioStreamBasicDescription);
@@ -247,7 +279,10 @@ EXPORT OSStatus AudioObjectGetPropertyData(AudioObjectID inObjectID,
             if (outData && *ioDataSize >= sizeof(AudioChannelLayout)) {
                 AudioChannelLayout *cl = (AudioChannelLayout *)outData;
                 memset(cl, 0, sizeof(*cl));
-                cl->mChannelLayoutTag = kAudioChannelLayoutTag_Stereo;
+                uint32_t ch = ShimCoreAudioTargetChannels();
+                cl->mChannelLayoutTag = (ch == 8u)
+                    ? kAudioChannelLayoutTag_AudioUnit_7_1
+                    : ((ch == 6u) ? kAudioChannelLayoutTag_AudioUnit_5_1 : kAudioChannelLayoutTag_Stereo);
             }
             *ioDataSize = sizeof(AudioChannelLayout);
             return 0;

@@ -1,0 +1,19 @@
+[package]
+name = "maccontainer_desktop"
+version = "0.2.0"
+description = "MacContainer Desktop Companion (Zero-Xcode, Steam/Epic ARM64 Fetcher, 7-Day Auto-Resign)"
+authors = ["macos-game-to-ios contributors"]
+license = "MIT"
+edition = "2021"
+
+[lib]
+name = "maccontainer_desktop_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tauri = { version = "2", features = ["tray-icon"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"

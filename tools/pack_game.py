@@ -1,59 +1,78 @@
 #!/usr/bin/env python3
-"""Pack a macOS arm64 .app into a portable MacContainer game package (and optionally push via USB)."""
+"""Pack a macOS arm64 .app into a portable MacContainer game package (zero-Xcode pure Python)."""
 import argparse
 import json
 import os
 import plistlib
 import re
 import shutil
-import struct
 import subprocess
 import sys
+import zipfile
 from collections import defaultdict
+from types import SimpleNamespace
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 ROOT = os.path.abspath(os.path.join(HERE, ".."))
 SHIM_DIR = os.path.join(ROOT, "shim")
-sys.path.insert(0, HERE)
-import gap  # noqa: E402
-from macho import align_string_pool, convert_execute_to_dylib, fix_zerofill_offsets, patch_metallib_header  # noqa: E402
-import scan_reservations  # noqa: E402
+if HERE not in sys.path:
+    sys.path.insert(0, HERE)
 
-SDK = gap.SDK
-MACHO_MAGICS = {b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"}
-DATA_NAME = re.compile(r"^_(k[A-Z_]|NS\w*(Notification|ColorSpace|PasteboardType\w*|PboardType|Key|RunLoopMode|VersionNumber)$|NS\w*Hint\w*|NSFontWeight|NSApp$)")
-STRING_CONSTANT = re.compile(r"Notification|Key|Property|Type|Name|ColorSpace|Pasteboard|RunLoopMode|Hint|kSecOID|kCFNetwork|kCGDisplay|kTIS")
+import gap  # noqa: E402
+from macho import (  # noqa: E402
+    align_string_pool,
+    convert_execute_to_dylib,
+    fix_zerofill_offsets,
+    get_dependents,
+    get_exported_symbols,
+    get_install_name,
+    get_rpaths,
+    is_macho_binary,
+    macho_archs,
+    patch_metallib_header,
+    rewrite_load_commands,
+    set_build_version_ios,
+    thin_to_arm64,
+)
+import scan_reservations  # noqa: E402
+import stub_emitter  # noqa: E402
+
+MACHO_MAGICS = {b"\xcf\xfa\xed\xfe", b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca", b"\xca\xfe\xba\xbf", b"\xbf\xba\xfe\xca"}
+DATA_NAME = re.compile(
+    r"^_("
+    r"k[A-Z_]|"
+    r"NS\w*(Notification|ColorSpace|PasteboardType\w*|PboardType|Key|RunLoopMode|VersionNumber|DeviceSize|ErrorDomain)$|"
+    r"NS\w*Hint\w*|NSFontWeight|NSApp$|"
+    r"AVCaptureSessionPreset\w*|"
+    r"MTL\w*(Key|ErrorDomain)|"
+    r"\$s.*Mn$"
+    r")"
+)
+STRING_CONSTANT = re.compile(
+    r"Notification|Key|Property|Type|Name|ColorSpace|Pasteboard|RunLoopMode|Hint|"
+    r"kSecOID|kCFNetwork|kCGDisplay|kTIS|Preset|ErrorDomain"
+)
 REEXPORT_INSTEAD = {
     "Cocoa": "@rpath/libShim_AppKit.dylib",
+}
+ALREADY_COMPRESSED_EXTS = {
+    ".png", ".jpg", ".jpeg", ".webp", ".gif",
+    ".mp4", ".mov", ".m4v", ".webm",
+    ".ogg", ".mp3", ".aac", ".m4a", ".flac", ".bank",
+    ".zip", ".7z", ".gz", ".bz2", ".xz",
+    ".assets", ".resource", ".pak", ".ress",
 }
 
 
 def run(*cmd):
     r = subprocess.run(cmd, capture_output=True, text=True)
     if r.returncode:
-        sys.exit(f"FAILED: {' '.join(cmd[:8])}...\n{r.stderr[-3000:]}")
+        raise RuntimeError(f"FAILED: {' '.join(cmd[:8])}...\n{r.stderr[-3000:]}")
     return r.stdout
 
 
 def is_macho(path):
-    if os.path.islink(path) or not os.path.isfile(path):
-        return False
-    if ".dSYM/" in path or os.path.basename(path).startswith("._"):
-        return False
-    try:
-        with open(path, "rb") as f:
-            hdr = f.read(32)
-        if len(hdr) < 16 or hdr[:4] not in MACHO_MAGICS:
-            return False
-        if hdr[:4] == b"\xcf\xfa\xed\xfe":
-            filetype = struct.unpack_from("<I", hdr, 12)[0]
-            return filetype in (2, 6, 8)  # MH_EXECUTE, MH_DYLIB, MH_BUNDLE
-        if hdr[:4] in (b"\xca\xfe\xba\xbe", b"\xbe\xba\xfe\xca"):
-            r = subprocess.run(["otool", "-hv", path], capture_output=True, text=True)
-            return any(t in r.stdout for t in ("EXECUTE", "DYLIB", "BUNDLE"))
-        return False
-    except OSError:
-        return False
+    return is_macho_binary(path)
 
 
 def lib_name(path):
@@ -67,16 +86,55 @@ def ios_path(mac_path, names=None):
 
 
 def flatten_framework(fw):
-    cur = os.path.join(fw, "Versions", "Current")
-    if not os.path.isdir(cur):
+    versions_dir = os.path.join(fw, "Versions")
+    if not os.path.isdir(versions_dir):
         return
-    real = os.path.realpath(cur)
+    cur = os.path.join(versions_dir, "Current")
+    real = None
+    if os.path.islink(cur) or os.path.isdir(cur):
+        cand = os.path.realpath(cur)
+        if os.path.isdir(cand):
+            real = cand
+    elif os.path.isfile(cur) and os.path.getsize(cur) < 64:
+        try:
+            target = open(cur, "r", encoding="utf-8", errors="ignore").read().strip()
+            cand = os.path.join(versions_dir, target)
+            if target and os.path.isdir(cand):
+                real = cand
+        except OSError:
+            pass
+    if real is None:
+        for entry in sorted(os.listdir(versions_dir)):
+            if entry == "Current":
+                continue
+            cand = os.path.join(versions_dir, entry)
+            if os.path.isdir(cand):
+                real = cand
+                break
+    if not real or not os.path.isdir(real):
+        return
+
     for n in os.listdir(fw):
-        if os.path.islink(os.path.join(fw, n)):
-            os.remove(os.path.join(fw, n))
+        p = os.path.join(fw, n)
+        if os.path.islink(p):
+            os.remove(p)
+        elif os.path.isfile(p) and os.path.getsize(p) < 256:
+            try:
+                raw = open(p, "rb").read()
+                if raw.startswith(b"Versions/"):
+                    os.remove(p)
+            except OSError:
+                pass
+
     for n in os.listdir(real):
-        shutil.move(os.path.join(real, n), os.path.join(fw, n))
-    shutil.rmtree(os.path.join(fw, "Versions"))
+        dst = os.path.join(fw, n)
+        if os.path.exists(dst) or os.path.islink(dst):
+            if os.path.isdir(dst) and not os.path.islink(dst):
+                shutil.rmtree(dst, ignore_errors=True)
+            else:
+                os.remove(dst)
+        shutil.move(os.path.join(real, n), dst)
+    shutil.rmtree(versions_dir, ignore_errors=True)
     plist = os.path.join(fw, "Resources", "Info.plist")
     if os.path.exists(plist):
         shutil.move(plist, os.path.join(fw, "Info.plist"))
@@ -84,24 +142,43 @@ def flatten_framework(fw):
 
 
 def dependents(binary):
-    out = subprocess.run(["xcrun", "dyld_info", "-arch", "arm64", "-dependents", binary],
-                         capture_output=True, text=True).stdout
-    paths = re.findall(r"^[ \t]+(?:\S+[ \t]+)?([/@]\S+)$", out, re.M)
-    return [p for p in paths if p.startswith(("/System/", "/usr/lib/", "@"))]
+    deps = get_dependents(binary)
+    return [p for p in deps if p.startswith(("/System/", "/usr/lib/", "@"))]
 
 
 def linkable_owner(idx, sym):
-    cands = [n for n in idx.names if (".framework/" in n and "/PrivateFrameworks/" not in n and "/SubFrameworks/" not in n)
-             or re.fullmatch(r"/usr/lib/[^/]+\.dylib", n)]
+    cands = [
+        n for n in idx.names
+        if (".framework/" in n and "/PrivateFrameworks/" not in n and "/SubFrameworks/" not in n)
+        or re.fullmatch(r"/usr/lib/[^/]+\.dylib", n)
+    ]
     hits = [n for n in cands if sym in idx.owners and idx.owners[sym] & idx.tree(n)]
     return min(hits, key=len) if hits else None
 
 
-def classify(symbols_by_lib, work_dir):
+def classify_pure_python(symbols_by_lib):
+    """Classify missing symbols into func/data without Xcode/macinfo.m."""
+    kinds = {}
+    for lib, syms in symbols_by_lib.items():
+        for sym in sorted(syms):
+            if sym.startswith("_OBJC_CLASS_$_") or sym.startswith("_OBJC_METACLASS_$_"):
+                kinds[(lib, sym)] = "class NSObject"
+            elif DATA_NAME.search(sym):
+                kinds[(lib, sym)] = "data"
+            else:
+                kinds[(lib, sym)] = "func"
+    return kinds
+
+
+def classify(symbols_by_lib, work_dir, use_xcode=False):
+    if not use_xcode:
+        return classify_pure_python(symbols_by_lib)
     tool = os.path.join(work_dir, "macinfo")
     if not os.path.exists(tool):
-        run("xcrun", "-sdk", "macosx", "clang", "-fobjc-arc", "-framework", "Foundation",
-            os.path.join(HERE, "macinfo.m"), "-o", tool)
+        run(
+            "xcrun", "-sdk", "macosx", "clang", "-fobjc-arc", "-framework", "Foundation",
+            os.path.join(HERE, "macinfo.m"), "-o", tool,
+        )
     lines = [f"{lib} {sym}" for lib, syms in symbols_by_lib.items() for sym in sorted(syms)]
     out = subprocess.run([tool], input="\n".join(lines) + "\n", capture_output=True, text=True).stdout
     kinds, result = {}, out.splitlines()
@@ -157,8 +234,10 @@ def gen_stub_source(name, items, kinds):
             sup = "NSObject"
         done.add(cls)
         out.append(f'__attribute__((visibility("default"))) @interface {cls} : {sup} @end')
-        out.append(f'@implementation {cls}\n+ (BOOL)resolveInstanceMethod:(SEL)s {{ return [super resolveInstanceMethod:s] || ShimStubResolve(self, s, NO); }}'
-                   f'\n+ (BOOL)resolveClassMethod:(SEL)s {{ return [super resolveClassMethod:s] || ShimStubResolve(self, s, YES); }}\n@end')
+        out.append(
+            f'@implementation {cls}\n+ (BOOL)resolveInstanceMethod:(SEL)s {{ return [super resolveInstanceMethod:s] || ShimStubResolve(self, s, NO); }}'
+            f'\n+ (BOOL)resolveClassMethod:(SEL)s {{ return [super resolveClassMethod:s] || ShimStubResolve(self, s, YES); }}\n@end'
+        )
 
     for cls in list(classes):
         emit(cls)
@@ -169,10 +248,10 @@ def load_base_shims(container_fw_dir):
     exports = {}
     paths = {}
     json_path = None
-    if os.path.isfile(container_fw_dir) and container_fw_dir.endswith(".json"):
+    if container_fw_dir and os.path.isfile(container_fw_dir) and container_fw_dir.endswith(".json"):
         json_path = container_fw_dir
         container_fw_dir = os.path.join(os.path.dirname(json_path), "Frameworks")
-    else:
+    elif container_fw_dir:
         cand_json = os.path.join(os.path.dirname(os.path.abspath(container_fw_dir)), "base_shims.json")
         if os.path.isfile(cand_json):
             json_path = cand_json
@@ -187,74 +266,134 @@ def load_base_shims(container_fw_dir):
                 paths[name] = dylib_p
         return exports, paths
 
-    if not os.path.isdir(container_fw_dir):
+    if not container_fw_dir or not os.path.isdir(container_fw_dir):
         return exports, paths
     for fn in sorted(os.listdir(container_fw_dir)):
         if not (fn.startswith("libShim_") and fn.endswith(".dylib")):
             continue
         name = fn[len("libShim_"):-len(".dylib")]
         p = os.path.join(container_fw_dir, fn)
-        exports[name] = set(run("nm", "-gUj", p).split())
+        exports[name] = set(get_exported_symbols(p))
         paths[name] = p
     return exports, paths
 
 
 def rel_loader(from_file, target_dir):
-    rel = os.path.relpath(target_dir, os.path.dirname(from_file))
+    rel = os.path.relpath(target_dir, os.path.dirname(from_file)).replace(os.sep, "/")
     return "@loader_path" if rel == "." else f"@loader_path/{rel}"
 
 
-def main():
-    t_default = os.environ.get("T") or "/tmp/macos-on-ios"
-    default_bid = f"{os.environ.get('BUNDLE_PREFIX', 'com.example')}.maccontainer"
-    default_container = os.path.join(t_default, default_bid, "MacContainer.app")
+def create_game_zip(game_dir, zip_path, progress_cb=None):
+    """Archive a packed game directory into a ZIP64-capable archive."""
+    game_dir = os.path.abspath(game_dir)
+    os.makedirs(os.path.dirname(os.path.abspath(zip_path)), exist_ok=True)
+    all_files = []
+    for root, dirs, files in os.walk(game_dir):
+        dirs.sort()
+        files.sort()
+        for fn in files:
+            if fn == ".DS_Store" or fn.startswith("._"):
+                continue
+            full = os.path.join(root, fn)
+            if os.path.islink(full):
+                continue
+            all_files.append(full)
 
-    ap = argparse.ArgumentParser()
-    ap.add_argument("mac_app")
-    ap.add_argument("out_game_dir")
-    ap.add_argument("--container", default=default_container, help="Path to built MacContainer.app")
-    ap.add_argument("--id", dest="game_id", help="Game ID under Documents/Games/ (default: sanitized exe name)")
-    ap.add_argument("--identity", default=os.environ.get("IDENTITY"))
-    ap.add_argument("--team", default=os.environ.get("TEAM", ""))
-    ap.add_argument("--p12", default=os.environ.get("P12_PATH"), help="PKCS#12 (.p12) file for prompt-free Mac signing")
-    ap.add_argument("--p12-pass", default=os.environ.get("P12_PASS", ""), help="Password for --p12")
-    ap.add_argument("--unsigned", action="store_true", help="Leave Mach-Os unsigned for on-device .p12 signing")
-    ap.add_argument("--push", action="store_true", help="Push packed game to UDID MacContainer Documents/Games/<id>")
-    ap.add_argument("--container-bid", default=default_bid)
-    ap.add_argument("--exclude", action="append", default=[])
-    ap.add_argument("--redirect", action="append", default=[])
-    ap.add_argument("--redirect-app-parent")
-    ap.add_argument("--allow-network", action="store_true")
-    ap.add_argument("--cold-boot", action="store_true")
-    ap.add_argument("--bounded-reservations", action="store_true")
-    ap.add_argument("--reservation-divisor", type=int, default=4)
-    a = ap.parse_args()
+    total = max(1, len(all_files))
+    with zipfile.ZipFile(zip_path, "w", allowZip64=True) as zf:
+        for i, full in enumerate(all_files, 1):
+            rel = os.path.relpath(full, game_dir).replace(os.sep, "/")
+            ext = os.path.splitext(full)[1].lower()
+            comp = zipfile.ZIP_STORED if ext in ALREADY_COMPRESSED_EXTS else zipfile.ZIP_DEFLATED
+            zf.write(full, arcname=rel, compress_type=comp)
+            if progress_cb and (i % 50 == 0 or i == len(all_files)):
+                progress_cb("zip", f"Zipping {i}/{total}: {rel}", i / total)
+    return zip_path
 
-    if not a.unsigned and not a.identity and not a.p12:
-        sys.exit("Pass --identity (or env IDENTITY), --p12, or --unsigned")
 
-    mac_app = os.path.abspath(a.mac_app)
-    out = os.path.abspath(a.out_game_dir)
-    container_fw = os.path.join(os.path.abspath(a.container), "Frameworks")
-    base_exports, base_paths = load_base_shims(container_fw)
+def _resolve_shims_source(container, shims_json):
+    if shims_json:
+        return os.path.abspath(shims_json), None
+    if container:
+        cabs = os.path.abspath(container)
+        fw = os.path.join(cabs, "Frameworks")
+        bj = os.path.join(cabs, "base_shims.json")
+        if os.path.isfile(bj) or os.path.isdir(fw):
+            return fw, fw
+    fallback = os.path.join(HERE, "base_shims.json")
+    if os.path.isfile(fallback):
+        return fallback, None
+    return None, None
+
+
+def pack_game_api(
+    mac_app,
+    out_game_dir,
+    *,
+    container=None,
+    shims_json=None,
+    sdk_index=None,
+    game_id=None,
+    identity=None,
+    team="",
+    p12=None,
+    p12_pass="",
+    unsigned=False,
+    push=False,
+    container_bid=None,
+    exclude=(),
+    redirect=(),
+    redirect_app_parent=None,
+    allow_network=False,
+    cold_boot=False,
+    bounded_reservations=False,
+    reservation_divisor=4,
+    no_xcode=False,
+    use_xcode_stubs=False,
+    zip_out=None,
+    artwork=None,
+    progress_cb=None,
+):
+    """Pack a macOS arm64 .app into a MacContainer package; returns manifest + artifact metadata."""
+    def emit(stage, msg, frac=None):
+        print(msg)
+        if progress_cb:
+            progress_cb(stage, msg, frac)
+
+    if not unsigned and not identity and not p12:
+        raise ValueError("Pass --identity (or env IDENTITY), --p12, or --unsigned")
+
+    mac_app = os.path.abspath(mac_app)
+    out = os.path.abspath(out_game_dir)
+    shims_src, container_fw = _resolve_shims_source(container, shims_json)
+    base_exports, base_paths = load_base_shims(shims_src)
     if not base_exports:
-        sys.exit(f"No libShim_*.dylib found in container Frameworks: {container_fw}")
+        raise RuntimeError(f"No base shims found (checked container={container}, shims_json={shims_json})")
+
+    sdk = None if (no_xcode or not use_xcode_stubs) else gap.get_sdk_path()
+    want_xcode_stubs = bool(use_xcode_stubs and not no_xcode and sdk)
 
     src_contents = os.path.join(mac_app, "Contents")
-    mac_plist = plistlib.load(open(os.path.join(src_contents, "Info.plist"), "rb"))
+    info_plist_p = os.path.join(src_contents, "Info.plist")
+    if not os.path.isfile(info_plist_p):
+        raise FileNotFoundError(f"Missing Info.plist in {src_contents}")
+    with open(info_plist_p, "rb") as f:
+        mac_plist = plistlib.load(f)
     exe = mac_plist["CFBundleExecutable"]
     display_name = mac_plist.get("CFBundleDisplayName") or mac_plist.get("CFBundleName") or exe
-    game_id = a.game_id or re.sub(r"[^a-zA-Z0-9._-]+", "_", exe).strip("_").lower()
+    game_id = game_id or re.sub(r"[^a-zA-Z0-9._-]+", "_", exe).strip("_").lower()
 
     # 1. Copy Contents -> <out>/Mac/Contents
+    emit("copy", f"Copying {os.path.basename(mac_app)}...", 0.05)
     shutil.rmtree(out, ignore_errors=True)
     mac_root = os.path.join(out, "Mac")
     contents = os.path.join(mac_root, "Contents")
-    skip = {os.path.normpath(os.path.join(src_contents, e)) for e in a.exclude}
+    skip = {os.path.normpath(os.path.join(src_contents, e)) for e in exclude}
+    use_symlinks = sys.platform != "win32"
     shutil.copytree(
         src_contents,
         contents,
-        symlinks=True,
+        symlinks=use_symlinks,
         ignore=lambda d, names: [
             n for n in names
             if os.path.join(d, n) in skip
@@ -275,7 +414,7 @@ def main():
             if f.endswith(".metallib") and patch_metallib_header(os.path.join(d, f)):
                 patched_metallibs += 1
     if patched_metallibs:
-        print(f"patched {patched_metallibs} Mac .metallib header(s) for iOS")
+        emit("metallib", f"patched {patched_metallibs} Mac .metallib header(s) for iOS", 0.25)
 
     macos_dir = os.path.join(contents, "MacOS")
     orig_exe = os.path.join(macos_dir, exe)
@@ -283,45 +422,43 @@ def main():
     os.rename(orig_exe, main_dylib)
 
     machos = [os.path.join(d, f) for d, _, fs in os.walk(mac_root) for f in fs if is_macho(os.path.join(d, f))]
-    print(f"packed {len(machos)} guest Mach-O files")
+    emit("macho", f"packed {len(machos)} guest Mach-O files", 0.30)
 
-    # 2. Thin to arm64, retag iOS, align string pool
+    # 2. Pure-Python thin to arm64, retag iOS, align string pool, fix zerofill
     for m in list(machos):
-        archs = run("lipo", "-archs", m).split()
+        archs = macho_archs(m)
         if "arm64" not in archs:
             if m == main_dylib:
-                sys.exit(f"no arm64 slice: {m}")
+                raise RuntimeError(f"no arm64 slice: {m} (archs={archs})")
             os.remove(m)
             machos.remove(m)
-            print(f"removed x86_64-only helper: {os.path.relpath(m, out)}")
+            emit("macho", f"removed non-arm64 helper: {os.path.relpath(m, out)}")
             continue
-        if len(archs) > 1:
-            run("lipo", "-thin", "arm64", m, "-output", m)
-        run("vtool", "-set-build-version", "ios", "17.0", "27.1", "-replace", "-output", m, m)
+        thin_to_arm64(m)
+        set_build_version_ios(m, minos=(17, 0, 0), sdk=(18, 0, 0))
         align_string_pool(m)
         n_zf = fix_zerofill_offsets(m)
         if n_zf:
-            print(f"repaired {n_zf} zero-fill section offset(s) in {os.path.basename(m)}")
+            emit("macho", f"repaired {n_zf} zero-fill section offset(s) in {os.path.basename(m)}")
 
     # 3. Convert main MH_EXECUTE -> MH_DYLIB
     entry_offset = convert_execute_to_dylib(main_dylib, f"@loader_path/{os.path.basename(main_dylib)}")
-    print(f"converted {exe} -> {os.path.basename(main_dylib)} (entry_offset={hex(entry_offset)})")
+    emit("macho", f"converted {exe} -> {os.path.basename(main_dylib)} (entry_offset={hex(entry_offset)})", 0.45)
 
-    # 3b. Scan large guest binaries for oversized VM reservation helpers
+    # 3b. Pure-Python VM reservation scanner
     reservation_sites = []
     for m in machos:
         if m == main_dylib or os.path.getsize(m) >= (4 << 20):
             try:
-                reservation_sites.extend(
-                    scan_reservations.scan_binary(m, divisor=a.reservation_divisor)
-                )
+                reservation_sites.extend(scan_reservations.scan_binary(m, divisor=reservation_divisor))
             except Exception as exc:
-                print(f"note: reservation scan skipped for {os.path.basename(m)}: {exc}")
+                emit("macho", f"note: reservation scan skipped for {os.path.basename(m)}: {exc}")
     if reservation_sites:
-        print(f"detected {len(reservation_sites)} VM reservation site(s)")
+        emit("macho", f"detected {len(reservation_sites)} VM reservation site(s)")
 
-    # 4. Gap analysis against iOS SDK + MacContainer base shims
-    idx = gap.IOSIndex()
+    # 4. Gap analysis against iOS SDK (or offline index) + MacContainer base shims
+    emit("shims", "Analyzing iOS symbol gaps & emitting game shims...", 0.55)
+    idx = gap.IOSIndex(index_path=sdk_index, prefer_offline=bool(no_xcode or sdk_index or not want_xcode_stubs))
     ios_names = idx.names
     missing = defaultdict(set)
     foreign = defaultdict(set)
@@ -363,65 +500,114 @@ def main():
         if missing[p] or foreign[p] or (not target_of(p) and lib_name(p) not in base_exports)
         or (lib_name(p) in REEXPORT_INSTEAD and lib_name(p) not in base_exports)
     }
-    kinds = classify({p: missing[p] for p in needs_game_shim if missing[p]}, work_dir)
+    kinds = classify({p: missing[p] for p in needs_game_shim if missing[p]}, work_dir, use_xcode=want_xcode_stubs)
 
     built_game_shims = []
     for p in sorted(needs_game_shim):
         name = lib_name(p)
         out_shim = os.path.join(shims_dir, f"libGameShim_{name}.dylib")
-        src = os.path.join(work_dir, f"GameShim_{game_id}_{name}.m")
-        open(src, "w").write(gen_stub_source(name, missing[p], {s: kinds[(p, s)] for s in missing[p]}))
-        cmd = [
-            "xcrun", "-sdk", "iphoneos", "clang", "-fobjc-arc", "-target", "arm64-apple-ios17.0",
-            "-dynamiclib", "-install_name", f"@rpath/libGameShim_{name}.dylib",
-            "-Wno-incompatible-library-redeclaration",
-            "-framework", "Foundation", "-framework", "UIKit",
-        ]
-        if name in base_paths:
-            cmd += ["-Wl,-reexport_library," + base_paths[name]]
-        else:
-            t = target_of(p)
-            if t and t.startswith("@rpath/"):
-                base_target = os.path.join(container_fw, os.path.basename(t))
-                if os.path.exists(base_target):
-                    cmd += ["-Wl,-reexport_library," + base_target]
-            elif t and ".framework/" in t:
-                cmd += ["-F" + SDK + os.path.dirname(t.split(".framework/")[0]), "-Wl,-reexport_framework," + lib_name(t)]
-            elif t:
-                cmd += ["-Wl,-reexport_library," + SDK + re.sub(r"\.dylib$", ".tbd", t)]
-        for f in sorted(foreign[p]):
-            if ".framework/" in f:
-                cmd += ["-F" + SDK + os.path.dirname(f.split(".framework/")[0]), "-Wl,-reexport_framework," + lib_name(f)]
+        if want_xcode_stubs:
+            src = os.path.join(work_dir, f"GameShim_{game_id}_{name}.m")
+            with open(src, "w", encoding="utf-8") as sf:
+                sf.write(gen_stub_source(name, missing[p], {s: kinds[(p, s)] for s in missing[p]}))
+            cmd = [
+                "xcrun", "-sdk", "iphoneos", "clang", "-fobjc-arc", "-target", "arm64-apple-ios17.0",
+                "-dynamiclib", "-install_name", f"@rpath/libGameShim_{name}.dylib",
+                "-Wno-incompatible-library-redeclaration",
+                "-framework", "Foundation", "-framework", "UIKit",
+            ]
+            if name in base_paths:
+                cmd += ["-Wl,-reexport_library," + base_paths[name]]
             else:
-                cmd += ["-Wl,-reexport_library," + SDK + re.sub(r"\.dylib$", ".tbd", f)]
-        run(*cmd, src, "-o", out_shim)
-        for rp in ("@executable_path/Frameworks", "@loader_path"):
-            subprocess.run(["install_name_tool", "-add_rpath", rp, out_shim], capture_output=True)
-        built_game_shims.append(out_shim)
-        print(f"game shim {name}: {len(missing[p])} stubs, foreign={len(foreign[p])}")
+                t = target_of(p)
+                if t and t.startswith("@rpath/") and container_fw:
+                    base_target = os.path.join(container_fw, os.path.basename(t))
+                    if os.path.exists(base_target):
+                        cmd += ["-Wl,-reexport_library," + base_target]
+                elif t and ".framework/" in t:
+                    cmd += ["-F" + sdk + os.path.dirname(t.split(".framework/")[0]), "-Wl,-reexport_framework," + lib_name(t)]
+                elif t:
+                    cmd += ["-Wl,-reexport_library," + sdk + re.sub(r"\.dylib$", ".tbd", t)]
+            for f in sorted(foreign[p]):
+                if ".framework/" in f:
+                    cmd += ["-F" + sdk + os.path.dirname(f.split(".framework/")[0]), "-Wl,-reexport_framework," + lib_name(f)]
+                else:
+                    cmd += ["-Wl,-reexport_library," + sdk + re.sub(r"\.dylib$", ".tbd", f)]
+            run(*cmd, src, "-o", out_shim)
+            rewrite_load_commands(
+                out_shim,
+                add_rpaths=["@executable_path/Frameworks", "@loader_path"],
+                strip_codesign=True,
+            )
+        else:
+            reexports = []
+            if name in base_exports:
+                reexports.append(f"@executable_path/Frameworks/libShim_{name}.dylib")
+            else:
+                t = target_of(p)
+                if t and t.startswith("@rpath/"):
+                    reexports.append("@executable_path/Frameworks/" + os.path.basename(t))
+                elif t:
+                    reexports.append(t)
+            for f in sorted(foreign[p]):
+                if f not in reexports:
+                    reexports.append(f)
 
-    # 5. Rewrite load commands and rpaths on guest Mach-Os
+            funcs, data_syms, str_syms, objc_cls = [], [], [], set()
+            for sym in sorted(missing[p]):
+                if sym.startswith("_OBJC_EHTYPE_$_"):
+                    continue
+                if sym.startswith("_OBJC_CLASS_$_"):
+                    objc_cls.add(sym[len("_OBJC_CLASS_$_"):])
+                elif sym.startswith("_OBJC_METACLASS_$_"):
+                    objc_cls.add(sym[len("_OBJC_METACLASS_$_"):])
+                elif kinds.get((p, sym), "func") == "data":
+                    if STRING_CONSTANT.search(sym):
+                        str_syms.append(sym)
+                    else:
+                        data_syms.append(sym)
+                else:
+                    funcs.append(sym)
+
+            stub_emitter.emit_stub_dylib(
+                out_shim,
+                install_name=f"@rpath/libGameShim_{name}.dylib",
+                reexports=reexports,
+                functions=funcs,
+                data_symbols=data_syms,
+                string_constants=str_syms,
+                objc_classes=sorted(objc_cls),
+                rpaths=("@executable_path/Frameworks", "@loader_path"),
+                platform="ios",
+                objc_super_lib="@executable_path/Frameworks/libShim_AppKit.dylib",
+                objc_super_class="MCStubObject",
+            )
+        built_game_shims.append(out_shim)
+        emit("shims", f"game shim {name}: {len(missing[p])} stubs, foreign={len(foreign[p])}")
+
+    # 5. Pure-Python rewrite of load commands and rpaths on guest Mach-Os
+    emit("rewrite", "Rewriting Mach-O load commands & rpaths...", 0.72)
     guest_fw_dir = os.path.join(contents, "Frameworks")
     for m in machos:
-        changes = []
+        change_deps = {}
         loader_to_contents = rel_loader(m, contents)
         loader_to_macos = rel_loader(m, macos_dir)
         for dep in deps[m]:
             if dep in needs_game_shim:
-                changes += ["-change", dep, f"@rpath/libGameShim_{lib_name(dep)}.dylib"]
+                change_deps[dep] = f"@rpath/libGameShim_{lib_name(dep)}.dylib"
             elif dep.startswith("/") and lib_name(dep) in base_exports:
-                changes += ["-change", dep, f"@executable_path/Frameworks/libShim_{lib_name(dep)}.dylib"]
+                change_deps[dep] = f"@executable_path/Frameworks/libShim_{lib_name(dep)}.dylib"
             elif dep.startswith("/System/") and ios_path(dep, ios_names) != dep:
-                changes += ["-change", dep, ios_path(dep, ios_names)]
+                change_deps[dep] = ios_path(dep, ios_names)
             elif not dep.startswith("/") and ios_path(dep) != dep:
-                changes += ["-change", dep, ios_path(dep)]
+                change_deps[dep] = ios_path(dep)
             elif dep.startswith("@executable_path/../"):
-                changes += ["-change", dep, dep.replace("@executable_path/../", f"{loader_to_contents}/")]
+                change_deps[dep] = dep.replace("@executable_path/../", f"{loader_to_contents}/")
             elif dep.startswith("@executable_path/"):
-                changes += ["-change", dep, dep.replace("@executable_path/", f"{loader_to_macos}/")]
+                change_deps[dep] = dep.replace("@executable_path/", f"{loader_to_macos}/")
 
-        rpaths = re.findall(r"cmd LC_RPATH\n\s+cmdsize \d+\n\s+path (.+?) \(offset \d+\)", run("otool", "-l", m))
-        for rp in rpaths:
+        change_rpaths = {}
+        for rp in get_rpaths(m):
             if rp == "@executable_path":
                 new = loader_to_macos
             else:
@@ -429,30 +615,45 @@ def main():
                 if new.startswith("@executable_path/"):
                     new = new.replace("@executable_path/", f"{loader_to_macos}/")
             if new != rp:
-                changes += ["-rpath", rp, new]
+                change_rpaths[rp] = new
 
-        own = run("otool", "-D", m).splitlines()[1:]
-        if own and not own[0].startswith("/") and ios_path(own[0]) != own[0]:
-            changes += ["-id", ios_path(own[0])]
-        if changes:
-            run("install_name_tool", *changes, m)
-        for rp in ("@executable_path/Frameworks", rel_loader(m, shims_dir), rel_loader(m, guest_fw_dir)):
-            subprocess.run(["install_name_tool", "-add_rpath", rp, m], capture_output=True)
+        own_id = get_install_name(m)
+        new_id = ios_path(own_id) if (own_id and not own_id.startswith("/") and ios_path(own_id) != own_id) else None
+        effective_deps = [change_deps.get(dep, dep) for dep in deps[m]]
+        uses_rpath = any(dep.startswith("@rpath/") for dep in effective_deps)
+        wanted_rpaths = []
+        if uses_rpath or needs_game_shim:
+            wanted_rpaths.append("@executable_path/Frameworks")
+        if needs_game_shim:
+            wanted_rpaths.append(rel_loader(m, shims_dir))
+        if uses_rpath and os.path.isdir(guest_fw_dir):
+            wanted_rpaths.append(rel_loader(m, guest_fw_dir))
+
+        rewrite_load_commands(
+            m,
+            change_deps=change_deps,
+            change_rpaths=change_rpaths,
+            add_rpaths=wanted_rpaths,
+            new_id=new_id,
+            strip_codesign=True,
+        )
 
     # 6. Sign Mach-Os unless --unsigned
     signed_team = ""
-    if not a.unsigned:
-        team = a.team
-        prof_path = os.path.join(os.path.abspath(a.container), "embedded.mobileprovision")
-        if not team and os.path.exists(prof_path):
+    if not unsigned:
+        t_default = os.environ.get("T") or "/tmp/macos-on-ios"
+        bid = container_bid or f"{os.environ.get('BUNDLE_PREFIX', 'com.example')}.maccontainer"
+        eff_team = team
+        prof_path = os.path.join(os.path.abspath(container), "embedded.mobileprovision") if container else ""
+        if not eff_team and prof_path and os.path.exists(prof_path):
             cms = subprocess.run(["security", "cms", "-D", "-i", prof_path], capture_output=True)
             if cms.returncode == 0:
                 prof = plistlib.loads(cms.stdout)
                 tids = prof.get("TeamIdentifier") or []
                 if tids:
-                    team = tids[0]
-        if not team:
-            sys.exit("Pass --team (or env TEAM) or provide a container with embedded.mobileprovision")
+                    eff_team = tids[0]
+        if not eff_team:
+            raise ValueError("Pass --team (or env TEAM) or provide a container with embedded.mobileprovision")
 
         bin_dir = os.path.join(t_default, "bin")
         os.makedirs(bin_dir, exist_ok=True)
@@ -466,19 +667,21 @@ def main():
             for src in (selfsign_c, selfsign_h, wwdr_h, mac_sign_c)
         )
         if need_build:
-            run("xcrun", "-sdk", "macosx", "clang", "-arch", "arm64", "-Wall", "-Werror",
+            run(
+                "xcrun", "-sdk", "macosx", "clang", "-arch", "arm64", "-Wall", "-Werror",
                 "-I", os.path.join(ROOT, "container"),
                 "-framework", "Security", "-framework", "CoreFoundation",
-                selfsign_c, mac_sign_c, "-o", signer_bin)
-            if a.identity:
-                run("codesign", "-f", "-s", a.identity, signer_bin)
+                selfsign_c, mac_sign_c, "-o", signer_bin,
+            )
+            if identity:
+                run("codesign", "-f", "-s", identity, signer_bin)
 
-        appid = f"{team}.{a.container_bid}"
+        appid = f"{eff_team}.{bid}"
         for m in machos + built_game_shims:
-            if a.p12:
-                run(signer_bin, "--p12", os.path.abspath(a.p12), a.p12_pass, m, team, appid)
+            if p12:
+                run(signer_bin, "--p12", os.path.abspath(p12), p12_pass, m, eff_team, appid)
             else:
-                run(signer_bin, m, a.identity, team, appid)
+                run(signer_bin, m, identity, eff_team, appid)
 
         cs_info = subprocess.run(["codesign", "-dvvv", main_dylib], capture_output=True, text=True)
         cs_text = cs_info.stdout + cs_info.stderr
@@ -486,18 +689,27 @@ def main():
                                 capture_output=True, text=True).stdout
         cs_verify = subprocess.run(["codesign", "-vvvv", "--strict", main_dylib], capture_output=True, text=True)
         if (cs_verify.returncode != 0
-                or f"Identifier={a.container_bid}" not in cs_text
-                or f"TeamIdentifier={team}" not in cs_text
+                or f"Identifier={bid}" not in cs_text
+                or f"TeamIdentifier={eff_team}" not in cs_text
                 or appid not in cs_ent
-                or team not in cs_ent):
-            sys.exit(f"Main dylib signature verification failed for {main_dylib}:\n"
-                     f"{cs_verify.stdout}{cs_verify.stderr}\n{cs_text}\n{cs_ent}")
-        if not a.p12 and "Apple Worldwide Developer Relations Certification Authority" not in cs_text:
-            sys.exit(f"Missing WWDR chain in {main_dylib}:\n{cs_text}")
-        signed_team = team
+                or eff_team not in cs_ent):
+            raise RuntimeError(
+                f"Main dylib signature verification failed for {main_dylib}:\n"
+                f"{cs_verify.stdout}{cs_verify.stderr}\n{cs_text}\n{cs_ent}"
+            )
+        if not p12 and "Apple Worldwide Developer Relations Certification Authority" not in cs_text:
+            raise RuntimeError(f"Missing WWDR chain in {main_dylib}:\n{cs_text}")
+        signed_team = eff_team
+
+    # Optional cover artwork copy into game package root (`cover.jpg` / `cover.png`)
+    if artwork and os.path.isfile(artwork):
+        ext = os.path.splitext(artwork)[1].lower()
+        if ext in (".jpg", ".jpeg", ".png"):
+            dst_ext = ".jpg" if ext in (".jpg", ".jpeg") else ".png"
+            shutil.copy2(artwork, os.path.join(out, f"cover{dst_ext}"))
 
     # 7. Write game_manifest.json
-    redirects = dict(r.split("=", 1) for r in a.redirect)
+    redirects = dict(r.split("=", 1) for r in redirect)
     app_base = os.path.basename(mac_app.rstrip("/"))
     if app_base and app_base != "Mac":
         redirects.setdefault(f"/{app_base}/Contents", f"Documents/Games/{game_id}/Mac/Contents")
@@ -509,30 +721,114 @@ def main():
         "dylib_rel": f"Mac/Contents/MacOS/{exe}.dylib",
         "mac_root_rel": "Mac",
         "entry_offset": entry_offset,
-        "block_network": not a.allow_network,
-        "cold_boot": a.cold_boot,
-        "bounded_reservations": bool(a.bounded_reservations or reservation_sites),
+        "block_network": not allow_network,
+        "cold_boot": cold_boot,
+        "bounded_reservations": bool(bounded_reservations or reservation_sites),
         "reservation_sites": reservation_sites,
         "redirects": redirects,
-        "app_parent_redirect": a.redirect_app_parent or "",
+        "app_parent_redirect": redirect_app_parent or "",
         "signed_team": signed_team,
     }
-    json.dump(manifest, open(os.path.join(out, "game_manifest.json"), "w"), indent=2, ensure_ascii=False)
-    print(f"wrote {out}/game_manifest.json (team={signed_team or 'unsigned'})")
+    with open(os.path.join(out, "game_manifest.json"), "w", encoding="utf-8") as mf:
+        json.dump(manifest, mf, indent=2, ensure_ascii=False)
+    emit("manifest", f"wrote {out}/game_manifest.json (team={signed_team or 'unsigned'})", 0.85)
 
-    # 8. Optional push to iPad container
-    if a.push:
+    # Optional ZIP64 package output
+    zip_path = None
+    if zip_out:
+        zip_path = os.path.abspath(zip_out)
+        create_game_zip(out, zip_path, progress_cb=progress_cb)
+        emit("zip", f"wrote {zip_path}", 0.95)
+
+    # 8. Optional push to iPad container over USB (devicectl)
+    if push:
         udid = os.environ.get("UDID")
         if not udid:
-            sys.exit("UDID env var required for --push")
+            raise ValueError("UDID env var required for --push")
+        bid = container_bid or f"{os.environ.get('BUNDLE_PREFIX', 'com.example')}.maccontainer"
         dest = f"Documents/Games/{game_id}"
-        run("xcrun", "devicectl", "device", "copy", "to",
+        run(
+            "xcrun", "devicectl", "device", "copy", "to",
             "--device", udid,
             "--domain-type", "appDataContainer",
-            "--domain-identifier", a.container_bid,
+            "--domain-identifier", bid,
             "--source", out,
-            "--destination", dest)
-        print(f"pushed {out} -> {a.container_bid}:{dest}")
+            "--destination", dest,
+        )
+        emit("push", f"pushed {out} -> {bid}:{dest}", 1.0)
+
+    shutil.rmtree(work_dir, ignore_errors=True)
+    return {
+        "out_dir": out,
+        "zip_path": zip_path,
+        "manifest": manifest,
+        "macho_count": len(machos),
+        "shim_count": len(built_game_shims),
+        "reservation_sites": len(reservation_sites),
+    }
+
+
+def main(argv=None):
+    t_default = os.environ.get("T") or "/tmp/macos-on-ios"
+    default_bid = f"{os.environ.get('BUNDLE_PREFIX', 'com.example')}.maccontainer"
+    default_container = os.path.join(t_default, default_bid, "MacContainer.app")
+
+    ap = argparse.ArgumentParser(description="Pack a macOS arm64 .app into a MacContainer game package")
+    ap.add_argument("mac_app")
+    ap.add_argument("out_game_dir")
+    ap.add_argument("--container", default=default_container, help="Path to built MacContainer.app")
+    ap.add_argument("--shims-json", default=None, help="Path to base_shims.json (auto-discovers tools/base_shims.json)")
+    ap.add_argument("--sdk-index", default=None, help="Path to offline ios_sdk_index.txt.xz")
+    ap.add_argument("--id", dest="game_id", help="Game ID under Documents/Games/ (default: sanitized exe name)")
+    ap.add_argument("--identity", default=os.environ.get("IDENTITY"))
+    ap.add_argument("--team", default=os.environ.get("TEAM", ""))
+    ap.add_argument("--p12", default=os.environ.get("P12_PATH"), help="PKCS#12 (.p12) file for prompt-free Mac signing")
+    ap.add_argument("--p12-pass", default=os.environ.get("P12_PASS", ""), help="Password for --p12")
+    ap.add_argument("--unsigned", action="store_true", help="Leave Mach-Os unsigned for on-device .p12 signing")
+    ap.add_argument("--no-xcode", action="store_true", help="Force pure-Python zero-Xcode mode (auto-enabled without Xcode)")
+    ap.add_argument("--use-xcode-stubs", action="store_true", help="Compile ObjC stub dylibs with clang instead of pure Python")
+    ap.add_argument("--push", action="store_true", help="Push packed game to UDID MacContainer Documents/Games/<id>")
+    ap.add_argument("--container-bid", default=default_bid)
+    ap.add_argument("--exclude", action="append", default=[])
+    ap.add_argument("--redirect", action="append", default=[])
+    ap.add_argument("--redirect-app-parent")
+    ap.add_argument("--allow-network", action="store_true")
+    ap.add_argument("--cold-boot", action="store_true")
+    ap.add_argument("--bounded-reservations", action="store_true")
+    ap.add_argument("--reservation-divisor", type=int, default=4)
+    ap.add_argument("--zip", dest="zip_out", default=None, help="Also create a ZIP64 archive at this path")
+    ap.add_argument("--artwork", default=None, help="Optional cover image to copy as cover.jpg/.png")
+    a = ap.parse_args(argv)
+
+    try:
+        pack_game_api(
+            a.mac_app,
+            a.out_game_dir,
+            container=a.container,
+            shims_json=a.shims_json,
+            sdk_index=a.sdk_index,
+            game_id=a.game_id,
+            identity=a.identity,
+            team=a.team,
+            p12=a.p12,
+            p12_pass=a.p12_pass,
+            unsigned=a.unsigned,
+            push=a.push,
+            container_bid=a.container_bid,
+            exclude=a.exclude,
+            redirect=a.redirect,
+            redirect_app_parent=a.redirect_app_parent,
+            allow_network=a.allow_network,
+            cold_boot=a.cold_boot,
+            bounded_reservations=a.bounded_reservations,
+            reservation_divisor=a.reservation_divisor,
+            no_xcode=a.no_xcode,
+            use_xcode_stubs=a.use_xcode_stubs,
+            zip_out=a.zip_out,
+            artwork=a.artwork,
+        )
+    except (RuntimeError, ValueError, FileNotFoundError) as exc:
+        sys.exit(str(exc))
 
 
 if __name__ == "__main__":

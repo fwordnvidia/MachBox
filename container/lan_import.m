@@ -18,6 +18,10 @@ extern BOOL MCExtractZip(NSString *zipPath, NSString *destDir, NSString **outErr
 extern void ShimEnhancerReloadSettings(void);
 extern NSString *ShimEnhancerSummary(void);
 extern NSDictionary *ShimGetAutoHDRTelemetry(void);
+extern NSDictionary *ShimGetAudioTelemetry(void);
+extern void ShimAudioReloadSettings(void);
+extern NSDictionary *ShimGetHapticsTelemetry(void);
+extern void ShimHapticsReloadSettings(void);
 extern BOOL ShimPerfHUDIsEnabled(void);
 extern void ShimPerfHUDSetEnabled(BOOL enabled);
 
@@ -177,8 +181,15 @@ static NSDictionary *MCBuildStatusPayload(void) {
         @"frame_cap": [ud stringForKey:@"MCFrameCap"] ?: @"0",
         @"frame_gen": [ud stringForKey:@"MCFrameGenMode"] ?: @"off",
         @"auto_hdr": [ud objectForKey:@"MCAutoHDRMode"] ? [ud stringForKey:@"MCAutoHDRMode"] : ([(ShimGetAutoHDRTelemetry() ?: @{})[@"mode"] isKindOfClass:NSString.class] ? (ShimGetAutoHDRTelemetry() ?: @{})[@"mode"] : @"pumbo"),
+        @"deband": [ud objectForKey:@"MCDebandMode"] ? [ud stringForKey:@"MCDebandMode"] : @"low",
         @"ext_mirror": [ud objectForKey:@"MCExternalMirrorMode"] ? [ud stringForKey:@"MCExternalMirrorMode"] : @"tv_only",
+        @"spatial_audio": [ud objectForKey:@"MCSpatialAudioMode"] ? [ud stringForKey:@"MCSpatialAudioMode"] : @"auto",
+        @"head_tracking": @([ud objectForKey:@"MCHeadTrackingEnabled"] ? [ud boolForKey:@"MCHeadTrackingEnabled"] : NO),
+        @"haptics_mode": [ud objectForKey:@"MCHapticsMode"] ? [ud stringForKey:@"MCHapticsMode"] : @"auto",
+        @"haptics_strength": [ud objectForKey:@"MCHapticsStrength"] ? [ud stringForKey:@"MCHapticsStrength"] : @"medium",
         @"hdr_telemetry": ShimGetAutoHDRTelemetry() ?: @{},
+        @"audio_telemetry": ShimGetAudioTelemetry() ?: @{},
+        @"haptics_telemetry": ShimGetHapticsTelemetry() ?: @{},
         @"perf_hud": @(ShimPerfHUDIsEnabled())
     };
 }
@@ -243,9 +254,29 @@ static NSString *MCHtmlDashboard(void) {
  "<option value='tv_only' data-i18n='ext_tv'>External: TV-Only (Recommended)</option>"
  "<option value='mirror' data-i18n='ext_mir'>External: Async Mirror</option>"
  "<option value='off' data-i18n='ext_off'>External: Off</option></select>"
- "<select id='perf_hud'>"
+ "<select id='deband'>"
+ "<option value='off' data-i18n='db_off'>Debanding: Off</option>"
+ "<option value='low' data-i18n='db_low'>Debanding: Low (Rec)</option>"
+ "<option value='medium' data-i18n='db_med'>Debanding: Medium</option></select></div>"
+ "<div class='row'><select id='spatial_audio'>"
+ "<option value='auto' data-i18n='sa_auto'>Spatial Audio: Auto (Rec)</option>"
+ "<option value='native' data-i18n='sa_nat'>Spatial Audio: Native 7.1</option>"
+ "<option value='off' data-i18n='sa_off'>Spatial Audio: Off (2.0)</option></select>"
+ "<select id='head_tracking'>"
+ "<option value='false' data-i18n='ht_off'>Head Tracking: Off (Fixed)</option>"
+ "<option value='true' data-i18n='ht_on'>Head Tracking: On</option></select></div>"
+ "<div class='row'><select id='haptics_mode'>"
+ "<option value='auto' data-i18n='hp_auto'>Haptics: Auto (Rec)</option>"
+ "<option value='native' data-i18n='hp_nat'>Haptics: Native Rumble</option>"
+ "<option value='audio' data-i18n='hp_aud'>Haptics: Audio Assist</option>"
+ "<option value='off' data-i18n='hp_off'>Haptics: Off</option></select>"
+ "<select id='haptics_strength'>"
+ "<option value='low' data-i18n='hs_low'>Strength: Low</option>"
+ "<option value='medium' data-i18n='hs_med'>Strength: Med (Rec)</option>"
+ "<option value='high' data-i18n='hs_hi'>Strength: High</option></select></div>"
+ "<div class='row'><select id='perf_hud'>"
  "<option value='true' data-i18n='hud_on'>PerfHUD: On</option>"
- "<option value='false' data-i18n='hud_off'>PerfHUD: Off</option></select></div>"
+ "<option value='false' data-i18n='hud_off'>PerfHUD: Off</option></select><div></div></div>"
  "<button onclick='saveCfg()' data-i18n='s3_btn'>Apply to Device</button><div class='muted' id='cfgMsg'></div></div>"
  "</div><script>"
  "const DEF_LANG='__MC_DEF_LANG__';"
@@ -257,6 +288,10 @@ static NSString *MCHtmlDashboard(void) {
  "sh_off:'RCAS锐化: 关闭',sh_med:'RCAS锐化: 适中(超分)',sh_hi:'RCAS锐化: 清晰(全局)',"
  "tp_on:'时间超分透传: 优先原生(开)',tp_off:'时间超分透传: 关闭',fc_0:'锁帧: 不限',"
  "fg_off:'插帧: 关闭',fg_2x:'插帧: 光流 2×',hdr_off:'HDR: 关闭',hdr_nhdr:'HDR: NHDR 原味',hdr_pumbo:'HDR: Pumbo 均衡',hdr_bt:'HDR: BT.2446A 鲜明',"
+ "db_off:'去色带: 关闭',db_low:'去色带: 低 (推荐)',db_med:'去色带: 中',"
+ "sa_auto:'空间音频: 自动 7.1/HRTF (推荐)',sa_nat:'空间音频: 仅原生多声道',sa_off:'空间音频: 关闭 (2.0)',ht_off:'头部追踪: 关闭 (固定声场)',ht_on:'头部追踪: 开启',"
+ "hp_auto:'Taptic触感: 自动 (推荐)',hp_nat:'Taptic触感: 仅原生震动',hp_aud:'Taptic触感: 音频辅助',hp_off:'Taptic触感: 关闭',"
+ "hs_low:'触感强度: 弱 (55%)',hs_med:'触感强度: 中 (85% 推荐)',hs_hi:'触感强度: 强 (100%)',"
  "ext_tv:'外屏: 电视独占 (推荐)',ext_mir:'外屏: 镜像外屏 (双屏)',ext_off:'外屏: 关闭',hud_on:'性能 HUD: 开启',hud_off:'性能 HUD: 关闭',"
  "uploading:'上传中',imported:'导入成功: ',failed:'失败: ',importing:'导入中...',cert_ok:'证书已加载: ',saved:'已保存',btn:'English'},"
  "en:{title:'MacContainer LAN Companion',subtitle:'Push packed game bundles (.zip), .p12 signing certs, and graphics presets wirelessly from Mac / Windows / Android without Xcode.',"
@@ -266,6 +301,10 @@ static NSString *MCHtmlDashboard(void) {
  "sh_off:'RCAS: Off',sh_med:'RCAS: Medium (Scaled)',sh_hi:'RCAS: High (Global)',"
  "tp_on:'MFX-T Passthrough: Prefer Native',tp_off:'MFX-T Passthrough: Off',fc_0:'Frame Cap: Unlimited',"
  "fg_off:'Frame Gen: Off',fg_2x:'Frame Gen: Optical Flow 2x',hdr_off:'Auto HDR: Off',hdr_nhdr:'HDR: NHDR Pure',hdr_pumbo:'HDR: Pumbo Balanced',hdr_bt:'HDR: BT.2446A Vivid',"
+ "db_off:'Debanding: Off',db_low:'Debanding: Low (Rec)',db_med:'Debanding: Medium',"
+ "sa_auto:'Spatial Audio: Auto 7.1/HRTF (Rec)',sa_nat:'Spatial Audio: Native Only',sa_off:'Spatial Audio: Off (2.0)',ht_off:'Head Tracking: Off (Fixed)',ht_on:'Head Tracking: On',"
+ "hp_auto:'Haptics: Auto (Rec)',hp_nat:'Haptics: Native Rumble',hp_aud:'Haptics: Audio Assist',hp_off:'Haptics: Off',"
+ "hs_low:'Strength: Low',hs_med:'Strength: Med (Rec)',hs_hi:'Strength: High',"
  "ext_tv:'External: TV-Only (Recommended)',ext_mir:'External: Async Mirror',ext_off:'External: Off',hud_on:'PerfHUD: On',hud_off:'PerfHUD: Off',"
  "uploading:'Uploading',imported:'Imported: ',failed:'Failed: ',importing:'Importing...',cert_ok:'Certificate loaded: ',saved:'Saved',btn:'中文'}"
  "};"
@@ -286,7 +325,12 @@ static NSString *MCHtmlDashboard(void) {
  "document.getElementById('frame_gen').value=j.frame_gen||'off';"
  "let h=j.auto_hdr||'pumbo';if(h==='soft')h='nhdr';else if(h==='standard'||h==='on'||h==='1')h='pumbo';else if(h==='vivid')h='bt2446a';"
  "document.getElementById('auto_hdr').value=h;"
+ "document.getElementById('deband').value=j.deband||'low';"
  "document.getElementById('ext_mirror').value=(j.ext_mirror==='on'?'mirror':(j.ext_mirror||'tv_only'));"
+ "document.getElementById('spatial_audio').value=j.spatial_audio||'auto';"
+ "document.getElementById('head_tracking').value=j.head_tracking?'true':'false';"
+ "document.getElementById('haptics_mode').value=j.haptics_mode||'auto';"
+ "document.getElementById('haptics_strength').value=j.haptics_strength||'medium';"
  "document.getElementById('perf_hud').value=j.perf_hud?'true':'false';}"
  "async function uploadGame(){const f=document.getElementById('gameZip').files[0];if(!f)return;"
  "const m=document.getElementById('gameMsg');m.textContent=tr('uploading')+' ('+Math.round(f.size/1048576)+' MB)...';"
@@ -297,7 +341,7 @@ static NSString *MCHtmlDashboard(void) {
  "const m=document.getElementById('p12Msg');m.textContent=tr('importing');"
  "const r=await fetch('/api/import/p12',{method:'POST',headers:{'Content-Type':'application/octet-stream','X-P12-Password':pw},body:f});"
  "const j=await r.json();m.textContent=j.ok?(tr('cert_ok')+j.team):(tr('failed')+j.error);refresh();}"
- "async function saveCfg(){const body={upscale:document.getElementById('upscale').value,sharpness:document.getElementById('sharpness').value,temporal_passthrough:document.getElementById('temporal_passthrough').value==='true',frame_cap:document.getElementById('frame_cap').value,frame_gen:document.getElementById('frame_gen').value,auto_hdr:document.getElementById('auto_hdr').value,ext_mirror:document.getElementById('ext_mirror').value,perf_hud:document.getElementById('perf_hud').value==='true'};"
+ "async function saveCfg(){const body={upscale:document.getElementById('upscale').value,sharpness:document.getElementById('sharpness').value,temporal_passthrough:document.getElementById('temporal_passthrough').value==='true',frame_cap:document.getElementById('frame_cap').value,frame_gen:document.getElementById('frame_gen').value,auto_hdr:document.getElementById('auto_hdr').value,deband:document.getElementById('deband').value,ext_mirror:document.getElementById('ext_mirror').value,spatial_audio:document.getElementById('spatial_audio').value,head_tracking:document.getElementById('head_tracking').value==='true',haptics_mode:document.getElementById('haptics_mode').value,haptics_strength:document.getElementById('haptics_strength').value,perf_hud:document.getElementById('perf_hud').value==='true'};"
  "const r=await fetch('/api/config',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});"
  "const j=await r.json();document.getElementById('cfgMsg').textContent=j.ok?tr('saved'):tr('failed');refresh();}"
  "applyLang();refresh();</script></body></html>";
@@ -536,10 +580,17 @@ static void MCHandleConfigPost(int fd, NSString *bodyPath) {
         if (obj[@"frame_cap"]) [ud setObject:[NSString stringWithFormat:@"%@", obj[@"frame_cap"]] forKey:@"MCFrameCap"];
         if ([obj[@"frame_gen"] isKindOfClass:NSString.class]) [ud setObject:obj[@"frame_gen"] forKey:@"MCFrameGenMode"];
         if ([obj[@"auto_hdr"] isKindOfClass:NSString.class]) [ud setObject:obj[@"auto_hdr"] forKey:@"MCAutoHDRMode"];
+        if ([obj[@"deband"] isKindOfClass:NSString.class]) [ud setObject:obj[@"deband"] forKey:@"MCDebandMode"];
         if ([obj[@"ext_mirror"] isKindOfClass:NSString.class]) [ud setObject:obj[@"ext_mirror"] forKey:@"MCExternalMirrorMode"];
+        if ([obj[@"spatial_audio"] isKindOfClass:NSString.class]) [ud setObject:obj[@"spatial_audio"] forKey:@"MCSpatialAudioMode"];
+        if (obj[@"head_tracking"] != nil) [ud setBool:[obj[@"head_tracking"] boolValue] forKey:@"MCHeadTrackingEnabled"];
+        if ([obj[@"haptics_mode"] isKindOfClass:NSString.class]) [ud setObject:obj[@"haptics_mode"] forKey:@"MCHapticsMode"];
+        if ([obj[@"haptics_strength"] isKindOfClass:NSString.class]) [ud setObject:obj[@"haptics_strength"] forKey:@"MCHapticsStrength"];
         if (obj[@"perf_hud"] != nil) ShimPerfHUDSetEnabled([obj[@"perf_hud"] boolValue]);
         [ud synchronize];
         ShimEnhancerReloadSettings();
+        ShimAudioReloadSettings();
+        ShimHapticsReloadSettings();
         [NSNotificationCenter.defaultCenter postNotificationName:MCLanServerDidImportNotification
                                                             object:nil
                                                           userInfo:@{@"type": @"config"}];

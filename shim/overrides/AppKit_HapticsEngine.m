@@ -1,0 +1,797 @@
+// Singleton Core Haptics engine + virtual GCController.haptics proxy for iPhone Taptic Engine.
+// External physical controllers and iPads without Taptic Engine pass through untouched.
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#import <CoreHaptics/CoreHaptics.h>
+#import <GameController/GameController.h>
+#import <dlfcn.h>
+#import <math.h>
+#import <pthread.h>
+#import <stdatomic.h>
+#import <time.h>
+
+#import "HapticsCore.h"
+
+#define EXPORT __attribute__((visibility("default")))
+
+typedef void (*ShimAudioNotifyFn)(uint64_t nowMs);
+typedef int (*ShimAudioPollFn)(float *outIntensity, float *outSharpness);
+
+static inline uint64_t ShimHapticsNowMs(void) {
+    struct timespec ts = {0};
+    clock_gettime(CLOCK_UPTIME_RAW, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static ShimHapticsMode ShimReadHapticsModePref(void) {
+    const char *env = getenv("SHIM_HAPTICS_MODE");
+    NSString *s = nil;
+    if (env && env[0]) {
+        s = [[NSString stringWithUTF8String:env] lowercaseString];
+    } else {
+        NSString *ud = [NSUserDefaults.standardUserDefaults stringForKey:@"MCHapticsMode"];
+        s = ud ? [ud lowercaseString] : @"auto";
+    }
+    if ([s isEqualToString:@"off"] || [s isEqualToString:@"0"] || [s isEqualToString:@"false"]) return SHIM_HAPTICS_OFF;
+    if ([s isEqualToString:@"native"] || [s isEqualToString:@"native_only"]) return SHIM_HAPTICS_NATIVE_ONLY;
+    if ([s isEqualToString:@"audio"] || [s isEqualToString:@"audio_assist"]) return SHIM_HAPTICS_AUDIO_ASSIST;
+    return SHIM_HAPTICS_AUTO;
+}
+
+static ShimHapticsStrength ShimReadHapticsStrengthPref(void) {
+    const char *env = getenv("SHIM_HAPTICS_STRENGTH");
+    NSString *s = nil;
+    if (env && env[0]) {
+        s = [[NSString stringWithUTF8String:env] lowercaseString];
+    } else {
+        NSString *ud = [NSUserDefaults.standardUserDefaults stringForKey:@"MCHapticsStrength"];
+        s = ud ? [ud lowercaseString] : @"medium";
+    }
+    if ([s isEqualToString:@"low"] || [s isEqualToString:@"weak"]) return SHIM_HAPTICS_STRENGTH_LOW;
+    if ([s isEqualToString:@"high"] || [s isEqualToString:@"strong"]) return SHIM_HAPTICS_STRENGTH_HIGH;
+    return SHIM_HAPTICS_STRENGTH_MEDIUM;
+}
+
+static NSString *ShimSanitizedProfileName(NSString *raw) {
+    if (!raw.length) return @"default";
+    NSMutableString *out = [NSMutableString new];
+    for (NSUInteger i = 0; i < raw.length; i++) {
+        unichar c = [raw characterAtIndex:i];
+        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '.' || c == '_' || c == '-') {
+            [out appendFormat:@"%C", c];
+        } else {
+            [out appendString:@"_"];
+        }
+    }
+    NSString *trimmed = [out stringByReplacingOccurrencesOfString:@".." withString:@"_"];
+    return trimmed.length ? trimmed : @"default";
+}
+
+static NSString *ShimHapticsProfileDirPath(void) {
+    NSString *appSup = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject;
+    if (!appSup.length) appSup = NSTemporaryDirectory();
+    return [[appSup stringByAppendingPathComponent:@"MacContainer"] stringByAppendingPathComponent:@"haptics_profiles"];
+}
+
+@interface ShimHapticsManager : NSObject {
+@public
+    pthread_mutex_t _lock;
+    ShimDualMotorState _motorState;
+    ShimHapticFingerprintRule _fpRules[SHIM_HAPTICS_MAX_FINGERPRINTS];
+    uint32_t _fpCount;
+}
+@property (nonatomic, strong, nullable) CHHapticEngine *engine;
+@property (nonatomic, strong, nullable) id<CHHapticAdvancedPatternPlayer> bedPlayer;
+@property (nonatomic) BOOL engineRunning;
+@property (nonatomic) BOOL bedPlaying;
+@property (nonatomic) BOOL supportsHardwareHaptics;
+@property (nonatomic) ShimHapticsMode mode;
+@property (nonatomic) ShimHapticsStrength strength;
+@property (nonatomic, strong) NSMutableArray<CHHapticPattern *> *fpPatterns;
+@property (nonatomic, strong) dispatch_queue_t queue;
+@property (nonatomic, strong, nullable) dispatch_source_t tickTimer;
+@property (nonatomic) BOOL timerRunning;
+@property (nonatomic) uint64_t lastNativeRumbleMs;
+@property (nonatomic) uint64_t lastActionButtonMs;
+@property (nonatomic) uint64_t totalAudioFires;
+@property (nonatomic) uint64_t totalNativeFires;
+@property (nonatomic) uint64_t totalFingerprintFires;
+@property (nonatomic, copy) NSString *lastTriggerSource;
+@property (nonatomic, copy) NSString *loadedProfileId;
+
++ (instancetype)shared;
+- (void)reloadSettingsAndProfiles;
+- (void)playButtonKind:(ShimHapticsButtonKind)kind value:(float)value;
+- (void)submitMotorIsRight:(BOOL)isRight isTrigger:(BOOL)isTrigger intensity:(float)intensity durationMs:(uint64_t)durationMs;
+- (NSDictionary *)telemetrySnapshot;
+@end
+
+@implementation ShimHapticsManager
+
++ (instancetype)shared {
+    static ShimHapticsManager *inst = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        inst = [[ShimHapticsManager alloc] init];
+    });
+    return inst;
+}
+
+- (instancetype)init {
+    if ((self = [super init])) {
+        pthread_mutex_init(&_lock, NULL);
+        shim_dual_motor_reset(&_motorState);
+        _fpPatterns = [NSMutableArray new];
+        _supportsHardwareHaptics = CHHapticEngine.capabilitiesForHardware.supportsHaptics;
+        _queue = dispatch_queue_create("com.macosgametoios.haptics", DISPATCH_QUEUE_SERIAL);
+        _lastTriggerSource = @"idle";
+        _loadedProfileId = @"";
+        [self reloadSettingsAndProfiles];
+    }
+    return self;
+}
+
+- (void)dealloc {
+    pthread_mutex_destroy(&_lock);
+}
+
+- (ShimAudioNotifyFn)resolveAudioNotify {
+    static ShimAudioNotifyFn fn = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        fn = (ShimAudioNotifyFn)dlsym(RTLD_DEFAULT, "ShimAudioNotifyActionButton");
+    });
+    return fn;
+}
+
+- (ShimAudioPollFn)resolveAudioPoll {
+    static ShimAudioPollFn fn = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        fn = (ShimAudioPollFn)dlsym(RTLD_DEFAULT, "ShimAudioPollTransientImpulse");
+    });
+    return fn;
+}
+
+- (void)ensureEngineReadyLocked {
+    if (!self.supportsHardwareHaptics) return;
+    if (!self.engine) {
+        NSError *err = nil;
+        CHHapticEngine *eng = [[CHHapticEngine alloc] initAndReturnError:&err];
+        if (!eng || err) {
+            NSLog(@"SHIM CoreHaptics init error: %@", err);
+            return;
+        }
+        eng.playsHapticsOnly = YES;
+        eng.autoShutdownEnabled = YES;
+        __weak typeof(self) weakSelf = self;
+        eng.resetHandler = ^{
+            dispatch_async(weakSelf.queue, ^{
+                __strong typeof(weakSelf) s = weakSelf;
+                if (!s) return;
+                pthread_mutex_lock(&s->_lock);
+                s.engineRunning = NO;
+                s.bedPlaying = NO;
+                s.bedPlayer = nil;
+                NSError *sErr = nil;
+                if ([s.engine startAndReturnError:&sErr]) {
+                    s.engineRunning = YES;
+                }
+                pthread_mutex_unlock(&s->_lock);
+            });
+        };
+        eng.stoppedHandler = ^(CHHapticEngineStoppedReason reason) {
+            (void)reason;
+            __strong typeof(weakSelf) s = weakSelf;
+            if (!s) return;
+            pthread_mutex_lock(&s->_lock);
+            s.engineRunning = NO;
+            s.bedPlaying = NO;
+            pthread_mutex_unlock(&s->_lock);
+        };
+        self.engine = eng;
+    }
+
+    if (!self.engineRunning) {
+        NSError *err = nil;
+        if ([self.engine startAndReturnError:&err]) {
+            self.engineRunning = YES;
+        }
+    }
+
+    if (self.engine && !self.bedPlayer) {
+        CHHapticEventParameter *pInt = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:0.5f];
+        CHHapticEventParameter *pShp = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:0.25f];
+        CHHapticEvent *ev = [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous
+                                                           parameters:@[pInt, pShp]
+                                                         relativeTime:0.0
+                                                             duration:600.0];
+        NSError *err = nil;
+        CHHapticPattern *pat = [[CHHapticPattern alloc] initWithEvents:@[ev] parameters:@[] error:&err];
+        if (pat && !err) {
+            id<CHHapticAdvancedPatternPlayer> player = [self.engine createAdvancedPlayerWithPattern:pat error:&err];
+            if (player && !err) {
+                player.loopEnabled = YES;
+                self.bedPlayer = player;
+            }
+        }
+    }
+}
+
+- (void)playOneShotTransientLockedWithIntensity:(float)intensity sharpness:(float)sharpness {
+    if (!self.supportsHardwareHaptics || self.mode == SHIM_HAPTICS_OFF) return;
+    float amp = shim_haptics_clamp01(intensity);
+    float shp = shim_haptics_clamp01(sharpness);
+    if (amp < 0.03f) return;
+
+    [self ensureEngineReadyLocked];
+    if (!self.engine || !self.engineRunning) return;
+
+    CHHapticEventParameter *pInt = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:amp];
+    CHHapticEventParameter *pShp = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:shp];
+    CHHapticEvent *ev = [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticTransient
+                                                       parameters:@[pInt, pShp]
+                                                     relativeTime:0.0];
+    NSError *err = nil;
+    CHHapticPattern *pat = [[CHHapticPattern alloc] initWithEvents:@[ev] parameters:@[] error:&err];
+    if (pat && !err) {
+        id<CHHapticPatternPlayer> p = [self.engine createPlayerWithPattern:pat error:&err];
+        if (p && !err) {
+            [p startAtTime:CHHapticTimeImmediate error:nil];
+        }
+    }
+}
+
+- (void)playPatternLocked:(CHHapticPattern *)pat {
+    if (!pat || !self.supportsHardwareHaptics || self.mode == SHIM_HAPTICS_OFF) return;
+    [self ensureEngineReadyLocked];
+    if (!self.engine || !self.engineRunning) return;
+    NSError *err = nil;
+    id<CHHapticPatternPlayer> p = [self.engine createPlayerWithPattern:pat error:&err];
+    if (p && !err) {
+        [p startAtTime:CHHapticTimeImmediate error:nil];
+    }
+}
+
+- (void)stopBedLocked {
+    if (self.bedPlayer && self.bedPlaying) {
+        [self.bedPlayer stopAtTime:CHHapticTimeImmediate error:nil];
+    }
+    self.bedPlaying = NO;
+}
+
+- (void)ensureTickTimerRunningLocked {
+    if (self.timerRunning || !self.supportsHardwareHaptics || self.mode == SHIM_HAPTICS_OFF) return;
+    if (!self.tickTimer) {
+        dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self.queue);
+        dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 0), 16ULL * NSEC_PER_MSEC, 2ULL * NSEC_PER_MSEC);
+        __weak typeof(self) weakSelf = self;
+        dispatch_source_set_event_handler(t, ^{
+            [weakSelf onTick];
+        });
+        self.tickTimer = t;
+    }
+    self.timerRunning = YES;
+    dispatch_resume(self.tickTimer);
+}
+
+- (void)onTick {
+    pthread_mutex_lock(&_lock);
+    uint64_t nowMs = ShimHapticsNowMs();
+    ShimHapticsMode mode = self.mode;
+    ShimHapticsStrength strength = self.strength;
+
+    if (!self.supportsHardwareHaptics || mode == SHIM_HAPTICS_OFF) {
+        [self stopBedLocked];
+        if (self.tickTimer && self.timerRunning) {
+            dispatch_suspend(self.tickTimer);
+            self.timerRunning = NO;
+        }
+        pthread_mutex_unlock(&_lock);
+        return;
+    }
+
+    /* Check Level-3 button-gated audio transient fallback if appropriate */
+    ShimAudioPollFn pollFn = [self resolveAudioPoll];
+    float tInt = 0.0f, tSharp = 0.0f;
+    if (pollFn && pollFn(&tInt, &tSharp)) {
+        BOOL allowAudio = (mode == SHIM_HAPTICS_AUDIO_ASSIST) ||
+                          (mode == SHIM_HAPTICS_AUTO && (self.lastNativeRumbleMs == 0ULL || nowMs > self.lastNativeRumbleMs + 1200ULL));
+        if (allowAudio) {
+            float scale = shim_haptics_strength_scale(strength);
+            [self playOneShotTransientLockedWithIntensity:tInt * scale sharpness:tSharp];
+            self.totalAudioFires += 1ULL;
+            self.lastTriggerSource = @"audio_transient";
+        }
+    }
+
+    ShimDualLayerCmd cmd;
+    shim_dual_motor_step(&_motorState, strength, nowMs, &cmd);
+
+    if (cmd.contIntensity > 0.01f) {
+        [self ensureEngineReadyLocked];
+        if (self.bedPlayer && self.engineRunning) {
+            CHHapticDynamicParameter *dpInt = [[CHHapticDynamicParameter alloc] initWithParameterID:CHHapticDynamicParameterIDHapticIntensityControl
+                                                                                              value:cmd.contIntensity
+                                                                                       relativeTime:0.0];
+            CHHapticDynamicParameter *dpShp = [[CHHapticDynamicParameter alloc] initWithParameterID:CHHapticDynamicParameterIDHapticSharpnessControl
+                                                                                              value:cmd.contSharpness
+                                                                                       relativeTime:0.0];
+            if (!self.bedPlaying) {
+                [self.bedPlayer startAtTime:CHHapticTimeImmediate error:nil];
+                self.bedPlaying = YES;
+            }
+            [self.bedPlayer sendParameters:@[dpInt, dpShp] atTime:CHHapticTimeImmediate error:nil];
+        }
+    } else {
+        [self stopBedLocked];
+    }
+
+    if (cmd.emitTransient && cmd.transientIntensity >= 0.05f) {
+        [self playOneShotTransientLockedWithIntensity:cmd.transientIntensity sharpness:cmd.transientSharpness];
+    }
+
+    BOOL audioWindowActive = (self.lastActionButtonMs != 0ULL && nowMs <= self.lastActionButtonMs + 280ULL) &&
+                             (mode == SHIM_HAPTICS_AUTO || mode == SHIM_HAPTICS_AUDIO_ASSIST);
+    if (!cmd.anyActive && !audioWindowActive && self.tickTimer && self.timerRunning) {
+        dispatch_suspend(self.tickTimer);
+        self.timerRunning = NO;
+    }
+    pthread_mutex_unlock(&_lock);
+}
+
+- (void)loadLocalProfilesLocked {
+    _fpCount = 0;
+    [self.fpPatterns removeAllObjects];
+    self.loadedProfileId = @"";
+
+    NSString *dir = ShimHapticsProfileDirPath();
+    NSString *bid = NSBundle.mainBundle.bundleIdentifier;
+    if (!bid.length) bid = @"default";
+
+    NSArray<NSString *> *candidates = @[
+        [dir stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.json", ShimSanitizedProfileName(bid)]],
+        [dir stringByAppendingPathComponent:@"default.json"],
+    ];
+    for (NSString *path in candidates) {
+        NSData *data = [NSData dataWithContentsOfFile:path];
+        if (!data) continue;
+        id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+        NSArray *rules = nil;
+        if ([obj isKindOfClass:NSDictionary.class] && [obj[@"rules"] isKindOfClass:NSArray.class]) {
+            rules = obj[@"rules"];
+        } else if ([obj isKindOfClass:NSArray.class]) {
+            rules = obj;
+        }
+        if (!rules.count) continue;
+
+        for (id item in rules) {
+            if (_fpCount >= SHIM_HAPTICS_MAX_FINGERPRINTS) break;
+            if (![item isKindOfClass:NSDictionary.class]) continue;
+            NSDictionary *rd = (NSDictionary *)item;
+
+            CHHapticPattern *pat = nil;
+            id ahap = rd[@"ahap"];
+            if ([ahap isKindOfClass:NSDictionary.class]) {
+                pat = [[CHHapticPattern alloc] initWithDictionary:ahap error:nil];
+            } else if ([ahap isKindOfClass:NSString.class]) {
+                NSString *fn = (NSString *)ahap;
+                if (![fn containsString:@"/"] && ![fn containsString:@"\\"] && ![fn containsString:@".."] && fn.length > 0) {
+                    NSData *ad = [NSData dataWithContentsOfFile:[dir stringByAppendingPathComponent:fn]];
+                    id adObj = ad ? [NSJSONSerialization JSONObjectWithData:ad options:0 error:nil] : nil;
+                    if ([adObj isKindOfClass:NSDictionary.class]) {
+                        pat = [[CHHapticPattern alloc] initWithDictionary:adObj error:nil];
+                    }
+                }
+            }
+            if (!pat) continue;
+
+            ShimHapticFingerprintRule *r = &_fpRules[_fpCount];
+            memset(r, 0, sizeof(*r));
+            r->minLeft = rd[@"min_left"] ? [rd[@"min_left"] floatValue] : 0.0f;
+            r->maxLeft = rd[@"max_left"] ? [rd[@"max_left"] floatValue] : 1.0f;
+            r->minRight = rd[@"min_right"] ? [rd[@"min_right"] floatValue] : 0.0f;
+            r->maxRight = rd[@"max_right"] ? [rd[@"max_right"] floatValue] : 1.0f;
+            r->cooldownMs = rd[@"cooldown_ms"] ? (uint64_t)MAX(20LL, [rd[@"cooldown_ms"] longLongValue]) : 90ULL;
+            [self.fpPatterns addObject:pat];
+            _fpCount++;
+        }
+        if (_fpCount > 0) {
+            self.loadedProfileId = path.lastPathComponent;
+            break;
+        }
+    }
+}
+
+- (void)reloadSettingsAndProfiles {
+    pthread_mutex_lock(&_lock);
+    self.mode = ShimReadHapticsModePref();
+    self.strength = ShimReadHapticsStrengthPref();
+    [self loadLocalProfilesLocked];
+    if (self.mode == SHIM_HAPTICS_OFF) {
+        shim_dual_motor_reset(&_motorState);
+        [self stopBedLocked];
+    }
+    pthread_mutex_unlock(&_lock);
+}
+
+- (void)playButtonKind:(ShimHapticsButtonKind)kind value:(float)value {
+    float scale = 1.0f;
+    ShimHapticsMode mode = SHIM_HAPTICS_AUTO;
+    BOOL supports = NO;
+
+    pthread_mutex_lock(&_lock);
+    mode = self.mode;
+    scale = shim_haptics_strength_scale(self.strength);
+    supports = self.supportsHardwareHaptics;
+    if (supports && mode != SHIM_HAPTICS_OFF) {
+        uint64_t nowMs = ShimHapticsNowMs();
+        if (kind == SHIM_HBTN_FACE || kind == SHIM_HBTN_SHOULDER || kind == SHIM_HBTN_TRIGGER || kind == SHIM_HBTN_STICK) {
+            self.lastActionButtonMs = nowMs;
+            ShimAudioNotifyFn notifyFn = [self resolveAudioNotify];
+            if (notifyFn) notifyFn(nowMs);
+            if (mode == SHIM_HAPTICS_AUTO || mode == SHIM_HAPTICS_AUDIO_ASSIST) {
+                [self ensureTickTimerRunningLocked];
+            }
+        }
+
+        float baseInt = 0.45f;
+        float sharp = 0.75f;
+        switch (kind) {
+            case SHIM_HBTN_SHOULDER: baseInt = 0.62f; sharp = 0.92f; break;
+            case SHIM_HBTN_TRIGGER:  baseInt = 0.78f; sharp = 0.48f; break;
+            case SHIM_HBTN_STICK:    baseInt = 0.68f; sharp = 0.60f; break;
+            case SHIM_HBTN_FACE:     baseInt = 0.46f; sharp = 0.78f; break;
+            case SHIM_HBTN_DPAD:     baseInt = 0.42f; sharp = 0.72f; break;
+            case SHIM_HBTN_MENU:     baseInt = 0.45f; sharp = 0.65f; break;
+        }
+        float v = shim_haptics_clamp01(value);
+        [self playOneShotTransientLockedWithIntensity:(baseInt * (0.45f + 0.55f * v) * scale) sharpness:sharp];
+    }
+    pthread_mutex_unlock(&_lock);
+}
+
+- (void)submitMotorIsRight:(BOOL)isRight isTrigger:(BOOL)isTrigger intensity:(float)intensity durationMs:(uint64_t)durationMs {
+    pthread_mutex_lock(&_lock);
+    if (!self.supportsHardwareHaptics || self.mode == SHIM_HAPTICS_OFF || self.mode == SHIM_HAPTICS_AUDIO_ASSIST) {
+        pthread_mutex_unlock(&_lock);
+        return;
+    }
+
+    uint64_t nowMs = ShimHapticsNowMs();
+    shim_dual_motor_set(&_motorState, isRight ? 1 : 0, isTrigger ? 1 : 0, intensity, durationMs, nowMs);
+
+    if (intensity >= 0.02f) {
+        self.lastNativeRumbleMs = nowMs;
+        self.totalNativeFires += 1ULL;
+
+        int fpIdx = shim_haptics_match_fingerprint(_fpRules, _fpCount, _motorState.leftMotor, _motorState.rightMotor, nowMs);
+        if (fpIdx >= 0 && (NSUInteger)fpIdx < self.fpPatterns.count) {
+            [self playPatternLocked:self.fpPatterns[(NSUInteger)fpIdx]];
+            self.totalFingerprintFires += 1ULL;
+            self.lastTriggerSource = @"fingerprint_ahap";
+        } else {
+            self.lastTriggerSource = @"native_rumble";
+        }
+    }
+    [self ensureTickTimerRunningLocked];
+    pthread_mutex_unlock(&_lock);
+}
+
+- (NSDictionary *)telemetrySnapshot {
+    pthread_mutex_lock(&_lock);
+    NSString *modeKey = @"auto";
+    if (self.mode == SHIM_HAPTICS_OFF) modeKey = @"off";
+    else if (self.mode == SHIM_HAPTICS_NATIVE_ONLY) modeKey = @"native";
+    else if (self.mode == SHIM_HAPTICS_AUDIO_ASSIST) modeKey = @"audio";
+
+    NSString *strKey = @"medium";
+    if (self.strength == SHIM_HAPTICS_STRENGTH_LOW) strKey = @"low";
+    else if (self.strength == SHIM_HAPTICS_STRENGTH_HIGH) strKey = @"high";
+
+    NSDictionary *snap = @{
+        @"supports_taptic": @(self.supportsHardwareHaptics),
+        @"mode": modeKey,
+        @"strength": strKey,
+        @"last_source": self.lastTriggerSource ?: @"idle",
+        @"profile_loaded": self.loadedProfileId ?: @"",
+        @"fingerprint_rules": @(_fpCount),
+        @"native_fires": @(self.totalNativeFires),
+        @"audio_fires": @(self.totalAudioFires),
+        @"fingerprint_fires": @(self.totalFingerprintFires),
+    };
+    pthread_mutex_unlock(&_lock);
+    return snap;
+}
+
+@end
+
+#pragma mark - Virtual GCDeviceHaptics / CHHapticEngine / CHHapticPatternPlayer Proxy
+
+@interface ShimVirtualHapticPlayerProxy : NSObject <CHHapticAdvancedPatternPlayer>
+@property (nonatomic) BOOL isRightMotor;
+@property (nonatomic) BOOL isTriggerMotor;
+@property (nonatomic) float baseIntensity;
+@property (nonatomic) uint64_t durationMs;
+@property (nonatomic) BOOL playing;
+@property (nonatomic) BOOL isPaused;
+@property (atomic, readwrite) BOOL isMuted;
+@property (atomic, readwrite) BOOL loopEnabled;
+@property (atomic, readwrite) NSTimeInterval loopEnd;
+@property (atomic, readwrite) float playbackRate;
+@property (atomic, readwrite, nullable) CHHapticAdvancedPatternPlayerCompletionHandler completionHandler;
+@end
+
+@implementation ShimVirtualHapticPlayerProxy
+@synthesize isMuted = _isMuted;
+
+- (instancetype)initWithPattern:(CHHapticPattern *)pattern isRight:(BOOL)isRight isTrigger:(BOOL)isTrigger {
+    if ((self = [super init])) {
+        _isRightMotor = isRight;
+        _isTriggerMotor = isTrigger;
+        _baseIntensity = 0.65f;
+        _durationMs = 200ULL;
+        _playbackRate = 1.0f;
+
+        if (pattern) {
+            NSDictionary *dict = [pattern exportDictionaryAndReturnError:nil];
+            NSArray *events = [dict isKindOfClass:NSDictionary.class] ? dict[@"Pattern"] : nil;
+            double maxEnd = 0.0;
+            float maxInt = 0.0f;
+            if ([events isKindOfClass:NSArray.class]) {
+                for (id entry in events) {
+                    if (![entry isKindOfClass:NSDictionary.class]) continue;
+                    NSDictionary *ev = entry[@"Event"];
+                    if (![ev isKindOfClass:NSDictionary.class]) continue;
+                    double t = [ev[@"Time"] doubleValue];
+                    double dur = ev[@"EventDuration"] ? [ev[@"EventDuration"] doubleValue] : 0.06;
+                    if (!isfinite(dur) || dur > 5.0) dur = 5.0;
+                    if (t + dur > maxEnd) maxEnd = t + dur;
+                    NSArray *params = ev[@"EventParameters"];
+                    if ([params isKindOfClass:NSArray.class]) {
+                        for (id p in params) {
+                            if (![p isKindOfClass:NSDictionary.class]) continue;
+                            if ([p[@"ParameterID"] isEqualToString:@"HapticIntensity"]) {
+                                float v = [p[@"ParameterValue"] floatValue];
+                                if (v > maxInt) maxInt = v;
+                            }
+                        }
+                    }
+                }
+            }
+            if (maxInt > 0.0f) _baseIntensity = maxInt;
+            if (maxEnd > 0.02) _durationMs = (uint64_t)(maxEnd * 1000.0);
+        }
+    }
+    return self;
+}
+
+- (BOOL)startAtTime:(NSTimeInterval)time error:(NSError **)outError {
+    (void)time;
+    if (outError) *outError = nil;
+    self.playing = YES;
+    self.isPaused = NO;
+    if (!self.isMuted) {
+        [[ShimHapticsManager shared] submitMotorIsRight:self.isRightMotor
+                                              isTrigger:self.isTriggerMotor
+                                              intensity:self.baseIntensity
+                                             durationMs:self.durationMs];
+    }
+    return YES;
+}
+
+- (BOOL)stopAtTime:(NSTimeInterval)time error:(NSError **)outError {
+    (void)time;
+    if (outError) *outError = nil;
+    self.playing = NO;
+    [[ShimHapticsManager shared] submitMotorIsRight:self.isRightMotor
+                                          isTrigger:self.isTriggerMotor
+                                          intensity:0.0f
+                                         durationMs:0ULL];
+    return YES;
+}
+
+- (BOOL)sendParameters:(NSArray<CHHapticDynamicParameter *> *)parameters
+                atTime:(NSTimeInterval)time
+                 error:(NSError **)outError {
+    (void)time;
+    if (outError) *outError = nil;
+    for (CHHapticDynamicParameter *dp in parameters) {
+        if ([dp.parameterID isEqualToString:CHHapticDynamicParameterIDHapticIntensityControl]) {
+            self.baseIntensity = dp.value;
+            if (self.playing && !self.isPaused && !self.isMuted) {
+                uint64_t extDur = (self.durationMs >= 600ULL) ? self.durationMs : 600ULL;
+                [[ShimHapticsManager shared] submitMotorIsRight:self.isRightMotor
+                                                      isTrigger:self.isTriggerMotor
+                                                      intensity:dp.value
+                                                     durationMs:extDur];
+            }
+        }
+    }
+    return YES;
+}
+
+- (BOOL)scheduleParameterCurve:(CHHapticParameterCurve *)parameterCurve
+                        atTime:(NSTimeInterval)time
+                         error:(NSError **)outError {
+    (void)parameterCurve;
+    (void)time;
+    if (outError) *outError = nil;
+    return YES;
+}
+
+- (BOOL)cancelAndReturnError:(NSError **)outError {
+    return [self stopAtTime:0.0 error:outError];
+}
+
+- (BOOL)pauseAtTime:(NSTimeInterval)time error:(NSError **)outError {
+    (void)time;
+    if (outError) *outError = nil;
+    self.isPaused = YES;
+    [[ShimHapticsManager shared] submitMotorIsRight:self.isRightMotor isTrigger:self.isTriggerMotor intensity:0.0f durationMs:0ULL];
+    return YES;
+}
+
+- (BOOL)resumeAtTime:(NSTimeInterval)time error:(NSError **)outError {
+    (void)time;
+    if (outError) *outError = nil;
+    self.isPaused = NO;
+    if (self.playing && !self.isMuted) {
+        [[ShimHapticsManager shared] submitMotorIsRight:self.isRightMotor
+                                              isTrigger:self.isTriggerMotor
+                                              intensity:self.baseIntensity
+                                             durationMs:self.durationMs];
+    }
+    return YES;
+}
+
+- (BOOL)seekToOffset:(NSTimeInterval)offsetTime error:(NSError **)outError {
+    (void)offsetTime;
+    if (outError) *outError = nil;
+    return YES;
+}
+
+- (BOOL)isMuted {
+    @synchronized (self) {
+        return _isMuted;
+    }
+}
+
+- (void)setIsMuted:(BOOL)isMuted {
+    @synchronized (self) {
+        _isMuted = isMuted;
+    }
+    if (isMuted) {
+        [[ShimHapticsManager shared] submitMotorIsRight:self.isRightMotor isTrigger:self.isTriggerMotor intensity:0.0f durationMs:0ULL];
+    }
+}
+
+@end
+
+@interface ShimVirtualHapticEngineProxy : NSObject
+@property (nonatomic) BOOL isRightMotor;
+@property (nonatomic) BOOL isTriggerMotor;
+@property (nonatomic) BOOL isMutedForPlayers;
+@property (nonatomic) BOOL playsHapticsOnly;
+@property (nonatomic, getter=isAutoShutdownEnabled) BOOL autoShutdownEnabled;
+@property (nonatomic, copy, nullable) void (^resetHandler)(void);
+@property (nonatomic, copy, nullable) void (^stoppedHandler)(CHHapticEngineStoppedReason reason);
+@end
+
+@implementation ShimVirtualHapticEngineProxy
+
+- (BOOL)isKindOfClass:(Class)aClass {
+    if (aClass == CHHapticEngine.class) return YES;
+    return [super isKindOfClass:aClass];
+}
+
+- (NSTimeInterval)currentTime {
+    return (NSTimeInterval)ShimHapticsNowMs() / 1000.0;
+}
+
+- (BOOL)startAndReturnError:(NSError **)outError {
+    if (outError) *outError = nil;
+    return YES;
+}
+
+- (void)startWithCompletionHandler:(CHHapticCompletionHandler)completionHandler {
+    if (completionHandler) completionHandler(nil);
+}
+
+- (void)stopWithCompletionHandler:(CHHapticCompletionHandler)completionHandler {
+    [[ShimHapticsManager shared] submitMotorIsRight:self.isRightMotor isTrigger:self.isTriggerMotor intensity:0.0f durationMs:0ULL];
+    if (completionHandler) completionHandler(nil);
+}
+
+- (void)notifyWhenPlayersFinished:(CHHapticEngineFinishedHandler)finishedHandler {
+    if (finishedHandler) finishedHandler(nil);
+}
+
+- (nullable id<CHHapticPatternPlayer>)createPlayerWithPattern:(CHHapticPattern *)pattern error:(NSError **)outError {
+    return [self createAdvancedPlayerWithPattern:pattern error:outError];
+}
+
+- (nullable id<CHHapticAdvancedPatternPlayer>)createAdvancedPlayerWithPattern:(CHHapticPattern *)pattern error:(NSError **)outError {
+    if (outError) *outError = nil;
+    return [[ShimVirtualHapticPlayerProxy alloc] initWithPattern:pattern isRight:self.isRightMotor isTrigger:self.isTriggerMotor];
+}
+
+@end
+
+@interface ShimVirtualDeviceHaptics : NSObject
+@end
+
+@implementation ShimVirtualDeviceHaptics
+
+- (BOOL)isKindOfClass:(Class)aClass {
+    if (aClass == GCDeviceHaptics.class) return YES;
+    return [super isKindOfClass:aClass];
+}
+
+- (NSSet<GCHapticsLocality> *)supportedLocalities {
+    return [NSSet setWithObjects:
+        GCHapticsLocalityDefault,
+        GCHapticsLocalityAll,
+        GCHapticsLocalityHandles,
+        GCHapticsLocalityLeftHandle,
+        GCHapticsLocalityRightHandle,
+        GCHapticsLocalityTriggers,
+        GCHapticsLocalityLeftTrigger,
+        GCHapticsLocalityRightTrigger,
+        nil];
+}
+
+- (nullable CHHapticEngine *)createEngineWithLocality:(GCHapticsLocality)locality {
+    ShimVirtualHapticEngineProxy *proxy = [ShimVirtualHapticEngineProxy new];
+    proxy.playsHapticsOnly = YES;
+    proxy.autoShutdownEnabled = YES;
+    proxy.isRightMotor = ([locality isEqualToString:GCHapticsLocalityRightHandle] || [locality isEqualToString:GCHapticsLocalityRightTrigger]);
+    proxy.isTriggerMotor = ([locality isEqualToString:GCHapticsLocalityTriggers] ||
+                            [locality isEqualToString:GCHapticsLocalityLeftTrigger] ||
+                            [locality isEqualToString:GCHapticsLocalityRightTrigger]);
+    return (CHHapticEngine *)proxy;
+}
+
+@end
+
+#pragma mark - Exported Bridge APIs
+
+EXPORT id ShimHapticsCreateVirtualDeviceHaptics(void) {
+    if (!CHHapticEngine.capabilitiesForHardware.supportsHaptics) return nil;
+    static ShimVirtualDeviceHaptics *sharedHaptics = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        sharedHaptics = [ShimVirtualDeviceHaptics new];
+    });
+    return sharedHaptics;
+}
+
+EXPORT void ShimHapticsPlayButtonPress(int buttonKind, float value) {
+    [[ShimHapticsManager shared] playButtonKind:(ShimHapticsButtonKind)buttonKind value:value];
+}
+
+EXPORT void ShimHapticsReloadSettings(void) {
+    [[ShimHapticsManager shared] reloadSettingsAndProfiles];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [NSNotificationCenter.defaultCenter postNotificationName:@"SHIMHapticsTelemetryDidChangeNotification" object:nil];
+    });
+}
+
+EXPORT NSDictionary *ShimGetHapticsTelemetry(void) {
+    return [[ShimHapticsManager shared] telemetrySnapshot];
+}
+
+EXPORT BOOL ShimHapticsSaveProfileJSON(NSData *jsonData, NSString *bundleId, NSError **outError) {
+    if (!jsonData.length) return NO;
+    id parsed = [NSJSONSerialization JSONObjectWithData:jsonData options:0 error:outError];
+    if (!parsed) return NO;
+    if (![parsed isKindOfClass:NSDictionary.class] && ![parsed isKindOfClass:NSArray.class]) return NO;
+
+    NSString *dir = ShimHapticsProfileDirPath();
+    [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *fn = [NSString stringWithFormat:@"%@.json", ShimSanitizedProfileName(bundleId)];
+    NSString *dest = [dir stringByAppendingPathComponent:fn];
+    BOOL ok = [jsonData writeToFile:dest options:NSDataWritingAtomic error:outError];
+    if (ok) ShimHapticsReloadSettings();
+    return ok;
+}

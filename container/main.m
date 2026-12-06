@@ -8,6 +8,7 @@
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
 #import <stdlib.h>
+#import <stdio.h>
 #import <string.h>
 #import <unistd.h>
 #import <zlib.h>
@@ -172,87 +173,284 @@ static MCGuestMainFn MCLoadAndResolveGuest(NSString *gameDir, NSDictionary *mani
     return fn;
 }
 
-// Minimal Central-Directory PKZIP extractor using zlib for importing .zip game packages.
+static uint16_t MCZipLE16(const uint8_t *p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static uint32_t MCZipLE32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+static uint64_t MCZipLE64(const uint8_t *p) {
+    return (uint64_t)MCZipLE32(p) | ((uint64_t)MCZipLE32(p + 4) << 32);
+}
+
+// Streaming PKZIP / ZIP64 extractor using stdio + zlib (safe for >4 GB game archives on 8 GB iOS devices).
 BOOL MCExtractZip(NSString *zipPath, NSString *destDir, NSString **outErr) {
-    NSData *data = [NSData dataWithContentsOfFile:zipPath options:NSDataReadingMappedIfSafe error:nil];
-    if (data.length < 22) {
+    FILE *fp = fopen(zipPath.fileSystemRepresentation, "rb");
+    if (!fp) {
+        if (outErr) *outErr = MCLoc(@"无法打开 ZIP 文件", @"Cannot open ZIP archive");
+        return NO;
+    }
+    if (fseeko(fp, 0, SEEK_END) != 0) {
+        fclose(fp);
         if (outErr) *outErr = MCLoc(@"无效的 ZIP 文件", @"Invalid ZIP archive");
         return NO;
     }
-    const uint8_t *b = data.bytes;
-    NSUInteger len = data.length;
-    NSUInteger searchStart = len > 65557 ? len - 65557 : 0;
-    NSInteger eocd = -1;
-    for (NSInteger i = (NSInteger)len - 22; i >= (NSInteger)searchStart; i--) {
-        if (b[i] == 0x50 && b[i + 1] == 0x4b && b[i + 2] == 0x05 && b[i + 3] == 0x06) {
-            eocd = i;
-            break;
-        }
+    off_t rawSize = ftello(fp);
+    if (rawSize < 22) {
+        fclose(fp);
+        if (outErr) *outErr = MCLoc(@"无效的 ZIP 文件", @"Invalid ZIP archive");
+        return NO;
     }
-    if (eocd < 0) {
-        if (outErr) *outErr = MCLoc(@"找不到 ZIP 中央目录（暂不支持 ZIP64）",
-                                    @"ZIP Central Directory not found (ZIP64 is not supported)");
+    uint64_t fileSize = (uint64_t)rawSize;
+
+    uint64_t tailSize = fileSize > 65557ULL ? 65557ULL : fileSize;
+    uint64_t tailStart = fileSize - tailSize;
+    uint8_t *tail = (uint8_t *)malloc((size_t)tailSize);
+    if (!tail) {
+        fclose(fp);
+        if (outErr) *outErr = MCLoc(@"内存不足", @"Out of memory");
+        return NO;
+    }
+    if (fseeko(fp, (off_t)tailStart, SEEK_SET) != 0 || fread(tail, 1, (size_t)tailSize, fp) != (size_t)tailSize) {
+        free(tail);
+        fclose(fp);
+        if (outErr) *outErr = MCLoc(@"读取 ZIP 目录失败", @"Failed reading ZIP tail");
         return NO;
     }
 
-    uint16_t cdCount = (uint16_t)(b[eocd + 10] | (b[eocd + 11] << 8));
-    uint32_t cdOff = (uint32_t)(b[eocd + 16] | (b[eocd + 17] << 8) | (b[eocd + 18] << 16) | (b[eocd + 19] << 24));
-    if (cdOff >= len) {
+    int64_t eocdRel = -1;
+    for (int64_t i = (int64_t)tailSize - 22; i >= 0; i--) {
+        if (tail[i] == 0x50 && tail[i + 1] == 0x4b && tail[i + 2] == 0x05 && tail[i + 3] == 0x06) {
+            uint16_t cmtLen = MCZipLE16(tail + i + 20);
+            if ((uint64_t)i + 22 + cmtLen == tailSize) {
+                eocdRel = i;
+                break;
+            }
+            if (eocdRel < 0) eocdRel = i;
+        }
+    }
+    if (eocdRel < 0) {
+        free(tail);
+        fclose(fp);
+        if (outErr) *outErr = MCLoc(@"找不到 ZIP 中央目录", @"ZIP Central Directory not found");
+        return NO;
+    }
+
+    const uint8_t *eocdPtr = tail + eocdRel;
+    uint64_t eocdAbsOff = tailStart + (uint64_t)eocdRel;
+    uint64_t cdCount = MCZipLE16(eocdPtr + 10);
+    uint64_t cdOff = MCZipLE32(eocdPtr + 16);
+
+    if (eocdAbsOff >= 20) {
+        uint8_t loc[20];
+        if (fseeko(fp, (off_t)(eocdAbsOff - 20), SEEK_SET) == 0 && fread(loc, 1, sizeof(loc), fp) == sizeof(loc)) {
+            if (loc[0] == 0x50 && loc[1] == 0x4b && loc[2] == 0x06 && loc[3] == 0x07) {
+                uint64_t z64Off = MCZipLE64(loc + 8);
+                uint8_t z64[56];
+                if (z64Off + sizeof(z64) <= fileSize &&
+                    fseeko(fp, (off_t)z64Off, SEEK_SET) == 0 &&
+                    fread(z64, 1, sizeof(z64), fp) == sizeof(z64) &&
+                    z64[0] == 0x50 && z64[1] == 0x4b && z64[2] == 0x06 && z64[3] == 0x06) {
+                    if (cdCount == 0xFFFFULL || MCZipLE16(eocdPtr + 8) == 0xFFFFU) {
+                        cdCount = MCZipLE64(z64 + 32);
+                    }
+                    if (cdOff == 0xFFFFFFFFULL) {
+                        cdOff = MCZipLE64(z64 + 48);
+                    }
+                }
+            }
+        }
+    }
+    free(tail);
+
+    if (cdOff >= fileSize) {
+        fclose(fp);
         if (outErr) *outErr = MCLoc(@"ZIP 偏移越界", @"ZIP offset out of bounds");
         return NO;
     }
 
     NSFileManager *fm = NSFileManager.defaultManager;
     [fm createDirectoryAtPath:destDir withIntermediateDirectories:YES attributes:nil error:nil];
-    NSUInteger p = cdOff;
-    for (uint16_t idx = 0; idx < cdCount && p + 46 <= len; idx++) {
-        if (!(b[p] == 0x50 && b[p + 1] == 0x4b && b[p + 2] == 0x01 && b[p + 3] == 0x02)) break;
-        uint16_t method = (uint16_t)(b[p + 10] | (b[p + 11] << 8));
-        uint32_t compSize = (uint32_t)(b[p + 20] | (b[p + 21] << 8) | (b[p + 22] << 16) | (b[p + 23] << 24));
-        uint32_t uncompSize = (uint32_t)(b[p + 24] | (b[p + 25] << 8) | (b[p + 26] << 16) | (b[p + 27] << 24));
-        uint16_t nameLen = (uint16_t)(b[p + 28] | (b[p + 29] << 8));
-        uint16_t extraLen = (uint16_t)(b[p + 30] | (b[p + 31] << 8));
-        uint16_t commentLen = (uint16_t)(b[p + 32] | (b[p + 33] << 8));
-        uint32_t lfhOff = (uint32_t)(b[p + 42] | (b[p + 43] << 8) | (b[p + 44] << 16) | (b[p + 45] << 24));
-        if (p + 46 + nameLen + extraLen + commentLen > len) break;
 
-        NSString *rel = [[NSString alloc] initWithBytes:b + p + 46 length:nameLen encoding:NSUTF8StringEncoding];
-        p += 46 + nameLen + extraLen + commentLen;
-        if (!rel.length || [rel hasPrefix:@"/"] || [rel containsString:@".."] || [rel hasPrefix:@"__MACOSX/"]) continue;
+    const size_t kChunkSize = 262144;
+    uint8_t *inBuf = (uint8_t *)malloc(kChunkSize);
+    uint8_t *outBuf = (uint8_t *)malloc(kChunkSize);
+    if (!inBuf || !outBuf) {
+        free(inBuf);
+        free(outBuf);
+        fclose(fp);
+        if (outErr) *outErr = MCLoc(@"内存不足", @"Out of memory");
+        return NO;
+    }
+
+    BOOL ok = YES;
+    uint64_t curCdOff = cdOff;
+    for (uint64_t idx = 0; idx < cdCount && curCdOff + 46 <= fileSize; idx++) {
+        uint8_t hdr[46];
+        if (fseeko(fp, (off_t)curCdOff, SEEK_SET) != 0 || fread(hdr, 1, sizeof(hdr), fp) != sizeof(hdr)) {
+            ok = NO;
+            break;
+        }
+        if (!(hdr[0] == 0x50 && hdr[1] == 0x4b && hdr[2] == 0x01 && hdr[3] == 0x02)) {
+            break;
+        }
+        uint16_t method = MCZipLE16(hdr + 10);
+        uint64_t compSize = MCZipLE32(hdr + 20);
+        uint64_t uncompSize = MCZipLE32(hdr + 24);
+        uint16_t nameLen = MCZipLE16(hdr + 28);
+        uint16_t extraLen = MCZipLE16(hdr + 30);
+        uint16_t commentLen = MCZipLE16(hdr + 32);
+        uint64_t lfhOff = MCZipLE32(hdr + 42);
+
+        size_t varLen = (size_t)nameLen + (size_t)extraLen + (size_t)commentLen;
+        if (curCdOff + 46 + varLen > fileSize) {
+            ok = NO;
+            break;
+        }
+        uint8_t *var = varLen ? (uint8_t *)malloc(varLen) : NULL;
+        if (varLen && (!var || fread(var, 1, varLen, fp) != varLen)) {
+            free(var);
+            ok = NO;
+            break;
+        }
+        curCdOff += 46 + (uint64_t)varLen;
+
+        NSString *rel = var ? [[NSString alloc] initWithBytes:var length:nameLen encoding:NSUTF8StringEncoding] : @"";
+        if (extraLen >= 4 && var && (uncompSize == 0xFFFFFFFFULL || compSize == 0xFFFFFFFFULL || lfhOff == 0xFFFFFFFFULL)) {
+            const uint8_t *ex = var + nameLen;
+            size_t exPos = 0;
+            while (exPos + 4 <= extraLen) {
+                uint16_t tag = MCZipLE16(ex + exPos);
+                uint16_t sz = MCZipLE16(ex + exPos + 2);
+                exPos += 4;
+                if (exPos + sz > extraLen) break;
+                if (tag == 0x0001) {
+                    size_t zPos = 0;
+                    if (uncompSize == 0xFFFFFFFFULL && zPos + 8 <= sz) {
+                        uncompSize = MCZipLE64(ex + exPos + zPos);
+                        zPos += 8;
+                    }
+                    if (compSize == 0xFFFFFFFFULL && zPos + 8 <= sz) {
+                        compSize = MCZipLE64(ex + exPos + zPos);
+                        zPos += 8;
+                    }
+                    if (lfhOff == 0xFFFFFFFFULL && zPos + 8 <= sz) {
+                        lfhOff = MCZipLE64(ex + exPos + zPos);
+                    }
+                    break;
+                }
+                exPos += sz;
+            }
+        }
+        free(var);
+
+        if (!rel.length || [rel hasPrefix:@"/"] || [rel containsString:@".."] || [rel hasPrefix:@"__MACOSX/"]) {
+            continue;
+        }
 
         NSString *outPath = [destDir stringByAppendingPathComponent:rel];
         if ([rel hasSuffix:@"/"]) {
             [fm createDirectoryAtPath:outPath withIntermediateDirectories:YES attributes:nil error:nil];
             continue;
         }
-        if (lfhOff + 30 > len) continue;
-        uint16_t lNameLen = (uint16_t)(b[lfhOff + 26] | (b[lfhOff + 27] << 8));
-        uint16_t lExtraLen = (uint16_t)(b[lfhOff + 28] | (b[lfhOff + 29] << 8));
-        NSUInteger payloadOff = (NSUInteger)lfhOff + 30 + lNameLen + lExtraLen;
-        if (payloadOff + compSize > len) continue;
+        if (lfhOff + 30 > fileSize) {
+            ok = NO;
+            break;
+        }
+        uint8_t lfh[30];
+        if (fseeko(fp, (off_t)lfhOff, SEEK_SET) != 0 || fread(lfh, 1, sizeof(lfh), fp) != sizeof(lfh)) {
+            ok = NO;
+            break;
+        }
+        if (!(lfh[0] == 0x50 && lfh[1] == 0x4b && lfh[2] == 0x03 && lfh[3] == 0x04)) {
+            ok = NO;
+            break;
+        }
+        uint16_t lNameLen = MCZipLE16(lfh + 26);
+        uint16_t lExtraLen = MCZipLE16(lfh + 28);
+        uint64_t payloadOff = lfhOff + 30 + (uint64_t)lNameLen + (uint64_t)lExtraLen;
+        if (payloadOff > fileSize || compSize > fileSize - payloadOff) {
+            ok = NO;
+            break;
+        }
 
         [fm createDirectoryAtPath:outPath.stringByDeletingLastPathComponent withIntermediateDirectories:YES attributes:nil error:nil];
-        if (method == 0) {
-            NSData *raw = [NSData dataWithBytesNoCopy:(void *)(b + payloadOff) length:compSize freeWhenDone:NO];
-            [raw writeToFile:outPath atomically:NO];
-        } else if (method == 8) {
-            NSMutableData *outData = [NSMutableData dataWithLength:uncompSize];
-            z_stream zs = {0};
-            zs.next_in = (Bytef *)(b + payloadOff);
-            zs.avail_in = compSize;
-            zs.next_out = outData.mutableBytes;
-            zs.avail_out = uncompSize;
-            if (inflateInit2(&zs, -MAX_WBITS) == Z_OK) {
-                int zrc = inflate(&zs, Z_FINISH);
-                inflateEnd(&zs);
-                if (zrc == Z_STREAM_END || zrc == Z_OK) {
-                    outData.length = zs.total_out;
-                    [outData writeToFile:outPath atomically:NO];
-                }
-            }
+        FILE *outFp = fopen(outPath.fileSystemRepresentation, "wb");
+        if (!outFp) {
+            ok = NO;
+            break;
         }
+        if (fseeko(fp, (off_t)payloadOff, SEEK_SET) != 0) {
+            fclose(outFp);
+            ok = NO;
+            break;
+        }
+
+        if (method == 0) {
+            uint64_t rem = compSize;
+            while (rem > 0) {
+                size_t want = (size_t)(rem > kChunkSize ? kChunkSize : rem);
+                if (fread(inBuf, 1, want, fp) != want || fwrite(inBuf, 1, want, outFp) != want) {
+                    ok = NO;
+                    break;
+                }
+                rem -= want;
+            }
+        } else if (method == 8) {
+            if (compSize > 0) {
+                z_stream zs;
+                memset(&zs, 0, sizeof(zs));
+                if (inflateInit2(&zs, -MAX_WBITS) != Z_OK) {
+                    fclose(outFp);
+                    ok = NO;
+                    break;
+                }
+                uint64_t rem = compSize;
+                int zrc = Z_OK;
+                while (rem > 0 || zrc != Z_STREAM_END) {
+                    if (zs.avail_in == 0) {
+                        if (rem == 0) break;
+                        size_t want = (size_t)(rem > kChunkSize ? kChunkSize : rem);
+                        if (fread(inBuf, 1, want, fp) != want) {
+                            ok = NO;
+                            break;
+                        }
+                        rem -= want;
+                        zs.next_in = inBuf;
+                        zs.avail_in = (uInt)want;
+                    }
+                    zs.next_out = outBuf;
+                    zs.avail_out = (uInt)kChunkSize;
+                    zrc = inflate(&zs, Z_NO_FLUSH);
+                    size_t produced = kChunkSize - (size_t)zs.avail_out;
+                    if (produced > 0 && fwrite(outBuf, 1, produced, outFp) != produced) {
+                        ok = NO;
+                        break;
+                    }
+                    if (zrc == Z_STREAM_END) break;
+                    if (zrc != Z_OK && zrc != Z_BUF_ERROR) {
+                        ok = NO;
+                        break;
+                    }
+                }
+                inflateEnd(&zs);
+            }
+        } else {
+            ok = NO;
+        }
+        fclose(outFp);
+        if (!ok) break;
     }
-    return YES;
+
+    free(inBuf);
+    free(outBuf);
+    fclose(fp);
+    if (!ok && outErr && !*outErr) {
+        *outErr = MCLoc(@"ZIP 解压失败", @"ZIP extraction failed");
+    }
+    return ok;
 }
 
 @interface MCGameEntry : NSObject

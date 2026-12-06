@@ -27,6 +27,7 @@ typedef struct {
     uint32_t engaged;
     uint32_t algo;
     float satBoost;
+    uint32_t debandMode;
 } TestUniforms;
 
 typedef struct {
@@ -131,7 +132,7 @@ int main(int argc, char **argv) {
         tdOut.storageMode = MTLStorageModeShared;
         id<MTLTexture> outTex = [dev newTextureWithDescriptor:tdOut];
 
-        TestUniforms u = { pStd.k1, pStd.k2, pStd.k3, pStd.p, pStd.headroom, pStd.shoulder, 0u, 1u, (uint32_t)pStd.algo, pStd.satBoost };
+        TestUniforms u = { pStd.k1, pStd.k2, pStd.k3, pStd.p, pStd.headroom, pStd.shoulder, 0u, 1u, (uint32_t)pStd.algo, pStd.satBoost, 0u };
         id<MTLCommandQueue> q = [dev newCommandQueue];
         id<MTLCommandBuffer> cb = [q commandBuffer];
         id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
@@ -233,7 +234,7 @@ int main(int argc, char **argv) {
         for (int ai = 0; ai < 3; ai++) {
             ShimAutoHDRParams pa = ShimComputeAutoHDRParams(algos[ai], ShimPanelLCDSoftEDR, 2.0, 2.0);
             assert(pa.engaged == 1);
-            TestUniforms ua = { pa.k1, pa.k2, pa.k3, pa.p, pa.headroom, pa.shoulder, 0u, 1u, (uint32_t)pa.algo, pa.satBoost };
+            TestUniforms ua = { pa.k1, pa.k2, pa.k3, pa.p, pa.headroom, pa.shoulder, 0u, 1u, (uint32_t)pa.algo, pa.satBoost, 0u };
             id<MTLCommandBuffer> cbA = [q commandBuffer];
             id<MTLComputeCommandEncoder> ceA = [cbA computeCommandEncoder];
             [ceA setComputePipelineState:pso];
@@ -359,6 +360,83 @@ int main(int argc, char **argv) {
                 assert(fabsf(actual - expected) < 0.003f);
             }
         }
+
+        // 9. Metal GPU fused Auto HDR Debanding: staircase smoothing + OLED black keep + hard edge preservation
+        const int dw = 256, dh = 64;
+        MTLTextureDescriptor *tdDbIn = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:dw height:dh mipmapped:NO];
+        tdDbIn.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> dbIn = [dev newTextureWithDescriptor:tdDbIn];
+        MTLTextureDescriptor *tdDbOut = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRGBA16Float width:dw height:dh mipmapped:NO];
+        tdDbOut.usage = MTLTextureUsageShaderWrite;
+        tdDbOut.storageMode = MTLStorageModeShared;
+        id<MTLTexture> dbOut = [dev newTextureWithDescriptor:tdDbOut];
+
+        uint8_t *dbBuf = (uint8_t *)malloc((size_t)dw * dh * 4);
+        for (int y = 0; y < dh; y++) {
+            for (int x = 0; x < dw; x++) {
+                uint8_t v = 0;
+                if (x < 16) {
+                    v = 0; // pure OLED black zone
+                } else if (x < 208) {
+                    // 12-px wide 8-bit dark staircase (levels 8, 10, 12, ... 38)
+                    int band = (x - 16) / 12;
+                    v = (uint8_t)(8 + band * 2);
+                } else if (x < 224) {
+                    v = 10; // sharp edge dark side
+                } else {
+                    v = 220; // sharp edge bright side
+                }
+                int idx = (y * dw + x) * 4;
+                dbBuf[idx + 0] = v;
+                dbBuf[idx + 1] = v;
+                dbBuf[idx + 2] = v;
+                dbBuf[idx + 3] = 255;
+            }
+        }
+        [dbIn replaceRegion:MTLRegionMake2D(0, 0, dw, dh) mipmapLevel:0 withBytes:dbBuf bytesPerRow:dw * 4];
+        free(dbBuf);
+
+        ShimAutoHDRParams pDb = ShimComputeAutoHDRParams(ShimAutoHDRBT2446A, ShimPanelOLEDXDR, 4.2, 4.2);
+        assert(pDb.engaged == 1);
+        uint16_t *dbRaw = (uint16_t *)malloc((size_t)dw * dh * 8);
+        float maxStep[3] = {0}, edgeDiff[3] = {0};
+        for (uint32_t m = 0; m < 3; m++) {
+            TestUniforms ud = { pDb.k1, pDb.k2, pDb.k3, pDb.p, pDb.headroom, pDb.shoulder, 0u, 1u, (uint32_t)pDb.algo, pDb.satBoost, m };
+            id<MTLCommandBuffer> cbD = [q commandBuffer];
+            id<MTLComputeCommandEncoder> ceD = [cbD computeCommandEncoder];
+            [ceD setComputePipelineState:pso];
+            [ceD setTexture:dbIn atIndex:0];
+            [ceD setTexture:dbOut atIndex:1];
+            [ceD setBytes:&ud length:sizeof(ud) atIndex:0];
+            [ceD dispatchThreadgroups:MTLSizeMake(dw / 16, dh / 16, 1) threadsPerThreadgroup:MTLSizeMake(16, 16, 1)];
+            [ceD endEncoding];
+            [cbD commit];
+            [cbD waitUntilCompleted];
+
+            [dbOut getBytes:dbRaw bytesPerRow:dw * 8 fromRegion:MTLRegionMake2D(0, 0, dw, dh) mipmapLevel:0];
+            int yMid = dh / 2;
+            // Pure black stays exact 0.0
+            assert(fabsf(f16_to_f32(dbRaw[(yMid * dw + 4) * 4 + 1])) < 1e-5f);
+            float ms = 0.0f;
+            for (int x = 32; x < 190; x++) {
+                float g0 = f16_to_f32(dbRaw[(yMid * dw + x) * 4 + 1]);
+                float g1 = f16_to_f32(dbRaw[(yMid * dw + x + 1) * 4 + 1]);
+                float d = fabsf(g1 - g0);
+                if (d > ms) ms = d;
+            }
+            maxStep[m] = ms;
+            float eLo = f16_to_f32(dbRaw[(yMid * dw + 222) * 4 + 1]);
+            float eHi = f16_to_f32(dbRaw[(yMid * dw + 225) * 4 + 1]);
+            edgeDiff[m] = eHi - eLo;
+        }
+        free(dbRaw);
+        printf("[test_autohdr] Deband maxStep Off=%.5f Low=%.5f Med=%.5f edgeRatioLow=%.3f edgeRatioMed=%.3f\n",
+               maxStep[0], maxStep[1], maxStep[2],
+               edgeDiff[1] / edgeDiff[0], edgeDiff[2] / edgeDiff[0]);
+        assert(maxStep[1] < maxStep[0] * 0.65f);
+        assert(maxStep[2] < maxStep[0] * 0.50f);
+        assert(edgeDiff[1] > edgeDiff[0] * 0.95f);
+        assert(edgeDiff[2] > edgeDiff[0] * 0.95f);
     }
     return 0;
 }
@@ -384,7 +462,8 @@ class AutoHDRTests(unittest.TestCase):
             )
             subprocess.run([bin_path, gpu_csv], check=True)
 
-            gpu_rows = [tuple(map(float, ln.strip().split(","))) for ln in open(gpu_csv)]
+            with open(gpu_csv, encoding="utf-8") as gf:
+                gpu_rows = [tuple(map(float, ln.strip().split(","))) for ln in gf]
             self.assertEqual(len(gpu_rows), 256)
             self.assertAlmostEqual(gpu_rows[0][1], 0.0, places=3)
             self.assertAlmostEqual(gpu_rows[255][1], 996.38, delta=2.0)

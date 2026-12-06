@@ -374,6 +374,7 @@ def main():
     plist = {k: v for k, v in mac_plist.items()
              if (not k.startswith("LS") or k == "LSApplicationCategoryType") and k != "CFBundleIconFile"}
     if plist.get("LSApplicationCategoryType", "").startswith("public.app-category.") and "games" in plist["LSApplicationCategoryType"]:
+        plist["LSSupportsGameMode"] = True  # iOS 18+ Game Mode (halves Bluetooth AirPods / controller latency)
         plist["GCSupportsGameMode"] = True  # iPadOS Game Mode
         # iPadOS only hands game controllers to apps that declare them (macOS doesn't care; Cyberpunk doesn't)
         plist.setdefault("GCSupportedGameControllers", [{"ProfileName": "ExtendedGamepad"}])
