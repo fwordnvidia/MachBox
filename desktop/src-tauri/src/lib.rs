@@ -158,8 +158,15 @@ pub fn run() {
                     .arg("web")
                     .arg("--port")
                     .arg(&port_str)
+                    .env("PYTHONUTF8", "1")
+                    .env("PYTHONIOENCODING", "utf-8")
                     .stdout(Stdio::null())
                     .stderr(Stdio::null());
+                #[cfg(target_os = "windows")]
+                {
+                    use std::os::windows::process::CommandExt;
+                    cmd.creation_flags(0x08000000);
+                }
                 if let Ok(child) = cmd.spawn() {
                     if let Ok(mut guard) = child_arc.lock() {
                         *guard = Some(child);

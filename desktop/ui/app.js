@@ -80,8 +80,10 @@ const I18N = {
     g_local_title: "本机 Steam & Epic / Heroic 一键扫描导入（无需 Xcode）",
     st_all: "全部平台 (Steam + Epic)",
     extra_ph: "可选：自定义 SteamLibrary / Epic 文件夹路径",
-    compat_only: "仅显示 Apple Silicon arm64 兼容游戏",
-    btn_scan: "扫描本机游戏库",
+    compat_only: "仅显示 🟢 免 JIT 畅玩 (L0/L1/L2)",
+    inc_uninst: "包含 Steam 已拥有未安装游戏 (appinfo.vdf)",
+    show_geek: "显示极客实验区 (🔴 L4)",
+    btn_scan: "扫描游戏库",
     fetch_title: "Windows / 跨平台自动识别与拉取 macOS ARM64 游戏",
     fetch_desc: "Windows 原生 Steam / Epic 只会下载 Windows .exe 版本。此处可先检测游戏是否提供 macOS 构建，用你自己的账号合规拉取 macOS 版后自动校验 arm64 切片并打包推送。",
     lbl_store: "商店平台",
@@ -184,7 +186,9 @@ const I18N = {
     g_local_title: "Local Steam & Epic / Heroic One-Click Import (Zero Xcode)",
     st_all: "All Stores (Steam + Epic)",
     extra_ph: "Optional custom SteamLibrary / Epic path",
-    compat_only: "Show Apple Silicon arm64 compatible only",
+    compat_only: "Show 🟢 Zero-JIT Ready (L0/L1/L2) only",
+    inc_uninst: "Include owned uninstalled Steam games",
+    show_geek: "Show Geek Lab (🔴 L4)",
     btn_scan: "Scan Local Libraries",
     fetch_title: "Cross-Platform macOS ARM64 Fetcher (Windows & Mac)",
     fetch_desc: "On Windows, native Steam/Epic clients only download Windows binaries. Check macOS availability, fetch macOS depot with your own account, verify arm64 slices automatically, pack with Zero Xcode, and push to iOS.",
@@ -377,6 +381,18 @@ async function checkOnboarding() {
   if (ob.lan_status && ob.lan_status.ok) {
     const j = ob.lan_status;
     document.getElementById("remoteStatusPre").textContent = JSON.stringify(j, null, 2);
+    if (j.cert_loaded) {
+      setPill(
+        "certPill",
+        j.cert_matches_profile === false ? "warn" : "ok",
+        j.cert_matches_profile === false
+          ? (CUR_LANG === "zh" ? "证书待对齐" : "Cert Mismatch")
+          : (CUR_LANG === "zh" ? "证书就绪 ✓" : "Cert Ready ✓")
+      );
+    }
+    if (j.app_version) {
+      setPill("updatePill", "", `v${j.app_version} · ${j.release_channel || "beta"}`);
+    }
     document.getElementById("rcUpscale").value = j.upscale || "auto";
     document.getElementById("rcSharp").value = j.sharpness || "medium";
     document.getElementById("rcHdr").value = j.auto_hdr || "pumbo";
@@ -407,31 +423,62 @@ async function syncP12Now() {
   await checkOnboarding();
 }
 
+function tierBadgeHtml(g) {
+  const tier = escHtml(g.tier || "L3");
+  const b = g.badge || (g.compatible ? "green_no_jit" : "yellow_jit");
+  if (b === "green_no_jit") {
+    return `<span class="badge b-green">${CUR_LANG === "zh" ? "🟢 免 JIT 畅玩" : "🟢 Zero-JIT"} · ${tier}</span>`;
+  }
+  if (b === "red_geek") {
+    return `<span class="badge b-red">${CUR_LANG === "zh" ? "🔴 极客实验" : "🔴 Geek Lab"} · ${tier}</span>`;
+  }
+  if (b === "gray_unsupported") {
+    return `<span class="badge b-gray">${CUR_LANG === "zh" ? "⚪ 建议串流" : "⚪ Stream Only"} · ${tier}</span>`;
+  }
+  return `<span class="badge b-yellow">${CUR_LANG === "zh" ? "🟡 需开启 JIT" : "🟡 Needs JIT"} · ${tier}</span>`;
+}
+
 async function scanLocalStores() {
   const grid = document.getElementById("gamesGrid");
   grid.innerHTML = "";
   const st = document.getElementById("storeFilter").value;
   const ex = document.getElementById("extraDir").value.trim();
   const co = document.getElementById("compatOnly").checked;
-  const r = await apiPost("/local/scan-stores", { store: st, extra_dir: ex, compatible_only: co });
+  const incU = document.getElementById("incUninstalled")?.checked || false;
+  const geek = document.getElementById("showGeek")?.checked || false;
+  const r = await apiPost("/local/scan-stores", {
+    store: st,
+    extra_dir: ex,
+    compatible_only: co,
+    include_uninstalled: incU,
+    show_geek: geek,
+  });
   const games = r.games || [];
-  document.getElementById("scanSummary").textContent = `${CUR_LANG === "zh" ? "扫描到" : "Found"}: ${games.length}`;
-  for (const g of games) {
+  const bc = r.badge_counts || {};
+  document.getElementById("scanSummary").textContent = CUR_LANG === "zh"
+    ? `共 ${games.length} 款 · 🟢 免 JIT ${bc.green_no_jit || 0} · 🟡 需 JIT ${bc.yellow_jit || 0} · 🔴 极客 ${bc.red_geek || 0} · ⚪ 串流 ${bc.gray_unsupported || 0}`
+    : `Showing ${games.length} · 🟢 Zero-JIT ${bc.green_no_jit || 0} · 🟡 JIT ${bc.yellow_jit || 0} · 🔴 Geek ${bc.red_geek || 0} · ⚪ Stream ${bc.gray_unsupported || 0}`;
+  for (const g of games.slice(0, 200)) {
     const div = document.createElement("div");
     div.className = "gcard";
     const cov = g.cover_path ? `<img class="gcov" src="${API_BASE}/local/cover?path=${encodeURIComponent(g.cover_path)}" />` : `<div class="gcov">🎮</div>`;
-    div.innerHTML = `<div class="ghead">${cov}<div><div class="gtitle">${g.name}</div><div><span class="badge b-store">${g.store.toUpperCase()}</span><span class="badge ${g.compatible ? "b-ok" : "b-warn"}">${(g.archs || []).join(",") || g.compatibility}</span></div><div class="muted">${g.size_human || ""}</div></div></div>`;
+    const engBadge = g.engine && g.engine !== "unknown" ? `<span class="badge">${escHtml(g.engine + (g.engine_version ? " " + g.engine_version : ""))}</span>` : "";
+    const reason = CUR_LANG === "zh" ? (g.reason_zh || g.reason_en || "") : (g.reason_en || g.reason_zh || "");
+    const canAct = (g.installed !== false) && (g.compatible || g.repack_supported);
+    div.innerHTML = `<div class="ghead">${cov}<div><div class="gtitle">${escHtml(g.name)}</div><div><span class="badge b-store">${escHtml(g.store.toUpperCase())}</span>${tierBadgeHtml(g)}${engBadge}</div><div class="muted">${g.installed === false ? (CUR_LANG === "zh" ? "未安装 (Steam 库)" : "Uninstalled (Steam Library)") : escHtml(g.size_human || "")}</div></div></div><div class="greason">${escHtml(reason)}</div>`;
     const row = document.createElement("div");
     row.className = "inline-row";
     const b1 = document.createElement("button");
     b1.className = "btn sm";
-    b1.textContent = CUR_LANG === "zh" ? "一键导入" : "1-Click Import";
-    b1.disabled = !g.compatible;
+    b1.textContent = g.installed === false
+      ? (CUR_LANG === "zh" ? "未安装" : "Not Installed")
+      : (g.repack_supported ? (CUR_LANG === "zh" ? "⚡ 一键换壳导入" : "⚡ 1-Click Repack") : (CUR_LANG === "zh" ? "一键导入" : "1-Click Import"));
+    b1.disabled = !canAct;
     b1.onclick = () => startImportLocal(g, false);
     const b2 = document.createElement("button");
     b2.className = "btn sec sm";
     b2.textContent = "ZIP";
-    b2.disabled = !g.compatible;
+    b2.disabled = !canAct;
     b2.onclick = () => startImportLocal(g, true);
     row.appendChild(b1);
     row.appendChild(b2);
@@ -443,7 +490,16 @@ async function scanLocalStores() {
 async function startImportLocal(g, packOnly) {
   const ipad = ipadAddr();
   if (!packOnly && !ipad) return alert(CUR_LANG === "zh" ? "请先在顶部填写设备 IP" : "Enter Device IP at top first.");
-  const r = await apiPost("/local/import-store", { ipad, app_path: g.app_path, cover_path: g.cover_path || "", pack_only: packOnly });
+  const target = g.target_path || g.app_path || g.install_dir || "";
+  const r = await apiPost("/local/import-store", {
+    ipad,
+    target_path: target,
+    app_path: g.app_path || "",
+    cover_path: g.cover_path || "",
+    steam_app_id: g.app_id ? String(g.app_id) : "",
+    pack_only: packOnly,
+    repack_engine: g.repack_engine || "auto",
+  });
   if (r.job_id) pollJob(r.job_id);
 }
 
@@ -468,8 +524,13 @@ async function pushManualPath() {
   const p = document.getElementById("manualPath").value.trim();
   const ipad = ipadAddr();
   if (!p || !ipad) return;
-  if (p.endsWith(".app")) {
-    const r = await apiPost("/local/import-store", { ipad, app_path: p, pack_only: false });
+  if (!p.toLowerCase().endsWith(".zip")) {
+    const r = await apiPost("/local/import-store", {
+      ipad,
+      target_path: p,
+      repack_engine: "auto",
+      pack_only: false,
+    });
     if (r.job_id) pollJob(r.job_id);
   } else {
     const r = await apiPost("/local/push-game", { ipad, path: p });

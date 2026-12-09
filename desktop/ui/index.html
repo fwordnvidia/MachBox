@@ -98,8 +98,10 @@
           </select>
           <input id="extraDir" data-i18n-ph="extra_ph" placeholder="Optional custom SteamLibrary / Epic path" />
         </div>
-        <div class="inline-row" style="margin-top:8px;">
-          <label class="chk-row" style="margin-top:0"><input type="checkbox" id="compatOnly" checked /> <span data-i18n="compat_only">Show Apple Silicon arm64 compatible only</span></label>
+        <div class="inline-row" style="margin-top:8px;flex-wrap:wrap;gap:12px;">
+          <label class="chk-row" style="margin-top:0"><input type="checkbox" id="compatOnly" /> <span data-i18n="compat_only">Show zero-JIT / 1-click ready (Green) only</span></label>
+          <label class="chk-row" style="margin-top:0"><input type="checkbox" id="incUninstalled" /> <span data-i18n="inc_uninst">Include owned uninstalled Steam games</span></label>
+          <label class="chk-row" style="margin-top:0"><input type="checkbox" id="showGeek" /> <span data-i18n="show_geek">Show Geek Lab (L4)</span></label>
           <button class="btn" onclick="scanLocalStores()" data-i18n="btn_scan">Scan Local Libraries</button>
         </div>
         <div id="scanSummary" class="muted" style="margin-top:8px;"></div>

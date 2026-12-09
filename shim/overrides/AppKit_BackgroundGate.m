@@ -138,6 +138,10 @@ __attribute__((visibility("default"))) BOOL ShimBgGateIsBlocked(void) {
     return atomic_load_explicit(&gBgBlocked, memory_order_acquire) != 0;
 }
 
+__attribute__((visibility("default"))) BOOL ShimBgGateWait(const char *where, BOOL allowMainNilSkip) {
+    return ShimWaitIfBackgrounded(where, allowMainNilSkip);
+}
+
 __attribute__((visibility("default"))) void ShimBgGateEnter(const char *reason) {
     ShimBgEnter(reason);
 }

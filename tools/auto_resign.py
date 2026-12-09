@@ -6,10 +6,12 @@ Works cross-platform (macOS & Windows) using pure Python stdlib plist parsing fo
 connected USB iOS devices, and executing resign/renewal via Xcode, Sideloadly, or
 MacContainer LAN .p12 certificate sync.
 """
+import importlib.util
 import json
 import os
 import platform
 import plistlib
+import re
 import shutil
 import subprocess
 import sys
@@ -153,10 +155,37 @@ def _find_sideloadly():
         for base in [local_app, prog_files, prog_x86]:
             if not base:
                 continue
-            cand = os.path.join(base, "Sideloadly", "Sideloadly.exe")
-            if os.path.isfile(cand):
-                return cand
+            for exe in ("Sideloadly.exe", "sideloadly.exe"):
+                cand = os.path.join(base, "Sideloadly", exe)
+                if os.path.isfile(cand):
+                    return cand
     return shutil.which("sideloadly") or ""
+
+
+def _clean_sub_env():
+    env = dict(os.environ)
+    env["NO_COLOR"] = "1"
+    env["FORCE_COLOR"] = "0"
+    env["TERM"] = "dumb"
+    env["PYTHONUTF8"] = "1"
+    return env
+
+
+def _strip_ansi(text):
+    return re.sub(r"\x1b\[[0-9;]*[A-Za-z]", "", text or "")
+
+
+def auto_detect_local_ipa(iphone_mode=False):
+    names = ["MachBox-iPhone.ipa", "MachBox-iPad.ipa"] if iphone_mode else ["MachBox-iPad.ipa", "MachBox-iPhone.ipa"]
+    dl_dir = os.path.join(os.path.expanduser("~"), ".maccontainer", "downloads")
+    for base in (ROOT, os.path.join(ROOT, "dist"), dl_dir):
+        if not os.path.isdir(base):
+            continue
+        for fn in names:
+            p = os.path.join(base, fn)
+            if os.path.isfile(p):
+                return os.path.abspath(p)
+    return ""
 
 
 def detect_signing_backends():
@@ -169,7 +198,8 @@ def detect_signing_backends():
 
     sideloadly_path = _find_sideloadly()
     idevice_id = shutil.which("idevice_id") or ""
-    pymobile = shutil.which("pymobiledevice3") or ""
+    pymobile_bin = shutil.which("pymobiledevice3") or ""
+    pymobile_mod = importlib.util.find_spec("pymobiledevice3") is not None
 
     return {
         "os": sys_name,
@@ -183,12 +213,63 @@ def detect_signing_backends():
         "usb_tools": {
             "devicectl": bool(sys_name == "Darwin" and shutil.which("xcrun")),
             "idevice_id": bool(idevice_id),
-            "pymobiledevice3": bool(pymobile),
+            "pymobiledevice3": bool(pymobile_bin or pymobile_mod),
         },
     }
 
 
-def discover_usb_devices(timeout=4):
+def _enrich_device_lockdown_info(dev, timeout=4):
+    """Best-effort fetch of Bluetooth/Wi-Fi MAC addresses for NS2 controller host bonding."""
+    udid = dev.get("udid") or ""
+    if not udid or dev.get("bluetooth_address"):
+        return dev
+    env = _clean_sub_env()
+    if importlib.util.find_spec("pymobiledevice3") is not None:
+        try:
+            r = subprocess.run(
+                [sys.executable, "-m", "pymobiledevice3", "lockdown", "info", "--udid", udid],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=env,
+                timeout=timeout,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                info = json.loads(_strip_ansi(r.stdout))
+                if isinstance(info, dict):
+                    bt = str(info.get("BluetoothAddress") or "").strip().lower()
+                    wf = str(info.get("WiFiAddress") or "").strip().lower()
+                    if bt:
+                        dev["bluetooth_address"] = bt
+                    if wf:
+                        dev["wifi_address"] = wf
+                    if not dev.get("product_type") and info.get("ProductType"):
+                        dev["product_type"] = str(info["ProductType"])
+                    if not dev.get("ios_version") and info.get("ProductVersion"):
+                        dev["ios_version"] = str(info["ProductVersion"])
+                    return dev
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            pass
+    if shutil.which("ideviceinfo"):
+        try:
+            r = subprocess.run(
+                ["ideviceinfo", "-u", udid, "-k", "BluetoothAddress"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+            )
+            bt = r.stdout.strip().lower() if r.returncode == 0 else ""
+            if bt and ":" in bt:
+                dev["bluetooth_address"] = bt
+        except (OSError, subprocess.TimeoutExpired):
+            pass
+    return dev
+
+
+def discover_usb_devices(timeout=6):
     """List USB-connected iPhones/iPads using xcrun devicectl, idevice_id, or pymobiledevice3."""
     devices = []
     seen = set()
@@ -199,6 +280,8 @@ def discover_usb_devices(timeout=4):
                 ["xcrun", "devicectl", "list", "devices", "--json-output", "-"],
                 capture_output=True,
                 text=True,
+                encoding="utf-8",
+                errors="replace",
                 timeout=timeout,
             )
             if r.returncode == 0 and r.stdout.strip():
@@ -226,9 +309,50 @@ def discover_usb_devices(timeout=4):
         except (OSError, subprocess.TimeoutExpired, ValueError):
             pass
 
+    if not devices and importlib.util.find_spec("pymobiledevice3") is not None:
+        try:
+            r = subprocess.run(
+                [sys.executable, "-m", "pymobiledevice3", "usbmux", "list"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                env=_clean_sub_env(),
+                timeout=timeout,
+            )
+            if r.returncode == 0 and r.stdout.strip():
+                items = json.loads(_strip_ansi(r.stdout))
+                if isinstance(items, list):
+                    for item in items:
+                        if not isinstance(item, dict):
+                            continue
+                        if str(item.get("ConnectionType") or "USB").upper() != "USB":
+                            continue
+                        udid = str(item.get("UniqueDeviceID") or item.get("Identifier") or "")
+                        if not udid or udid in seen:
+                            continue
+                        seen.add(udid)
+                        devices.append({
+                            "udid": udid,
+                            "name": str(item.get("DeviceName") or "iOS Device (USB)"),
+                            "product_type": str(item.get("ProductType") or ""),
+                            "ios_version": str(item.get("ProductVersion") or ""),
+                            "developer_mode": "unknown",
+                            "connection": "usb",
+                        })
+        except (OSError, subprocess.TimeoutExpired, ValueError):
+            pass
+
     if not devices and shutil.which("idevice_id"):
         try:
-            r = subprocess.run(["idevice_id", "-l"], capture_output=True, text=True, timeout=timeout)
+            r = subprocess.run(
+                ["idevice_id", "-l"],
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                timeout=timeout,
+            )
             if r.returncode == 0:
                 for line in r.stdout.splitlines():
                     u = line.strip()
@@ -245,10 +369,13 @@ def discover_usb_devices(timeout=4):
         except (OSError, subprocess.TimeoutExpired):
             pass
 
+    for dev in devices:
+        _enrich_device_lockdown_info(dev, timeout=min(4, timeout))
+
     return devices
 
 
-def evaluate_resign_due(config, profile_info, usb_connected=False, lan_reachable=False):
+def evaluate_resign_due(config, profile_info, usb_connected=False, lan_reachable=False, now_ts=None):
     """Pure decision helper for the 7-day USB + LAN Auto-Resign daemon."""
     if not config or not config.get("enabled", True):
         return {
@@ -259,7 +386,48 @@ def evaluate_resign_due(config, profile_info, usb_connected=False, lan_reachable
             "reason": "Auto-resign is disabled",
         }
 
+    thresh = float(config.get("renew_threshold_hours", 48.0))
+    now = float(now_ts if now_ts is not None else time.time())
     if not profile_info or not profile_info.get("ok"):
+        # Sideloadly / Windows fallback: estimate remaining 7-day window from last_renew_at when present
+        last_renew = float(config.get("last_renew_at") or 0.0)
+        if last_renew > 0.0 and str(config.get("backend") or "auto").lower() in ("auto", "sideloadly"):
+            hours = round(max(0.0, 168.0 - max(0.0, (now - last_renew) / 3600.0)), 2)
+            expired = hours <= 0.0
+            urgency = "expired" if expired else ("soon" if hours <= thresh else "ok")
+            if not expired and hours > thresh:
+                return {
+                    "due": False,
+                    "trigger": "none",
+                    "urgency": "ok",
+                    "hours_remaining": hours,
+                    "reason": f"~{hours:.1f}h remaining since last renew (> {thresh:.0f}h threshold)",
+                }
+            last_prompt = float(config.get("last_prompt_at") or 0.0)
+            if last_prompt > 0.0 and (now - last_prompt) < 6.0 * 3600.0:
+                return {
+                    "due": False,
+                    "trigger": "none",
+                    "urgency": urgency,
+                    "hours_remaining": hours,
+                    "reason": f"Sideloadly prompt recently opened (~{hours:.1f}h left; awaiting manual confirmation)",
+                }
+            if usb_connected and config.get("trigger_usb", True):
+                return {
+                    "due": True,
+                    "trigger": "usb",
+                    "urgency": urgency,
+                    "hours_remaining": hours,
+                    "reason": f"USB connected (~{hours:.1f}h left since last Sideloadly renew)",
+                }
+            if lan_reachable and config.get("trigger_lan", True):
+                return {
+                    "due": True,
+                    "trigger": "lan",
+                    "urgency": urgency,
+                    "hours_remaining": hours,
+                    "reason": f"Same-LAN device reachable (~{hours:.1f}h left since last renew)",
+                }
         return {
             "due": False,
             "trigger": "none",
@@ -269,7 +437,6 @@ def evaluate_resign_due(config, profile_info, usb_connected=False, lan_reachable
         }
 
     hours = float(profile_info.get("hours_remaining", 0.0))
-    thresh = float(config.get("renew_threshold_hours", 48.0))
     expired = bool(profile_info.get("expired") or hours <= 0.0)
     urgency = "expired" if expired else ("soon" if hours <= thresh else "ok")
 
@@ -314,6 +481,9 @@ def launch_sideloadly_with_ipa(ipa_path=""):
     sl = _find_sideloadly()
     if not sl:
         return {"ok": False, "error": "Sideloadly is not installed", "install_url": "https://sideloadly.io/"}
+    if not ipa_path:
+        cfg = load_resign_config()
+        ipa_path = auto_detect_local_ipa(iphone_mode=bool(cfg.get("iphone_mode")))
     ipa = os.path.abspath(ipa_path) if ipa_path and os.path.isfile(ipa_path) else ""
     try:
         if platform.system() == "Darwin":
@@ -329,6 +499,65 @@ def launch_sideloadly_with_ipa(ipa_path=""):
         return {"ok": True, "path": sl, "ipa": ipa}
     except OSError as exc:
         return {"ok": False, "error": str(exc)}
+
+
+def install_ipa_usb(ipa_path, udid="", timeout=240):
+    """Install a pre-signed .ipa/.app onto a USB-connected iOS device via devicectl or pymobiledevice3."""
+    if not ipa_path or not os.path.exists(ipa_path):
+        return {"ok": False, "error": f"IPA/app not found: {ipa_path}"}
+    abs_ipa = os.path.abspath(ipa_path)
+    if platform.system() == "Darwin" and shutil.which("xcrun") and udid:
+        r = subprocess.run(
+            ["xcrun", "devicectl", "device", "install", "app", "--device", udid, abs_ipa],
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            timeout=timeout,
+        )
+        if r.returncode == 0:
+            return {"ok": True, "tool": "devicectl", "udid": udid, "path": abs_ipa}
+        return {"ok": False, "tool": "devicectl", "error": (r.stderr or r.stdout)[-1200:]}
+
+    if importlib.util.find_spec("pymobiledevice3") is not None:
+        cmd = [sys.executable, "-m", "pymobiledevice3", "apps", "install"]
+        if udid:
+            cmd += ["--udid", udid]
+        cmd.append(abs_ipa)
+        r = subprocess.run(
+            cmd,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            env=_clean_sub_env(),
+            timeout=timeout,
+        )
+        if r.returncode == 0:
+            return {"ok": True, "tool": "pymobiledevice3", "udid": udid, "path": abs_ipa}
+        return {"ok": False, "tool": "pymobiledevice3", "error": (r.stderr or r.stdout)[-1200:]}
+
+    return {"ok": False, "error": "No USB installer available (install pymobiledevice3 or Xcode)"}
+
+
+def apply_resign_tick_result(cfg, res, now_ts=None):
+    """Update resign config state after run_resign_action without polluting last_renew_at on failure or GUI-only launch."""
+    if not isinstance(cfg, dict) or not isinstance(res, dict) or not res.get("acted"):
+        return False
+    now = int(now_ts if now_ts is not None else time.time())
+    ok = bool(res.get("ok"))
+    backend = str(res.get("backend") or "").lower()
+    if ok:
+        if backend == "sideloadly":
+            cfg["last_prompt_at"] = now
+            cfg["last_status"] = "sideloadly_launched"
+        else:
+            cfg["last_renew_at"] = now
+            cfg.pop("last_prompt_at", None)
+            cfg["last_status"] = "ok"
+    else:
+        cfg["last_status"] = str(res.get("error") or "failed")
+    return True
 
 
 def run_resign_action(cfg, ipad_url="", push_p12_fn=None, force=False, log_fn=None):
@@ -381,16 +610,12 @@ def run_resign_action(cfg, ipad_url="", push_p12_fn=None, force=False, log_fn=No
         ]
         if cfg.get("iphone_mode"):
             cmd.append("--iphone")
-        r = subprocess.run(cmd, capture_output=True, text=True)
+        r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
         if r.returncode != 0:
             return {"ok": False, "acted": True, "backend": "xcode", "error": (r.stderr or r.stdout)[-1200:]}
-        inst = subprocess.run(
-            ["xcrun", "devicectl", "device", "install", "app", "--device", udid, app_out],
-            capture_output=True,
-            text=True,
-        )
-        if inst.returncode != 0:
-            return {"ok": False, "acted": True, "backend": "xcode", "error": (inst.stderr or inst.stdout)[-1200:]}
+        inst = install_ipa_usb(app_out, udid=udid)
+        if not inst.get("ok"):
+            return {"ok": False, "acted": True, "backend": "xcode", "error": inst.get("error", "USB install failed")}
         # Also sync matching .p12 to device over LAN if configured so guest .dylib signatures stay aligned
         p12_res = None
         if cfg.get("p12_path") and os.path.isfile(cfg["p12_path"]) and ipad_url and push_p12_fn:
@@ -401,8 +626,17 @@ def run_resign_action(cfg, ipad_url="", push_p12_fn=None, force=False, log_fn=No
         return {"ok": True, "acted": True, "backend": "xcode", "installed": True, "udid": udid, "p12_sync": p12_res}
 
     if backend == "sideloadly":
-        sl_res = launch_sideloadly_with_ipa(cfg.get("ipa_path") or "")
+        ipa_path = cfg.get("ipa_path") or auto_detect_local_ipa(
+            iphone_mode=bool(cfg.get("iphone_mode")) or any("iphone" in (d.get("product_type") or "").lower() for d in usb_devs)
+        )
+        sl_res = launch_sideloadly_with_ipa(ipa_path)
         return {"ok": sl_res.get("ok", False), "acted": True, "backend": "sideloadly", "detail": sl_res}
+
+    if backend == "usb_ipa":
+        ipa_path = cfg.get("ipa_path") or auto_detect_local_ipa(iphone_mode=bool(cfg.get("iphone_mode")))
+        udid = cfg.get("udid") or (usb_devs[0]["udid"] if usb_devs else "")
+        res = install_ipa_usb(ipa_path, udid=udid)
+        return {"ok": bool(res.get("ok")), "acted": True, "backend": "usb_ipa", "detail": res, "error": res.get("error")}
 
     if backend == "lan_p12" and cfg.get("p12_path") and ipad_url and push_p12_fn:
         res = push_p12_fn(ipad_url, cfg["p12_path"], "")

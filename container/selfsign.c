@@ -850,6 +850,56 @@ int mc_read_profile_appid(const char *app_bundle_path, char *appid_out, size_t a
     return rc;
 }
 
+int mc_profile_trusts_cert(const char *app_bundle_path, const char *app_support_dir) {
+    if (!app_bundle_path || !app_support_dir) return -1;
+    char cp[1100], pp[1100];
+    int n_cp = snprintf(cp, sizeof cp, "%s/cert_0.der", app_support_dir);
+    int n_pp = snprintf(pp, sizeof pp, "%s/embedded.mobileprovision", app_bundle_path);
+    if (n_cp <= 0 || (size_t)n_cp >= sizeof cp || n_pp <= 0 || (size_t)n_pp >= sizeof pp) return -1;
+    size_t cert_n = 0, raw_n = 0;
+    uint8_t *cert_der = slurp_file(cp, &cert_n);
+    if (!cert_der || cert_n == 0) { free(cert_der); return -1; }
+    uint8_t *raw = slurp_file(pp, &raw_n);
+    if (!raw || raw_n == 0) { free(cert_der); free(raw); return -1; }
+
+    int rc = -1;
+    const char *xml_start = NULL, *xml_end = NULL;
+    for (size_t i = 0; i + 6 < raw_n; i++) {
+        if (!xml_start && memcmp(raw + i, "<plist", 6) == 0) xml_start = (const char *)(raw + i);
+        if (xml_start && i + 8 <= raw_n && memcmp(raw + i, "</plist>", 8) == 0) {
+            xml_end = (const char *)(raw + i + 8);
+            break;
+        }
+    }
+    if (xml_start && xml_end && xml_end > xml_start) {
+        CFDataRef xd = CFDataCreate(NULL, (const UInt8 *)xml_start, (CFIndex)(xml_end - xml_start));
+        if (xd) {
+            CFPropertyListRef pl = CFPropertyListCreateWithData(NULL, xd, kCFPropertyListImmutable, NULL, NULL);
+            if (pl && CFGetTypeID(pl) == CFDictionaryGetTypeID()) {
+                CFArrayRef arr = CFDictionaryGetValue((CFDictionaryRef)pl, CFSTR("DeveloperCertificates"));
+                if (arr && CFGetTypeID(arr) == CFArrayGetTypeID()) {
+                    rc = 0;
+                    CFIndex n = CFArrayGetCount(arr);
+                    for (CFIndex i = 0; i < n; i++) {
+                        CFDataRef d = CFArrayGetValueAtIndex(arr, i);
+                        if (d && CFGetTypeID(d) == CFDataGetTypeID() &&
+                            (size_t)CFDataGetLength(d) == cert_n &&
+                            memcmp(CFDataGetBytePtr(d), cert_der, cert_n) == 0) {
+                            rc = 1;
+                            break;
+                        }
+                    }
+                }
+            }
+            if (pl) CFRelease(pl);
+            CFRelease(xd);
+        }
+    }
+    free(raw);
+    free(cert_der);
+    return rc;
+}
+
 int mc_read_macho_team(const char *path, char *team_out, size_t team_n) {
     if (team_out && team_n) team_out[0] = 0;
     if (!path || !team_out || !team_n) return -1;
@@ -1039,6 +1089,15 @@ int mc_p12_import(const char *app_support_dir,
     return 0;
 }
 
+static int contains_ascii_ci(const uint8_t *hay, size_t hay_n, const char *needle) {
+    size_t nn = strlen(needle);
+    if (!hay || hay_n < nn || nn == 0) return 0;
+    for (size_t i = 0; i + nn <= hay_n; i++) {
+        if (strncasecmp((const char *)(hay + i), needle, nn) == 0) return 1;
+    }
+    return 0;
+}
+
 void mc_append_apple_chain_if_needed(CFMutableArrayRef chain) {
     if (!chain || CFArrayGetCount(chain) != 1) return;
     SecCertificateRef leaf = (SecCertificateRef)CFArrayGetValueAtIndex(chain, 0);
@@ -1048,7 +1107,22 @@ void mc_append_apple_chain_if_needed(CFMutableArrayRef chain) {
         CFStringGetCString(summary, sbuf, sizeof sbuf, kCFStringEncodingUTF8);
         CFRelease(summary);
     }
-    if (strstr(sbuf, "Apple Development") == NULL && strstr(sbuf, "Apple Distribution") == NULL) {
+    int is_apple = (strstr(sbuf, "Apple Development") != NULL ||
+                    strstr(sbuf, "Apple Distribution") != NULL ||
+                    strstr(sbuf, "iPhone Developer") != NULL ||
+                    strstr(sbuf, "iPhone Distribution") != NULL ||
+                    strstr(sbuf, "Mac Developer") != NULL ||
+                    strstr(sbuf, "3rd Party Mac Developer") != NULL);
+    if (!is_apple && leaf) {
+        CFDataRef leaf_der = SecCertificateCopyData(leaf);
+        if (leaf_der) {
+            is_apple = contains_ascii_ci(CFDataGetBytePtr(leaf_der),
+                                         (size_t)CFDataGetLength(leaf_der),
+                                         "Apple Worldwide Developer Relations");
+            CFRelease(leaf_der);
+        }
+    }
+    if (!is_apple) {
         return;
     }
     const struct { const uint8_t *p; size_t n; } extra[2] = {

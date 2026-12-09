@@ -378,7 +378,7 @@ def main():
         plist["GCSupportsGameMode"] = True  # iPadOS Game Mode
         # iPadOS only hands game controllers to apps that declare them (macOS doesn't care; Cyberpunk doesn't)
         plist.setdefault("GCSupportedGameControllers", [{"ProfileName": "ExtendedGamepad"}])
-        plist.setdefault("GCSupportsControllerUserInteraction", True)
+        plist.setdefault("GCSupportsControllerUserInteraction", False)
     plist.update(ios)
     plist.update(CFBundleDisplayName=mac_plist.get("CFBundleDisplayName") or mac_plist.get("CFBundleName") or exe)
     plist.pop("SHIMShrinkReservations", None)

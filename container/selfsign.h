@@ -17,6 +17,10 @@ int mc_read_profile_team(const char *app_bundle_path, char *team_out, size_t tea
 // Returns 0 on success, -1 on failure.
 int mc_read_profile_appid(const char *app_bundle_path, char *appid_out, size_t appid_n);
 
+// Check whether <app_support_dir>/cert_0.der is listed in <app_bundle_path>/embedded.mobileprovision
+// DeveloperCertificates. Returns 1 if matched, 0 if mismatched, -1 if unavailable.
+int mc_profile_trusts_cert(const char *app_bundle_path, const char *app_support_dir);
+
 // Read TeamIdentifier from an arm64 Mach-O's LC_CODE_SIGNATURE CodeDirectory.
 // Returns 0 if found (team_out non-empty), -1 if unsigned or no team ID.
 int mc_read_macho_team(const char *path, char *team_out, size_t team_n);

@@ -10,6 +10,7 @@ HERE = os.path.dirname(os.path.abspath(__file__))
 if HERE not in sys.path:
     sys.path.insert(0, HERE)
 import macho  # noqa: E402
+import engine_inspector as ei  # noqa: E402
 
 HELPER_PENALTY_WORDS = (
     "utility",
@@ -580,24 +581,173 @@ def discover_epic_games(extra_dirs=None, include_defaults=True):
     return games
 
 
-def discover_all_games(stores=("steam", "epic"), extra_steam_dirs=None, extra_epic_dirs=None, include_defaults=True):
-    """Discover and merge games from Steam and Epic/Heroic, compatible Apple Silicon titles first."""
-    stores_set = {s.lower() for s in stores}
-    out = []
-    if "steam" in stores_set or "all" in stores_set:
-        out.extend(discover_steam_games(extra_dirs=extra_steam_dirs, include_defaults=include_defaults))
-    if "epic" in stores_set or "all" in stores_set:
-        out.extend(discover_epic_games(extra_dirs=extra_epic_dirs, include_defaults=include_defaults))
+def _enrich_installed_game(g, index=None):
+    """Attach Phase 0 compatibility tier, 4-color badge, engine & L1 repack metadata."""
+    insp = ei.inspect_installed_game(
+        g.get("install_dir") or g.get("app_path") or "",
+        app_path=g.get("app_path") or "",
+        app_id=g.get("app_id") or "",
+        name=g.get("name") or "",
+        store=g.get("store") or "steam",
+        index=index,
+    )
+    g.update({
+        "installed": True,
+        "tier": insp["tier"],
+        "badge": insp["badge"],
+        "engine": insp["engine"],
+        "engine_version": insp["engine_version"],
+        "gfx_api": insp["gfx_api"],
+        "repack_supported": insp["repack_supported"],
+        "repack_engine": insp["repack_engine"],
+        "needs_jit": insp["needs_jit"],
+        "confidence": insp["confidence"],
+        "blocking_plugins": insp["blocking_plugins"],
+        "anti_cheat": insp["anti_cheat"],
+        "reason_zh": insp["reason_zh"],
+        "reason_en": insp["reason_en"],
+        "target_path": g.get("app_path") or g.get("install_dir") or "",
+    })
+    # Keep legacy compatible=True for native/universal AND enable it for L1 zero-JIT repackable titles
+    if insp["repack_supported"]:
+        g["compatible"] = True
+        if not g.get("target_path"):
+            g["target_path"] = g.get("install_dir") or ""
+    return g
 
-    compat_rank = {"native": 0, "universal": 1, "intel_only": 2, "unknown": 3, "no_macos_app": 4}
+
+def discover_uninstalled_steam_games(extra_dirs=None, installed_ids=None, include_defaults=True, index=None):
+    """Discover owned-but-uninstalled Steam games strictly from local appcache VDFs (zero network, zero PII)."""
+    idx = index if index is not None else ei.load_compat_index()
+    installed_set = {str(x) for x in (installed_ids or ())}
+    roots = _normalize_library_roots(extra_dirs, "steamapps")
+    if include_defaults:
+        roots += _default_steam_candidates()
+
+    appinfo_path = ""
+    pkginfo_path = ""
+    cache_roots = []
+    seen_r = set()
+    for r in roots:
+        if not r or not os.path.isdir(r):
+            continue
+        rp = os.path.realpath(r)
+        if rp in seen_r:
+            continue
+        seen_r.add(rp)
+        ac = os.path.join(r, "appcache")
+        if os.path.isdir(ac):
+            cache_roots.append(r)
+            if not appinfo_path and os.path.isfile(os.path.join(ac, "appinfo.vdf")):
+                appinfo_path = os.path.join(ac, "appinfo.vdf")
+            if not pkginfo_path and os.path.isfile(os.path.join(ac, "packageinfo.vdf")):
+                pkginfo_path = os.path.join(ac, "packageinfo.vdf")
+
+    if not appinfo_path:
+        return []
+    appinfo = ei.parse_steam_appinfo_vdf(appinfo_path)
+    owned_ids = ei.parse_steam_packageinfo_vdf(pkginfo_path) if pkginfo_path else set(appinfo.keys())
+
+    out = []
+    for aid_int in sorted(owned_ids):
+        aid = str(aid_int)
+        if aid in installed_set or aid == "228980":
+            continue
+        info = appinfo.get(aid_int)
+        if not info:
+            continue
+        common = info.get("common") or {}
+        if str(common.get("type") or "").lower() != "game":
+            continue
+        name = str(common.get("name") or f"App {aid}")
+        insp = ei.inspect_appinfo_entry(aid, info, index=idx)
+        cover = _find_steam_cover(cache_roots, aid)
+        out.append({
+            "store": "steam",
+            "source": "steam_uninstalled",
+            "installed": False,
+            "app_id": aid,
+            "name": name,
+            "install_dir": "",
+            "app_path": "",
+            "target_path": "",
+            "exe_name": "",
+            "bundle_id": "",
+            "version": "",
+            "archs": [],
+            "compatibility": "uninstalled",
+            "compatible": False,
+            "size_bytes": 0,
+            "cover_path": cover,
+            "tier": insp["tier"],
+            "badge": insp["badge"],
+            "engine": insp["engine"],
+            "engine_version": insp["engine_version"],
+            "gfx_api": insp["gfx_api"],
+            "repack_supported": insp["repack_supported"],
+            "repack_engine": insp["repack_engine"],
+            "needs_jit": insp["needs_jit"],
+            "confidence": insp["confidence"],
+            "blocking_plugins": insp["blocking_plugins"],
+            "anti_cheat": insp["anti_cheat"],
+            "reason_zh": insp["reason_zh"],
+            "reason_en": insp["reason_en"],
+        })
+    return out
+
+
+def discover_all_games(
+    stores=("steam", "epic"),
+    extra_steam_dirs=None,
+    extra_epic_dirs=None,
+    include_defaults=True,
+    include_uninstalled=False,
+):
+    """Discover and merge games from Steam and Epic/Heroic, sorted by Phase 0 tier & compatibility."""
+    stores_set = {s.lower() for s in stores}
+    idx = ei.load_compat_index()
+    out = []
+    installed_steam_ids = set()
+    if "steam" in stores_set or "all" in stores_set:
+        st_games = discover_steam_games(extra_dirs=extra_steam_dirs, include_defaults=include_defaults)
+        for g in st_games:
+            _enrich_installed_game(g, index=idx)
+            if g.get("app_id"):
+                installed_steam_ids.add(str(g["app_id"]))
+        out.extend(st_games)
+        if include_uninstalled:
+            out.extend(
+                discover_uninstalled_steam_games(
+                    extra_dirs=extra_steam_dirs,
+                    installed_ids=installed_steam_ids,
+                    include_defaults=include_defaults,
+                    index=idx,
+                )
+            )
+    if "epic" in stores_set or "all" in stores_set:
+        ep_games = discover_epic_games(extra_dirs=extra_epic_dirs, include_defaults=include_defaults)
+        for g in ep_games:
+            _enrich_installed_game(g, index=idx)
+        out.extend(ep_games)
+
+    compat_rank = {"native": 0, "universal": 1, "intel_only": 2, "unknown": 3, "no_macos_app": 4, "uninstalled": 5}
+    tier_rank = {"L0": 0, "L1": 1, "L2": 2, "L3": 3, "L4": 4, "L5": 5}
     seen_apps = set()
     deduped = []
     for g in out:
-        key = os.path.realpath(g["app_path"]) if g["app_path"] else (g["store"], g["app_id"], g["install_dir"])
+        key = os.path.realpath(g["app_path"]) if g.get("app_path") else (g["store"], g["app_id"], g.get("install_dir", ""))
         if key in seen_apps:
             continue
         seen_apps.add(key)
         deduped.append(g)
 
-    deduped.sort(key=lambda g: (compat_rank.get(g["compatibility"], 9), g["name"].lower(), g["store"]))
+    deduped.sort(
+        key=lambda g: (
+            0 if g.get("installed", True) else 1,
+            tier_rank.get(g.get("tier", "L3"), 9),
+            compat_rank.get(g.get("compatibility", "unknown"), 9),
+            g["name"].lower(),
+            g["store"],
+        )
+    )
     return deduped

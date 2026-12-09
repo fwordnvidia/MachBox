@@ -70,6 +70,7 @@ typedef struct ShimOutputUnitCtx {
     uint32_t hwOutChannels;
     double hwSampleRate;
     _Atomic int reconfigurePending;
+    int restartRetryCount;
 
     ShimSurroundDetector detector;
     ShimAudioChannelMeter meter;
@@ -81,11 +82,22 @@ typedef struct ShimOutputUnitCtx {
     _Atomic int lastTrueMulti;
     _Atomic int lastPersonalizedHRTF;
 
+    _Atomic uint64_t totalCallbacks;
+    _Atomic uint64_t renderErrCount;
+    _Atomic uint64_t nanInfSamples;
+    _Atomic uint64_t clipSamples;
+    _Atomic uint64_t silenceCallbacks;
+    _Atomic uint64_t underrunGaps;
+    _Atomic uint32_t maxAbsPeakBits;
+    _Atomic uint64_t lastCallbackMs;
+
     AudioUnit spatialMixerMulti;
     uint32_t spatialMixerMultiChannels;
     double spatialMixerMultiSR;
     AudioUnit spatialMixerStereo;
     double spatialMixerStereoSR;
+    uint32_t spatialSilentStreak;
+    BOOL spatialBypassed;
 
     AudioBufferList *gameScratchABL;
     uint8_t *gameScratchRaw;
@@ -114,6 +126,8 @@ static char gPortType[128] = "Speaker";
 
 static void ShimScheduleReconfigureCtx(ShimOutputUnitCtx *ctx);
 static void ShimReconfigureAllActiveUnits(void);
+static void ShimReconfigureAllActiveUnitsEx(BOOL restartIfStopped);
+static void ShimEnsureStartedUnitsRunning(void);
 static void ShimUpdateLiveMixerSettings(ShimOutputUnitCtx *ctx);
 
 static void ShimReadPrefsIntoGlobals(void) {
@@ -219,6 +233,19 @@ static uint32_t ShimComputeDesiredHwChannelsLocked(ShimOutputUnitCtx *ctx) {
     return 2u;
 }
 
+static BOOL ShimHasAnyStartedUnit(void) {
+    BOOL any = NO;
+    pthread_mutex_lock(&gGlobalLock);
+    for (ShimOutputUnitCtx *cur = gCtxList; cur; cur = cur->next) {
+        if (cur->unit && cur->started) {
+            any = YES;
+            break;
+        }
+    }
+    pthread_mutex_unlock(&gGlobalLock);
+    return any;
+}
+
 static void ShimInstallObserversOnce(void) {
     static dispatch_once_t once;
     dispatch_once(&once, ^{
@@ -229,9 +256,13 @@ static void ShimInstallObserversOnce(void) {
                          queue:NSOperationQueue.mainQueue
                     usingBlock:^(NSNotification *note) {
             (void)note;
-            if (atomic_load(&gAudioSessionActive)) {
+            if (atomic_load(&gAudioSessionActive) || ShimHasAnyStartedUnit()) {
+                NSError *err = nil;
+                if ([AVAudioSession.sharedInstance setActive:YES error:&err]) {
+                    atomic_store(&gAudioSessionActive, 1);
+                }
                 ShimInspectCurrentRouteOnly();
-                ShimReconfigureAllActiveUnits();
+                ShimReconfigureAllActiveUnitsEx(YES);
             } else {
                 ShimInspectCurrentRouteOnly();
             }
@@ -243,7 +274,7 @@ static void ShimInstallObserversOnce(void) {
                     usingBlock:^(NSNotification *note) {
             (void)note;
             ShimInspectCurrentRouteOnly();
-            ShimReconfigureAllActiveUnits();
+            ShimReconfigureAllActiveUnitsEx(YES);
             [weakNC postNotificationName:@"SHIMAudioTelemetryDidChangeNotification" object:nil];
         }];
         [nc addObserverForName:AVAudioSessionInterruptionNotification
@@ -251,13 +282,37 @@ static void ShimInstallObserversOnce(void) {
                          queue:NSOperationQueue.mainQueue
                     usingBlock:^(NSNotification *note) {
             NSUInteger type = [note.userInfo[AVAudioSessionInterruptionTypeKey] unsignedIntegerValue];
-            if (type == AVAudioSessionInterruptionTypeEnded && atomic_load(&gAudioSessionActive)) {
+            if (type == AVAudioSessionInterruptionTypeEnded && (atomic_load(&gAudioSessionActive) || ShimHasAnyStartedUnit())) {
                 NSError *err = nil;
-                [AVAudioSession.sharedInstance setActive:YES error:&err];
+                if ([AVAudioSession.sharedInstance setActive:YES error:&err]) {
+                    atomic_store(&gAudioSessionActive, 1);
+                }
                 ShimInspectCurrentRouteOnly();
-                ShimReconfigureAllActiveUnits();
+                ShimReconfigureAllActiveUnitsEx(YES);
             }
             [weakNC postNotificationName:@"SHIMAudioTelemetryDidChangeNotification" object:nil];
+        }];
+        [nc addObserverForName:AVAudioSessionMediaServicesWereResetNotification
+                        object:nil
+                         queue:NSOperationQueue.mainQueue
+                    usingBlock:^(NSNotification *note) {
+            (void)note;
+            if (atomic_load(&gAudioSessionActive) || ShimHasAnyStartedUnit()) {
+                NSError *err = nil;
+                if ([AVAudioSession.sharedInstance setActive:YES error:&err]) {
+                    atomic_store(&gAudioSessionActive, 1);
+                }
+                ShimInspectCurrentRouteOnly();
+                ShimReconfigureAllActiveUnitsEx(YES);
+            }
+            [weakNC postNotificationName:@"SHIMAudioTelemetryDidChangeNotification" object:nil];
+        }];
+        [nc addObserverForName:@"UIApplicationDidBecomeActiveNotification"
+                        object:nil
+                         queue:NSOperationQueue.mainQueue
+                    usingBlock:^(NSNotification *note) {
+            (void)note;
+            ShimEnsureStartedUnitsRunning();
         }];
     });
 }
@@ -531,14 +586,31 @@ static void ShimEnsureSpatialMixersLocked(ShimOutputUnitCtx *ctx, double sr, uin
             ctx->spatialMixerMulti = ShimCreateConfiguredSpatialMixer(ctx, multiCh, sr);
             ctx->spatialMixerMultiChannels = multiCh;
             ctx->spatialMixerMultiSR = sr;
+            ctx->spatialSilentStreak = 0u;
+            ctx->spatialBypassed = NO;
         }
     }
     if (!ctx->spatialMixerStereo || fabs(ctx->spatialMixerStereoSR - sr) > 1.0) {
         ShimDisposeSpatialMixer(&ctx->spatialMixerStereo);
         ctx->spatialMixerStereo = ShimCreateConfiguredSpatialMixer(ctx, 2u, sr);
         ctx->spatialMixerStereoSR = sr;
+        ctx->spatialSilentStreak = 0u;
+        ctx->spatialBypassed = NO;
     }
     ShimUpdateLiveMixerSettingsLocked(ctx);
+}
+
+static inline float ShimPeakStereoPlanes(float * const planes[2], uint32_t nFrames) {
+    float peak = 0.0f;
+    for (uint32_t c = 0u; c < 2u; c++) {
+        const float *p = planes[c];
+        if (!p) continue;
+        for (uint32_t i = 0u; i < nFrames; i++) {
+            float a = fabsf(p[i]);
+            if (a > peak) peak = a;
+        }
+    }
+    return peak;
 }
 
 static OSStatus ShimRemoteIORenderCallback(void *inRefCon,
@@ -592,6 +664,7 @@ static OSStatus ShimRemoteIORenderCallback(void *inRefCon,
     OSStatus cbSt = ctx->gameCallback.inputProc(ctx->gameCallback.inputProcRefCon,
                                               ioActionFlags, inTimeStamp, inBusNumber, nFrames, gABL);
     if (cbSt != noErr) {
+        atomic_fetch_add(&ctx->renderErrCount, 1ULL);
         ShimZeroABL(ioData, inNumberFrames);
         pthread_mutex_unlock(&ctx->graphLock);
         return cbSt;
@@ -609,6 +682,47 @@ static OSStatus ShimRemoteIORenderCallback(void *inRefCon,
 
     double gSR = (ctx->gameASBD.mSampleRate > 0.0) ? ctx->gameASBD.mSampleRate : ctx->hwSampleRate;
     uint64_t nowMs = ShimAudioMonotonicMs();
+    atomic_fetch_add(&ctx->totalCallbacks, 1ULL);
+    uint64_t prevMs = atomic_exchange(&ctx->lastCallbackMs, nowMs);
+    if (ctx->started && prevMs > 0ULL && nowMs > prevMs) {
+        uint64_t dtMs = nowMs - prevMs;
+        double expectedMs = ((double)nFrames * 1000.0) / ((gSR > 100.0) ? gSR : 48000.0);
+        uint64_t gapThresh = (uint64_t)fmax(80.0, expectedMs * 4.5);
+        if (dtMs > gapThresh) {
+            atomic_fetch_add(&ctx->underrunGaps, 1ULL);
+        }
+    }
+    float inputMaxAbs = 0.0f;
+    {
+        uint64_t nanCnt = 0ULL, clipCnt = 0ULL;
+        float maxAbs = 0.0f;
+        for (uint32_t c = 0u; c < gCh; c++) {
+            const float *p = ctx->canonPlanes[c];
+            if (!p) continue;
+            for (uint32_t i = 0u; i < nFrames; i++) {
+                float v = p[i];
+                if (!isfinite(v)) {
+                    nanCnt++;
+                } else {
+                    float a = fabsf(v);
+                    if (a > maxAbs) maxAbs = a;
+                    if (a > 1.001f) clipCnt++;
+                }
+            }
+        }
+        inputMaxAbs = maxAbs;
+        if (nanCnt > 0ULL) atomic_fetch_add(&ctx->nanInfSamples, nanCnt);
+        if (clipCnt > 0ULL) atomic_fetch_add(&ctx->clipSamples, clipCnt);
+        if (maxAbs <= 1e-6f) atomic_fetch_add(&ctx->silenceCallbacks, 1ULL);
+        uint32_t curBits = atomic_load_explicit(&ctx->maxAbsPeakBits, memory_order_relaxed);
+        float curPeak = 0.0f;
+        memcpy(&curPeak, &curBits, sizeof(curPeak));
+        if (maxAbs > curPeak) {
+            uint32_t nextBits = 0u;
+            memcpy(&nextBits, &maxAbs, sizeof(nextBits));
+            atomic_store_explicit(&ctx->maxAbsPeakBits, nextBits, memory_order_relaxed);
+        }
+    }
     {
         gTransientGate.lastButtonMs = atomic_load(&gLastActionButtonMs);
         float tInt = 0.0f, tSharp = 0.0f;
@@ -690,7 +804,7 @@ static OSStatus ShimRemoteIORenderCallback(void *inRefCon,
         } else {
             ShimCopyPlanesToABL(ctx->canonPlanes, 6u, nFrames, ioData);
         }
-    } else if ((action == SHIM_ACT_SPATIAL_BED_7_1 || action == SHIM_ACT_SPATIAL_BED_5_1) && ctx->spatialMixerMulti) {
+    } else if ((action == SHIM_ACT_SPATIAL_BED_7_1 || action == SHIM_ACT_SPATIAL_BED_5_1) && ctx->spatialMixerMulti && !ctx->spatialBypassed) {
         ATUnitRenderFn realRender = (ATUnitRenderFn)RealAT("AudioUnitRender");
         uint8_t ablMem[offsetof(AudioBufferList, mBuffers) + 2 * sizeof(AudioBuffer)];
         AudioBufferList *stABL = (AudioBufferList *)ablMem;
@@ -701,13 +815,30 @@ static OSStatus ShimRemoteIORenderCallback(void *inRefCon,
             stABL->mBuffers[c].mData = ctx->stereoOutPlanes[c];
         }
         AudioUnitRenderActionFlags flags = 0;
+        BOOL useDirectFallback = NO;
         if (realRender && realRender(ctx->spatialMixerMulti, &flags, inTimeStamp, 0, nFrames, stABL) == noErr) {
-            ShimCopyPlanesToABL(ctx->stereoOutPlanes, 2u, nFrames, ioData);
+            float outPeak = ShimPeakStereoPlanes(ctx->stereoOutPlanes, nFrames);
+            if (inputMaxAbs > 1e-4f && outPeak <= 1e-6f) {
+                ctx->spatialSilentStreak++;
+                if (ctx->spatialSilentStreak >= 10u) {
+                    ctx->spatialBypassed = YES;
+                    useDirectFallback = YES;
+                    NSLog(@"SHIM AUDIO spatial mixer silent on active signal; falling back to direct stereo");
+                }
+            } else if (outPeak > 1e-6f) {
+                ctx->spatialSilentStreak = 0u;
+            }
+            if (!useDirectFallback) {
+                ShimCopyPlanesToABL(ctx->stereoOutPlanes, 2u, nFrames, ioData);
+            }
         } else {
+            useDirectFallback = YES;
+        }
+        if (useDirectFallback) {
             shim_audio_downmix_to_stereo(ctx->canonPlanes, gCh, ctx->stereoOutPlanes[0], ctx->stereoOutPlanes[1], nFrames);
             ShimCopyPlanesToABL(ctx->stereoOutPlanes, 2u, nFrames, ioData);
         }
-    } else if (action == SHIM_ACT_SPATIAL_BED_STEREO && ctx->spatialMixerStereo) {
+    } else if (action == SHIM_ACT_SPATIAL_BED_STEREO && ctx->spatialMixerStereo && !ctx->spatialBypassed) {
         ATUnitRenderFn realRender = (ATUnitRenderFn)RealAT("AudioUnitRender");
         uint8_t ablMem[offsetof(AudioBufferList, mBuffers) + 2 * sizeof(AudioBuffer)];
         AudioBufferList *stABL = (AudioBufferList *)ablMem;
@@ -718,12 +849,29 @@ static OSStatus ShimRemoteIORenderCallback(void *inRefCon,
             stABL->mBuffers[c].mData = ctx->stereoOutPlanes[c];
         }
         AudioUnitRenderActionFlags flags = 0;
+        BOOL useDirectFallback = NO;
         if (realRender && realRender(ctx->spatialMixerStereo, &flags, inTimeStamp, 0, nFrames, stABL) == noErr) {
-            ShimCopyPlanesToABL(ctx->stereoOutPlanes, 2u, nFrames, ioData);
+            float outPeak = ShimPeakStereoPlanes(ctx->stereoOutPlanes, nFrames);
+            if (inputMaxAbs > 1e-4f && outPeak <= 1e-6f) {
+                ctx->spatialSilentStreak++;
+                if (ctx->spatialSilentStreak >= 10u) {
+                    ctx->spatialBypassed = YES;
+                    useDirectFallback = YES;
+                    NSLog(@"SHIM AUDIO spatial mixer silent on active signal; falling back to direct stereo");
+                }
+            } else if (outPeak > 1e-6f) {
+                ctx->spatialSilentStreak = 0u;
+            }
+            if (!useDirectFallback) {
+                ShimCopyPlanesToABL(ctx->stereoOutPlanes, 2u, nFrames, ioData);
+            }
         } else {
+            useDirectFallback = YES;
+        }
+        if (useDirectFallback) {
             ShimCopyPlanesToABL(ctx->canonPlanes, 2u, nFrames, ioData);
         }
-    } else if (action == SHIM_ACT_DOWNMIX_TO_STEREO || ((action == SHIM_ACT_SPATIAL_BED_7_1 || action == SHIM_ACT_SPATIAL_BED_5_1) && !ctx->spatialMixerMulti)) {
+    } else if (action == SHIM_ACT_DOWNMIX_TO_STEREO || ((action == SHIM_ACT_SPATIAL_BED_7_1 || action == SHIM_ACT_SPATIAL_BED_5_1) && (!ctx->spatialMixerMulti || ctx->spatialBypassed))) {
         shim_audio_downmix_to_stereo(ctx->canonPlanes, gCh, ctx->stereoOutPlanes[0], ctx->stereoOutPlanes[1], nFrames);
         ShimCopyPlanesToABL(ctx->stereoOutPlanes, 2u, nFrames, ioData);
     } else {
@@ -816,7 +964,17 @@ static ShimOutputUnitCtx *ShimAllocCtx(AudioUnit unit) {
     return ctx;
 }
 
-static OSStatus ShimConfigureRemoteIOOutput(ShimOutputUnitCtx *ctx, BOOL reinitIfStarted) {
+static BOOL ShimIsOutputUnitRunning(AudioUnit unit) {
+    if (!unit) return NO;
+    ATUnitGetPropFn realGetProp = (ATUnitGetPropFn)RealAT("AudioUnitGetProperty");
+    if (!realGetProp) return NO;
+    UInt32 isRunning = 0;
+    UInt32 sz = sizeof(isRunning);
+    OSStatus st = realGetProp(unit, kAudioOutputUnitProperty_IsRunning, kAudioUnitScope_Global, 0, &isRunning, &sz);
+    return (st == noErr && isRunning != 0);
+}
+
+static OSStatus ShimConfigureRemoteIOOutputEx(ShimOutputUnitCtx *ctx, BOOL reinitIfStarted, BOOL restartIfStopped) {
     if (!ctx || !ctx->unit) return noErr;
     ATUnitSetPropFn realSetProp = (ATUnitSetPropFn)RealAT("AudioUnitSetProperty");
     ATUnitInitFn realInit = (ATUnitInitFn)RealAT("AudioUnitInitialize");
@@ -864,6 +1022,8 @@ static OSStatus ShimConfigureRemoteIOOutput(ShimOutputUnitCtx *ctx, BOOL reinitI
 
     ctx->hwOutChannels = actualHwCh;
     ctx->hwSampleRate = sr;
+    ctx->spatialSilentStreak = 0u;
+    ctx->spatialBypassed = NO;
 
     ShimEnsureSpatialMixersLocked(ctx, sr, actualHwCh, ctx->gameASBD.mChannelsPerFrame);
 
@@ -873,9 +1033,42 @@ static OSStatus ShimConfigureRemoteIOOutput(ShimOutputUnitCtx *ctx, BOOL reinitI
             ctx->initialized = YES;
             if (wasStarted && realStart) realStart(ctx->unit);
         }
+    } else if (restartIfStopped && ctx->initialized && wasStarted && realStart && !ShimIsOutputUnitRunning(ctx->unit)) {
+        OSStatus startSt = realStart(ctx->unit);
+        if (startSt != noErr) {
+            if (realStop) realStop(ctx->unit);
+            realUninit(ctx->unit);
+            ctx->initialized = NO;
+            OSStatus initSt = realInit(ctx->unit);
+            if (initSt == noErr) {
+                ctx->initialized = YES;
+                startSt = realStart(ctx->unit);
+            }
+        }
+        st = startSt;
+    }
+
+    BOOL scheduleRetry = NO;
+    if (restartIfStopped && wasStarted) {
+        if (ShimIsOutputUnitRunning(ctx->unit)) {
+            ctx->restartRetryCount = 0;
+        } else if (ctx->restartRetryCount < 3) {
+            ctx->restartRetryCount++;
+            scheduleRetry = YES;
+        }
     }
     pthread_mutex_unlock(&ctx->graphLock);
+
+    if (scheduleRetry) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(350 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+            ShimEnsureStartedUnitsRunning();
+        });
+    }
     return st;
+}
+
+static OSStatus ShimConfigureRemoteIOOutput(ShimOutputUnitCtx *ctx, BOOL reinitIfStarted) {
+    return ShimConfigureRemoteIOOutputEx(ctx, reinitIfStarted, NO);
 }
 
 static void ShimScheduleReconfigureCtx(ShimOutputUnitCtx *ctx) {
@@ -891,7 +1084,7 @@ static void ShimScheduleReconfigureCtx(ShimOutputUnitCtx *ctx) {
     });
 }
 
-static void ShimReconfigureAllActiveUnits(void) {
+static void ShimReconfigureAllActiveUnitsEx(BOOL restartIfStopped) {
     NSMutableArray<NSValue *> *units = [NSMutableArray new];
     pthread_mutex_lock(&gGlobalLock);
     for (ShimOutputUnitCtx *cur = gCtxList; cur; cur = cur->next) {
@@ -902,7 +1095,42 @@ static void ShimReconfigureAllActiveUnits(void) {
     for (NSValue *v in units) {
         ShimOutputUnitCtx *ctx = ShimFindCtx((AudioUnit)v.pointerValue);
         if (ctx) {
-            ShimConfigureRemoteIOOutput(ctx, YES);
+            ShimConfigureRemoteIOOutputEx(ctx, YES, restartIfStopped);
+            ShimUpdateLiveMixerSettings(ctx);
+        }
+    }
+}
+
+static void ShimReconfigureAllActiveUnits(void) {
+    ShimReconfigureAllActiveUnitsEx(NO);
+}
+
+static void ShimEnsureStartedUnitsRunning(void) {
+    if (!atomic_load(&gAudioSessionActive) && !ShimHasAnyStartedUnit()) return;
+    NSError *err = nil;
+    if ([AVAudioSession.sharedInstance setActive:YES error:&err]) {
+        atomic_store(&gAudioSessionActive, 1);
+    }
+    ShimInspectCurrentRouteOnly();
+
+    NSMutableArray<NSValue *> *units = [NSMutableArray new];
+    pthread_mutex_lock(&gGlobalLock);
+    for (ShimOutputUnitCtx *cur = gCtxList; cur; cur = cur->next) {
+        if (cur->unit && cur->started) [units addObject:[NSValue valueWithPointer:cur->unit]];
+    }
+    pthread_mutex_unlock(&gGlobalLock);
+
+    for (NSValue *v in units) {
+        ShimOutputUnitCtx *ctx = ShimFindCtx((AudioUnit)v.pointerValue);
+        if (!ctx) continue;
+        pthread_mutex_lock(&ctx->graphLock);
+        BOOL needsRecover = ctx->started && ctx->initialized && !ShimIsOutputUnitRunning(ctx->unit);
+        if (!needsRecover && ctx->started) {
+            ctx->restartRetryCount = 0;
+        }
+        pthread_mutex_unlock(&ctx->graphLock);
+        if (needsRecover) {
+            ShimConfigureRemoteIOOutputEx(ctx, YES, YES);
             ShimUpdateLiveMixerSettings(ctx);
         }
     }
@@ -1044,6 +1272,7 @@ EXPORT OSStatus AudioUnitSetProperty(AudioUnit inUnit,
                                      const void *inData,
                                      UInt32 inDataSize) {
     if (inID == kAudioOutputUnitProperty_CurrentDevice) return noErr;
+    if (inID == 1718839674u /* kAudioDevicePropertyBufferFrameSize ('fsiz') */) return noErr;
 
     // Anti-HFP: always allow disabling input (elem 1), refuse enabling microphone input
     // so Bluetooth headsets stay in high-quality A2DP/Game Mode instead of 16 kHz HFP.
@@ -1065,6 +1294,8 @@ EXPORT OSStatus AudioUnitSetProperty(AudioUnit inUnit,
                     ctx->gameLayoutTag = ShimLayoutTagForChannels(asbd->mChannelsPerFrame);
                 }
                 shim_surround_detector_reset(&ctx->detector);
+                ctx->spatialSilentStreak = 0u;
+                ctx->spatialBypassed = NO;
                 atomic_store(&ctx->lastGameChannels, (int)asbd->mChannelsPerFrame);
                 pthread_mutex_unlock(&ctx->graphLock);
                 return noErr;
@@ -1146,6 +1377,7 @@ EXPORT OSStatus AudioOutputUnitStart(AudioUnit ci) {
     if (ctx && st == noErr) {
         pthread_mutex_lock(&ctx->graphLock);
         ctx->started = YES;
+        ctx->restartRetryCount = 0;
         pthread_mutex_unlock(&ctx->graphLock);
     }
     return st;
@@ -1156,6 +1388,7 @@ EXPORT OSStatus AudioOutputUnitStop(AudioUnit ci) {
     if (ctx) {
         pthread_mutex_lock(&ctx->graphLock);
         ctx->started = NO;
+        ctx->restartRetryCount = 0;
         pthread_mutex_unlock(&ctx->graphLock);
     }
     ATOutputStopFn real = (ATOutputStopFn)RealAT("AudioOutputUnitStop");
@@ -1163,6 +1396,10 @@ EXPORT OSStatus AudioOutputUnitStop(AudioUnit ci) {
 }
 
 #pragma mark - Container Telemetry & Live Control Bridge
+
+EXPORT void ShimAudioPrepareSessionForGuestLaunch(void) {
+    ShimConfigureAudioSession(YES, 2u);
+}
 
 EXPORT void ShimAudioReloadSettings(void) {
     ShimReadPrefsIntoGlobals();
@@ -1195,6 +1432,8 @@ EXPORT NSDictionary *ShimGetAudioTelemetry(void) {
     float dbfsCopy[SHIM_AUDIO_MAX_CHANNELS];
     for (uint32_t c = 0u; c < SHIM_AUDIO_MAX_CHANNELS; c++) dbfsCopy[c] = -96.0f;
     uint8_t activeMask = 0u;
+    uint64_t totalCB = 0ULL, renderErrs = 0ULL, nanInf = 0ULL, clipCnt = 0ULL, silCB = 0ULL, underGaps = 0ULL;
+    float maxPeak = 0.0f;
 
     pthread_mutex_lock(&gGlobalLock);
     ShimOutputUnitCtx *ctx = gCtxList;
@@ -1206,6 +1445,14 @@ EXPORT NSDictionary *ShimGetAudioTelemetry(void) {
         persHRTF = atomic_load(&ctx->lastPersonalizedHRTF);
         memcpy(dbfsCopy, ctx->lastChannelDbfs, sizeof(dbfsCopy));
         activeMask = ctx->lastActiveMask;
+        totalCB = atomic_load(&ctx->totalCallbacks);
+        renderErrs = atomic_load(&ctx->renderErrCount);
+        nanInf = atomic_load(&ctx->nanInfSamples);
+        clipCnt = atomic_load(&ctx->clipSamples);
+        silCB = atomic_load(&ctx->silenceCallbacks);
+        underGaps = atomic_load(&ctx->underrunGaps);
+        uint32_t pkBits = atomic_load(&ctx->maxAbsPeakBits);
+        memcpy(&maxPeak, &pkBits, sizeof(maxPeak));
     }
     double sr = gSampleRate;
     double bufMs = gBufferDuration * 1000.0;
@@ -1242,6 +1489,13 @@ EXPORT NSDictionary *ShimGetAudioTelemetry(void) {
         @"ios18_head_tracking_supported": @(ios18),
         @"channel_dbfs": dbfsArr,
         @"active_channel_mask": @(activeMask),
+        @"total_callbacks": @(totalCB),
+        @"render_errors": @(renderErrs),
+        @"nan_inf_samples": @(nanInf),
+        @"clip_samples": @(clipCnt),
+        @"silence_callbacks": @(silCB),
+        @"underrun_gaps": @(underGaps),
+        @"max_abs_peak": @(maxPeak),
     };
 }
 

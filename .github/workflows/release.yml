@@ -57,11 +57,16 @@ jobs:
           cp build/release/iPad/MacContainer.app/base_shims.json build/release/shims_pkg/
           (cd build/release/shims_pkg && zip -r -y ../assets/MachBox-Universal-Shims.zip Frameworks base_shims.json)
 
-          mkdir -p build/release/companion_pkg/companion build/release/companion_pkg/tools
+          mkdir -p tools/runners build/release/companion_pkg/companion build/release/companion_pkg/tools/runners build/release/companion_pkg/desktop/ui build/release/companion_pkg/assets
+          xcrun -sdk macosx clang -arch arm64 -target arm64-apple-macos11.0 -fobjc-arc -O2 -framework Cocoa -framework WebKit tools/rpgmaker_host.m -o tools/runners/RpgMakerHost
+          codesign -f -s - tools/runners/RpgMakerHost
+          cp tools/runners/RpgMakerHost build/release/companion_pkg/tools/runners/RpgMakerHost
           cp companion/maccontainer_companion.py companion/launch_mac.command companion/launch_windows.bat build/release/companion_pkg/companion/
-          for f in pack_game.py macho.py stub_emitter.py gap.py scan_reservations.py store_discovery.py store_fetcher.py save_vault.py auto_resign.py updater.py ios_sdk_index.txt.xz; do
+          for f in pack_game.py macho.py stub_emitter.py gap.py scan_reservations.py store_discovery.py store_fetcher.py save_vault.py auto_resign.py updater.py engine_inspector.py engine_repack.py rpgmaker_host.m compat_index.json.xz ios_sdk_index.txt.xz; do
             cp "tools/$f" build/release/companion_pkg/tools/
           done
+          cp -R desktop/ui/* build/release/companion_pkg/desktop/ui/
+          if [ -f assets/icon.png ]; then cp assets/icon.png build/release/companion_pkg/assets/icon.png; fi
           cp VERSION build/release/companion_pkg/VERSION
           cp build/release/iPad/MacContainer.app/base_shims.json build/release/companion_pkg/tools/base_shims.json
           cp LICENSE README.md README_CN.md build/release/companion_pkg/
@@ -112,6 +117,12 @@ jobs:
           EOF
           fi
 
+      - name: Upload prebuilt L1 runners for Desktop matrix
+        uses: actions/upload-artifact@v4
+        with:
+          name: prebuilt-l1-runners
+          path: tools/runners/RpgMakerHost
+
       - name: Publish Release Assets
         if: startsWith(github.ref, 'refs/tags/v')
         uses: softprops/action-gh-release@v2
@@ -137,6 +148,12 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Download prebuilt L1 runners
+        uses: actions/download-artifact@v4
+        with:
+          name: prebuilt-l1-runners
+          path: tools/runners
 
       - name: Sync Desktop version metadata
         shell: bash

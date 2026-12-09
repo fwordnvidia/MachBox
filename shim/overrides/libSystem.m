@@ -2,6 +2,8 @@
 #import <Foundation/Foundation.h>
 #import <dlfcn.h>
 #import <mach-o/dyld.h>
+#import <mach-o/loader.h>
+#import <pthread.h>
 #import <dirent.h>
 #import <fcntl.h>
 #import <stdarg.h>
@@ -23,11 +25,16 @@ static char gDynExeName[NAME_MAX + 1];
 static char gDynAppParentTarget[PATH_MAX];
 static char gDynAppParent[PATH_MAX], gDynAppParentPriv[PATH_MAX];
 static size_t gDynAppParentLen, gDynAppParentPrivLen;
+static pthread_mutex_t gMissingDlopenLock = PTHREAD_MUTEX_INITIALIZER;
+static NSMutableSet<NSString *> *gMissingBareDlopenNames;
 
 __attribute__((visibility("default")))
 void ShimLibSystemConfigureGame(const char *macRoot, const char *exeName,
                                 NSDictionary<NSString *, NSString *> *redirects,
                                 const char *appParentRedirect) {
+    pthread_mutex_lock(&gMissingDlopenLock);
+    [gMissingBareDlopenNames removeAllObjects];
+    pthread_mutex_unlock(&gMissingDlopenLock);
     gDynMacRoot[0] = 0;
     gDynExeName[0] = 0;
     gDynAppParentTarget[0] = 0;
@@ -65,12 +72,15 @@ static NSDictionary<NSString *, NSString *> *Redirects(void) {
 static const char *FixCase(const char *path, char *buf, size_t size);
 
 // Returns path itself, or a rewritten copy in buf (redirects, then case-insensitive matching).
+static _Thread_local int tInRedirect = 0;
 static const char *RedirectOnly(const char *path, char *buf, size_t size);
 static const char *Redirect(const char *path, char *buf, size_t size) {
-    if (!path) return path;
+    if (!path || tInRedirect) return path;
+    tInRedirect++;
     char tmp[PATH_MAX];
     const char *p = RedirectOnly(path, tmp, sizeof tmp);
     const char *f = FixCase(p, buf, size);
+    tInRedirect--;
     if (f == p && p == tmp) { strlcpy(buf, tmp, size); return buf; }
     return f;
 }
@@ -191,9 +201,11 @@ static const char *FixCase(const char *path, char *buf, size_t size) {
 }
 
 static void *RealLibc(const char *name) {
-    static void *h;
-    if (!h) h = dlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY);
-    return dlsym(h, name);
+    static void *(*real_dlopen)(const char *, int) = NULL;
+    static void *h = NULL;
+    if (!real_dlopen) real_dlopen = (void *(*)(const char *, int))dlsym(RTLD_NEXT, "dlopen");
+    if (!h && real_dlopen) h = real_dlopen("/usr/lib/libSystem.B.dylib", RTLD_LAZY);
+    return h ? dlsym(h, name) : dlsym(RTLD_NEXT, name);
 }
 
 #define REAL(ret, name, ...) static ret (*real)(__VA_ARGS__); if (!real) real = RealLibc(name)
@@ -274,6 +286,18 @@ EXPORT int _NSGetExecutablePath(char *out, uint32_t *size) {
     if (strlen(c) + 1 > *size) { *size = (uint32_t)strlen(c) + 1; return -1; }
     strlcpy(out, c, *size);
     return 0;
+}
+EXPORT int proc_pidpath(int pid, void *buffer, uint32_t buffersize) {
+    REAL(int, "proc_pidpath", int, void *, uint32_t);
+    if (pid == getpid() && buffer && buffersize > 0 && gDynMacRoot[0] && gDynExeName[0]) {
+        char dynPath[PATH_MAX];
+        int n = snprintf(dynPath, sizeof dynPath, "%s/Contents/MacOS/%s", gDynMacRoot, gDynExeName);
+        if (n > 0 && (uint32_t)n < buffersize) {
+            memcpy(buffer, dynPath, (size_t)n + 1);
+            return n;
+        }
+    }
+    return real ? real(pid, buffer, buffersize) : 0;
 }
 // Foundation's chdir doesn't come through the export above (No Man's Sky: changeCurrentDirectoryPath:
 // <bundle>/Contents/Resources/GAMEDATA, then opens gpu.cfg relative to it).
@@ -460,4 +484,340 @@ EXPORT bool _availability_version_check(uint32_t count, const shim_dyld_build_ve
         }
     }
     return false;
+}
+
+static BOOL ShimExpandDyldTokens(const char *raw, const char *callerDir, const char *exeDir, char *out, size_t outSize) {
+    if (!raw || !out || outSize == 0) return NO;
+    if (strncmp(raw, "@loader_path", 12) == 0 && (raw[12] == '/' || raw[12] == '\0')) {
+        if (!callerDir || !callerDir[0]) return NO;
+        int n = snprintf(out, outSize, "%s%s", callerDir, raw + 12);
+        return n > 0 && (size_t)n < outSize;
+    }
+    if (strncmp(raw, "@executable_path", 16) == 0 && (raw[16] == '/' || raw[16] == '\0')) {
+        if (!exeDir || !exeDir[0]) return NO;
+        int n = snprintf(out, outSize, "%s%s", exeDir, raw + 16);
+        return n > 0 && (size_t)n < outSize;
+    }
+    strlcpy(out, raw, outSize);
+    return out[0] != '\0';
+}
+
+static void *ShimTryDlopenBundleDir(void *(*real_dlopen)(const char *, int), const char *bundleDir, int mode) {
+    if (!bundleDir || !bundleDir[0]) return NULL;
+    char redirBuf[PATH_MAX];
+    const char *eff = Redirect(bundleDir, redirBuf, sizeof(redirBuf));
+    const char *dir = (eff && eff[0]) ? eff : bundleDir;
+    struct stat st;
+    if (stat(dir, &st) != 0 || !S_ISDIR(st.st_mode)) return NULL;
+
+    // Read CFBundleExecutable from Contents/Info.plist (macOS bundle) or Info.plist
+    char exePath[PATH_MAX] = {0};
+    tInRedirect++;
+    @autoreleasepool {
+        NSString *nsDir = [NSString stringWithUTF8String:dir];
+        NSString *plistPath = [nsDir stringByAppendingPathComponent:@"Contents/Info.plist"];
+        NSDictionary *info = [NSDictionary dictionaryWithContentsOfFile:plistPath];
+        BOOL inContents = (info != nil);
+        if (!info) {
+            plistPath = [nsDir stringByAppendingPathComponent:@"Info.plist"];
+            info = [NSDictionary dictionaryWithContentsOfFile:plistPath];
+        }
+        NSString *execName = [info[@"CFBundleExecutable"] isKindOfClass:NSString.class] ? info[@"CFBundleExecutable"] : nil;
+        if (execName.length) {
+            NSString *full = inContents
+                ? [[nsDir stringByAppendingPathComponent:@"Contents/MacOS"] stringByAppendingPathComponent:execName]
+                : [nsDir stringByAppendingPathComponent:execName];
+            if (full.length) strlcpy(exePath, full.fileSystemRepresentation, sizeof(exePath));
+        }
+    }
+    tInRedirect--;
+
+    if (exePath[0] && stat(exePath, &st) == 0 && S_ISREG(st.st_mode)) {
+        void *h = real_dlopen(exePath, mode);
+        if (h) return h;
+        const char *err = dlerror();
+        NSLog(@"SHIM dlopen bundle %s failed: %s", exePath, err ? err : "unknown");
+    }
+    return NULL;
+}
+
+static void *ShimTryDlopenCandidate(void *(*real_dlopen)(const char *, int), const char *cand, int mode) {
+    if (!cand || !cand[0]) return NULL;
+    static int gCandFailLogged = 0;
+    char redirBuf[PATH_MAX];
+    const char *rew = Redirect(cand, redirBuf, sizeof(redirBuf));
+    BOOL samePath = (rew && strcmp(rew, cand) == 0);
+    struct stat st;
+    if (rew && stat(rew, &st) == 0) {
+        if (S_ISDIR(st.st_mode)) {
+            void *h = ShimTryDlopenBundleDir(real_dlopen, rew, mode);
+            if (h) return h;
+        } else {
+            void *h = real_dlopen(rew, mode);
+            if (h) return h;
+            if (!(mode & RTLD_NOLOAD) && __atomic_fetch_add(&gCandFailLogged, 1, __ATOMIC_RELAXED) < 32) {
+                const char *err = dlerror();
+                NSLog(@"SHIM dlopen %s failed: %s", rew, err ? err : "unknown");
+            }
+        }
+    }
+    if (!samePath && stat(cand, &st) == 0) {
+        if (S_ISDIR(st.st_mode)) {
+            return ShimTryDlopenBundleDir(real_dlopen, cand, mode);
+        }
+        void *h = real_dlopen(cand, mode);
+        if (h) return h;
+        if (!(mode & RTLD_NOLOAD) && __atomic_fetch_add(&gCandFailLogged, 1, __ATOMIC_RELAXED) < 32) {
+            const char *err = dlerror();
+            NSLog(@"SHIM dlopen %s failed: %s", cand, err ? err : "unknown");
+        }
+    }
+    return NULL;
+}
+
+// Intercept dlopen() so macOS frameworks (e.g. SDL2 opening
+// /System/Library/Frameworks/OpenGL.framework/Libraries/libGL.dylib) bind to
+// our hardware OpenGL -> OpenGLES 3.0 bridge, while resolving @loader_path/,
+// @executable_path/, @rpath/ (via caller Mach-O LC_RPATH + guest Frameworks/PlugIns),
+// redirected paths, and bare Unity/IL2CPP P/Invoke plugin names.
+EXPORT void *dlopen(const char *path, int mode) {
+    static void *(*real_dlopen)(const char *, int) = NULL;
+    if (!real_dlopen) real_dlopen = (void *(*)(const char *, int))dlsym(RTLD_NEXT, "dlopen");
+    if (!real_dlopen) return NULL;
+    if (!path) return real_dlopen(NULL, mode);
+
+    if (strstr(path, "OpenGL.framework") != NULL ||
+        strcmp(path, "libGL.dylib") == 0 ||
+        (strlen(path) >= 12 && strcmp(path + strlen(path) - 12, "/libGL.dylib") == 0)) {
+        char fwBuf[PATH_MAX] = {0};
+        tInRedirect++;
+        NSString *fwPath = [NSBundle.mainBundle.privateFrameworksPath
+                            stringByAppendingPathComponent:@"libShim_OpenGL.dylib"];
+        if (fwPath.length > 0) {
+            strlcpy(fwBuf, fwPath.fileSystemRepresentation, sizeof(fwBuf));
+        }
+        tInRedirect--;
+        if (fwBuf[0]) {
+            void *h = real_dlopen(fwBuf, mode);
+            if (h) return h;
+        }
+        return real_dlopen("@rpath/libShim_OpenGL.dylib", mode);
+    }
+
+    Dl_info info = {0};
+    BOOL hasCaller = (dladdr(__builtin_return_address(0), &info) != 0);
+    char callerDir[PATH_MAX] = {0};
+    if (hasCaller && info.dli_fname) {
+        const char *slash = strrchr(info.dli_fname, '/');
+        if (slash && (size_t)(slash - info.dli_fname) < sizeof(callerDir)) {
+            size_t dlen = (size_t)(slash - info.dli_fname);
+            memcpy(callerDir, info.dli_fname, dlen);
+            callerDir[dlen] = '\0';
+        }
+    }
+
+    char guestMacRoot[PATH_MAX] = {0};
+    if (gDynMacRoot[0]) {
+        strlcpy(guestMacRoot, gDynMacRoot, sizeof(guestMacRoot));
+    } else {
+        tInRedirect++;
+        NSString *mr = NSBundle.mainBundle.infoDictionary[@"SHIMMacRoot"];
+        if ([mr isKindOfClass:NSString.class] && mr.length) {
+            NSString *full = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:mr];
+            strlcpy(guestMacRoot, full.fileSystemRepresentation, sizeof(guestMacRoot));
+        }
+        tInRedirect--;
+    }
+    char exeDir[PATH_MAX] = {0};
+    if (guestMacRoot[0]) {
+        snprintf(exeDir, sizeof(exeDir), "%s/Contents/MacOS", guestMacRoot);
+    } else {
+        tInRedirect++;
+        strlcpy(exeDir, NSBundle.mainBundle.bundlePath.fileSystemRepresentation ?: "", sizeof(exeDir));
+        tInRedirect--;
+    }
+
+    if (strncmp(path, "@loader_path/", 13) == 0 || strncmp(path, "@executable_path/", 17) == 0) {
+        char expanded[PATH_MAX];
+        if (ShimExpandDyldTokens(path, callerDir, exeDir, expanded, sizeof(expanded))) {
+            void *h = ShimTryDlopenCandidate(real_dlopen, expanded, mode);
+            if (h) return h;
+            h = real_dlopen(expanded, mode);
+            if (h) return h;
+        }
+        return real_dlopen(path, mode);
+    }
+
+    if (strncmp(path, "@rpath/", 7) == 0) {
+        const char *rel = path + 7;
+        // 1. Walk LC_RPATH load commands in caller's Mach-O header
+        if (hasCaller && info.dli_fbase) {
+            const struct mach_header_64 *mh = (const struct mach_header_64 *)info.dli_fbase;
+            if (mh->magic == MH_MAGIC_64 && mh->ncmds <= 4096 && mh->sizeofcmds <= (1u << 20)) {
+                const uint8_t *cmdPtr = (const uint8_t *)(mh + 1);
+                const uint8_t *cmdEnd = cmdPtr + mh->sizeofcmds;
+                for (uint32_t ci = 0; ci < mh->ncmds && cmdPtr + sizeof(struct load_command) <= cmdEnd; ci++) {
+                    const struct load_command *lc = (const struct load_command *)cmdPtr;
+                    if (lc->cmdsize < sizeof(struct load_command) || cmdPtr + lc->cmdsize > cmdEnd) break;
+                    if (lc->cmd == LC_RPATH && lc->cmdsize >= sizeof(struct rpath_command)) {
+                        const struct rpath_command *rc = (const struct rpath_command *)lc;
+                        if (rc->path.offset < lc->cmdsize) {
+                            size_t maxStr = lc->cmdsize - rc->path.offset;
+                            char rawRp[PATH_MAX];
+                            size_t copyLen = strnlen((const char *)lc + rc->path.offset, maxStr);
+                            if (copyLen > 0 && copyLen < sizeof(rawRp)) {
+                                memcpy(rawRp, (const char *)lc + rc->path.offset, copyLen);
+                                rawRp[copyLen] = '\0';
+                                char expRp[PATH_MAX];
+                                if (ShimExpandDyldTokens(rawRp, callerDir, exeDir, expRp, sizeof(expRp))) {
+                                    char cand[PATH_MAX];
+                                    int n = snprintf(cand, sizeof(cand), "%s/%s", expRp, rel);
+                                    if (n > 0 && (size_t)n < sizeof(cand)) {
+                                        void *h = ShimTryDlopenCandidate(real_dlopen, cand, mode);
+                                        if (h) return h;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    cmdPtr += lc->cmdsize;
+                }
+            }
+        }
+        // 2. Probe guest standard Frameworks / PlugIns / MacOS / Shims & host Frameworks
+        char cand[PATH_MAX];
+        if (guestMacRoot[0]) {
+            const char *const subdirs[] = {"Contents/Frameworks", "Contents/PlugIns", "Contents/Plugins", "Contents/MacOS"};
+            for (size_t i = 0; i < sizeof(subdirs) / sizeof(subdirs[0]); i++) {
+                int n = snprintf(cand, sizeof(cand), "%s/%s/%s", guestMacRoot, subdirs[i], rel);
+                if (n > 0 && (size_t)n < sizeof(cand)) {
+                    void *h = ShimTryDlopenCandidate(real_dlopen, cand, mode);
+                    if (h) return h;
+                }
+            }
+        }
+        if (gDynAppParent[0]) {
+            int n = snprintf(cand, sizeof(cand), "%s/Shims/%s", gDynAppParent, rel);
+            if (n > 0 && (size_t)n < sizeof(cand)) {
+                void *h = ShimTryDlopenCandidate(real_dlopen, cand, mode);
+                if (h) return h;
+            }
+        }
+        char hostFwBuf[PATH_MAX] = {0};
+        tInRedirect++;
+        NSString *hostFw = NSBundle.mainBundle.privateFrameworksPath;
+        if (hostFw.length) {
+            strlcpy(hostFwBuf, hostFw.fileSystemRepresentation, sizeof(hostFwBuf));
+        }
+        tInRedirect--;
+        if (hostFwBuf[0]) {
+            int n = snprintf(cand, sizeof(cand), "%s/%s", hostFwBuf, rel);
+            if (n > 0 && (size_t)n < sizeof(cand)) {
+                void *h = ShimTryDlopenCandidate(real_dlopen, cand, mode);
+                if (h) return h;
+            }
+        }
+        return real_dlopen(path, mode);
+    }
+
+    if (path[0] == '/') {
+        char redirBuf[PATH_MAX];
+        const char *rew = Redirect(path, redirBuf, sizeof(redirBuf));
+        if (rew && strcmp(rew, path) != 0) {
+            void *h = real_dlopen(rew, mode);
+            if (h) return h;
+        }
+        void *h = real_dlopen(path, mode);
+        if (h) return h;
+        const char *bpos = strstr(path, ".bundle");
+        if (bpos && (bpos[7] == '\0' || bpos[7] == '/')) {
+            size_t blen = (size_t)(bpos - path) + 7;
+            if (blen < PATH_MAX) {
+                char bdir[PATH_MAX];
+                memcpy(bdir, path, blen);
+                bdir[blen] = '\0';
+                if ((h = ShimTryDlopenBundleDir(real_dlopen, bdir, mode)) != NULL) return h;
+            }
+        }
+        return NULL;
+    }
+
+    // Bare library / Unity P/Invoke plugin name (no slash)
+    if (strchr(path, '/') == NULL) {
+        BOOL knownMissing = NO;
+        @autoreleasepool {
+            NSString *bareKey = [NSString stringWithUTF8String:path];
+            if (bareKey) {
+                pthread_mutex_lock(&gMissingDlopenLock);
+                knownMissing = [gMissingBareDlopenNames containsObject:bareKey];
+                pthread_mutex_unlock(&gMissingDlopenLock);
+            }
+        }
+        if (knownMissing) return NULL;
+        void *h = real_dlopen(path, mode);
+        if (h) return h;
+
+        if (guestMacRoot[0]) {
+            BOOL hasExt = (strstr(path, ".dylib") != NULL || strstr(path, ".so") != NULL || strstr(path, ".bundle") != NULL);
+            char stem[PATH_MAX];
+            strlcpy(stem, path, sizeof(stem));
+            size_t slen = strlen(stem);
+            if (slen > 6 && strcmp(stem + slen - 6, ".dylib") == 0) {
+                stem[slen - 6] = '\0';
+                if (strncmp(stem, "lib", 3) == 0 && stem[3]) memmove(stem, stem + 3, strlen(stem + 3) + 1);
+            } else if (slen > 3 && strcmp(stem + slen - 3, ".so") == 0) {
+                stem[slen - 3] = '\0';
+                if (strncmp(stem, "lib", 3) == 0 && stem[3]) memmove(stem, stem + 3, strlen(stem + 3) + 1);
+            } else if (slen > 7 && strcmp(stem + slen - 7, ".bundle") == 0) {
+                stem[slen - 7] = '\0';
+            }
+
+            char dirs[6][PATH_MAX];
+            size_t dirCount = 0;
+            snprintf(dirs[dirCount++], PATH_MAX, "%s/Contents/PlugIns", guestMacRoot);
+            snprintf(dirs[dirCount++], PATH_MAX, "%s/Contents/Plugins", guestMacRoot);
+            snprintf(dirs[dirCount++], PATH_MAX, "%s/Contents/Frameworks", guestMacRoot);
+            snprintf(dirs[dirCount++], PATH_MAX, "%s/Contents/MacOS", guestMacRoot);
+            if (callerDir[0]) strlcpy(dirs[dirCount++], callerDir, PATH_MAX);
+            if (gDynAppParent[0]) snprintf(dirs[dirCount++], PATH_MAX, "%s/Shims", gDynAppParent);
+
+            char cand[PATH_MAX];
+            for (size_t di = 0; di < dirCount; di++) {
+                snprintf(cand, sizeof(cand), "%s/%s", dirs[di], path);
+                if ((h = ShimTryDlopenCandidate(real_dlopen, cand, mode)) != NULL) return h;
+                if (!hasExt) {
+                    snprintf(cand, sizeof(cand), "%s/lib%s.dylib", dirs[di], path);
+                    if ((h = ShimTryDlopenCandidate(real_dlopen, cand, mode)) != NULL) return h;
+                    snprintf(cand, sizeof(cand), "%s/%s.dylib", dirs[di], path);
+                    if ((h = ShimTryDlopenCandidate(real_dlopen, cand, mode)) != NULL) return h;
+                    snprintf(cand, sizeof(cand), "%s/%s.bundle/Contents/MacOS/%s", dirs[di], path, path);
+                    if ((h = ShimTryDlopenCandidate(real_dlopen, cand, mode)) != NULL) return h;
+                    snprintf(cand, sizeof(cand), "%s/%s.bundle/Contents/MacOS/lib%s.dylib", dirs[di], path, path);
+                    if ((h = ShimTryDlopenCandidate(real_dlopen, cand, mode)) != NULL) return h;
+                    snprintf(cand, sizeof(cand), "%s/%s.bundle/Contents/MacOS/%s.dylib", dirs[di], path, path);
+                    if ((h = ShimTryDlopenCandidate(real_dlopen, cand, mode)) != NULL) return h;
+                }
+                snprintf(cand, sizeof(cand), "%s/%s.bundle", dirs[di], stem);
+                if ((h = ShimTryDlopenBundleDir(real_dlopen, cand, mode)) != NULL) return h;
+            }
+        }
+        @autoreleasepool {
+            NSString *bareKey = [NSString stringWithUTF8String:path];
+            if (bareKey) {
+                pthread_mutex_lock(&gMissingDlopenLock);
+                if (!gMissingBareDlopenNames) gMissingBareDlopenNames = [NSMutableSet new];
+                if (gMissingBareDlopenNames.count < 128) [gMissingBareDlopenNames addObject:bareKey];
+                pthread_mutex_unlock(&gMissingDlopenLock);
+            }
+        }
+        return NULL;
+    }
+
+    char redirBuf[PATH_MAX];
+    const char *rew = Redirect(path, redirBuf, sizeof(redirBuf));
+    if (rew && strcmp(rew, path) != 0) {
+        void *h = real_dlopen(rew, mode);
+        if (h) return h;
+    }
+    return real_dlopen(path, mode);
 }

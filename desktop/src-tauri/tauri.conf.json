@@ -41,10 +41,15 @@
       "../../tools/scan_reservations.py": "tools/scan_reservations.py",
       "../../tools/store_discovery.py": "tools/store_discovery.py",
       "../../tools/store_fetcher.py": "tools/store_fetcher.py",
+      "../../tools/save_vault.py": "tools/save_vault.py",
       "../../tools/auto_resign.py": "tools/auto_resign.py",
       "../../tools/updater.py": "tools/updater.py",
+      "../../tools/engine_inspector.py": "tools/engine_inspector.py",
+      "../../tools/engine_repack.py": "tools/engine_repack.py",
+      "../../tools/runners/RpgMakerHost": "tools/runners/RpgMakerHost",
       "../../VERSION": "VERSION",
       "../../tools/base_shims.json": "tools/base_shims.json",
+      "../../tools/compat_index.json.xz": "tools/compat_index.json.xz",
       "../../tools/ios_sdk_index.txt.xz": "tools/ios_sdk_index.txt.xz"
     }
   }

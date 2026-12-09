@@ -615,9 +615,18 @@ def emit_stub_dylib(
     linkedit_vmsize = max(PAGE_SIZE, _align(linkedit_filesize, PAGE_SIZE))
 
     # 5. Assemble Load Commands
-    plat_id = 2 if platform == "ios" else 1
-    minos_v = _pack_ver((17, 0, 0) if platform == "ios" else (13, 0, 0))
-    sdk_v = _pack_ver((18, 0, 0) if platform == "ios" else (15, 0, 0))
+    if platform == "iossimulator":
+        plat_id = 7
+        minos_v = _pack_ver((17, 0, 0))
+        sdk_v = _pack_ver((18, 0, 0))
+    elif platform == "ios":
+        plat_id = 2
+        minos_v = _pack_ver((17, 0, 0))
+        sdk_v = _pack_ver((18, 0, 0))
+    else:
+        plat_id = 1
+        minos_v = _pack_ver((13, 0, 0))
+        sdk_v = _pack_ver((15, 0, 0))
 
     lc_list = [
         _pack_segment_cmd("__TEXT", 0, text_seg_size, 0, text_seg_size, 5, 5, 0, text_sections),

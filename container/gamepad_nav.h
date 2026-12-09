@@ -24,6 +24,7 @@ typedef NS_ENUM(NSInteger, MCGamepadAction) {
 @protocol MCGamepadNavTarget <NSObject>
 @optional
 - (void)handleGamepadAction:(MCGamepadAction)action;
+- (NSDictionary *)debugGamepadFocusSnapshot;
 @end
 
 @interface MCGamepadNavigator : NSObject

@@ -25,6 +25,11 @@ extern NSDictionary *ShimGetHapticsTelemetry(void);
 extern void ShimHapticsReloadSettings(void);
 extern BOOL ShimPerfHUDIsEnabled(void);
 extern void ShimPerfHUDSetEnabled(BOOL enabled);
+extern BOOL ShimNS2IsEnabled(void);
+extern void ShimNS2SetEnabled(BOOL enabled);
+extern BOOL ShimNS2IsConnected(void);
+extern NSString *ShimNS2BondHostAddress(void);
+extern BOOL ShimNS2SetBondHostAddress(NSString *macOrEmpty);
 
 static int gListenFd = -1;
 static uint16_t gListenPort = 0;
@@ -141,6 +146,10 @@ static NSDictionary *MCBuildStatusPayload(void) {
                                            &k, &ch, sTeam, sizeof(sTeam), sCN, sizeof(sCN)) == 0);
     if (k) CFRelease(k);
     if (ch) CFRelease(ch);
+    int certMatches = hasCert
+        ? mc_profile_trusts_cert(bundlePath.fileSystemRepresentation,
+                                 MCAppSupportDirPath().fileSystemRepresentation)
+        : -1;
 
     NSMutableArray *games = [NSMutableArray new];
     NSFileManager *fm = NSFileManager.defaultManager;
@@ -163,9 +172,14 @@ static NSDictionary *MCBuildStatusPayload(void) {
 
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
     NSDictionary *updSnap = MCCachedUpdateSnapshot();
+    NSString *devName = @"MachBox iOS";
+#if TARGET_OS_IPHONE
+    devName = UIDevice.currentDevice.name ?: devName;
+#endif
     return @{
         @"ok": @YES,
         @"app_name": @"MachBox",
+        @"device_name": devName,
         @"app_version": MCCurrentAppVersion(),
         @"release_channel": MCReleaseChannel(),
         @"update_channel": MCUpdateChannel(),
@@ -177,6 +191,7 @@ static NSDictionary *MCBuildStatusPayload(void) {
         @"team": team[0] ? [NSString stringWithUTF8String:team] : @"",
         @"app_id": appid[0] ? [NSString stringWithUTF8String:appid] : @"",
         @"cert_loaded": @(hasCert),
+        @"cert_matches_profile": @(certMatches == 1),
         @"cert_team": sTeam[0] ? [NSString stringWithUTF8String:sTeam] : @"",
         @"cert_cn": sCN[0] ? [NSString stringWithUTF8String:sCN] : @"",
         @"games_count": @(games.count),
@@ -198,7 +213,10 @@ static NSDictionary *MCBuildStatusPayload(void) {
         @"hdr_telemetry": ShimGetAutoHDRTelemetry() ?: @{},
         @"audio_telemetry": ShimGetAudioTelemetry() ?: @{},
         @"haptics_telemetry": ShimGetHapticsTelemetry() ?: @{},
-        @"perf_hud": @(ShimPerfHUDIsEnabled())
+        @"perf_hud": @(ShimPerfHUDIsEnabled()),
+        @"ns2_enabled": @(ShimNS2IsEnabled()),
+        @"ns2_connected": @(ShimNS2IsConnected()),
+        @"ns2_bond_host": ShimNS2BondHostAddress() ?: @""
     };
 }
 
@@ -248,8 +266,10 @@ static NSString *MCHtmlDashboard(void) {
  "<option value='true' data-i18n='tp_on'>MFX-T Passthrough: Prefer Native</option>"
  "<option value='false' data-i18n='tp_off'>MFX-T Passthrough: Off</option></select>"
  "<select id='frame_cap'>"
- "<option value='0' data-i18n='fc_0'>Frame Cap: Unlimited</option>"
- "<option value='30'>30 FPS</option><option value='60'>60 FPS</option></select></div>"
+ "<option value='auto' data-i18n='fc_auto'>Frame Cap: Auto (SoC)</option>"
+ "<option value='30'>30 FPS</option><option value='60'>60 FPS</option>"
+ "<option value='80'>80 FPS</option><option value='120'>120 FPS</option>"
+ "<option value='0' data-i18n='fc_0'>Frame Cap: Unlimited</option></select></div>"
  "<div class='row'><select id='frame_gen'>"
  "<option value='off' data-i18n='fg_off'>Frame Gen: Off</option>"
  "<option value='2x' data-i18n='fg_2x'>Frame Gen: Optical Flow 2x</option></select>"
@@ -294,7 +314,7 @@ static NSString *MCHtmlDashboard(void) {
  "s2_title:'2. 导入签名证书 (.p12)',s2_ph:'证书密码（无密码可留空）',s2_btn:'导入证书',"
  "s3_title:'3. 画质与性能预设',s3_btn:'应用到设备',u_auto:'超分: 智能推荐 (按屏幕)',u_off:'超分: 原生',"
  "sh_off:'RCAS锐化: 关闭',sh_med:'RCAS锐化: 适中(超分)',sh_hi:'RCAS锐化: 清晰(全局)',"
- "tp_on:'时间超分透传: 优先原生(开)',tp_off:'时间超分透传: 关闭',fc_0:'锁帧: 不限',"
+ "tp_on:'时间超分透传: 优先原生(开)',tp_off:'时间超分透传: 关闭',fc_auto:'锁帧: 自动 (芯片感知)',fc_0:'锁帧: 不限',"
  "fg_off:'插帧: 关闭',fg_2x:'插帧: 光流 2×',hdr_off:'HDR: 关闭',hdr_nhdr:'HDR: NHDR 原味',hdr_pumbo:'HDR: Pumbo 均衡',hdr_bt:'HDR: BT.2446A 鲜明',"
  "db_off:'去色带: 关闭',db_low:'去色带: 低 (推荐)',db_med:'去色带: 中',"
  "sa_auto:'空间音频: 自动 7.1/HRTF (推荐)',sa_nat:'空间音频: 仅原生多声道',sa_off:'空间音频: 关闭 (2.0)',ht_off:'头部追踪: 关闭 (固定声场)',ht_on:'头部追踪: 开启',"
@@ -307,7 +327,7 @@ static NSString *MCHtmlDashboard(void) {
  "s2_title:'2. Import Signing Certificate (.p12)',s2_ph:'Certificate password (leave blank if none)',s2_btn:'Import Certificate',"
  "s3_title:'3. Graphics & Performance Presets',s3_btn:'Apply to Device',u_auto:'Scale: Auto (Per-Device)',u_off:'Scale: Native 100%',"
  "sh_off:'RCAS: Off',sh_med:'RCAS: Medium (Scaled)',sh_hi:'RCAS: High (Global)',"
- "tp_on:'MFX-T Passthrough: Prefer Native',tp_off:'MFX-T Passthrough: Off',fc_0:'Frame Cap: Unlimited',"
+ "tp_on:'MFX-T Passthrough: Prefer Native',tp_off:'MFX-T Passthrough: Off',fc_auto:'Frame Cap: Auto (SoC)',fc_0:'Frame Cap: Unlimited',"
  "fg_off:'Frame Gen: Off',fg_2x:'Frame Gen: Optical Flow 2x',hdr_off:'Auto HDR: Off',hdr_nhdr:'HDR: NHDR Pure',hdr_pumbo:'HDR: Pumbo Balanced',hdr_bt:'HDR: BT.2446A Vivid',"
  "db_off:'Debanding: Off',db_low:'Debanding: Low (Rec)',db_med:'Debanding: Medium',"
  "sa_auto:'Spatial Audio: Auto 7.1/HRTF (Rec)',sa_nat:'Spatial Audio: Native Only',sa_off:'Spatial Audio: Off (2.0)',ht_off:'Head Tracking: Off (Fixed)',ht_on:'Head Tracking: On',"
@@ -329,7 +349,7 @@ static NSString *MCHtmlDashboard(void) {
  "document.getElementById('upscale').value=j.upscale||'auto';"
  "document.getElementById('sharpness').value=j.sharpness||'medium';"
  "document.getElementById('temporal_passthrough').value=(j.temporal_passthrough===false)?'false':'true';"
- "document.getElementById('frame_cap').value=j.frame_cap||'0';"
+ "document.getElementById('frame_cap').value=j.frame_cap||'auto';"
  "document.getElementById('frame_gen').value=j.frame_gen||'off';"
  "let h=j.auto_hdr||'pumbo';if(h==='soft')h='nhdr';else if(h==='standard'||h==='on'||h==='1')h='pumbo';else if(h==='vivid')h='bt2446a';"
  "document.getElementById('auto_hdr').value=h;"
@@ -446,6 +466,25 @@ static NSString * _Nullable MCStreamRequestBodyToTempFile(int fd,
     return tmpPath;
 }
 
+static BOOL MCValidateChildGamePath(NSString *rawId, NSString **outGameId, NSString **outDestDir) {
+    if (![rawId isKindOfClass:NSString.class]) return NO;
+    NSString *gid = [rawId stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    if (!gid.length || [gid isEqualToString:@"."] || [gid isEqualToString:@".."] ||
+        [gid containsString:@"/"] || [gid containsString:@"\\"] || [gid containsString:@".."] ||
+        [gid containsString:@"\0"]) {
+        return NO;
+    }
+    NSString *gamesRoot = [MCGamesRootDirPath() stringByStandardizingPath];
+    NSString *rootPrefix = [gamesRoot hasSuffix:@"/"] ? gamesRoot : [gamesRoot stringByAppendingString:@"/"];
+    NSString *destDir = [[gamesRoot stringByAppendingPathComponent:gid] stringByStandardizingPath];
+    if (![destDir hasPrefix:rootPrefix] || [destDir isEqualToString:gamesRoot]) {
+        return NO;
+    }
+    if (outGameId) *outGameId = gid;
+    if (outDestDir) *outDestDir = destDir;
+    return YES;
+}
+
 static void MCHandleImportGame(int fd, NSString *zipTempPath, NSDictionary *query, NSDictionary *headers) {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *stageDir = [NSTemporaryDirectory() stringByAppendingPathComponent:
@@ -492,11 +531,21 @@ static void MCHandleImportGame(int fd, NSString *zipTempPath, NSDictionary *quer
     NSString *gameId = [manifest[@"id"] isKindOfClass:NSString.class] && [manifest[@"id"] length]
         ? manifest[@"id"] : (rawFilename.stringByDeletingPathExtension.length ? rawFilename.stringByDeletingPathExtension : @"imported_game");
     gameId = [gameId stringByReplacingOccurrencesOfString:@"/" withString:@"_"];
+    gameId = [gameId stringByReplacingOccurrencesOfString:@"\\" withString:@"_"];
     gameId = [gameId stringByReplacingOccurrencesOfString:@".." withString:@"_"];
+    if ([gameId isEqualToString:@"."]) gameId = @"imported_game";
+
+    NSString *safeGameId = nil;
+    NSString *destDir = nil;
+    if (!MCValidateChildGamePath(gameId, &safeGameId, &destDir)) {
+        [fm removeItemAtPath:stageDir error:nil];
+        MCSendJSON(fd, 400, @{@"ok": @NO, @"error": MCLoc(@"无效的 game_id", @"Invalid game_id")});
+        return;
+    }
+    gameId = safeGameId;
 
     NSString *gamesRoot = MCGamesRootDirPath();
     [fm createDirectoryAtPath:gamesRoot withIntermediateDirectories:YES attributes:nil error:nil];
-    NSString *destDir = [gamesRoot stringByAppendingPathComponent:gameId];
     [fm removeItemAtPath:destDir error:nil];
     NSError *mvErr = nil;
     if (![fm moveItemAtPath:srcRoot toPath:destDir error:&mvErr]) {
@@ -521,6 +570,20 @@ static void MCHandleImportGame(int fd, NSString *zipTempPath, NSDictionary *quer
                            why,
                            sizeof(why)) == 0) {
         signedCount = sc;
+        if (sc > 0 && hostTeam[0]) {
+            NSString *destManPath = [destDir stringByAppendingPathComponent:@"game_manifest.json"];
+            if (![fm fileExistsAtPath:destManPath]) {
+                destManPath = [destDir stringByAppendingPathComponent:@"manifest.json"];
+            }
+            NSData *dmData = [NSData dataWithContentsOfFile:destManPath];
+            NSDictionary *dmObj = dmData ? [NSJSONSerialization JSONObjectWithData:dmData options:0 error:nil] : nil;
+            if ([dmObj isKindOfClass:NSDictionary.class]) {
+                NSMutableDictionary *mut = [dmObj mutableCopy];
+                mut[@"signed_team"] = [NSString stringWithUTF8String:hostTeam];
+                NSData *outJson = [NSJSONSerialization dataWithJSONObject:mut options:NSJSONWritingPrettyPrinted error:nil];
+                if (outJson) [outJson writeToFile:destManPath atomically:YES];
+            }
+        }
     }
 
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -572,6 +635,35 @@ static void MCHandleImportP12(int fd, NSString *p12TempPath, NSDictionary *heade
     });
 }
 
+static void MCHandleDeleteGame(int fd, NSString *bodyPath) {
+    NSData *data = [NSData dataWithContentsOfFile:bodyPath];
+    [NSFileManager.defaultManager removeItemAtPath:bodyPath error:nil];
+    NSDictionary *obj = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+    NSString *rawId = [obj[@"game_id"] isKindOfClass:NSString.class] ? obj[@"game_id"] : @"";
+    NSString *gameId = nil;
+    NSString *targetDir = nil;
+    if (!MCValidateChildGamePath(rawId, &gameId, &targetDir)) {
+        MCSendJSON(fd, 400, @{@"ok": @NO, @"error": MCLoc(@"无效的 game_id", @"Invalid game_id")});
+        return;
+    }
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![fm fileExistsAtPath:targetDir]) {
+        MCSendJSON(fd, 404, @{@"ok": @NO, @"error": MCLoc(@"游戏目录不存在", @"Game directory not found")});
+        return;
+    }
+    NSError *err = nil;
+    if (![fm removeItemAtPath:targetDir error:&err]) {
+        MCSendJSON(fd, 500, @{@"ok": @NO, @"error": err.localizedDescription ?: MCLoc(@"删除失败", @"Delete failed")});
+        return;
+    }
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [NSNotificationCenter.defaultCenter postNotificationName:MCLanServerDidImportNotification
+                                                            object:nil
+                                                          userInfo:@{@"type": @"delete", @"game_id": gameId}];
+    });
+    MCSendJSON(fd, 200, @{@"ok": @YES, @"deleted": gameId});
+}
+
 static void MCHandleConfigPost(int fd, NSString *bodyPath) {
     NSData *data = [NSData dataWithContentsOfFile:bodyPath];
     [NSFileManager.defaultManager removeItemAtPath:bodyPath error:nil];
@@ -580,7 +672,14 @@ static void MCHandleConfigPost(int fd, NSString *bodyPath) {
         MCSendJSON(fd, 400, @{@"ok": @NO, @"error": MCLoc(@"无效 JSON", @"Invalid JSON")});
         return;
     }
+    __block BOOL bondValid = YES;
     dispatch_sync(dispatch_get_main_queue(), ^{
+        if ([obj[@"ns2_bond_host"] isKindOfClass:NSString.class]) {
+            if (!ShimNS2SetBondHostAddress(obj[@"ns2_bond_host"])) {
+                bondValid = NO;
+                return;
+            }
+        }
         NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
         if ([obj[@"upscale"] isKindOfClass:NSString.class]) [ud setObject:obj[@"upscale"] forKey:@"MCUpscaleMode"];
         if ([obj[@"sharpness"] isKindOfClass:NSString.class]) [ud setObject:obj[@"sharpness"] forKey:@"MCSharpnessMode"];
@@ -595,6 +694,7 @@ static void MCHandleConfigPost(int fd, NSString *bodyPath) {
         if ([obj[@"haptics_mode"] isKindOfClass:NSString.class]) [ud setObject:obj[@"haptics_mode"] forKey:@"MCHapticsMode"];
         if ([obj[@"haptics_strength"] isKindOfClass:NSString.class]) [ud setObject:obj[@"haptics_strength"] forKey:@"MCHapticsStrength"];
         if (obj[@"perf_hud"] != nil) ShimPerfHUDSetEnabled([obj[@"perf_hud"] boolValue]);
+        if (obj[@"ns2_enabled"] != nil) ShimNS2SetEnabled([obj[@"ns2_enabled"] boolValue]);
         [ud synchronize];
         ShimEnhancerReloadSettings();
         ShimAudioReloadSettings();
@@ -603,16 +703,60 @@ static void MCHandleConfigPost(int fd, NSString *bodyPath) {
                                                             object:nil
                                                           userInfo:@{@"type": @"config"}];
     });
+    if (!bondValid) {
+        MCSendJSON(fd, 400, @{@"ok": @NO, @"error": MCLoc(@"蓝牙地址格式无效（需 xx:xx:xx:xx:xx:xx）", @"Invalid Bluetooth MAC address (expected xx:xx:xx:xx:xx:xx)")});
+        return;
+    }
     MCSendJSON(fd, 200, @{@"ok": @YES, @"enhancer": ShimEnhancerSummary() ?: @""});
 }
 
 static NSString *MCSanitizeSaveRel(NSString *rawRel) {
+    if (![rawRel isKindOfClass:NSString.class]) return nil;
     NSString *s = [rawRel stringByReplacingOccurrencesOfString:@"\\" withString:@"/"];
     s = [s stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     while ([s hasPrefix:@"/"]) s = [s substringFromIndex:1];
     while ([s hasSuffix:@"/"]) s = [s substringToIndex:s.length - 1];
-    if (!s.length || [s containsString:@".."]) return nil;
-    return s;
+    if (!s.length || [s containsString:@".."] || [s containsString:@"\0"]) return nil;
+
+    NSArray<NSString *> *parts = [s pathComponents];
+    if (!parts.count) return nil;
+    for (NSString *p in parts) {
+        if (!p.length || [p isEqualToString:@"."] || [p isEqualToString:@".."]) return nil;
+        NSString *pl = p.lowercaseString;
+        if ([pl isEqualToString:@"maccontainer"] ||
+            [pl isEqualToString:@"machbox_savevault"] ||
+            [pl isEqualToString:@"preferences"] ||
+            [pl isEqualToString:@"caches"] ||
+            [pl isEqualToString:@"systemdata"]) {
+            return nil;
+        }
+    }
+
+    NSString *home = [NSHomeDirectory() stringByStandardizingPath];
+    NSString *homePrefix = [home hasSuffix:@"/"] ? home : [home stringByAppendingString:@"/"];
+    NSString *full = [[home stringByAppendingPathComponent:s] stringByStandardizingPath];
+    if (![full hasPrefix:homePrefix] || [full isEqualToString:home]) return nil;
+
+    NSString *normRel = [full substringFromIndex:homePrefix.length];
+    NSString *lowRel = normRel.lowercaseString;
+    BOOL allowed = NO;
+    if ([lowRel isEqualToString:@"documents/saves"] || [lowRel hasPrefix:@"documents/saves/"]) {
+        allowed = YES;
+    } else if ([lowRel isEqualToString:@"library/application support"] ||
+               [lowRel hasPrefix:@"library/application support/"]) {
+        // MacContainer cert dir already blocked above, double-check prefix explicitly:
+        if (![lowRel isEqualToString:@"library/application support/maccontainer"] &&
+            ![lowRel hasPrefix:@"library/application support/maccontainer/"]) {
+            allowed = YES;
+        }
+    } else if ([lowRel hasPrefix:@"documents/games/"]) {
+        // Only allow game-scoped Saves subfolders, never game binaries/dylibs
+        NSArray<NSString *> *gParts = [normRel pathComponents];
+        if (gParts.count >= 4 && [gParts[3].lowercaseString isEqualToString:@"saves"]) {
+            allowed = YES;
+        }
+    }
+    return allowed ? normRel : nil;
 }
 
 static BOOL MCLookupInstalledGame(NSString *gameId, NSString **outDir, NSDictionary **outManifest) {
@@ -666,7 +810,14 @@ static void MCHandleSavesList(int fd) {
 
 static void MCHandleSavesPull(int fd, NSDictionary *query) {
     NSString *gameId = [query[@"game_id"] isKindOfClass:NSString.class] ? query[@"game_id"] : @"default";
-    NSString *explicitRel = MCSanitizeSaveRel(query[@"save_rel"] ?: @"");
+    NSString *rawSaveRel = [query[@"save_rel"] isKindOfClass:NSString.class]
+        ? [query[@"save_rel"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]
+        : @"";
+    NSString *explicitRel = rawSaveRel.length ? MCSanitizeSaveRel(rawSaveRel) : nil;
+    if (rawSaveRel.length && !explicitRel.length) {
+        MCSendJSON(fd, 400, @{@"ok": @NO, @"error": MCLoc(@"非法的存档相对路径 save_rel", @"Invalid or restricted save_rel path")});
+        return;
+    }
     NSString *gameDir = nil;
     NSDictionary *man = nil;
     MCLookupInstalledGame(gameId, &gameDir, &man);
@@ -733,7 +884,15 @@ static void MCHandleSavesPull(int fd, NSDictionary *query) {
 
 static void MCHandleSavesPush(int fd, NSString *zipTempPath, NSDictionary *query, NSDictionary *headers) {
     NSString *gameId = [query[@"game_id"] isKindOfClass:NSString.class] ? query[@"game_id"] : @"default";
-    NSString *saveRel = MCSanitizeSaveRel(query[@"save_rel"] ?: @"");
+    NSString *rawSaveRel = [query[@"save_rel"] isKindOfClass:NSString.class]
+        ? [query[@"save_rel"] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet]
+        : @"";
+    NSString *saveRel = rawSaveRel.length ? MCSanitizeSaveRel(rawSaveRel) : nil;
+    if (rawSaveRel.length && !saveRel.length) {
+        [NSFileManager.defaultManager removeItemAtPath:zipTempPath error:nil];
+        MCSendJSON(fd, 400, @{@"ok": @NO, @"error": MCLoc(@"非法的存档相对路径 save_rel", @"Invalid or restricted save_rel path")});
+        return;
+    }
     NSString *gameDir = nil;
     NSDictionary *man = nil;
     MCLookupInstalledGame(gameId, &gameDir, &man);
@@ -787,6 +946,9 @@ static void MCHandleSavesPush(int fd, NSString *zipTempPath, NSDictionary *query
 static void MCHandleClientSocket(int clientFd) {
     int yes = 1;
     setsockopt(clientFd, SOL_SOCKET, SO_NOSIGPIPE, &yes, sizeof(yes));
+    struct timeval tv = { .tv_sec = 30, .tv_usec = 0 };
+    setsockopt(clientFd, SOL_SOCKET, SO_RCVTIMEO, &tv, sizeof(tv));
+    setsockopt(clientFd, SOL_SOCKET, SO_SNDTIMEO, &tv, sizeof(tv));
 
     NSMutableData *hdrBuf = [NSMutableData new];
     uint8_t tmp[4096];
@@ -835,7 +997,9 @@ static void MCHandleClientSocket(int clientFd) {
         if (k.length) headers[k] = v;
     }
 
-    NSUInteger contentLen = (NSUInteger)[headers[@"content-length"] longLongValue];
+    NSString *rawContentLen = headers[@"content-length"];
+    long long parsedLen = rawContentLen.length ? [rawContentLen longLongValue] : 0LL;
+    const long long kMaxUploadBytes = 4LL * 1024LL * 1024LL * 1024LL; // 4 GiB cap
     NSString *contentType = headers[@"content-type"] ?: @"application/octet-stream";
 
     if ([method isEqualToString:@"OPTIONS"]) {
@@ -856,11 +1020,13 @@ static void MCHandleClientSocket(int clientFd) {
     } else if ([method isEqualToString:@"POST"] &&
                ([path isEqualToString:@"/api/import/game"] ||
                 [path isEqualToString:@"/api/import/p12"] ||
+                [path isEqualToString:@"/api/delete-game"] ||
                 [path isEqualToString:@"/api/config"] ||
                 [path isEqualToString:@"/api/saves/push"])) {
-        if (contentLen == 0) {
-            MCSendJSON(clientFd, 400, @{@"ok": @NO, @"error": MCLoc(@"缺少 Content-Length", @"Missing Content-Length")});
+        if (!rawContentLen.length || parsedLen <= 0 || parsedLen > kMaxUploadBytes) {
+            MCSendJSON(clientFd, 400, @{@"ok": @NO, @"error": MCLoc(@"无效或缺失的 Content-Length", @"Missing or out-of-range Content-Length")});
         } else {
+            NSUInteger contentLen = (NSUInteger)parsedLen;
             NSError *ioErr = nil;
             NSString *bodyFile = MCStreamRequestBodyToTempFile(clientFd, initialBody, contentLen, contentType, &ioErr);
             if (!bodyFile) {
@@ -869,6 +1035,8 @@ static void MCHandleClientSocket(int clientFd) {
                 MCHandleImportGame(clientFd, bodyFile, query, headers);
             } else if ([path isEqualToString:@"/api/import/p12"]) {
                 MCHandleImportP12(clientFd, bodyFile, headers);
+            } else if ([path isEqualToString:@"/api/delete-game"]) {
+                MCHandleDeleteGame(clientFd, bodyFile);
             } else if ([path isEqualToString:@"/api/saves/push"]) {
                 MCHandleSavesPush(clientFd, bodyFile, query, headers);
             } else {

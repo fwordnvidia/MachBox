@@ -1,13 +1,16 @@
 #!/usr/bin/env python3
 """Pack a macOS arm64 .app into a portable MacContainer game package (zero-Xcode pure Python)."""
 import argparse
+import concurrent.futures
 import json
 import os
 import plistlib
 import re
 import shutil
+import struct
 import subprocess
 import sys
+import tempfile
 import zipfile
 from collections import defaultdict
 from types import SimpleNamespace
@@ -20,6 +23,8 @@ if HERE not in sys.path:
 
 import gap  # noqa: E402
 from macho import (  # noqa: E402
+    PLATFORM_IOS,
+    PLATFORM_IOSSIMULATOR,
     align_string_pool,
     convert_execute_to_dylib,
     fix_zerofill_offsets,
@@ -54,6 +59,13 @@ STRING_CONSTANT = re.compile(
 )
 REEXPORT_INSTEAD = {
     "Cocoa": "@rpath/libShim_AppKit.dylib",
+    "libGL": "@rpath/libShim_OpenGL.dylib",
+}
+# macOS AudioToolbox re-exports AudioUnit.framework; Mac binaries (e.g. OpenAL-Soft in LÖVE) bind
+# AudioComponentFindNext/AudioUnit* to the AudioToolbox ordinal, which would bypass libShim_AudioUnit's
+# 'def '/'ahal' -> RemoteIO mapping. Route such load commands through the shim (which re-exports AudioToolbox).
+SHIM_LIB_ALIASES = {
+    "AudioToolbox": "AudioUnit",
 }
 ALREADY_COMPRESSED_EXTS = {
     ".png", ".jpg", ".jpeg", ".webp", ".gif",
@@ -65,7 +77,7 @@ ALREADY_COMPRESSED_EXTS = {
 
 
 def run(*cmd):
-    r = subprocess.run(cmd, capture_output=True, text=True)
+    r = subprocess.run(cmd, capture_output=True, text=True, encoding="utf-8", errors="replace")
     if r.returncode:
         raise RuntimeError(f"FAILED: {' '.join(cmd[:8])}...\n{r.stderr[-3000:]}")
     return r.stdout
@@ -82,7 +94,7 @@ def lib_name(path):
 def ios_path(mac_path, names=None):
     if names is not None and mac_path in names:
         return mac_path
-    return re.sub(r"(\w+)\.framework/Versions/\w+/\1$", r"\1.framework/\1", mac_path)
+    return re.sub(r"([\w.-]+)\.framework/Versions/[^/]+/\1$", r"\1.framework/\1", mac_path)
 
 
 def flatten_framework(fw):
@@ -118,10 +130,11 @@ def flatten_framework(fw):
         p = os.path.join(fw, n)
         if os.path.islink(p):
             os.remove(p)
-        elif os.path.isfile(p) and os.path.getsize(p) < 256:
+        elif os.path.isfile(p) and os.path.getsize(p) < 256 and not is_macho(p):
             try:
-                raw = open(p, "rb").read()
-                if raw.startswith(b"Versions/"):
+                with open(p, "rb") as f:
+                    raw = f.read()
+                if raw.startswith((b"Versions/", b"Resources/", b"Headers/")) or b"Versions/" in raw:
                     os.remove(p)
             except OSError:
                 pass
@@ -150,7 +163,7 @@ def linkable_owner(idx, sym):
     cands = [
         n for n in idx.names
         if (".framework/" in n and "/PrivateFrameworks/" not in n and "/SubFrameworks/" not in n)
-        or re.fullmatch(r"/usr/lib/[^/]+\.dylib", n)
+        or re.fullmatch(r"/usr/lib/(?:swift/)?[^/]+\.dylib", n)
     ]
     hits = [n for n in cands if sym in idx.owners and idx.owners[sym] & idx.tree(n)]
     return min(hits, key=len) if hits else None
@@ -295,7 +308,7 @@ def create_game_zip(game_dir, zip_path, progress_cb=None):
             if fn == ".DS_Store" or fn.startswith("._"):
                 continue
             full = os.path.join(root, fn)
-            if os.path.islink(full):
+            if os.path.islink(full) and not os.path.isfile(full):
                 continue
             all_files.append(full)
 
@@ -326,6 +339,82 @@ def _resolve_shims_source(container, shims_json):
     return None, None
 
 
+def _sim_metal_tools():
+    """Locate (air-opt, air-as, metallib) from the iphonesimulator Metal toolchain."""
+    r = subprocess.run(["xcrun", "-sdk", "iphonesimulator", "--find", "metal"], capture_output=True, text=True)
+    if r.returncode != 0 or not r.stdout.strip():
+        return None
+    mtdir = os.path.dirname(r.stdout.strip())
+    tools = tuple(os.path.join(mtdir, name) for name in ("air-opt", "air-as", "metallib"))
+    return tools if all(os.path.isfile(t) for t in tools) else None
+
+
+def retarget_mtlb_for_simulator(path, tools):
+    """Re-target a Mac MTLB library's LLVM AIR bitcode to iOS 17.0 Simulator.
+
+    Returns True if rewritten, False if skipped (non-MTLB, already simulator, or unsupported pre-AIR-2.0 IR).
+    """
+    try:
+        with open(path, "rb") as f:
+            head = f.read(4)
+            if head != b"MTLB":
+                return False
+            data = head + f.read()
+    except OSError:
+        return False
+
+    air_opt, air_as, metallib_bin = tools
+    wrappers = []
+    pos = 0
+    while True:
+        idx = data.find(b"\xde\xc0\x17\x0b", pos)
+        if idx < 0 or idx + 20 > len(data):
+            break
+        _ver, offset, size, _cpu, _m2 = struct.unpack_from("<IIIII", data, idx + 4)
+        total = offset + size
+        if offset < 20 or idx + total > len(data):
+            break
+        wrappers.append(data[idx:idx + total])
+        pos = idx + total
+    if not wrappers:
+        return False
+
+    triple_re = re.compile(r'target triple = "([^"]+?)-apple-macosx[0-9.]+"')
+    with tempfile.TemporaryDirectory() as td:
+        sim_airs = []
+        changed = False
+        for i, wrap in enumerate(wrappers):
+            bc_in = os.path.join(td, f"m{i}.air")
+            ll_path = os.path.join(td, f"m{i}.ll")
+            air_out = os.path.join(td, f"m{i}_sim.air")
+            with open(bc_in, "wb") as f:
+                f.write(wrap)
+            if subprocess.run([air_opt, "-S", bc_in, "-o", ll_path], capture_output=True).returncode != 0:
+                return False
+            with open(ll_path, "r", encoding="utf-8", errors="replace") as f:
+                ll = f.read()
+            ll_new, n = triple_re.subn(r'target triple = "\1-apple-ios17.0.0-simulator"', ll)
+            if n:
+                changed = True
+            with open(ll_path, "w", encoding="utf-8") as f:
+                f.write(ll_new)
+            if subprocess.run([air_as, ll_path, "-o", air_out], capture_output=True).returncode != 0:
+                return False
+            sim_airs.append(air_out)
+        if not changed:
+            return False
+        out_lib = os.path.join(td, "out.metallib")
+        if subprocess.run([metallib_bin, *sim_airs, "-o", out_lib], capture_output=True).returncode != 0:
+            return False
+        with open(out_lib, "rb") as f:
+            new_bytes = f.read()
+    tmp_dest = path + ".simtmp"
+    with open(tmp_dest, "wb") as f:
+        f.write(new_bytes)
+    os.replace(tmp_dest, path)
+    return True
+
+
 def pack_game_api(
     mac_app,
     out_game_dir,
@@ -339,6 +428,7 @@ def pack_game_api(
     p12=None,
     p12_pass="",
     unsigned=False,
+    simulator=False,
     push=False,
     container_bid=None,
     exclude=(),
@@ -354,25 +444,196 @@ def pack_game_api(
     artwork=None,
     steam_app_id=None,
     hardware_profile=None,
+    repack_engine="auto",
+    runner_dir=None,
     progress_cb=None,
 ):
-    """Pack a macOS arm64 .app into a MacContainer package; returns manifest + artifact metadata."""
+    """Pack a macOS arm64 .app (or L1 cross-platform game folder/.exe/.love/.pck) into a MacContainer package."""
     def emit(stage, msg, frac=None):
         print(msg)
         if progress_cb:
             progress_cb(stage, msg, frac)
 
+    if simulator:
+        unsigned = True
     if not unsigned and not identity and not p12:
         raise ValueError("Pass --identity (or env IDENTITY), --p12, or --unsigned")
 
     mac_app = os.path.abspath(mac_app)
+    orig_source_dir = os.path.dirname(mac_app) if (mac_app.lower().endswith(".app") or os.path.isfile(mac_app)) else mac_app
     out = os.path.abspath(out_game_dir)
+
+    # Optional Phase 1 L1 zero-JIT engine repack (Love2D / Godot / RPG Maker MV-MZ / Ren'Py)
+    repack_tmp = None
+    repack_meta = None
+    repack_mode = (repack_engine or "auto").lower().strip()
+    if repack_mode != "none":
+        import engine_inspector as _ei
+        import engine_repack as _er
+
+        needs_repack = False
+        has_mac_info = os.path.isdir(mac_app) and os.path.isfile(os.path.join(mac_app, "Contents", "Info.plist"))
+        if repack_mode in ("love2d", "godot", "rpgmaker", "renpy", "fna"):
+            needs_repack = True
+        elif not has_mac_info:
+            needs_repack = True
+        else:
+            # Even for an existing .app, repack if it's Intel-only L1 OR ANY Love2D .app
+            # (so arm64 Love2D bundles like Balatro.app get love.framework Zero-JIT jit.off()
+            # patching and offline luasteam/https shims stripped/injected).
+            insp = _ei.inspect_installed_game(mac_app, app_path=mac_app)
+            if insp.get("repack_supported") and insp.get("repack_engine") and (
+                "arm64" not in (insp.get("archs") or [])
+                or insp.get("repack_engine") == "love2d"
+                or insp.get("requires_luasteam")
+            ):
+                needs_repack = True
+
+        if needs_repack:
+            repack_tmp = tempfile.mkdtemp(prefix="machbox_repack_")
+            repacked_app = os.path.join(repack_tmp, "Repacked.app")
+            emit("repack", f"Running zero-JIT engine repack ({repack_mode}) on {os.path.basename(mac_app)}...", 0.02)
+            try:
+                repack_meta = _er.repack_game(
+                    mac_app,
+                    repacked_app,
+                    engine=repack_mode,
+                    runner_dir=runner_dir,
+                )
+                mac_app = repacked_app
+                emit(
+                    "repack",
+                    f"Repacked {repack_meta['engine']} -> {repack_meta['game_name']} "
+                    f"(shims={repack_meta.get('injected_shims') or []})",
+                    0.04,
+                )
+            except Exception:
+                shutil.rmtree(repack_tmp, ignore_errors=True)
+                raise
+
+    try:
+        return _pack_game_prepared(
+            mac_app,
+            out,
+            emit=emit,
+            container=container,
+            shims_json=shims_json,
+            sdk_index=sdk_index,
+            game_id=game_id,
+            identity=identity,
+            team=team,
+            p12=p12,
+            p12_pass=p12_pass,
+            unsigned=unsigned,
+            simulator=simulator,
+            push=push,
+            container_bid=container_bid,
+            exclude=exclude,
+            redirect=redirect,
+            redirect_app_parent=redirect_app_parent,
+            allow_network=allow_network,
+            cold_boot=cold_boot,
+            bounded_reservations=bounded_reservations,
+            reservation_divisor=reservation_divisor,
+            no_xcode=no_xcode,
+            use_xcode_stubs=use_xcode_stubs,
+            zip_out=zip_out,
+            artwork=artwork,
+            steam_app_id=steam_app_id,
+            hardware_profile=hardware_profile,
+            repack_meta=repack_meta,
+            progress_cb=progress_cb,
+            orig_source_dir=orig_source_dir,
+        )
+    finally:
+        if repack_tmp:
+            shutil.rmtree(repack_tmp, ignore_errors=True)
+
+
+def _discover_local_steam_app_id(source_dir):
+    if not source_dir or not os.path.isdir(source_dir):
+        return ""
+    sd_p = os.path.join(source_dir, "steam_data.json")
+    if os.path.isfile(sd_p):
+        try:
+            with open(sd_p, "r", encoding="utf-8", errors="ignore") as f:
+                aid = str((json.load(f) or {}).get("app_id") or "").strip()
+            if aid.isdigit():
+                return aid
+        except Exception:
+            pass
+    txt_p = os.path.join(source_dir, "steam_appid.txt")
+    if os.path.isfile(txt_p):
+        try:
+            with open(txt_p, "r", encoding="utf-8", errors="ignore") as f:
+                aid = f.read().strip()
+            if aid.isdigit():
+                return aid
+        except Exception:
+            pass
+    parent = os.path.dirname(source_dir)
+    steamapps = os.path.dirname(parent) if os.path.basename(parent).lower() == "common" else ""
+    install_folder = os.path.basename(source_dir)
+    if steamapps and os.path.isdir(steamapps) and install_folder:
+        for fn in sorted(os.listdir(steamapps)):
+            if not (fn.startswith("appmanifest_") and fn.endswith(".acf")):
+                continue
+            try:
+                with open(os.path.join(steamapps, fn), "r", encoding="utf-8", errors="ignore") as f:
+                    raw = f.read(16384)
+                m_dir = re.search(r'"installdir"\s+"([^"]+)"', raw)
+                m_id = re.search(r'"appid"\s+"(\d+)"', raw)
+                if m_dir and m_id and m_dir.group(1) == install_folder:
+                    return m_id.group(1)
+            except OSError:
+                continue
+    return ""
+
+
+def _pack_game_prepared(
+    mac_app,
+    out,
+    *,
+    emit,
+    container,
+    shims_json,
+    sdk_index,
+    game_id,
+    identity,
+    team,
+    p12,
+    p12_pass,
+    unsigned,
+    simulator,
+    push,
+    container_bid,
+    exclude,
+    redirect,
+    redirect_app_parent,
+    allow_network,
+    cold_boot,
+    bounded_reservations,
+    reservation_divisor,
+    no_xcode,
+    use_xcode_stubs,
+    zip_out,
+    artwork,
+    steam_app_id,
+    hardware_profile,
+    repack_meta,
+    progress_cb=None,
+    orig_source_dir="",
+):
     shims_src, container_fw = _resolve_shims_source(container, shims_json)
     base_exports, base_paths = load_base_shims(shims_src)
     if not base_exports:
         raise RuntimeError(f"No base shims found (checked container={container}, shims_json={shims_json})")
 
-    sdk = None if (no_xcode or not use_xcode_stubs) else gap.get_sdk_path()
+    if simulator and use_xcode_stubs and not no_xcode:
+        r_sim_sdk = subprocess.run(["xcrun", "--sdk", "iphonesimulator", "--show-sdk-path"], capture_output=True, text=True)
+        sdk = r_sim_sdk.stdout.strip() if r_sim_sdk.returncode == 0 else None
+    else:
+        sdk = None if (no_xcode or not use_xcode_stubs) else gap.get_sdk_path()
     want_xcode_stubs = bool(use_xcode_stubs and not no_xcode and sdk)
 
     src_contents = os.path.join(mac_app, "Contents")
@@ -383,7 +644,14 @@ def pack_game_api(
         mac_plist = plistlib.load(f)
     exe = mac_plist["CFBundleExecutable"]
     display_name = mac_plist.get("CFBundleDisplayName") or mac_plist.get("CFBundleName") or exe
-    game_id = game_id or re.sub(r"[^a-zA-Z0-9._-]+", "_", exe).strip("_").lower()
+    generic_runner_exes = {"love", "rpgmakerhost", "fnahost", "godot", "macos", "renpy", "nwjs", "electron", "game"}
+    if not game_id:
+        raw_id_src = (
+            (repack_meta or {}).get("game_name")
+            or (display_name if exe.lower() in generic_runner_exes else exe)
+        )
+        slug = re.sub(r"[^a-zA-Z0-9._-]+", "_", str(raw_id_src or "")).strip("_").lower()
+        game_id = slug or re.sub(r"[^a-zA-Z0-9._-]+", "_", exe).strip("_").lower()
 
     # 1. Copy Contents -> <out>/Mac/Contents
     emit("copy", f"Copying {os.path.basename(mac_app)}...", 0.05)
@@ -410,13 +678,76 @@ def pack_game_api(
                 flatten_framework(os.path.join(d, f))
     shutil.rmtree(os.path.join(contents, "_CodeSignature"), ignore_errors=True)
 
-    patched_metallibs = 0
-    for d, _, fs in os.walk(mac_root):
-        for f in fs:
-            if f.endswith(".metallib") and patch_metallib_header(os.path.join(d, f)):
-                patched_metallibs += 1
-    if patched_metallibs:
-        emit("metallib", f"patched {patched_metallibs} Mac .metallib header(s) for iOS", 0.25)
+    # Swap in target-native iOS/Simulator MonoVM + precompiled Corlib AOT trampolines if bundled
+    native_ios_dylibs = set()
+    ios_rt_root = os.path.join(contents, "Resources", "ios_runtime")
+    if os.path.isdir(ios_rt_root):
+        sub = "simulator" if simulator else "device"
+        rt_src = os.path.join(ios_rt_root, sub)
+        if os.path.isdir(rt_src):
+            fw_dst = os.path.join(contents, "Frameworks")
+            os.makedirs(fw_dst, exist_ok=True)
+            mac_coreclr = os.path.join(fw_dst, "libcoreclr.dylib")
+            if os.path.exists(mac_coreclr):
+                os.remove(mac_coreclr)
+            for fn in sorted(os.listdir(rt_src)):
+                if fn.endswith(".dylib"):
+                    sp = os.path.join(rt_src, fn)
+                    dp = os.path.join(fw_dst, fn)
+                    shutil.copy2(sp, dp)
+                    os.chmod(dp, 0o755)
+                    native_ios_dylibs.add(dp)
+            emit("macho", f"activated native {sub} MonoVM runtime ({len(native_ios_dylibs)} dylibs)")
+        ios_bcl_src = os.path.join(ios_rt_root, "mono_bcl")
+        if os.path.isdir(ios_bcl_src):
+            bcl_dst = os.path.join(contents, "Resources", "mono_bcl")
+            if os.path.isdir(bcl_dst):
+                shutil.rmtree(bcl_dst)
+            shutil.move(ios_bcl_src, bcl_dst)
+        shutil.rmtree(ios_rt_root, ignore_errors=True)
+
+    # Copy sibling Steam metadata (e.g. Godot/ModLoader steam_data.json, steam_appid.txt) & auto-detect AppID
+    if orig_source_dir and os.path.isdir(orig_source_dir):
+        for sib_fn in ("steam_data.json", "steam_appid.txt"):
+            sib_p = os.path.join(orig_source_dir, sib_fn)
+            if os.path.isfile(sib_p):
+                shutil.copy2(sib_p, os.path.join(mac_root, sib_fn))
+        if not steam_app_id:
+            steam_app_id = _discover_local_steam_app_id(orig_source_dir) or None
+
+    if simulator:
+        mt_tools = _sim_metal_tools()
+        if mt_tools:
+            mtlb_files = []
+            for d, _, fs in os.walk(mac_root):
+                for f in fs:
+                    p = os.path.join(d, f)
+                    if os.path.islink(p):
+                        continue
+                    try:
+                        with open(p, "rb") as fp:
+                            if fp.read(4) == b"MTLB":
+                                mtlb_files.append(p)
+                    except OSError:
+                        pass
+            ok_mtlb = 0
+            skip_mtlb = 0
+            if mtlb_files:
+                with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+                    for ok in ex.map(lambda p: retarget_mtlb_for_simulator(p, mt_tools), mtlb_files):
+                        if ok:
+                            ok_mtlb += 1
+                        else:
+                            skip_mtlb += 1
+                emit("metallib", f"retargeted {ok_mtlb} Mac MTLB shader(s) for iOS Simulator ({skip_mtlb} skipped)", 0.25)
+    else:
+        patched_metallibs = 0
+        for d, _, fs in os.walk(mac_root):
+            for f in fs:
+                if f.endswith(".metallib") and patch_metallib_header(os.path.join(d, f)):
+                    patched_metallibs += 1
+        if patched_metallibs:
+            emit("metallib", f"patched {patched_metallibs} Mac .metallib header(s) for iOS", 0.25)
 
     macos_dir = os.path.join(contents, "MacOS")
     orig_exe = os.path.join(macos_dir, exe)
@@ -428,6 +759,8 @@ def pack_game_api(
 
     # 2. Pure-Python thin to arm64, retag iOS, align string pool, fix zerofill
     for m in list(machos):
+        if m in native_ios_dylibs:
+            continue
         archs = macho_archs(m)
         if "arm64" not in archs:
             if m == main_dylib:
@@ -437,7 +770,12 @@ def pack_game_api(
             emit("macho", f"removed non-arm64 helper: {os.path.relpath(m, out)}")
             continue
         thin_to_arm64(m)
-        set_build_version_ios(m, minos=(17, 0, 0), sdk=(18, 0, 0))
+        set_build_version_ios(
+            m,
+            minos=(17, 0, 0),
+            sdk=(18, 0, 0),
+            platform=(PLATFORM_IOSSIMULATOR if simulator else PLATFORM_IOS),
+        )
         align_string_pool(m)
         n_zf = fix_zerofill_offsets(m)
         if n_zf:
@@ -469,9 +807,10 @@ def pack_game_api(
         t = REEXPORT_INSTEAD.get(lib_name(p)) or ios_path(p, ios_names)
         return t if t in ios_names or t.startswith("@rpath/") else None
 
-    deps = {m: dependents(m) for m in machos}
+    guest_machos = [m for m in machos if m not in native_ios_dylibs]
+    deps = {m: dependents(m) for m in guest_machos}
     by_name = {}
-    for m in machos:
+    for m in guest_machos:
         for dep in deps[m]:
             if dep.startswith("/"):
                 by_name[lib_name(dep)] = dep
@@ -480,7 +819,8 @@ def pack_game_api(
                 continue
             p = by_name[lib]
             name = lib_name(p)
-            if sym in base_exports.get(name, ()):
+            alias_name = SHIM_LIB_ALIASES.get(name)
+            if sym in base_exports.get(name, ()) or (alias_name and sym in base_exports.get(alias_name, ())):
                 continue
             t = target_of(p)
             if t and not t.startswith("@rpath/") and idx.provides(t, sym):
@@ -513,13 +853,16 @@ def pack_game_api(
             with open(src, "w", encoding="utf-8") as sf:
                 sf.write(gen_stub_source(name, missing[p], {s: kinds[(p, s)] for s in missing[p]}))
             cmd = [
-                "xcrun", "-sdk", "iphoneos", "clang", "-fobjc-arc", "-target", "arm64-apple-ios17.0",
+                "xcrun", "-sdk", ("iphonesimulator" if simulator else "iphoneos"), "clang", "-fobjc-arc",
+                "-target", ("arm64-apple-ios17.0-simulator" if simulator else "arm64-apple-ios17.0"),
                 "-dynamiclib", "-install_name", f"@rpath/libGameShim_{name}.dylib",
                 "-Wno-incompatible-library-redeclaration",
                 "-framework", "Foundation", "-framework", "UIKit",
             ]
             if name in base_paths:
                 cmd += ["-Wl,-reexport_library," + base_paths[name]]
+            elif SHIM_LIB_ALIASES.get(name) in base_paths:
+                cmd += ["-Wl,-reexport_library," + base_paths[SHIM_LIB_ALIASES[name]]]
             else:
                 t = target_of(p)
                 if t and t.startswith("@rpath/") and container_fw:
@@ -545,6 +888,8 @@ def pack_game_api(
             reexports = []
             if name in base_exports:
                 reexports.append(f"@executable_path/Frameworks/libShim_{name}.dylib")
+            elif SHIM_LIB_ALIASES.get(name) in base_exports:
+                reexports.append(f"@executable_path/Frameworks/libShim_{SHIM_LIB_ALIASES[name]}.dylib")
             else:
                 t = target_of(p)
                 if t and t.startswith("@rpath/"):
@@ -580,7 +925,7 @@ def pack_game_api(
                 string_constants=str_syms,
                 objc_classes=sorted(objc_cls),
                 rpaths=("@executable_path/Frameworks", "@loader_path"),
-                platform="ios",
+                platform=("iossimulator" if simulator else "ios"),
                 objc_super_lib="@executable_path/Frameworks/libShim_AppKit.dylib",
                 objc_super_class="MCStubObject",
             )
@@ -590,7 +935,7 @@ def pack_game_api(
     # 5. Pure-Python rewrite of load commands and rpaths on guest Mach-Os
     emit("rewrite", "Rewriting Mach-O load commands & rpaths...", 0.72)
     guest_fw_dir = os.path.join(contents, "Frameworks")
-    for m in machos:
+    for m in guest_machos:
         change_deps = {}
         loader_to_contents = rel_loader(m, contents)
         loader_to_macos = rel_loader(m, macos_dir)
@@ -599,6 +944,8 @@ def pack_game_api(
                 change_deps[dep] = f"@rpath/libGameShim_{lib_name(dep)}.dylib"
             elif dep.startswith("/") and lib_name(dep) in base_exports:
                 change_deps[dep] = f"@executable_path/Frameworks/libShim_{lib_name(dep)}.dylib"
+            elif dep.startswith("/System/") and SHIM_LIB_ALIASES.get(lib_name(dep)) in base_exports:
+                change_deps[dep] = f"@executable_path/Frameworks/libShim_{SHIM_LIB_ALIASES[lib_name(dep)]}.dylib"
             elif dep.startswith("/System/") and ios_path(dep, ios_names) != dep:
                 change_deps[dep] = ios_path(dep, ios_names)
             elif not dep.startswith("/") and ios_path(dep) != dep:
@@ -630,6 +977,8 @@ def pack_game_api(
             wanted_rpaths.append(rel_loader(m, shims_dir))
         if uses_rpath and os.path.isdir(guest_fw_dir):
             wanted_rpaths.append(rel_loader(m, guest_fw_dir))
+        if uses_rpath:
+            wanted_rpaths.append("@loader_path")
 
         rewrite_load_commands(
             m,
@@ -640,10 +989,13 @@ def pack_game_api(
             strip_codesign=True,
         )
 
-    # 6. Sign Mach-Os unless --unsigned
+    # 6. Sign Mach-Os unless --unsigned (or ad-hoc sign for --simulator)
     signed_team = ""
-    if not unsigned:
-        t_default = os.environ.get("T") or "/tmp/macos-on-ios"
+    if simulator:
+        for m in machos + built_game_shims:
+            run("codesign", "-f", "-s", "-", m)
+    elif not unsigned:
+        t_default = os.environ.get("T") or os.path.join(tempfile.gettempdir(), "macos-on-ios")
         bid = container_bid or f"{os.environ.get('BUNDLE_PREFIX', 'com.example')}.maccontainer"
         eff_team = team
         prof_path = os.path.join(os.path.abspath(container), "embedded.mobileprovision") if container else ""
@@ -685,11 +1037,11 @@ def pack_game_api(
             else:
                 run(signer_bin, m, identity, eff_team, appid)
 
-        cs_info = subprocess.run(["codesign", "-dvvv", main_dylib], capture_output=True, text=True)
+        cs_info = subprocess.run(["codesign", "-dvvv", main_dylib], capture_output=True, text=True, encoding="utf-8", errors="replace")
         cs_text = cs_info.stdout + cs_info.stderr
         cs_ent = subprocess.run(["codesign", "-d", "--entitlements", "-", "--xml", main_dylib],
-                                capture_output=True, text=True).stdout
-        cs_verify = subprocess.run(["codesign", "-vvvv", "--strict", main_dylib], capture_output=True, text=True)
+                                capture_output=True, text=True, encoding="utf-8", errors="replace").stdout
+        cs_verify = subprocess.run(["codesign", "-vvvv", "--strict", main_dylib], capture_output=True, text=True, encoding="utf-8", errors="replace")
         if (cs_verify.returncode != 0
                 or f"Identifier={bid}" not in cs_text
                 or f"TeamIdentifier={eff_team}" not in cs_text
@@ -725,7 +1077,7 @@ def pack_game_api(
 
     # 7. Write game_manifest.json
     redirects = dict(r.split("=", 1) for r in redirect)
-    app_base = os.path.basename(mac_app.rstrip("/"))
+    app_base = os.path.basename(mac_app.rstrip("/\\"))
     if app_base and app_base != "Mac":
         redirects.setdefault(f"/{app_base}/Contents", f"Documents/Games/{game_id}/Mac/Contents")
     manifest = {
@@ -746,8 +1098,20 @@ def pack_game_api(
     }
     if steam_app_id:
         manifest["steam_app_id"] = str(steam_app_id)
+        for appid_dir in (mac_root, os.path.join(contents, "MacOS")):
+            os.makedirs(appid_dir, exist_ok=True)
+            appid_file = os.path.join(appid_dir, "steam_appid.txt")
+            if not os.path.exists(appid_file):
+                with open(appid_file, "w", encoding="utf-8") as sf:
+                    sf.write(f"{steam_app_id}\n")
     if isinstance(hardware_profile, dict) and hardware_profile:
         manifest["hardware_profile"] = hardware_profile
+    if isinstance(repack_meta, dict) and repack_meta:
+        manifest["repack"] = {
+            "engine": repack_meta.get("engine", ""),
+            "engine_version": repack_meta.get("engine_version", ""),
+            "injected_shims": repack_meta.get("injected_shims", []),
+        }
     with open(os.path.join(out, "game_manifest.json"), "w", encoding="utf-8") as mf:
         json.dump(manifest, mf, indent=2, ensure_ascii=False)
     emit("manifest", f"wrote {out}/game_manifest.json (team={signed_team or 'unsigned'})", 0.85)
@@ -788,7 +1152,7 @@ def pack_game_api(
 
 
 def main(argv=None):
-    t_default = os.environ.get("T") or "/tmp/macos-on-ios"
+    t_default = os.environ.get("T") or os.path.join(tempfile.gettempdir(), "macos-on-ios")
     default_bid = f"{os.environ.get('BUNDLE_PREFIX', 'com.example')}.maccontainer"
     default_container = os.path.join(t_default, default_bid, "MacContainer.app")
 
@@ -804,6 +1168,7 @@ def main(argv=None):
     ap.add_argument("--p12", default=os.environ.get("P12_PATH"), help="PKCS#12 (.p12) file for prompt-free Mac signing")
     ap.add_argument("--p12-pass", default=os.environ.get("P12_PASS", ""), help="Password for --p12")
     ap.add_argument("--unsigned", action="store_true", help="Leave Mach-Os unsigned for on-device .p12 signing")
+    ap.add_argument("--simulator", action="store_true", help="Retag Mach-Os & stubs for arm64 iOS Simulator and ad-hoc sign")
     ap.add_argument("--no-xcode", action="store_true", help="Force pure-Python zero-Xcode mode (auto-enabled without Xcode)")
     ap.add_argument("--use-xcode-stubs", action="store_true", help="Compile ObjC stub dylibs with clang instead of pure Python")
     ap.add_argument("--push", action="store_true", help="Push packed game to UDID MacContainer Documents/Games/<id>")
@@ -819,6 +1184,9 @@ def main(argv=None):
     ap.add_argument("--artwork", default=None, help="Optional cover image to copy as cover.jpg/.png")
     ap.add_argument("--steam-app-id", default=None, help="Optional Steam AppID metadata to record in game_manifest.json")
     ap.add_argument("--hardware-profile-json", default=None, help="Optional JSON string for hardware_profile in game_manifest.json")
+    ap.add_argument("--repack-engine", default="auto", choices=["auto", "none", "love2d", "godot", "rpgmaker", "renpy", "fna"],
+                    help="L1/L2 zero-JIT engine repack mode (default: auto)")
+    ap.add_argument("--runner-dir", default=None, help="Optional custom directory with arm64 engine runner templates")
     a = ap.parse_args(argv)
 
     hw_prof = None
@@ -841,6 +1209,7 @@ def main(argv=None):
             p12=a.p12,
             p12_pass=a.p12_pass,
             unsigned=a.unsigned,
+            simulator=a.simulator,
             push=a.push,
             container_bid=a.container_bid,
             exclude=a.exclude,
@@ -856,6 +1225,8 @@ def main(argv=None):
             artwork=a.artwork,
             steam_app_id=a.steam_app_id,
             hardware_profile=hw_prof,
+            repack_engine=a.repack_engine,
+            runner_dir=a.runner_dir,
         )
     except (RuntimeError, ValueError, FileNotFoundError) as exc:
         sys.exit(str(exc))

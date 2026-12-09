@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build and sign the unified MacContainer.app shell with universal base shims."""
 import argparse
+import glob
 import json
 import os
 import plistlib
@@ -108,6 +109,7 @@ def main():
     common_flags = [
         "xcrun", "-sdk", sdk_name, "clang", "-fobjc-arc", "-target", target_triple,
         "-dynamiclib", "-Wno-incompatible-library-redeclaration",
+        "-O2",
         "-framework", "Foundation", "-framework", "UIKit", "-framework", "QuartzCore",
         "-framework", "CoreGraphics", "-framework", "Metal",
         *([] if a.simulator else ["-framework", "MetalFX"]),
@@ -115,8 +117,20 @@ def main():
     ]
 
     specs = [
-        ("AppKit", overrides("AppKit"), ["-I", os.path.join(SHIM_DIR, "overrides"), "-framework", "CoreHaptics"]),
+        ("AppKit", [
+            *overrides("AppKit"),
+            *sorted(glob.glob(os.path.join(SHIM_DIR, "ns2ble", "*.m"))),
+            *sorted(glob.glob(os.path.join(SHIM_DIR, "ns2ble", "*.c"))),
+        ], [
+            "-I", os.path.join(SHIM_DIR, "overrides"),
+            "-I", os.path.join(SHIM_DIR, "ns2ble"),
+            "-DGLES_SILENCE_DEPRECATION=1",
+            "-framework", "CoreHaptics",
+            "-framework", "CoreBluetooth",
+            "-framework", "OpenGLES",
+        ]),
         ("Cocoa", [empty_c], ["-Wl,-reexport_library," + os.path.join(fw_dir, "libShim_AppKit.dylib")]),
+        ("OpenGL", overrides("OpenGL"), ["-DGLES_SILENCE_DEPRECATION=1", "-F" + sdk + "/System/Library/Frameworks", "-Wl,-reexport_framework,OpenGLES", "-framework", "OpenGLES"]),
         ("libSystem", overrides("libSystem"), ["-Wl,-reexport_library," + sdk + "/usr/lib/libSystem.B.tbd"]),
         ("CoreGraphics", overrides("CoreGraphics"), ["-F" + sdk + "/System/Library/Frameworks", "-Wl,-reexport_framework,CoreGraphics"]),
         ("CoreVideo", overrides("CoreVideo"), ["-F" + sdk + "/System/Library/Frameworks", "-Wl,-reexport_framework,CoreVideo", "-framework", "CoreVideo"]),
@@ -126,6 +140,8 @@ def main():
         ("Security", overrides("Security"), ["-F" + sdk + "/System/Library/Frameworks", "-Wl,-reexport_framework,Security"]),
         ("Metal", overrides("Metal"), ["-F" + sdk + "/System/Library/Frameworks", "-Wl,-reexport_framework,Metal"]),
         ("Carbon", overrides("Carbon"), []),
+        ("CoreServices", overrides("CoreServices"), ["-Wall", "-Werror", "-F" + sdk + "/System/Library/Frameworks", "-Wl,-reexport_framework,CoreServices"]),
+        ("SystemConfiguration", overrides("SystemConfiguration"), ["-Wall", "-Werror", "-F" + sdk + "/System/Library/Frameworks", "-Wl,-reexport_framework,SystemConfiguration"]),
         ("libcurl", overrides("libcurl"), []),
         ("libswiftCore", overrides("libswiftCore"), ["-Wl,-reexport_library," + sdk + "/usr/lib/swift/libswiftCore.tbd"]),
     ]
@@ -144,7 +160,7 @@ def main():
     cxx_alloc_o = os.path.join(tmp, "mc_cxx_alloc.o")
     run(
         "xcrun", "-sdk", sdk_name, "clang++", "-std=c++17", "-fobjc-arc", "-target", target_triple,
-        "-Wall", "-Werror", "-c",
+        "-O2", "-Wall", "-Werror", "-c",
         os.path.join(CONTAINER_DIR, "cxx_alloc.mm"),
         "-o", cxx_alloc_o,
     )
@@ -152,7 +168,7 @@ def main():
     exe_path = os.path.join(out, "MacContainer")
     run(
         "xcrun", "-sdk", sdk_name, "clang", "-fobjc-arc", "-target", target_triple,
-        "-Wall", "-Werror",
+        "-O2", "-Wall", "-Werror",
         "-I", CONTAINER_DIR,
         os.path.join(CONTAINER_DIR, "main.m"),
         os.path.join(CONTAINER_DIR, "cloud_saves.m"),
@@ -212,11 +228,13 @@ def main():
         UIFileSharingEnabled=True,
         LSSupportsOpeningDocumentsInPlace=True,
         NSLocalNetworkUsageDescription="Receive packed game bundles, signing certificates, and presets over your local network from the Companion app.",
+        NSBluetoothAlwaysUsageDescription="连接 Nintendo Switch 2 Joy-Con 2 与 Pro 2 蓝牙手柄（支持单只横握、双只自动拼对、HD 震动与贴桌光学鼠标）。",
+        UIBackgroundModes=["bluetooth-central"],
         LSSupportsGameMode=True,
         CADisableMinimumFrameDurationOnPhone=True,
         GCSupportsGameMode=True,
         GCSupportedGameControllers=[{"ProfileName": "ExtendedGamepad"}],
-        GCSupportsControllerUserInteraction=True,
+        GCSupportsControllerUserInteraction=False,
         SHIMBackgroundGate=True,
         SHIMMemoryOverflow=True,
         SHIMOverflowMarginMB=a.overflow_margin_mb,

@@ -40,3 +40,9 @@ OSStatus SecCodeCopySigningInformation(SecStaticCodeRef code, uint32_t flags, CF
     NSLog(@"SHIM Sec CodeCopySigningInformation flags=%u -> %d team=%@ id=%@", flags, (int)r, d[@"teamid"], d[@"identifier"]);
     return r;
 }
+
+__attribute__((visibility("default")))
+OSStatus SecTrustCopyAnchorCertificates(CFArrayRef *anchors) {
+    if (anchors) *anchors = CFArrayCreate(kCFAllocatorDefault, NULL, 0, &kCFTypeArrayCallBacks);
+    return noErr;
+}

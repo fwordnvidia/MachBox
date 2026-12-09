@@ -253,6 +253,11 @@ button.btn:disabled { opacity: 0.45; cursor: not-allowed; }
 .b-ok { background: #143f2d; color: #7af0b3; }
 .b-warn { background: #462023; color: #ff9a9f; }
 .b-store { background: #1c2c46; color: #90c2ff; }
+.b-green { background: #13412e; color: #73f2b2; border: 1px solid rgba(115, 242, 178, 0.25); }
+.b-yellow { background: #473914; color: #ffd970; border: 1px solid rgba(255, 217, 112, 0.25); }
+.b-red { background: #4d1b22; color: #ff8e99; border: 1px solid rgba(255, 142, 153, 0.28); }
+.b-gray { background: #262c38; color: #9aa7bc; border: 1px solid rgba(154, 167, 188, 0.22); }
+.greason { font-size: 11.5px; color: var(--muted); line-height: 1.35; margin-top: 2px; }
 
 .prog-wrap {
   margin-top: 10px;

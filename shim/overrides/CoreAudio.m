@@ -339,3 +339,54 @@ EXPORT OSStatus AudioObjectRemovePropertyListenerBlock(AudioObjectID inObjectID,
                                                        id inListener) {
     return 0;
 }
+
+// Legacy macOS 10.5 CoreAudio HAL APIs still imported by Unity 2020 FMOD.
+enum {
+    kShimScopeGlobal = 0x676C6F62,  // 'glob'
+    kShimScopeOutput = 0x6F757470,  // 'outp'
+};
+
+EXPORT OSStatus AudioHardwareGetPropertyInfo(UInt32 inPropertyID, UInt32 *outSize, Boolean *outWritable) {
+    if (outWritable) *outWritable = false;
+    UInt32 dummySize = 0;
+    UInt32 *sizePtr = outSize ? outSize : &dummySize;
+    AudioObjectPropertyAddress addr = { inPropertyID, kShimScopeGlobal, 0 };
+    return AudioObjectGetPropertyDataSize(kShimSystemObject, &addr, 0, NULL, sizePtr);
+}
+
+EXPORT OSStatus AudioHardwareGetProperty(UInt32 inPropertyID, UInt32 *ioPropertyDataSize, void *outPropertyData) {
+    AudioObjectPropertyAddress addr = { inPropertyID, kShimScopeGlobal, 0 };
+    return AudioObjectGetPropertyData(kShimSystemObject, &addr, 0, NULL, ioPropertyDataSize, outPropertyData);
+}
+
+EXPORT OSStatus AudioHardwareAddPropertyListener(UInt32 inPropertyID, void *inProc, void *inClientData) {
+    (void)inPropertyID; (void)inProc; (void)inClientData;
+    return 0;
+}
+
+EXPORT OSStatus AudioHardwareRemovePropertyListener(UInt32 inPropertyID, void *inProc) {
+    (void)inPropertyID; (void)inProc;
+    return 0;
+}
+
+EXPORT OSStatus AudioDeviceGetPropertyInfo(AudioObjectID inDevice, UInt32 inChannel, Boolean isInput,
+                                           UInt32 inPropertyID, UInt32 *outSize, Boolean *outWritable) {
+    if (outWritable) *outWritable = false;
+    UInt32 dummySize = 0;
+    UInt32 *sizePtr = outSize ? outSize : &dummySize;
+    AudioObjectPropertyAddress addr = { inPropertyID, isInput ? kShimScopeInput : kShimScopeOutput, inChannel };
+    return AudioObjectGetPropertyDataSize(inDevice, &addr, 0, NULL, sizePtr);
+}
+
+EXPORT OSStatus AudioDeviceGetProperty(AudioObjectID inDevice, UInt32 inChannel, Boolean isInput,
+                                       UInt32 inPropertyID, UInt32 *ioPropertyDataSize, void *outPropertyData) {
+    AudioObjectPropertyAddress addr = { inPropertyID, isInput ? kShimScopeInput : kShimScopeOutput, inChannel };
+    return AudioObjectGetPropertyData(inDevice, &addr, 0, NULL, ioPropertyDataSize, outPropertyData);
+}
+
+EXPORT OSStatus AudioDeviceSetProperty(AudioObjectID inDevice, const void *inWhen, UInt32 inChannel, Boolean isInput,
+                                       UInt32 inPropertyID, UInt32 inPropertyDataSize, const void *inPropertyData) {
+    (void)inDevice; (void)inWhen; (void)inChannel; (void)isInput;
+    (void)inPropertyID; (void)inPropertyDataSize; (void)inPropertyData;
+    return 0;
+}

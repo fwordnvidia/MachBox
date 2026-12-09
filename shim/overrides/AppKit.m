@@ -5,6 +5,7 @@
 #import <UIKit/UIKit.h>
 #import <GameController/GameController.h>
 #import <sys/mman.h>
+#import <QuartzCore/QuartzCore.h>
 #import <QuartzCore/CAMetalLayer.h>
 #import <objc/runtime.h>
 #import <objc/message.h>
@@ -117,6 +118,7 @@ static NSUInteger gModifiers;
 static NSUInteger gStickyModifiers;
 static BOOL gRightClickMode;
 static CGPoint gMouse;
+static NSUInteger gPressedMouseButtons = 0;
 
 @implementation NSEvent
 SHIM_RESOLVE
@@ -132,7 +134,7 @@ SHIM_RESOLVE
 + (BOOL)isMouseCoalescingEnabled { return YES; }
 + (NSUInteger)modifierFlags { return gModifiers; }
 + (CGPoint)mouseLocation { return gMouse; }
-+ (NSUInteger)pressedMouseButtons { return 0; }
++ (NSUInteger)pressedMouseButtons { return gPressedMouseButtons; }
 - (CGFloat)deltaZ { return 0; }
 - (id)subtype { return nil; }
 - (NSUInteger)subtype_ { return 0; }
@@ -217,6 +219,28 @@ SHIM_FORWARD(rightMouseDown:) SHIM_FORWARD(rightMouseUp:) SHIM_FORWARD(rightMous
 - (BOOL)acceptsFirstResponder { return NO; }
 - (BOOL)becomeFirstResponder { return YES; }
 - (BOOL)resignFirstResponder { return YES; }
+- (void)interpretKeyEvents:(NSArray<NSEvent *> *)eventArray {
+    for (NSEvent *e in eventArray) {
+        NSString *chars = e.characters;
+        if (!chars || chars.length == 0) continue;
+        unichar c = [chars characterAtIndex:0];
+        if (c == '\r' || c == '\n' || c == '\t' || c == 0x1b || c == 0x7f || c == 0x08 || c < 0x20) {
+            SEL cmd = (c == 0x7f || c == 0x08) ? @selector(deleteBackward:)
+                    : (c == '\r' || c == '\n') ? @selector(insertNewline:)
+                    : (c == '\t') ? @selector(insertTab:)
+                    : @selector(cancelOperation:);
+            if ([self respondsToSelector:@selector(doCommandBySelector:)]) {
+                ((void (*)(id, SEL, SEL))objc_msgSend)(self, @selector(doCommandBySelector:), cmd);
+            }
+            continue;
+        }
+        if ([self respondsToSelector:@selector(insertText:replacementRange:)]) {
+            ((void (*)(id, SEL, id, NSRange))objc_msgSend)(self, @selector(insertText:replacementRange:), chars, NSMakeRange(NSNotFound, 0));
+        } else if ([self respondsToSelector:@selector(insertText:)]) {
+            ((void (*)(id, SEL, id))objc_msgSend)(self, @selector(insertText:), chars);
+        }
+    }
+}
 @end
 
 static void ShimDispatch(NSEvent *e);
@@ -236,6 +260,7 @@ static void ShimDispatch(NSEvent *e);
 @interface NSView : NSResponder
 @property (nonatomic) CGRect frame;
 @property (nonatomic) BOOL wantsLayer;
+@property (nonatomic) BOOL wantsBestResolutionOpenGLSurface;
 @property (nonatomic, strong) CALayer *layer;
 @property (nonatomic, weak) NSWindow *window;
 @property (nonatomic, readonly) ShimHostView *hostView;
@@ -243,29 +268,62 @@ static void ShimDispatch(NSEvent *e);
 @property (nonatomic, readonly) NSMutableArray<NSView *> *shimSubviews;
 @end
 
-static CGRect ShimLogicalScreenBounds(void) {
-    CGRect b = gRootVC ? gRootVC.view.bounds : CGRectMake(0, 0, 1376, 1032);
+static void ShimComputeVirtualDisplay(CGSize *outLogicalSize, CGFloat *outMacScale) {
+    CGRect b;
+    if (gRootVC) {
+        b = gRootVC.view.bounds;
+    } else {
+        CGRect sb = UIScreen.mainScreen.bounds;
+        b = (sb.size.width >= 1.0 && sb.size.height >= 1.0)
+            ? CGRectMake(0, 0, MAX(sb.size.width, sb.size.height), MIN(sb.size.width, sb.size.height))
+            : CGRectMake(0, 0, 1376, 1032);
+    }
     UIScreen *scr = gRootVC.view.window.windowScene.screen ?: UIScreen.mainScreen;
-    CGFloat ds = (scr && scr.nativeScale > 0.1) ? scr.nativeScale
-                 : (gRootVC ? gRootVC.view.traitCollection.displayScale : 2.0);
-    if (ds <= 0.1) ds = 2.0;
+    CGFloat physScale = gRootVC ? gRootVC.view.traitCollection.displayScale : 0.0;
+    if (physScale <= 0.1 && scr) physScale = scr.scale;
+    if (physScale <= 0.1 && scr) physScale = scr.nativeScale;
+    if (physScale <= 0.1) physScale = 2.0;
+
     if (scr && scr.nativeBounds.size.width >= 64.0 && scr.nativeBounds.size.height >= 64.0) {
         CGSize nb = scr.nativeBounds.size;
         CGFloat natW = (b.size.width >= b.size.height) ? MAX(nb.width, nb.height) : MIN(nb.width, nb.height);
         CGFloat natH = (b.size.width >= b.size.height) ? MIN(nb.width, nb.height) : MAX(nb.width, nb.height);
-        if (b.size.width * ds > natW + 1.0 || b.size.height * ds > natH + 1.0) {
-            CGFloat k = MIN(natW / (b.size.width * ds), natH / (b.size.height * ds));
+        if (b.size.width * physScale > natW + 1.0 || b.size.height * physScale > natH + 1.0) {
+            CGFloat k = MIN(natW / (b.size.width * physScale), natH / (b.size.height * physScale));
             b.size.width = floor(b.size.width * k + 0.5);
             b.size.height = floor(b.size.height * k + 0.5);
         }
     }
+    double basePxW = b.size.width * physScale;
+    double basePxH = b.size.height * physScale;
     double s = ShimEnhancerRenderScale();
-    if (s >= 0.99) return b;
-    size_t pw = ((size_t)llround(b.size.width * ds * s) + 2) & ~3ULL;
-    size_t ph = ((size_t)llround(b.size.height * ds * s) + 2) & ~3ULL;
-    if (pw < 256) pw = 256;
-    if (ph < 256) ph = 256;
-    return CGRectMake(0, 0, (CGFloat)pw / ds, (CGFloat)ph / ds);
+    size_t pw, ph;
+    if (s < 0.99) {
+        pw = ((size_t)llround(basePxW * s) + 2) & ~3ULL;
+        ph = ((size_t)llround(basePxH * s) + 2) & ~3ULL;
+        if (pw < 256) pw = 256;
+        if (ph < 256) ph = 256;
+    } else {
+        pw = (size_t)llround(basePxW);
+        ph = (size_t)llround(basePxH);
+        if (pw < 256) pw = 256;
+        if (ph < 256) ph = 256;
+    }
+    CGFloat macScale = (physScale >= 1.5 && ph >= 1440) ? 2.0 : 1.0;
+    if (outMacScale) *outMacScale = macScale;
+    if (outLogicalSize) *outLogicalSize = CGSizeMake((CGFloat)pw / macScale, (CGFloat)ph / macScale);
+}
+
+__attribute__((visibility("default"))) CGFloat ShimDisplayScale(void) {
+    CGFloat macScale = 1.0;
+    ShimComputeVirtualDisplay(NULL, &macScale);
+    return macScale;
+}
+
+__attribute__((visibility("default"))) CGRect ShimLogicalScreenBounds(void) {
+    CGSize logicalSize = CGSizeZero;
+    ShimComputeVirtualDisplay(&logicalSize, NULL);
+    return CGRectMake(0, 0, logicalSize.width, logicalSize.height);
 }
 
 @implementation NSView
@@ -273,26 +331,59 @@ SHIM_RESOLVE
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super init])) {
         _frame = frame;
+        _wantsBestResolutionOpenGLSurface = YES;
         _hostView = [[ShimHostView alloc] initWithFrame:frame];
         _hostView.nsView = self;
     }
     return self;
 }
 - (instancetype)init { return [self initWithFrame:CGRectZero]; }
+static void ShimSyncRootLayerGeometry(BOOL isRootHost, CGRect viewFrame, CALayer *layer, UIView *hostView) {
+    if (!layer || [layer isKindOfClass:NSClassFromString(@"CAEAGLLayer")]) return;
+    CGFloat ds = ShimDisplayScale();
+    if (isRootHost && [layer isKindOfClass:CAMetalLayer.class] &&
+        viewFrame.size.width >= 64.0 && viewFrame.size.height >= 64.0) {
+        CGRect hb = gRootVC.view.bounds;
+        CGSize vf = viewFrame.size;
+        [CATransaction begin];
+        [CATransaction setDisableActions:YES];
+        layer.contentsScale = ds;
+        if (fabs(hb.size.width - vf.width) > 1.0 || fabs(hb.size.height - vf.height) > 1.0) {
+            layer.transform = CATransform3DIdentity;
+            layer.bounds = CGRectMake(0, 0, vf.width, vf.height);
+            layer.position = CGPointMake(hb.size.width * 0.5, hb.size.height * 0.5);
+            layer.transform = CATransform3DMakeScale(hb.size.width / vf.width, hb.size.height / vf.height, 1.0);
+        } else {
+            layer.transform = CATransform3DIdentity;
+            layer.frame = hb;
+        }
+        [CATransaction commit];
+        return;
+    }
+    CGRect target = isRootHost ? gRootVC.view.bounds : hostView.bounds;
+    if (!CGRectEqualToRect(layer.frame, target)) {
+        layer.frame = target;
+    }
+    if (fabs(layer.contentsScale - ds) > 0.01) {
+        layer.contentsScale = ds;
+    }
+}
+
 - (void)setFrame:(CGRect)frame {
     _frame = frame;
     BOOL isRootHost = gRootVC && (_hostView.superview == gRootVC.view || (!_superview && _window != nil));
     CGRect hostFrame = isRootHost ? gRootVC.view.bounds : frame;
     if (!CGRectEqualToRect(_hostView.frame, hostFrame)) _hostView.frame = hostFrame;
-    CGRect b = isRootHost ? gRootVC.view.bounds : CGRectMake(0, 0, frame.size.width, frame.size.height);
-    if (!CGRectEqualToRect(_layer.frame, b)) _layer.frame = b;
+    if (_layer) {
+        ShimSyncRootLayerGeometry(isRootHost, _frame, _layer, _hostView);
+    }
 }
 - (CGRect)bounds { return CGRectMake(0, 0, _frame.size.width, _frame.size.height); }
 - (void)setLayer:(CALayer *)layer {
     [_layer removeFromSuperlayer];
     _layer = layer;
     BOOL isRootHost = gRootVC && (_hostView.superview == gRootVC.view || (!_superview && _window != nil));
-    layer.frame = isRootHost ? gRootVC.view.bounds : _hostView.bounds;
+    ShimSyncRootLayerGeometry(isRootHost, _frame, layer, _hostView);
     if ([layer isKindOfClass:CAMetalLayer.class]) {
         layer.opaque = YES;  // lets iOS skip blending the game's frames
         // Metal HUD follows one layer; pin it to each layer that actually goes on screen.
@@ -340,20 +431,28 @@ SHIM_RESOLVE
 }
 - (void)setNeedsDisplay:(BOOL)flag {}
 - (void)setLayerContentsRedrawPolicy:(NSInteger)policy {}
+- (void)setLayerContentsPlacement:(NSInteger)placement {}
+- (void)registerForDraggedTypes:(NSArray *)types {}
+- (void)updateTrackingAreas {}
 - (CALayer *)makeBackingLayer { return [CALayer layer]; }
 - (void)setAutoresizingMask:(NSUInteger)mask {}
 - (void)addTrackingArea:(id)area {}
 - (void)removeTrackingArea:(id)area {}
 - (NSArray *)trackingAreas { return @[]; }
 - (BOOL)isFlipped { return NO; }
-- (void)setWantsBestResolutionOpenGLSurface:(BOOL)flag {}
 - (void)setAcceptsTouchEvents:(BOOL)flag {}
+- (CGFloat)_shimBackingScale {
+    if (!_wantsBestResolutionOpenGLSurface && ![_layer isKindOfClass:CAMetalLayer.class]) {
+        return 1.0;
+    }
+    return ShimDisplayScale();
+}
 - (CGRect)convertRectToBacking:(CGRect)r {
-    CGFloat s = gRootVC ? gRootVC.view.traitCollection.displayScale : 2.0;
+    CGFloat s = [self _shimBackingScale];
     return CGRectMake(r.origin.x * s, r.origin.y * s, r.size.width * s, r.size.height * s);
 }
 - (CGRect)convertRectFromBacking:(CGRect)r {
-    CGFloat s = gRootVC ? gRootVC.view.traitCollection.displayScale : 2.0;
+    CGFloat s = [self _shimBackingScale];
     return s > 0 ? CGRectMake(r.origin.x / s, r.origin.y / s, r.size.width / s, r.size.height / s) : r;
 }
 @end
@@ -400,9 +499,16 @@ static const NSTimeInterval kShimMinClickHoldSeconds = 0.055;
     CGRect logicalBounds = ShimLogicalScreenBounds();
     BOOL resized = !CGSizeEqualToSize(self.nsView.frame.size, logicalBounds.size);
     if (!CGRectEqualToRect(self.nsView.frame, logicalBounds)) self.nsView.frame = logicalBounds;
+    BOOL isRootHost = (gRootVC && self.superview == gRootVC.view);
+    CGFloat ds = ShimDisplayScale();
     for (CALayer *l in self.layer.sublayers) {
-        l.frame = self.bounds;
-        l.contentsScale = self.traitCollection.displayScale;
+        if ([l isKindOfClass:NSClassFromString(@"CAEAGLLayer")]) continue;
+        if ([l isKindOfClass:CAMetalLayer.class] || l == self.nsView.layer) {
+            ShimSyncRootLayerGeometry(isRootHost, logicalBounds, l, self);
+        } else {
+            l.frame = self.bounds;
+            l.contentsScale = ds;
+        }
     }
     if (resized && self.nsView.window && !self.nsView.superview)
         ShimNotify(self.nsView.window, @"DidResize");
@@ -573,8 +679,7 @@ static void ShimAttach(NSWindow *w) {
     w.frame = logicalBounds;  // a Mac window becomes the logical scaled screen
     w.contentView.frame = logicalBounds;
     if (w.contentView.layer) {
-        w.contentView.layer.frame = uikitBounds;
-        w.contentView.layer.contentsScale = gRootVC.view.traitCollection.displayScale;
+        ShimSyncRootLayerGeometry(YES, logicalBounds, w.contentView.layer, v);
     }
     if (wasAttached) return;
     ShimNotify(w, @"DidResize");
@@ -587,12 +692,15 @@ static void ShimAttach(NSWindow *w) {
 SHIM_RESOLVE
 - (instancetype)initWithContentRect:(CGRect)rect styleMask:(NSUInteger)style backing:(NSUInteger)backing defer:(BOOL)defer {
     if ((self = [super init])) {
-        _frame = rect;
-        self.contentView = [[NSView alloc] initWithFrame:rect];
+        _frame = gRootVC ? ShimLogicalScreenBounds() : rect;
+        self.contentView = [[NSView alloc] initWithFrame:_frame];
     }
     return self;
 }
 - (void)setContentView:(NSView *)v {
+    if (_contentView && _contentView != v && _contentView.hostView.superview == gRootVC.view) {
+        [_contentView.hostView removeFromSuperview];
+    }
     _contentView = v;
     v.window = self;
     if (gRootVC && v) v.frame = ShimLogicalScreenBounds();
@@ -630,14 +738,12 @@ SHIM_RESOLVE
 - (void)setFrame:(CGRect)frame display:(BOOL)display animate:(BOOL)animate { [self setFrame:frame display:display]; }
 - (void)setContentSize:(CGSize)size {
     CGRect logicalBounds = ShimLogicalScreenBounds();
-    CGRect uikitBounds = gRootVC ? gRootVC.view.bounds : CGRectMake(0, 0, size.width, size.height);
     CGSize target = gRootVC ? logicalBounds.size : size;
     _frame.size = target;
     if (_contentView) {
         _contentView.frame = CGRectMake(0, 0, target.width, target.height);
         if (_contentView.layer && gRootVC) {
-            _contentView.layer.frame = uikitBounds;
-            _contentView.layer.contentsScale = gRootVC.view.traitCollection.displayScale;
+            ShimSyncRootLayerGeometry(YES, CGRectMake(0, 0, target.width, target.height), _contentView.layer, _contentView.hostView);
         }
     }
     ShimNotify(self, @"DidResize");
@@ -694,7 +800,7 @@ SHIM_RESOLVE
 }
 - (void)orderFront:(id)sender { [self makeKeyAndOrderFront:sender]; }
 - (CGFloat)backingScaleFactor {
-    return gRootVC ? gRootVC.view.traitCollection.displayScale : 2.0;
+    return ShimDisplayScale();
 }
 - (CGRect)convertRectToBacking:(CGRect)r {
     CGFloat s = [self backingScaleFactor];
@@ -712,6 +818,10 @@ SHIM_RESOLVE
 - (BOOL)isMiniaturized { return _miniaturized; }
 - (void)setOneShot:(BOOL)flag {}
 - (void)registerForDraggedTypes:(NSArray *)types {}
+- (void)setColorSpace:(id)cs {}
+- (void)setTabbingMode:(NSInteger)mode {}
+- (void)setHidesOnDeactivate:(BOOL)flag {}
+- (BOOL)ignoresMouseEvents { return NO; }
 - (CGPoint)mouseLocationOutsideOfEventStream { return gMouse; }
 - (void)close { [self orderOut:nil]; }
 - (void)orderOut:(id)sender { [self.contentView.hostView removeFromSuperview]; [gWindows removeObject:self]; }
@@ -737,7 +847,7 @@ SHIM_RESOLVE
 - (CGFloat)maximumReferenceExtendedDynamicRangeColorComponentValue { return 0; }
 - (NSEdgeInsets_)safeAreaInsets { return (NSEdgeInsets_){0, 0, 0, 0}; }
 - (CGFloat)backingScaleFactor {
-    return gRootVC ? gRootVC.view.traitCollection.displayScale : 2.0;
+    return ShimDisplayScale();
 }
 - (CGRect)convertRectToBacking:(CGRect)r {
     CGFloat s = [self backingScaleFactor];
@@ -990,6 +1100,17 @@ static NSString *NibDelegateClass(NSString *nibName) {
 // Once a game polls (see ShimStartUIKitOnFiber), input is queued for its loop instead.
 static void ShimDispatch(NSEvent *e) {
     if (!e.window) e.window = gWindows.lastObject;
+    switch (e.type) {
+        case NSEventTypeLeftMouseDown:  gPressedMouseButtons |= (1UL << 0); break;
+        case NSEventTypeLeftMouseUp:    gPressedMouseButtons &= ~(1UL << 0); break;
+        case NSEventTypeRightMouseDown: gPressedMouseButtons |= (1UL << 1); break;
+        case NSEventTypeRightMouseUp:   gPressedMouseButtons &= ~(1UL << 1); break;
+        case 25 /* NSEventTypeOtherMouseDown */:
+            gPressedMouseButtons |= (1UL << MIN(MAX((NSInteger)0, e.buttonNumber), (NSInteger)31)); break;
+        case 26 /* NSEventTypeOtherMouseUp */:
+            gPressedMouseButtons &= ~(1UL << MIN(MAX((NSInteger)0, e.buttonNumber), (NSInteger)31)); break;
+        default: break;
+    }
     if (gPolling) { [gEventQueue addObject:e]; return; }
     for (NSArray *m in [gMonitors copy]) {
         if (!([m[0] unsignedLongLongValue] & (1ULL << e.type))) continue;
@@ -1175,6 +1296,215 @@ static void ShimRunMacLaunchSequence(void) {
     CFRelease(t);
 }
 
+static CGPoint gRelativePointerUIKitPt = {-1.0, -1.0};
+static __weak id gRelativeLastHost = nil;
+static BOOL gRelativeLeftDown = NO;
+static BOOL gRelativeRightDown = NO;
+
+static UIWindow *ShimFindActiveUIKitWindow(void) {
+    UIWindow *fallback = nil;
+    for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
+        if (![sc isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)sc;
+        if (ws.activationState != UISceneActivationStateForegroundActive && fallback) continue;
+        for (UIWindow *win in ws.windows) {
+            if (win.hidden || win.alpha < 0.01) continue;
+            if (win.isKeyWindow) return win;
+            if (!fallback) fallback = win;
+        }
+    }
+    return fallback;
+}
+
+static void ShimInjectUIKitClickAt(UIWindow *win, CGPoint pt) {
+    if (!win) return;
+    UIView *hit = [win hitTest:pt withEvent:nil];
+    for (UIView *v = hit; v; v = v.superview) {
+        if ([v isKindOfClass:[UISwitch class]]) {
+            UISwitch *sw = (UISwitch *)v;
+            if (sw.enabled) {
+                [sw setOn:!sw.isOn animated:YES];
+                [sw sendActionsForControlEvents:UIControlEventValueChanged];
+            }
+            return;
+        }
+        if ([v isKindOfClass:[UISegmentedControl class]]) {
+            UISegmentedControl *seg = (UISegmentedControl *)v;
+            if (seg.enabled && seg.numberOfSegments > 0 && seg.bounds.size.width > 1.0) {
+                CGPoint local = [win convertPoint:pt toView:seg];
+                NSInteger idx = (NSInteger)floor((local.x / seg.bounds.size.width) * (CGFloat)seg.numberOfSegments);
+                if (idx < 0) idx = 0;
+                if (idx >= (NSInteger)seg.numberOfSegments) idx = (NSInteger)seg.numberOfSegments - 1;
+                if ([seg isEnabledForSegmentAtIndex:(NSUInteger)idx]) {
+                    seg.selectedSegmentIndex = idx;
+                    [seg sendActionsForControlEvents:UIControlEventValueChanged];
+                }
+            }
+            return;
+        }
+        if ([v isKindOfClass:[UIControl class]]) {
+            UIControl *ctrl = (UIControl *)v;
+            if (ctrl.enabled) {
+                [ctrl sendActionsForControlEvents:UIControlEventTouchUpInside];
+            }
+            return;
+        }
+        if ([v isKindOfClass:[UICollectionViewCell class]]) {
+            UICollectionViewCell *cell = (UICollectionViewCell *)v;
+            for (UIView *sv = v.superview; sv; sv = sv.superview) {
+                if ([sv isKindOfClass:[UICollectionView class]]) {
+                    UICollectionView *cv = (UICollectionView *)sv;
+                    NSIndexPath *ip = [cv indexPathForCell:cell];
+                    if (ip) {
+                        [cv selectItemAtIndexPath:ip animated:YES scrollPosition:UICollectionViewScrollPositionNone];
+                        if ([cv.delegate respondsToSelector:@selector(collectionView:didSelectItemAtIndexPath:)]) {
+                            [cv.delegate collectionView:cv didSelectItemAtIndexPath:ip];
+                        }
+                    }
+                    return;
+                }
+            }
+        }
+    }
+}
+
+static void ShimInjectUIKitScrollAt(UIWindow *win, CGPoint pt, CGFloat scrollDeltaY) {
+    if (!win || fabs(scrollDeltaY) < 0.01) return;
+    UIView *hit = [win hitTest:pt withEvent:nil];
+    for (UIView *v = hit; v; v = v.superview) {
+        if ([v isKindOfClass:[UIScrollView class]]) {
+            UIScrollView *sv = (UIScrollView *)v;
+            if (sv.scrollEnabled && sv.contentSize.height > sv.bounds.size.height + 1.0) {
+                UIEdgeInsets ins = sv.adjustedContentInset;
+                CGFloat minY = -ins.top;
+                CGFloat maxY = fmax(minY, sv.contentSize.height + ins.bottom - sv.bounds.size.height);
+                CGFloat nextY = fmin(maxY, fmax(minY, sv.contentOffset.y - scrollDeltaY * 6.0));
+                [sv setContentOffset:CGPointMake(sv.contentOffset.x, nextY) animated:NO];
+                return;
+            }
+        }
+    }
+}
+
+// action: 0 = move/drag, 1 = left down, 2 = left up, 3 = right down, 4 = right up, 5 = scroll
+__attribute__((visibility("default")))
+void ShimInjectRelativePointerEvent(CGFloat dxPts, CGFloat dyPts, int action, CGFloat scrollDeltaY, CGPoint *outUIKitPoint) {
+    NSWindow *w = gWindows.lastObject;
+    ShimHostView *host = w ? w.contentView.hostView : nil;
+    if (!host) {
+        UIWindow *keyWin = ShimFindActiveUIKitWindow();
+        if (!keyWin || keyWin.bounds.size.width <= 1.0 || keyWin.bounds.size.height <= 1.0) {
+            if (outUIKitPoint) *outUIKitPoint = CGPointZero;
+            return;
+        }
+        CGSize winSize = keyWin.bounds.size;
+        if (gRelativeLastHost != keyWin || gRelativePointerUIKitPt.x < 0.0 || gRelativePointerUIKitPt.y < 0.0 ||
+            gRelativePointerUIKitPt.x >= winSize.width || gRelativePointerUIKitPt.y >= winSize.height) {
+            gRelativeLastHost = keyWin;
+            gRelativePointerUIKitPt = CGPointMake(winSize.width * 0.5, winSize.height * 0.5);
+        }
+        CGFloat nx = fmin(winSize.width - 1.0, fmax(0.0, gRelativePointerUIKitPt.x + dxPts));
+        CGFloat ny = fmin(winSize.height - 1.0, fmax(0.0, gRelativePointerUIKitPt.y + dyPts));
+        gRelativePointerUIKitPt = CGPointMake(nx, ny);
+        if (outUIKitPoint) *outUIKitPoint = gRelativePointerUIKitPt;
+        if (action == 1) {
+            gRelativeLeftDown = YES;
+        } else if (action == 2) {
+            if (gRelativeLeftDown) {
+                gRelativeLeftDown = NO;
+                ShimInjectUIKitClickAt(keyWin, gRelativePointerUIKitPt);
+            }
+        } else if (action == 3) {
+            gRelativeRightDown = YES;
+        } else if (action == 4) {
+            gRelativeRightDown = NO;
+        } else if (action == 5) {
+            ShimInjectUIKitScrollAt(keyWin, gRelativePointerUIKitPt, scrollDeltaY);
+        }
+        return;
+    }
+    CGSize hostSize = host.bounds.size;
+    if (hostSize.width <= 1.0 || hostSize.height <= 1.0) {
+        if (outUIKitPoint) *outUIKitPoint = CGPointZero;
+        return;
+    }
+
+    if (gRelativeLastHost != host || gRelativePointerUIKitPt.x < 0.0 || gRelativePointerUIKitPt.y < 0.0) {
+        gRelativeLastHost = host;
+        gRelativePointerUIKitPt = CGPointMake(hostSize.width * 0.5, hostSize.height * 0.5);
+    }
+
+    CGFloat nx = gRelativePointerUIKitPt.x + dxPts;
+    CGFloat ny = gRelativePointerUIKitPt.y + dyPts;
+    if (nx < 0.0) nx = 0.0;
+    if (nx > hostSize.width - 1.0) nx = hostSize.width - 1.0;
+    if (ny < 0.0) ny = 0.0;
+    if (ny > hostSize.height - 1.0) ny = hostSize.height - 1.0;
+    gRelativePointerUIKitPt = CGPointMake(nx, ny);
+    if (outUIKitPoint) *outUIKitPoint = gRelativePointerUIKitPt;
+
+    if (!host.pointerInside) {
+        host.pointerInside = YES;
+        NSEvent *enter = [host eventOfType:8 /* NSEventTypeMouseEntered */ at:gRelativePointerUIKitPt];
+        if ([host.nsView respondsToSelector:@selector(mouseEntered:)]) {
+            [host.nsView performSelector:@selector(mouseEntered:) withObject:enter];
+        }
+    }
+
+    NSEvent *e = nil;
+    switch (action) {
+        case 1:
+            gRelativeLeftDown = YES;
+            e = [host eventOfType:NSEventTypeLeftMouseDown at:gRelativePointerUIKitPt];
+            e.clickCount = 1;
+            e.buttonNumber = 0;
+            break;
+        case 2:
+            if (!gRelativeLeftDown) return;
+            gRelativeLeftDown = NO;
+            e = [host eventOfType:NSEventTypeLeftMouseUp at:gRelativePointerUIKitPt];
+            e.clickCount = 1;
+            e.buttonNumber = 0;
+            break;
+        case 3:
+            gRelativeRightDown = YES;
+            e = [host eventOfType:NSEventTypeRightMouseDown at:gRelativePointerUIKitPt];
+            e.clickCount = 1;
+            e.buttonNumber = 1;
+            break;
+        case 4:
+            if (!gRelativeRightDown) return;
+            gRelativeRightDown = NO;
+            e = [host eventOfType:NSEventTypeRightMouseUp at:gRelativePointerUIKitPt];
+            e.clickCount = 1;
+            e.buttonNumber = 1;
+            break;
+        case 5:
+            e = [host eventOfType:NSEventTypeScrollWheel at:gRelativePointerUIKitPt];
+            e.scrollingDeltaX = e.deltaX = 0.0;
+            e.scrollingDeltaY = e.deltaY = scrollDeltaY;
+            e.hasPreciseScrollingDeltas = YES;
+            break;
+        default: {
+            NSEventType moveType = NSEventTypeMouseMoved;
+            NSInteger btn = 0;
+            if (gRelativeLeftDown) {
+                moveType = NSEventTypeLeftMouseDragged;
+                btn = 0;
+            } else if (gRelativeRightDown) {
+                moveType = NSEventTypeRightMouseDragged;
+                btn = 1;
+            }
+            e = [host eventOfType:moveType at:gRelativePointerUIKitPt];
+            e.buttonNumber = btn;
+            e.deltaX = dxPts;
+            e.deltaY = dyPts;
+            break;
+        }
+    }
+    if (e) ShimDispatch(e);
+}
+
 __attribute__((visibility("default")))
 void ShimSetGuestImagePath(const char *guestImagePath) {
     if (guestImagePath && guestImagePath[0]) {
@@ -1305,10 +1635,18 @@ void ShimAttachGameHostWindow(UIWindow *window, const char *guestImagePath) {
         }];
         [nc addObserverForName:UIApplicationWillTerminateNotification object:nil queue:NSOperationQueue.mainQueue
                     usingBlock:^(__unused NSNotification *n) {
+            if (ShimBgGateIsBlocked()) return;
             ShimPostApp(@"NSApplicationWillTerminateNotification", @selector(applicationWillTerminate:));
         }];
     });
     [NSNotificationCenter.defaultCenter postNotificationName:@"SHIMOverlayBringToFrontNotification" object:nil];
+}
+
+__attribute__((visibility("default")))
+void ShimTriggerColdBootLaunchSequence(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        ShimRunMacLaunchSequence();
+    });
 }
 
 @implementation ShimSceneDelegate
@@ -1395,6 +1733,139 @@ void ShimInjectKey(unsigned short keyCode, NSString *chars, BOOL down) {
     e.locationInWindow = gMouse;
     e.window = gWindows.lastObject;
     ShimDispatch(e);
+}
+
+static void ShimQADispatchPointer(double nx, double ny, NSEventType type, NSInteger button, CGFloat dx, CGFloat dy) {
+    NSWindow *w = gWindows.lastObject;
+    ShimHostView *host = w ? w.contentView.hostView : nil;
+    UIView *rootView = gRootVC ? gRootVC.view : (UIView *)ShimFindActiveUIKitWindow();
+    if (!host) {
+        UIWindow *kw = ShimFindActiveUIKitWindow();
+        if (kw && type == NSEventTypeLeftMouseUp) {
+            CGSize rs = kw.bounds.size;
+            ShimInjectUIKitClickAt(kw, CGPointMake(nx * rs.width, ny * rs.height));
+        }
+        return;
+    }
+    CGSize rs = rootView ? rootView.bounds.size : host.bounds.size;
+    CGPoint screenPt = CGPointMake(nx * rs.width, ny * rs.height);
+    CGPoint p = rootView ? [host convertPoint:screenPt fromView:rootView] : screenPt;
+    if (!host.pointerInside) {
+        host.pointerInside = YES;
+        NSEvent *enter = [host eventOfType:8 /* NSEventTypeMouseEntered */ at:p];
+        if ([host.nsView respondsToSelector:@selector(mouseEntered:)]) {
+            [host.nsView performSelector:@selector(mouseEntered:) withObject:enter];
+        }
+    }
+    NSEvent *e = [host eventOfType:type at:p];
+    e.buttonNumber = button;
+    e.clickCount = (type == NSEventTypeMouseMoved) ? 0 : 1;
+    e.deltaX = dx;
+    e.deltaY = dy;
+    ShimDispatch(e);
+}
+
+__attribute__((constructor)) static void ShimQAInputInit(void) {
+    const char *en = getenv("SHIM_QA_INPUT");
+    if (!en || strcmp(en, "1") != 0) return;
+    NSLog(@"SHIM_QA input bridge enabled");
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+        NSString *cmdPath = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/.qa_cmd.json"];
+        for (;;) {
+            usleep(80000);
+            NSData *data = [NSData dataWithContentsOfFile:cmdPath];
+            if (!data) continue;
+            unlink(cmdPath.fileSystemRepresentation);
+            id parsed = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            NSArray *ops = [parsed isKindOfClass:NSArray.class] ? parsed
+                         : ([parsed isKindOfClass:NSDictionary.class] ? @[parsed] : @[]);
+            for (id item in ops) {
+                if (![item isKindOfClass:NSDictionary.class]) continue;
+                NSDictionary *d = item;
+                NSString *op = [d[@"op"] isKindOfClass:NSString.class] ? d[@"op"] : @"";
+                if ([op isEqualToString:@"sleep"]) {
+                    int ms = [d[@"ms"] intValue];
+                    if (ms > 0) usleep((useconds_t)(ms * 1000));
+                } else if ([op isEqualToString:@"move"]) {
+                    double nx = [d[@"nx"] doubleValue], ny = [d[@"ny"] doubleValue];
+                    dispatch_sync(dispatch_get_main_queue(), ^{
+                        ShimQADispatchPointer(nx, ny, NSEventTypeMouseMoved, 0, 0.0, 0.0);
+                    });
+                } else if ([op isEqualToString:@"click"]) {
+                    double nx = [d[@"nx"] doubleValue], ny = [d[@"ny"] doubleValue];
+                    NSInteger btn = d[@"button"] ? [d[@"button"] integerValue] : 0;
+                    int holdMs = d[@"hold_ms"] ? [d[@"hold_ms"] intValue] : 90;
+                    NSEventType downT = (btn == 1) ? NSEventTypeRightMouseDown : NSEventTypeLeftMouseDown;
+                    NSEventType upT = (btn == 1) ? NSEventTypeRightMouseUp : NSEventTypeLeftMouseUp;
+                    dispatch_sync(dispatch_get_main_queue(), ^{
+                        ShimQADispatchPointer(nx, ny, NSEventTypeMouseMoved, 0, 0.0, 0.0);
+                    });
+                    usleep(25000);
+                    dispatch_sync(dispatch_get_main_queue(), ^{
+                        ShimQADispatchPointer(nx, ny, downT, btn, 0.0, 0.0);
+                    });
+                    if (holdMs > 0) usleep((useconds_t)(holdMs * 1000));
+                    dispatch_sync(dispatch_get_main_queue(), ^{
+                        ShimQADispatchPointer(nx, ny, upT, btn, 0.0, 0.0);
+                    });
+                } else if ([op isEqualToString:@"drag"]) {
+                    double x1 = [d[@"nx1"] doubleValue], y1 = [d[@"ny1"] doubleValue];
+                    double x2 = [d[@"nx2"] doubleValue], y2 = [d[@"ny2"] doubleValue];
+                    int steps = d[@"steps"] ? MAX(1, [d[@"steps"] intValue]) : 12;
+                    int stepMs = d[@"step_ms"] ? [d[@"step_ms"] intValue] : 20;
+                    NSInteger btn = d[@"button"] ? [d[@"button"] integerValue] : 0;
+                    NSEventType downT = (btn == 1) ? NSEventTypeRightMouseDown : NSEventTypeLeftMouseDown;
+                    NSEventType dragT = (btn == 1) ? NSEventTypeRightMouseDragged : NSEventTypeLeftMouseDragged;
+                    NSEventType upT = (btn == 1) ? NSEventTypeRightMouseUp : NSEventTypeLeftMouseUp;
+                    dispatch_sync(dispatch_get_main_queue(), ^{
+                        ShimQADispatchPointer(x1, y1, NSEventTypeMouseMoved, 0, 0.0, 0.0);
+                        ShimQADispatchPointer(x1, y1, downT, btn, 0.0, 0.0);
+                    });
+                    double px = x1, py = y1;
+                    for (int si = 1; si <= steps; si++) {
+                        double t = (double)si / (double)steps;
+                        double cx = x1 + (x2 - x1) * t;
+                        double cy = y1 + (y2 - y1) * t;
+                        double dx = (cx - px) * 1000.0, dy = (cy - py) * 1000.0;
+                        px = cx; py = cy;
+                        if (stepMs > 0) usleep((useconds_t)(stepMs * 1000));
+                        dispatch_sync(dispatch_get_main_queue(), ^{
+                            ShimQADispatchPointer(cx, cy, dragT, btn, dx, dy);
+                        });
+                    }
+                    dispatch_sync(dispatch_get_main_queue(), ^{
+                        ShimQADispatchPointer(x2, y2, upT, btn, 0.0, 0.0);
+                    });
+                } else if ([op isEqualToString:@"rmove"]) {
+                    double dx = [d[@"dx"] doubleValue], dy = [d[@"dy"] doubleValue];
+                    int steps = d[@"steps"] ? MAX(1, [d[@"steps"] intValue]) : 8;
+                    int stepMs = d[@"step_ms"] ? [d[@"step_ms"] intValue] : 16;
+                    for (int si = 0; si < steps; si++) {
+                        dispatch_sync(dispatch_get_main_queue(), ^{
+                            ShimInjectRelativePointerEvent(dx / steps, dy / steps, 0, 0.0, NULL);
+                        });
+                        if (stepMs > 0) usleep((useconds_t)(stepMs * 1000));
+                    }
+                } else if ([op isEqualToString:@"key"]) {
+                    unsigned short code = (unsigned short)[d[@"code"] intValue];
+                    NSString *ch = [d[@"chars"] isKindOfClass:NSString.class] ? d[@"chars"] : @"";
+                    int holdMs = d[@"hold_ms"] ? [d[@"hold_ms"] intValue] : 120;
+                    dispatch_sync(dispatch_get_main_queue(), ^{ ShimInjectKey(code, ch, YES); });
+                    if (holdMs > 0) usleep((useconds_t)(holdMs * 1000));
+                    dispatch_sync(dispatch_get_main_queue(), ^{ ShimInjectKey(code, ch, NO); });
+                } else if ([op isEqualToString:@"key_down"]) {
+                    unsigned short code = (unsigned short)[d[@"code"] intValue];
+                    NSString *ch = [d[@"chars"] isKindOfClass:NSString.class] ? d[@"chars"] : @"";
+                    dispatch_sync(dispatch_get_main_queue(), ^{ ShimInjectKey(code, ch, YES); });
+                } else if ([op isEqualToString:@"key_up"]) {
+                    unsigned short code = (unsigned short)[d[@"code"] intValue];
+                    NSString *ch = [d[@"chars"] isKindOfClass:NSString.class] ? d[@"chars"] : @"";
+                    dispatch_sync(dispatch_get_main_queue(), ^{ ShimInjectKey(code, ch, NO); });
+                }
+            }
+            NSLog(@"SHIM_QA executed %lu ops", (unsigned long)ops.count);
+        }
+    });
 }
 
 
@@ -1565,10 +2036,3 @@ SHIM_RESOLVE
 - (NSArray *)types { return UIPasteboard.generalPasteboard.hasStrings ? @[NSPasteboardTypeString] : @[]; }
 @end
 
-@interface NSOpenGLContext : NSObject
-@end
-@implementation NSOpenGLContext
-SHIM_RESOLVE
-+ (id)currentContext { return nil; }
-+ (void)clearCurrentContext {}
-@end

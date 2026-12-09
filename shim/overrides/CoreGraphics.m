@@ -19,13 +19,30 @@ enum { kShimDisplay = 1 };
 
 // Measured once on the main thread at load (game threads must not touch UIKit).
 static CGSize gPixels = {2752, 2064};
+static CGFloat gDisplayScale = 2.0;
 static double gHz = 120;
 __attribute__((constructor)) static void MeasureScreen(void) {
     CGSize s = UIScreen.mainScreen.nativeBounds.size;
     if (s.width > 0) gPixels = s.width >= s.height ? s : CGSizeMake(s.height, s.width);  // games run landscape
+    CGFloat sc = UIScreen.mainScreen.scale;
+    if (sc <= 0.1) sc = UIScreen.mainScreen.nativeScale;
+    if (sc > 0.1) gDisplayScale = sc;
     if (UIScreen.mainScreen.maximumFramesPerSecond > 0) gHz = UIScreen.mainScreen.maximumFramesPerSecond;
 }
 static CGSize ScreenPixels(void) { return gPixels; }
+
+static CGFloat ShimCoreGraphicsDisplayScale(void) {
+    typedef CGFloat (*DispScaleFn)(void);
+    static DispScaleFn sDispScale = NULL;
+    if (!sDispScale) {
+        sDispScale = (DispScaleFn)dlsym(RTLD_DEFAULT, "ShimDisplayScale");
+    }
+    if (sDispScale) {
+        CGFloat ds = sDispScale();
+        if (ds > 0.1) return ds;
+    }
+    return (gPixels.height >= 1440 && gDisplayScale >= 1.5) ? 2.0 : 1.0;
+}
 
 static double ShimCoreGraphicsRenderScale(void) {
     typedef double (*EnhScaleFn)(void);
@@ -75,12 +92,16 @@ EXPORT CFArrayRef CGDisplayCopyAllDisplayModes(CGDirectDisplayID d, CFDictionary
 }
 EXPORT void CGDisplayModeRelease(CGDisplayModeRef m) { if (m) CFRelease(m); }
 EXPORT CGDisplayModeRef CGDisplayModeRetain(CGDisplayModeRef m) { return m ? (CGDisplayModeRef)CFRetain(m) : NULL; }
-EXPORT size_t CGDisplayModeGetWidth(CGDisplayModeRef m) { return ScaledScreenPixels().width / 2; }   // points
-EXPORT size_t CGDisplayModeGetHeight(CGDisplayModeRef m) { return ScaledScreenPixels().height / 2; }
+EXPORT size_t CGDisplayModeGetWidth(CGDisplayModeRef m) { return (size_t)llround(ScaledScreenPixels().width / ShimCoreGraphicsDisplayScale()); }   // points
+EXPORT size_t CGDisplayModeGetHeight(CGDisplayModeRef m) { return (size_t)llround(ScaledScreenPixels().height / ShimCoreGraphicsDisplayScale()); }
 EXPORT size_t CGDisplayModeGetPixelWidth(CGDisplayModeRef m) { return ScaledScreenPixels().width; }
 EXPORT size_t CGDisplayModeGetPixelHeight(CGDisplayModeRef m) { return ScaledScreenPixels().height; }
 EXPORT double CGDisplayModeGetRefreshRate(CGDisplayModeRef m) { return gHz; }
-EXPORT CGRect CGDisplayBounds(CGDirectDisplayID d) { CGSize p = ScaledScreenPixels(); return CGRectMake(0, 0, p.width / 2, p.height / 2); }
+EXPORT CGRect CGDisplayBounds(CGDirectDisplayID d) {
+    CGSize p = ScaledScreenPixels();
+    CGFloat ds = ShimCoreGraphicsDisplayScale();
+    return CGRectMake(0, 0, p.width / ds, p.height / ds);
+}
 EXPORT size_t CGDisplayPixelsWide(CGDirectDisplayID d) { return ScaledScreenPixels().width; }
 EXPORT size_t CGDisplayPixelsHigh(CGDirectDisplayID d) { return ScaledScreenPixels().height; }
 EXPORT int32_t CGWarpMouseCursorPosition(CGPoint p) { return 0; }
@@ -128,4 +149,12 @@ EXPORT void ShimCoreGraphicsUpdateDisplay(CGSize nativePixels, double hz) {
             ? nativePixels : CGSizeMake(nativePixels.height, nativePixels.width);
     }
     if (hz >= 24.0) gHz = hz;
+}
+
+EXPORT void *CGEventSourceCreate(int32_t stateID) {
+    (void)stateID;
+    return (void *)CFBridgingRetain([ShimDisplayMode new]);
+}
+EXPORT void CGEventSourceSetLocalEventsSuppressionInterval(void *source, double seconds) {
+    (void)source; (void)seconds;
 }

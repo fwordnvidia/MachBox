@@ -245,6 +245,24 @@ class AudioPipelineTests(unittest.TestCase):
         self.assertEqual(d(AUTO, BUILT_IN, 2, 8, 1), BED_71)
         self.assertEqual(d(AUTO, BUILT_IN, 2, 2, 0), PASS_2)
 
+    def test_audiounit_route_change_restarts_stopped_remoteio(self):
+        with open(os.path.join(SHIM_OVERRIDES, "AudioUnit.m"), encoding="utf-8") as f:
+            src = f.read()
+        for needle in (
+            "AVAudioSessionRouteChangeNotification",
+            "AVAudioSessionInterruptionNotification",
+            "AVAudioSessionMediaServicesWereResetNotification",
+            "UIApplicationDidBecomeActiveNotification",
+            "kAudioOutputUnitProperty_IsRunning",
+            "ShimConfigureRemoteIOOutputEx",
+            "ShimReconfigureAllActiveUnitsEx(YES)",
+            "ShimEnsureStartedUnitsRunning",
+            "restartRetryCount < 3",
+            "spatialBypassed",
+            "ShimAudioPrepareSessionForGuestLaunch",
+        ):
+            self.assertIn(needle, src)
+
 
 if __name__ == "__main__":
     unittest.main()

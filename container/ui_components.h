@@ -107,6 +107,7 @@ typedef NS_ENUM(NSInteger, MCGlassButtonStyle) {
 @property (nonatomic, copy, nullable) void (^onSettingsChanged)(void);
 @property (nonatomic, copy, nullable) void (^onLanguageChanged)(NSInteger selectedTab);
 @property (nonatomic) NSInteger initialTabIndex;
+@property (nonatomic, copy, nullable) NSString *initialFocusItemId;
 @property (nonatomic, strong, nullable) UIColor *accentColor;
 @end
 

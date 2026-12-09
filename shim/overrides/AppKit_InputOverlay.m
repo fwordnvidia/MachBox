@@ -7,7 +7,11 @@
 #import <GameController/GameController.h>
 #import <objc/runtime.h>
 #include <math.h>
+#include <stdlib.h>
 #include <string.h>
+#include <unistd.h>
+#import <dlfcn.h>
+#import <stdatomic.h>
 #include "HapticsCore.h"
 #import "VirtualPadProfiles.h"
 
@@ -23,7 +27,144 @@ extern void ShimPerfHUDToggle(void);
 extern void ShimPerfHUDSetEnabled(BOOL enabled);
 extern void ShimPerfHUDAttachToContainer(UIView *container);
 extern void ShimEnhancerReloadSettings(void);
+extern NSDictionary *ShimGetAutoHDRTelemetry(void) __attribute__((weak_import));
+extern NSDictionary *ShimGetHapticsTelemetry(void) __attribute__((weak_import));
+
+typedef BOOL (*ShimNS2BoolFn)(void);
+typedef void (*ShimNS2SetBoolFn)(BOOL);
+typedef void (*ShimNS2VoidFn)(void);
+typedef NSString *(*ShimNS2StrFn)(void);
+
+static inline BOOL ShimCallNS2IsEnabled(void) {
+    ShimNS2BoolFn fn = (ShimNS2BoolFn)dlsym(RTLD_DEFAULT, "ShimNS2IsEnabled");
+    return fn ? fn() : NO;
+}
+static inline void ShimCallNS2SetEnabled(BOOL on) {
+    ShimNS2SetBoolFn fn = (ShimNS2SetBoolFn)dlsym(RTLD_DEFAULT, "ShimNS2SetEnabled");
+    if (fn) fn(on);
+}
+static inline BOOL ShimCallNS2IsConnected(void) {
+    ShimNS2BoolFn fn = (ShimNS2BoolFn)dlsym(RTLD_DEFAULT, "ShimNS2IsConnected");
+    return fn ? fn() : NO;
+}
+static inline void ShimCallNS2ScanNow(void) {
+    ShimNS2VoidFn fn = (ShimNS2VoidFn)dlsym(RTLD_DEFAULT, "ShimNS2ScanNow");
+    if (fn) fn();
+}
+static inline BOOL ShimCallNS2IsMouseEnabled(void) {
+    ShimNS2BoolFn fn = (ShimNS2BoolFn)dlsym(RTLD_DEFAULT, "ShimNS2IsOpticalMouseEnabled");
+    return fn ? fn() : NO;
+}
+static inline void ShimCallNS2SetMouseEnabled(BOOL on) {
+    ShimNS2SetBoolFn fn = (ShimNS2SetBoolFn)dlsym(RTLD_DEFAULT, "ShimNS2SetOpticalMouseEnabled");
+    if (fn) fn(on);
+}
+static inline NSString *ShimCallNS2StatusSummary(void) {
+    ShimNS2StrFn fn = (ShimNS2StrFn)dlsym(RTLD_DEFAULT, "ShimNS2StatusSummary");
+    return fn ? fn() : @"";
+}
+
+static __weak UIButton *gJc2ToggleBtn = nil;
+static __weak UIButton *gJc2ScanBtn = nil;
+static __weak UIButton *gJc2MouseBtn = nil;
+static UIView *gOpticalCursorView = nil;
+static NSTimer *gOpticalCursorHideTimer = nil;
 extern id ShimHapticsCreateVirtualDeviceHaptics(void);
+
+// MARK: Guest input gate (in-game panel open => game must not see new presses / deflections)
+// Wraps every GCController element handler the guest installs so that while the in-game overlay
+// panel is driven by the gamepad, press / non-zero events are swallowed; release / zero events
+// always pass so the guest never sees a stuck button or stick.
+static _Atomic int gShimGuestInputGated = 0;
+static IMP gOrigBtnSetPressed, gOrigBtnSetValue, gOrigPadSetValue, gOrigExtSetValue;
+
+static inline BOOL ShimGuestGated(void) { return atomic_load(&gShimGuestInputGated) != 0; }
+
+static void ShimGateBtnSetPressed(id self, SEL _cmd, GCControllerButtonValueChangedHandler h) {
+    GCControllerButtonValueChangedHandler w = h;
+    if (h) {
+        w = ^(GCControllerButtonInput *b, float v, BOOL pressed) {
+            if (pressed && ShimGuestGated()) return;
+            h(b, v, pressed);
+        };
+    }
+    ((void (*)(id, SEL, id))gOrigBtnSetPressed)(self, _cmd, w);
+}
+
+static void ShimGateBtnSetValue(id self, SEL _cmd, GCControllerButtonValueChangedHandler h) {
+    GCControllerButtonValueChangedHandler w = h;
+    if (h) {
+        w = ^(GCControllerButtonInput *b, float v, BOOL pressed) {
+            if (v > 0.0f && ShimGuestGated()) return;
+            h(b, v, pressed);
+        };
+    }
+    ((void (*)(id, SEL, id))gOrigBtnSetValue)(self, _cmd, w);
+}
+
+static void ShimGatePadSetValue(id self, SEL _cmd, GCControllerDirectionPadValueChangedHandler h) {
+    GCControllerDirectionPadValueChangedHandler w = h;
+    if (h) {
+        w = ^(GCControllerDirectionPad *p, float x, float y) {
+            if ((x != 0.0f || y != 0.0f) && ShimGuestGated()) return;
+            h(p, x, y);
+        };
+    }
+    ((void (*)(id, SEL, id))gOrigPadSetValue)(self, _cmd, w);
+}
+
+static void ShimGateExtSetValue(id self, SEL _cmd, GCExtendedGamepadValueChangedHandler h) {
+    GCExtendedGamepadValueChangedHandler w = h;
+    if (h) {
+        w = ^(GCExtendedGamepad *gp, GCControllerElement *el) {
+            if (ShimGuestGated()) {
+                BOOL release = NO;
+                if ([el isKindOfClass:GCControllerButtonInput.class]) {
+                    release = !((GCControllerButtonInput *)el).isPressed;
+                } else if ([el isKindOfClass:GCControllerDirectionPad.class]) {
+                    GCControllerDirectionPad *dp = (GCControllerDirectionPad *)el;
+                    release = (dp.xAxis.value == 0.0f && dp.yAxis.value == 0.0f);
+                }
+                if (!release) return;
+            }
+            h(gp, el);
+        };
+    }
+    ((void (*)(id, SEL, id))gOrigExtSetValue)(self, _cmd, w);
+}
+
+static void ShimInstallGuestInputGate(void) {
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        Method m;
+        if ((m = class_getInstanceMethod(GCControllerButtonInput.class, @selector(setPressedChangedHandler:))))
+            gOrigBtnSetPressed = method_setImplementation(m, (IMP)ShimGateBtnSetPressed);
+        if ((m = class_getInstanceMethod(GCControllerButtonInput.class, @selector(setValueChangedHandler:))))
+            gOrigBtnSetValue = method_setImplementation(m, (IMP)ShimGateBtnSetValue);
+        if ((m = class_getInstanceMethod(GCControllerDirectionPad.class, @selector(setValueChangedHandler:))))
+            gOrigPadSetValue = method_setImplementation(m, (IMP)ShimGatePadSetValue);
+        if ((m = class_getInstanceMethod(GCExtendedGamepad.class, @selector(setValueChangedHandler:))))
+            gOrigExtSetValue = method_setImplementation(m, (IMP)ShimGateExtSetValue);
+    });
+}
+
+static inline void ShimDynAudioReloadSettings(void) {
+    typedef void (*Fn)(void);
+    Fn fn = (Fn)dlsym(RTLD_DEFAULT, "ShimAudioReloadSettings");
+    if (fn) fn();
+}
+
+static inline NSDictionary *ShimDynGetAudioTelemetry(void) {
+    typedef NSDictionary *(*Fn)(void);
+    Fn fn = (Fn)dlsym(RTLD_DEFAULT, "ShimGetAudioTelemetry");
+    return fn ? fn() : nil;
+}
+
+static inline void ShimDynAudioNotifyActionButton(uint64_t nowMs) {
+    typedef void (*Fn)(uint64_t);
+    Fn fn = (Fn)dlsym(RTLD_DEFAULT, "ShimAudioNotifyActionButton");
+    if (fn) fn(nowMs);
+}
 extern void ShimHapticsPlayButtonPress(int buttonKind, float value);
 extern void ShimHapticsReloadSettings(void);
 
@@ -167,6 +308,8 @@ static unsigned short ShimAsciiToKeyCode(unichar ch) {
 static GCController *gVirtualGC = nil;
 static BOOL gVirtualConnected = NO;
 static ShimPadLayoutKind gVirtualProfileLayout = ShimPadLayoutXbox;
+static NSMutableArray<GCController *> *gExtraGCs = nil;
+static NSMutableDictionary<NSValue *, NSMutableDictionary *> *gExtraGCMeta = nil;
 static IMP gOrigGCControllers = NULL;
 static IMP gOrigGCCurrent = NULL;
 static IMP gOrigGCVendorName = NULL;
@@ -176,47 +319,107 @@ static IMP gOrigSubGCVendorName = NULL;
 static IMP gOrigSubGCProductCategory = NULL;
 static IMP gOrigSubGCHaptics = NULL;
 
+static NSMutableDictionary *ShimExtraMetaForGC(id obj) {
+    if (!obj || !gExtraGCMeta) return nil;
+    return gExtraGCMeta[[NSValue valueWithPointer:(__bridge const void *)obj]];
+}
+
+static NSArray<GCController *> *ShimConnectedExtraGCs(void) {
+    if (!gExtraGCs.count) return @[];
+    NSMutableArray<GCController *> *out = [NSMutableArray arrayWithCapacity:gExtraGCs.count];
+    for (GCController *gc in gExtraGCs) {
+        NSMutableDictionary *meta = ShimExtraMetaForGC(gc);
+        if ([meta[@"connected"] boolValue]) [out addObject:gc];
+    }
+    return out;
+}
+
+__attribute__((visibility("default")))
+BOOL ShimIsProgrammaticGCController(GCController *gc) {
+    if (!gc) return NO;
+    return (gc == gVirtualGC) || (ShimExtraMetaForGC(gc) != nil);
+}
+
 static NSArray<GCController *> *ShimGCControllers(Class self, SEL _cmd) {
     NSArray<GCController *> *orig = gOrigGCControllers
         ? ((NSArray<GCController *> *(*)(Class, SEL))gOrigGCControllers)(self, _cmd)
         : @[];
-    if (gVirtualGC && gVirtualConnected) {
-        if (!orig) return @[gVirtualGC];
-        if (![orig containsObject:gVirtualGC]) {
-            return [orig arrayByAddingObject:gVirtualGC];
-        }
+    NSArray<GCController *> *extras = ShimConnectedExtraGCs();
+#if TARGET_OS_SIMULATOR
+    NSMutableArray<GCController *> *simOut = [NSMutableArray arrayWithArray:extras];
+    if (gVirtualGC && gVirtualConnected && ![simOut containsObject:gVirtualGC]) {
+        [simOut addObject:gVirtualGC];
     }
-    return orig ?: @[];
+    for (GCController *c in orig) {
+        if ([c.vendorName isEqualToString:@"Gamepad"]) continue;
+        if (![simOut containsObject:c]) [simOut addObject:c];
+    }
+    return simOut;
+#else
+    NSMutableArray<GCController *> *out = [NSMutableArray arrayWithArray:orig ?: @[]];
+    for (GCController *gc in extras) {
+        if (![out containsObject:gc]) [out addObject:gc];
+    }
+    if (gVirtualGC && gVirtualConnected && ![out containsObject:gVirtualGC]) {
+        [out addObject:gVirtualGC];
+    }
+    return out;
+#endif
 }
 
 static GCController *ShimGCCurrent(Class self, SEL _cmd) {
+    NSArray<GCController *> *extras = ShimConnectedExtraGCs();
+#if TARGET_OS_SIMULATOR
+    if (extras.count) return extras.firstObject;
+    if (gVirtualGC && gVirtualConnected) return gVirtualGC;
+#endif
     GCController *orig = gOrigGCCurrent
         ? ((GCController *(*)(Class, SEL))gOrigGCCurrent)(self, _cmd)
         : nil;
+#if TARGET_OS_SIMULATOR
+    if (orig && [orig.vendorName isEqualToString:@"Gamepad"]) orig = nil;
+#endif
     if (orig) return orig;
+    if (extras.count) return extras.firstObject;
     return (gVirtualGC && gVirtualConnected) ? gVirtualGC : nil;
 }
 
-static NSString *ShimGCVendorName(id self, SEL _cmd) {
-    if (self == gVirtualGC) {
+static NSString *ShimResolveVendorNameForGC(id obj) {
+    NSMutableDictionary *meta = ShimExtraMetaForGC(obj);
+    if (meta) return meta[@"vendor"] ?: @"Nintendo Switch 2 Controller";
+    if (obj == gVirtualGC) {
         if (gVirtualProfileLayout == ShimPadLayoutPS) return @"DualSense Wireless Controller";
         if (gVirtualProfileLayout == ShimPadLayoutSwitch) return @"Pro Controller";
         return @"Xbox Wireless Controller";
     }
-    return gOrigGCVendorName ? ((NSString *(*)(id, SEL))gOrigGCVendorName)(self, _cmd) : nil;
+    return nil;
 }
 
-static NSString *ShimGCProductCategory(id self, SEL _cmd) {
-    if (self == gVirtualGC) {
+static NSString *ShimResolveCategoryForGC(id obj) {
+    NSMutableDictionary *meta = ShimExtraMetaForGC(obj);
+    if (meta) return meta[@"category"] ?: @"Switch 2 Controller";
+    if (obj == gVirtualGC) {
         if (gVirtualProfileLayout == ShimPadLayoutPS) return @"DualSense";
         if (gVirtualProfileLayout == ShimPadLayoutSwitch) return @"Nintendo Switch Pro Controller";
         return @"Xbox One";
     }
+    return nil;
+}
+
+static NSString *ShimGCVendorName(id self, SEL _cmd) {
+    NSString *custom = ShimResolveVendorNameForGC(self);
+    if (custom) return custom;
+    return gOrigGCVendorName ? ((NSString *(*)(id, SEL))gOrigGCVendorName)(self, _cmd) : nil;
+}
+
+static NSString *ShimGCProductCategory(id self, SEL _cmd) {
+    NSString *custom = ShimResolveCategoryForGC(self);
+    if (custom) return custom;
     return gOrigGCProductCategory ? ((NSString *(*)(id, SEL))gOrigGCProductCategory)(self, _cmd) : nil;
 }
 
 static GCDeviceHaptics *ShimGCHaptics(id self, SEL _cmd) {
-    if (self == gVirtualGC) {
+    if (self == gVirtualGC || ShimExtraMetaForGC(self) != nil) {
         id vh = ShimHapticsCreateVirtualDeviceHaptics();
         if (vh) return (GCDeviceHaptics *)vh;
     }
@@ -224,27 +427,21 @@ static GCDeviceHaptics *ShimGCHaptics(id self, SEL _cmd) {
 }
 
 static NSString *ShimSubGCVendorName(id self, SEL _cmd) {
-    if (self == gVirtualGC) {
-        if (gVirtualProfileLayout == ShimPadLayoutPS) return @"DualSense Wireless Controller";
-        if (gVirtualProfileLayout == ShimPadLayoutSwitch) return @"Pro Controller";
-        return @"Xbox Wireless Controller";
-    }
+    NSString *custom = ShimResolveVendorNameForGC(self);
+    if (custom) return custom;
     IMP fallback = gOrigSubGCVendorName ?: gOrigGCVendorName;
     return fallback ? ((NSString *(*)(id, SEL))fallback)(self, _cmd) : nil;
 }
 
 static NSString *ShimSubGCProductCategory(id self, SEL _cmd) {
-    if (self == gVirtualGC) {
-        if (gVirtualProfileLayout == ShimPadLayoutPS) return @"DualSense";
-        if (gVirtualProfileLayout == ShimPadLayoutSwitch) return @"Nintendo Switch Pro Controller";
-        return @"Xbox One";
-    }
+    NSString *custom = ShimResolveCategoryForGC(self);
+    if (custom) return custom;
     IMP fallback = gOrigSubGCProductCategory ?: gOrigGCProductCategory;
     return fallback ? ((NSString *(*)(id, SEL))fallback)(self, _cmd) : nil;
 }
 
 static GCDeviceHaptics *ShimSubGCHaptics(id self, SEL _cmd) {
-    if (self == gVirtualGC) {
+    if (self == gVirtualGC || ShimExtraMetaForGC(self) != nil) {
         id vh = ShimHapticsCreateVirtualDeviceHaptics();
         if (vh) return (GCDeviceHaptics *)vh;
     }
@@ -268,25 +465,139 @@ static void ShimEnsureGCControllerHooks(void) {
     });
 }
 
-static void ShimDispatchVirtualButton(GCControllerButtonInput *btn, float value) {
-    if (!gVirtualGC || !gVirtualConnected || !btn) return;
-    GCExtendedGamepad *gp = gVirtualGC.extendedGamepad;
-    BOOL wasPressed = btn.isPressed;
-    [btn setValue:value];
-    BOOL nowPressed = btn.isPressed;
-    if (btn.valueChangedHandler) btn.valueChangedHandler(btn, value, nowPressed);
-    if (btn.pressedChangedHandler && (nowPressed != wasPressed)) {
-        btn.pressedChangedHandler(btn, value, nowPressed);
+static void ShimEnsureSubClassHooks(GCController *gc) {
+    if (!gc) return;
+    Class vCls = object_getClass(gc);
+    if (vCls && vCls != GCController.class) {
+        Method mVend = class_getInstanceMethod(vCls, @selector(vendorName));
+        if (mVend && method_getImplementation(mVend) != (IMP)ShimGCVendorName && method_getImplementation(mVend) != (IMP)ShimSubGCVendorName) {
+            gOrigSubGCVendorName = class_replaceMethod(vCls, @selector(vendorName), (IMP)ShimSubGCVendorName, method_getTypeEncoding(mVend));
+        }
+        Method mCat = class_getInstanceMethod(vCls, @selector(productCategory));
+        if (mCat && method_getImplementation(mCat) != (IMP)ShimGCProductCategory && method_getImplementation(mCat) != (IMP)ShimSubGCProductCategory) {
+            gOrigSubGCProductCategory = class_replaceMethod(vCls, @selector(productCategory), (IMP)ShimSubGCProductCategory, method_getTypeEncoding(mCat));
+        }
+        Method mHap = class_getInstanceMethod(vCls, @selector(haptics));
+        if (mHap && method_getImplementation(mHap) != (IMP)ShimGCHaptics && method_getImplementation(mHap) != (IMP)ShimSubGCHaptics) {
+            gOrigSubGCHaptics = class_replaceMethod(vCls, @selector(haptics), (IMP)ShimSubGCHaptics, method_getTypeEncoding(mHap));
+        }
     }
-    if (gp && gp.valueChangedHandler) gp.valueChangedHandler(gp, btn);
+}
+
+static BOOL ShimIsProgrammaticGCConnected(GCController *gc) {
+    if (!gc) return NO;
+    if (gc == gVirtualGC) return gVirtualConnected;
+    NSMutableDictionary *meta = ShimExtraMetaForGC(gc);
+    return meta ? [meta[@"connected"] boolValue] : NO;
+}
+
+__attribute__((visibility("default")))
+void ShimDispatchProgrammaticButton(GCController *gc, GCControllerButtonInput *btn, float value) {
+    if (!gc || !btn || !ShimIsProgrammaticGCConnected(gc)) return;
+    float clamped = isfinite(value) ? fminf(1.0f, fmaxf(0.0f, value)) : 0.0f;
+    float prevVal = btn.value;
+    BOOL wasPressed = btn.isPressed;
+    BOOL exactBoundary = ((clamped == 0.0f && prevVal != 0.0f) || (clamped == 1.0f && prevVal != 1.0f));
+    if (!exactBoundary && fabsf(clamped - prevVal) < 1e-4f && ((clamped > 0.25f) == wasPressed)) {
+        return;
+    }
+    // Apple's programmatic [GCController controllerWithExtendedGamepad] automatically schedules
+    // valueChangedHandler, pressedChangedHandler, and extendedGamepad.valueChangedHandler onto
+    // gc.handlerQueue inside -setValue:. Do NOT invoke them manually a second time!
+    [btn setValue:clamped];
+}
+
+__attribute__((visibility("default")))
+void ShimDispatchProgrammaticPad(GCController *gc, GCControllerDirectionPad *pad, float x, float y) {
+    if (!gc || !pad || !ShimIsProgrammaticGCConnected(gc)) return;
+    float cx = isfinite(x) ? fminf(1.0f, fmaxf(-1.0f, x)) : 0.0f;
+    float cy = isfinite(y) ? fminf(1.0f, fmaxf(-1.0f, y)) : 0.0f;
+    float prevX = pad.xAxis.value;
+    float prevY = pad.yAxis.value;
+    BOOL exactBoundary = ((cx == 0.0f && prevX != 0.0f) ||
+                          (cy == 0.0f && prevY != 0.0f) ||
+                          (fabsf(cx) == 1.0f && cx != prevX) ||
+                          (fabsf(cy) == 1.0f && cy != prevY));
+    if (!exactBoundary && fabsf(cx - prevX) < 1e-4f && fabsf(cy - prevY) < 1e-4f) {
+        return;
+    }
+    // -setValueForXAxis:yAxis: already schedules pad.valueChangedHandler and gp.valueChangedHandler
+    // onto gc.handlerQueue; avoid duplicate manual invocation.
+    [pad setValueForXAxis:cx yAxis:cy];
+}
+
+__attribute__((visibility("default")))
+void ShimZeroProgrammaticController(GCController *gc) {
+    GCExtendedGamepad *gp = gc ? gc.extendedGamepad : nil;
+    if (!gp) return;
+    ShimDispatchProgrammaticPad(gc, gp.leftThumbstick, 0.0f, 0.0f);
+    ShimDispatchProgrammaticPad(gc, gp.rightThumbstick, 0.0f, 0.0f);
+    ShimDispatchProgrammaticPad(gc, gp.dpad, 0.0f, 0.0f);
+    NSArray<GCControllerButtonInput *> *allBtns = @[
+        gp.buttonA, gp.buttonB, gp.buttonX, gp.buttonY,
+        gp.leftShoulder, gp.rightShoulder, gp.leftTrigger, gp.rightTrigger, gp.buttonMenu
+    ];
+    for (GCControllerButtonInput *b in allBtns) ShimDispatchProgrammaticButton(gc, b, 0.0f);
+    if (gp.leftThumbstickButton) ShimDispatchProgrammaticButton(gc, gp.leftThumbstickButton, 0.0f);
+    if (gp.rightThumbstickButton) ShimDispatchProgrammaticButton(gc, gp.rightThumbstickButton, 0.0f);
+    if (gp.buttonOptions) ShimDispatchProgrammaticButton(gc, gp.buttonOptions, 0.0f);
+}
+
+__attribute__((visibility("default")))
+GCController *ShimCreateProgrammaticGCController(NSString *vendorName, NSString *productCategory, NSInteger playerIndex) {
+    ShimEnsureGCControllerHooks();
+    if (!gExtraGCs) gExtraGCs = [NSMutableArray new];
+    if (!gExtraGCMeta) gExtraGCMeta = [NSMutableDictionary new];
+    GCController *gc = [GCController controllerWithExtendedGamepad];
+    gc.handlerQueue = dispatch_get_main_queue();
+    gc.playerIndex = (GCControllerPlayerIndex)playerIndex;
+    ShimEnsureSubClassHooks(gc);
+    NSValue *key = [NSValue valueWithPointer:(__bridge const void *)gc];
+    gExtraGCMeta[key] = [@{
+        @"vendor": vendorName ?: @"Nintendo Switch 2 Controller",
+        @"category": productCategory ?: @"Switch 2 Controller",
+        @"playerIndex": @(playerIndex),
+        @"connected": @NO
+    } mutableCopy];
+    [gExtraGCs addObject:gc];
+    return gc;
+}
+
+__attribute__((visibility("default")))
+void ShimSetProgrammaticGCControllerMeta(GCController *gc, NSString *vendorName, NSString *productCategory, NSInteger playerIndex) {
+    NSMutableDictionary *meta = ShimExtraMetaForGC(gc);
+    if (!meta) return;
+    if (vendorName.length) meta[@"vendor"] = vendorName;
+    if (productCategory.length) meta[@"category"] = productCategory;
+    meta[@"playerIndex"] = @(playerIndex);
+    gc.playerIndex = (GCControllerPlayerIndex)playerIndex;
+}
+
+__attribute__((visibility("default")))
+void ShimSetProgrammaticGCControllerConnected(GCController *gc, BOOL connected) {
+    NSMutableDictionary *meta = ShimExtraMetaForGC(gc);
+    if (!meta) return;
+    BOOL wasConnected = [meta[@"connected"] boolValue];
+    if (wasConnected == connected) return;
+    if (connected) {
+        meta[@"connected"] = @YES;
+        gc.playerIndex = (GCControllerPlayerIndex)[meta[@"playerIndex"] integerValue];
+        [NSNotificationCenter.defaultCenter postNotificationName:@"ShimHideTouchPadForExternalController" object:nil];
+        [NSNotificationCenter.defaultCenter postNotificationName:GCControllerDidConnectNotification object:gc];
+        [NSNotificationCenter.defaultCenter postNotificationName:GCControllerDidBecomeCurrentNotification object:gc];
+    } else {
+        ShimZeroProgrammaticController(gc);
+        meta[@"connected"] = @NO;
+        [NSNotificationCenter.defaultCenter postNotificationName:GCControllerDidDisconnectNotification object:gc];
+    }
+}
+
+static void ShimDispatchVirtualButton(GCControllerButtonInput *btn, float value) {
+    ShimDispatchProgrammaticButton(gVirtualGC, btn, value);
 }
 
 static void ShimDispatchVirtualPad(GCControllerDirectionPad *pad, float x, float y) {
-    if (!gVirtualGC || !gVirtualConnected || !pad) return;
-    GCExtendedGamepad *gp = gVirtualGC.extendedGamepad;
-    [pad setValueForXAxis:x yAxis:y];
-    if (pad.valueChangedHandler) pad.valueChangedHandler(pad, x, y);
-    if (gp && gp.valueChangedHandler) gp.valueChangedHandler(gp, pad);
+    ShimDispatchProgrammaticPad(gVirtualGC, pad, x, y);
 }
 
 static void ShimConnectVirtualGC(ShimPadLayoutKind kind) {
@@ -294,24 +605,11 @@ static void ShimConnectVirtualGC(ShimPadLayoutKind kind) {
     if (!gVirtualGC) {
         gVirtualGC = [GCController controllerWithExtendedGamepad];
         gVirtualGC.handlerQueue = dispatch_get_main_queue();
-        Class vCls = object_getClass(gVirtualGC);
-        if (vCls && vCls != GCController.class) {
-            Method mVend = class_getInstanceMethod(vCls, @selector(vendorName));
-            if (mVend && method_getImplementation(mVend) != (IMP)ShimGCVendorName && method_getImplementation(mVend) != (IMP)ShimSubGCVendorName) {
-                gOrigSubGCVendorName = class_replaceMethod(vCls, @selector(vendorName), (IMP)ShimSubGCVendorName, method_getTypeEncoding(mVend));
-            }
-            Method mCat = class_getInstanceMethod(vCls, @selector(productCategory));
-            if (mCat && method_getImplementation(mCat) != (IMP)ShimGCProductCategory && method_getImplementation(mCat) != (IMP)ShimSubGCProductCategory) {
-                gOrigSubGCProductCategory = class_replaceMethod(vCls, @selector(productCategory), (IMP)ShimSubGCProductCategory, method_getTypeEncoding(mCat));
-            }
-            Method mHap = class_getInstanceMethod(vCls, @selector(haptics));
-            if (mHap && method_getImplementation(mHap) != (IMP)ShimGCHaptics && method_getImplementation(mHap) != (IMP)ShimSubGCHaptics) {
-                gOrigSubGCHaptics = class_replaceMethod(vCls, @selector(haptics), (IMP)ShimSubGCHaptics, method_getTypeEncoding(mHap));
-            }
-        }
+        ShimEnsureSubClassHooks(gVirtualGC);
     }
     if (gVirtualConnected && gVirtualProfileLayout == kind) return;
     if (gVirtualConnected) {
+        ShimZeroProgrammaticController(gVirtualGC);
         gVirtualConnected = NO;
         [NSNotificationCenter.defaultCenter postNotificationName:GCControllerDidDisconnectNotification object:gVirtualGC];
     }
@@ -328,20 +626,7 @@ static void ShimConnectVirtualGC(ShimPadLayoutKind kind) {
 
 static void ShimDisconnectVirtualGC(void) {
     if (!gVirtualGC || !gVirtualConnected) return;
-    GCExtendedGamepad *gp = gVirtualGC.extendedGamepad;
-    if (gp) {
-        ShimDispatchVirtualPad(gp.leftThumbstick, 0.0f, 0.0f);
-        ShimDispatchVirtualPad(gp.rightThumbstick, 0.0f, 0.0f);
-        ShimDispatchVirtualPad(gp.dpad, 0.0f, 0.0f);
-        NSArray<GCControllerButtonInput *> *allBtns = @[
-            gp.buttonA, gp.buttonB, gp.buttonX, gp.buttonY,
-            gp.leftShoulder, gp.rightShoulder, gp.leftTrigger, gp.rightTrigger, gp.buttonMenu
-        ];
-        for (GCControllerButtonInput *b in allBtns) ShimDispatchVirtualButton(b, 0.0f);
-        if (gp.leftThumbstickButton) ShimDispatchVirtualButton(gp.leftThumbstickButton, 0.0f);
-        if (gp.rightThumbstickButton) ShimDispatchVirtualButton(gp.rightThumbstickButton, 0.0f);
-        if (gp.buttonOptions) ShimDispatchVirtualButton(gp.buttonOptions, 0.0f);
-    }
+    ShimZeroProgrammaticController(gVirtualGC);
     gVirtualConnected = NO;
     [NSNotificationCenter.defaultCenter postNotificationName:GCControllerDidDisconnectNotification object:gVirtualGC];
 }
@@ -1451,6 +1736,8 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
 @property (nonatomic, strong) UIButton *editResetBtn;
 @property (nonatomic, strong) UIButton *editDoneBtn;
 @property (nonatomic, strong) NSTimer *liveControlTimer;
+@property (nonatomic, strong) NSTimer *telemetryTimer;
+@property (nonatomic) BOOL signalLogEnabled;
 @property (nonatomic, strong) UILabel *statusLabel;
 @property (nonatomic, strong) UIView *kbmBar;
 @property (nonatomic, strong) UIButton *mouseBtn;
@@ -1463,6 +1750,18 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
 @property (nonatomic) BOOL kbmOpen;
 @property (nonatomic) BOOL padOn;
 @property (nonatomic) BOOL editModeOn;
+// Gamepad-driven panel navigation (polled; never steals guest handlers)
+@property (nonatomic, strong) UIStackView *panelColumn;
+@property (nonatomic, strong) UIView *panelFocusRing;
+@property (nonatomic, strong) NSTimer *gamepadPollTimer;
+@property (nonatomic) NSInteger padFocusRow;
+@property (nonatomic) NSInteger padFocusCol;
+@property (nonatomic) BOOL padChordLatched;
+@property (nonatomic) BOOL padPrevA;
+@property (nonatomic) BOOL padPrevB;
+@property (nonatomic) NSInteger padHeldDir;
+@property (nonatomic) CFTimeInterval padNextRepeatAt;
+@property (nonatomic) NSInteger padActivations;
 @end
 
 @implementation ShimInputOverlayController
@@ -1477,6 +1776,8 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
 - (void)dealloc {
     [self.liveControlTimer invalidate];
     self.liveControlTimer = nil;
+    [self.telemetryTimer invalidate];
+    self.telemetryTimer = nil;
 }
 
 - (UIButton *)makeChip:(NSString *)title action:(SEL)sel {
@@ -1638,19 +1939,59 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
     toolsRow.alignment = UIStackViewAlignmentCenter;
     toolsRow.spacing = 6;
 
+    UIButton *jc2Toggle = [self makeChip:@"JC2: 关" action:@selector(toggleJC2Quick)];
+    UIButton *jc2Scan = [self makeChip:ShimOverlayLoc(@"配对", @"Pair") action:@selector(scanJC2Quick)];
+    UIButton *jc2Mouse = [self makeChip:ShimOverlayLoc(@"桌面鼠: 开", @"Mouse: On") action:@selector(toggleJC2MouseQuick)];
+    gJc2ToggleBtn = jc2Toggle;
+    gJc2ScanBtn = jc2Scan;
+    gJc2MouseBtn = jc2Mouse;
+    UIStackView *jc2Row = [[UIStackView alloc] initWithArrangedSubviews:@[jc2Toggle, jc2Scan, jc2Mouse]];
+    jc2Row.axis = UILayoutConstraintAxisHorizontal;
+    jc2Row.alignment = UIStackViewAlignmentCenter;
+    jc2Row.spacing = 5;
+
+    UIView *optCur = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 18, 18)];
+    optCur.userInteractionEnabled = NO;
+    optCur.hidden = YES;
+    optCur.layer.cornerRadius = 9.0;
+    optCur.backgroundColor = [ShimSpatialTeal() colorWithAlphaComponent:0.25];
+    optCur.layer.borderWidth = 1.6;
+    optCur.layer.borderColor = ShimSpatialTeal().CGColor;
+    UIView *optDot = [[UIView alloc] initWithFrame:CGRectMake(6, 6, 6, 6)];
+    optDot.layer.cornerRadius = 3.0;
+    optDot.backgroundColor = UIColor.whiteColor;
+    [optCur addSubview:optDot];
+    [gOpticalCursorHideTimer invalidate];
+    gOpticalCursorHideTimer = nil;
+    if (gOpticalCursorView) {
+        [gOpticalCursorView removeFromSuperview];
+        gOpticalCursorView = nil;
+    }
+    [c insertSubview:optCur belowSubview:panel];
+    gOpticalCursorView = optCur;
+
     UILabel *status = [UILabel new];
     status.font = [UIFont monospacedSystemFontOfSize:10 weight:UIFontWeightRegular];
     status.textColor = [UIColor colorWithWhite:0.84 alpha:1.0];
-    char sum[192] = "IML:unknown";
-    if (ShimIMLSummary) ShimIMLSummary(sum, sizeof(sum));
-    status.text = @(sum);
+    status.numberOfLines = 0;
     self.statusLabel = status;
 
-    UIStackView *col = [[UIStackView alloc] initWithArrangedSubviews:@[row, layoutRow, hdrRow, toolsRow, status]];
+    UIStackView *col = [[UIStackView alloc] initWithArrangedSubviews:@[row, layoutRow, hdrRow, toolsRow, jc2Row, status]];
     col.axis = UILayoutConstraintAxisVertical;
     col.spacing = 7;
     col.translatesAutoresizingMaskIntoConstraints = NO;
     [panel addSubview:col];
+    self.panelColumn = col;
+
+    UIView *ring = [UIView new];
+    ring.userInteractionEnabled = NO;
+    ring.hidden = YES;
+    ring.layer.borderWidth = 2.0;
+    ring.layer.borderColor = ShimSpatialTeal().CGColor;
+    ring.layer.cornerRadius = 14.0;
+    [panel addSubview:ring];
+    self.panelFocusRing = ring;
+    [self startGamepadPollIfNeeded];
 
     // Floating Spatial Glass Virtual Pad Layout & Size Editor Bar
     UIView *eb = [UIView new];
@@ -1790,12 +2131,26 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
     [self refreshPadLayoutButtons];
     [self refreshHdrButtons];
     [self refreshHapticsButton];
+    [self refreshJC2Buttons];
+    [self refreshOverlayStatusLabel];
     [self refreshEditBar];
 
     if (!self.liveControlTimer) {
+        const char *liveEnv = getenv("SHIM_LIVE_CONTROL_FAST");
+        NSTimeInterval pollSec = (liveEnv && liveEnv[0] && strcmp(liveEnv, "0") != 0) ? 0.05 : 0.75;
         __weak typeof(self) weakSelf = self;
-        self.liveControlTimer = [NSTimer scheduledTimerWithTimeInterval:0.35 repeats:YES block:^(__unused NSTimer *t) {
+        self.liveControlTimer = [NSTimer scheduledTimerWithTimeInterval:pollSec repeats:YES block:^(__unused NSTimer *t) {
             [weakSelf pollLiveControlFile];
+        }];
+    }
+    const char *sigEnv = getenv("SHIM_SIGNAL_LOG");
+    if (sigEnv && sigEnv[0] && strcmp(sigEnv, "0") != 0 && strcmp(sigEnv, "off") != 0) {
+        self.signalLogEnabled = YES;
+    }
+    if (!self.telemetryTimer) {
+        __weak typeof(self) weakSelf = self;
+        self.telemetryTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(__unused NSTimer *t) {
+            [weakSelf writeSignalTelemetryLineIfEnabled];
         }];
     }
 
@@ -1811,6 +2166,15 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
                                                     usingBlock:^(__unused NSNotification *n) {
             [weakSelf applyPadLayoutChange];
         }];
+        [NSNotificationCenter.defaultCenter addObserverForName:@"ShimNS2StatusDidChangeNotification" object:nil queue:NSOperationQueue.mainQueue
+                                                    usingBlock:^(__unused NSNotification *n) {
+            [weakSelf refreshJC2Buttons];
+            [weakSelf refreshOverlayStatusLabel];
+        }];
+        [NSNotificationCenter.defaultCenter addObserverForName:@"ShimHideTouchPadForExternalController" object:nil queue:NSOperationQueue.mainQueue
+                                                    usingBlock:^(__unused NSNotification *n) {
+            if (weakSelf.padOn) [weakSelf togglePad];
+        }];
     }
 
     const char *padEnv = getenv("SHIM_VIRTUAL_PAD");
@@ -1818,7 +2182,7 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
         if (!self.padOn) [self togglePad];
     }
 
-    NSLog(@"SHIM OVERLAY attached (%s)", sum);
+    NSLog(@"SHIM OVERLAY attached");
 }
 
 - (void)attachIfReady {
@@ -1827,9 +2191,272 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
     [self attachToHostView:root.view];
 }
 
+- (void)refreshOverlayStatusLabel {
+    if (!self.statusLabel) return;
+    char sum[192] = "IML:unknown";
+    if (ShimIMLSummary) ShimIMLSummary(sum, sizeof(sum));
+    NSString *jc2Tag = @"";
+    if (ShimCallNS2IsEnabled()) {
+        NSString *ns2Sum = ShimCallNS2StatusSummary();
+        if (ns2Sum.length) jc2Tag = [NSString stringWithFormat:@" · JC2:%@", ns2Sum];
+    }
+    if (ShimGetAutoHDRTelemetry) {
+        NSDictionary *ht = ShimGetAutoHDRTelemetry();
+        if ([ht isKindOfClass:NSDictionary.class]) {
+            NSString *mode = [ht[@"mode"] ?: @"off" uppercaseString];
+            NSString *stName = ht[@"state_name"] ?: @"off";
+            double effH = [ht[@"effective_headroom"] doubleValue];
+            unsigned long outFmt = [ht[@"output_pixel_format"] unsignedLongValue];
+            NSString *fmtStr = (outFmt == 90) ? @"10-bit PQ" : ((outFmt == 115) ? @"FP16" : @"SDR");
+            NSString *hdrTag = [stName isEqualToString:@"active"]
+                ? [NSString stringWithFormat:@"%@ %.2fx (%@)", mode, effH, fmtStr]
+                : ([stName isEqualToString:@"native_hdr_bypass"]
+                    ? ShimOverlayLoc(@"原生HDR透传", @"Native HDR")
+                    : ([stName isEqualToString:@"sdr_display_bypass"]
+                        ? [NSString stringWithFormat:@"%@(%@)", mode, ShimOverlayLoc(@"SDR旁路", @"SDR Bypass")]
+                        : ShimOverlayLoc(@"关", @"Off")));
+            self.statusLabel.text = [NSString stringWithFormat:@"%s · HDR:%@%@", sum, hdrTag, jc2Tag];
+            return;
+        }
+    }
+    self.statusLabel.text = [NSString stringWithFormat:@"%s%@", sum, jc2Tag];
+}
+
+- (void)refreshJC2Buttons {
+    BOOL en = ShimCallNS2IsEnabled();
+    BOOL conn = ShimCallNS2IsConnected();
+    BOOL mouseOn = ShimCallNS2IsMouseEnabled();
+    if (gJc2ToggleBtn) {
+        NSString *t = conn
+            ? ShimOverlayLoc(@"JC2: 已连", @"JC2: On")
+            : (en ? ShimOverlayLoc(@"JC2: 待连", @"JC2: Wait") : ShimOverlayLoc(@"JC2: 关", @"JC2: Off"));
+        [self refreshChip:gJc2ToggleBtn active:(en || conn) title:t];
+    }
+    if (gJc2ScanBtn) {
+        [self refreshChip:gJc2ScanBtn active:NO title:ShimOverlayLoc(@"配对", @"Pair")];
+    }
+    if (gJc2MouseBtn) {
+        [self refreshChip:gJc2MouseBtn active:(en && mouseOn)
+                    title:mouseOn ? ShimOverlayLoc(@"桌面鼠: 开", @"Mouse: On")
+                                  : ShimOverlayLoc(@"桌面鼠: 关", @"Mouse: Off")];
+    }
+}
+
+- (void)toggleJC2Quick {
+    BOOL next = !ShimCallNS2IsEnabled();
+    ShimCallNS2SetEnabled(next);
+    [self refreshJC2Buttons];
+    [self refreshOverlayStatusLabel];
+}
+
+- (void)scanJC2Quick {
+    if (!ShimCallNS2IsEnabled()) ShimCallNS2SetEnabled(YES);
+    ShimCallNS2ScanNow();
+    [self refreshJC2Buttons];
+    [self refreshOverlayStatusLabel];
+}
+
+- (void)toggleJC2MouseQuick {
+    BOOL next = !ShimCallNS2IsMouseEnabled();
+    ShimCallNS2SetMouseEnabled(next);
+    [self refreshJC2Buttons];
+    [self refreshOverlayStatusLabel];
+}
+
 - (void)togglePanel {
-    self.panelOpen = !self.panelOpen;
-    self.panel.hidden = !self.panelOpen;
+    [self setPanelOpenState:!self.panelOpen fromGamepad:NO];
+}
+
+- (void)setPanelOpenState:(BOOL)open fromGamepad:(BOOL)fromPad {
+    if (open && self.editModeOn) return;
+    self.panelOpen = open;
+    self.panel.hidden = !open;
+    atomic_store(&gShimGuestInputGated, open ? 1 : 0);
+    if (open) {
+        [self refreshHdrButtons];
+        [self refreshJC2Buttons];
+        [self refreshOverlayStatusLabel];
+        [self.container bringSubviewToFront:self.panel];
+        self.padFocusRow = 0;
+        self.padFocusCol = 0;
+        self.padHeldDir = -1;
+        [self.container layoutIfNeeded];
+        [self.panel layoutIfNeeded];
+        [self updatePanelFocusRingVisible:fromPad];
+    } else {
+        self.panelFocusRing.hidden = YES;
+    }
+    NSLog(@"SHIM OVERLAY panel %@ (%@)", open ? @"open" : @"closed", fromPad ? @"gamepad" : @"touch");
+}
+
+// Visible, enabled UIButtons grouped by panel row (horizontal stacks), top to bottom.
+- (NSArray<NSArray<UIButton *> *> *)panelFocusRows {
+    NSMutableArray *rows = [NSMutableArray new];
+    for (UIView *rv in self.panelColumn.arrangedSubviews) {
+        if (rv.hidden || ![rv isKindOfClass:UIStackView.class]) continue;
+        NSMutableArray *btns = [NSMutableArray new];
+        for (UIView *v in ((UIStackView *)rv).arrangedSubviews) {
+            if ([v isKindOfClass:UIButton.class] && !v.hidden && ((UIButton *)v).enabled) [btns addObject:v];
+        }
+        if (btns.count) [rows addObject:btns];
+    }
+    return rows;
+}
+
+- (UIButton *)panelFocusedButton {
+    NSArray<NSArray<UIButton *> *> *rows = [self panelFocusRows];
+    if (!rows.count) return nil;
+    self.padFocusRow = MAX(0, MIN(self.padFocusRow, (NSInteger)rows.count - 1));
+    NSArray<UIButton *> *r = rows[(NSUInteger)self.padFocusRow];
+    self.padFocusCol = MAX(0, MIN(self.padFocusCol, (NSInteger)r.count - 1));
+    return r[(NSUInteger)self.padFocusCol];
+}
+
+- (void)updatePanelFocusRingVisible:(BOOL)visible {
+    UIButton *b = [self panelFocusedButton];
+    if (!b || !visible || !self.panelOpen) { self.panelFocusRing.hidden = YES; return; }
+    [self.panel layoutIfNeeded];
+    CGRect r = [b convertRect:b.bounds toView:self.panel];
+    self.panelFocusRing.frame = CGRectInset(r, -3, -3);
+    self.panelFocusRing.layer.cornerRadius = MIN(16.0, CGRectGetHeight(self.panelFocusRing.frame) / 2.0);
+    self.panelFocusRing.hidden = NO;
+    [self.panel bringSubviewToFront:self.panelFocusRing];
+}
+
+- (void)movePanelFocus:(NSInteger)dir {
+    NSArray<NSArray<UIButton *> *> *rows = [self panelFocusRows];
+    if (!rows.count) return;
+    (void)[self panelFocusedButton];
+    if (dir == 0 || dir == 1) {           // up / down: keep approximate column
+        NSInteger nr = self.padFocusRow + (dir == 0 ? -1 : 1);
+        nr = MAX(0, MIN(nr, (NSInteger)rows.count - 1));
+        if (nr != self.padFocusRow) {
+            self.padFocusRow = nr;
+            self.padFocusCol = MIN(self.padFocusCol, (NSInteger)rows[(NSUInteger)nr].count - 1);
+        }
+    } else {                               // left / right inside the row
+        NSInteger nc = self.padFocusCol + (dir == 2 ? -1 : 1);
+        self.padFocusCol = MAX(0, MIN(nc, (NSInteger)rows[(NSUInteger)self.padFocusRow].count - 1));
+    }
+    ShimHapticsPlayButtonPress((int)SHIM_HBTN_DPAD, 0.6f);
+    [self updatePanelFocusRingVisible:YES];
+}
+
+- (void)startGamepadPollIfNeeded {
+    if (self.gamepadPollTimer) return;
+    __weak typeof(self) weakSelf = self;
+    self.gamepadPollTimer = [NSTimer scheduledTimerWithTimeInterval:(1.0 / 30.0) repeats:YES block:^(__unused NSTimer *t) {
+        [weakSelf pollGamepadForPanel];
+    }];
+    self.gamepadPollTimer.tolerance = 0.01;
+}
+
+- (void)pollGamepadForPanel {
+    if (!self.container.superview || self.container.hidden) return;
+    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+    BOOL chord = NO, a = NO, b = NO;
+    float bx = 0.0f, by = 0.0f;
+    for (GCController *c in GCController.controllers) {
+        GCExtendedGamepad *gp = c.extendedGamepad;
+        if (!gp) continue;
+        if ((gp.buttonOptions.isPressed && gp.buttonMenu.isPressed) ||
+            (gp.leftThumbstickButton.isPressed && gp.rightThumbstickButton.isPressed)) chord = YES;
+        a = a || gp.buttonA.isPressed;
+        b = b || gp.buttonB.isPressed;
+        float pads[2][2] = {{gp.dpad.xAxis.value, gp.dpad.yAxis.value},
+                            {gp.leftThumbstick.xAxis.value, gp.leftThumbstick.yAxis.value}};
+        for (int i = 0; i < 2; i++) {
+            if (fabsf(pads[i][0]) + fabsf(pads[i][1]) > fabsf(bx) + fabsf(by)) { bx = pads[i][0]; by = pads[i][1]; }
+        }
+    }
+    if (chord && !self.padChordLatched) {
+        self.padChordLatched = YES;
+        [self setPanelOpenState:!self.panelOpen fromGamepad:YES];
+        self.padPrevA = a; self.padPrevB = b;
+        return;
+    }
+    if (!chord) self.padChordLatched = NO;
+    if (!self.panelOpen) { self.padPrevA = a; self.padPrevB = b; self.padHeldDir = -1; return; }
+
+    if (b && !self.padPrevB) {
+        self.padPrevB = YES;
+        [self setPanelOpenState:NO fromGamepad:YES];
+        return;
+    }
+    if (a && !self.padPrevA) {
+        UIButton *btn = [self panelFocusedButton];
+        if (btn) {
+            [self updatePanelFocusRingVisible:YES];
+            self.padActivations += 1;
+            [btn sendActionsForControlEvents:UIControlEventTouchUpInside];
+            ShimHapticsPlayButtonPress((int)SHIM_HBTN_FACE, 1.0f);
+            if (self.panelOpen) [self updatePanelFocusRingVisible:YES];
+        }
+    }
+    self.padPrevA = a;
+    self.padPrevB = b;
+    if (!self.panelOpen) return;
+
+    // Direction with hysteresis (enter 0.55 / release 0.30) + 0.40s/0.12s repeat (S2Arm RepeatTiming)
+    NSInteger dir = -1;
+    if (fabsf(bx) >= fabsf(by)) {
+        if (bx > 0.55f) dir = 3; else if (bx < -0.55f) dir = 2;
+    } else {
+        if (by > 0.55f) dir = 0; else if (by < -0.55f) dir = 1;
+    }
+    if (dir < 0 && self.padHeldDir >= 0) {
+        BOOL keep = (self.padHeldDir == 3 && bx > 0.30f) || (self.padHeldDir == 2 && bx < -0.30f) ||
+                    (self.padHeldDir == 0 && by > 0.30f) || (self.padHeldDir == 1 && by < -0.30f);
+        if (keep) dir = self.padHeldDir;
+    }
+    CFTimeInterval now = CACurrentMediaTime();
+    if (dir < 0) { self.padHeldDir = -1; return; }
+    if (dir != self.padHeldDir) {
+        self.padHeldDir = dir;
+        self.padNextRepeatAt = now + 0.40;
+        [self movePanelFocus:dir];
+    } else if (now >= self.padNextRepeatAt) {
+        self.padNextRepeatAt = now + 0.12;
+        [self movePanelFocus:dir];
+    }
+}
+
+- (NSDictionary *)debugPanelSnapshot {
+    UIButton *b = self.panelOpen ? [self panelFocusedButton] : nil;
+    NSString *title = b.configuration.title ?: [b titleForState:UIControlStateNormal] ?: @"";
+    return @{
+        @"attached": @(self.container.superview != nil),
+        @"panel_open": @(self.panelOpen),
+        @"gated": @(ShimGuestGated()),
+        @"focus_row": @(self.padFocusRow),
+        @"focus_col": @(self.padFocusCol),
+        @"focus_title": title,
+        @"ring_visible": @(self.panelFocusRing != nil && !self.panelFocusRing.hidden),
+        @"rows": @([self panelFocusRows].count),
+        @"activations": @(self.padActivations),
+        @"hud_enabled": @(ShimPerfHUDIsEnabled()),
+    };
+}
+
+- (void)detachFromHostView {
+    [self setPanelOpenState:NO fromGamepad:NO];
+    atomic_store(&gShimGuestInputGated, 0);
+    if (self.gamepadPollTimer) {
+        [self.gamepadPollTimer invalidate];
+        self.gamepadPollTimer = nil;
+    }
+    if (self.liveControlTimer) {
+        [self.liveControlTimer invalidate];
+        self.liveControlTimer = nil;
+    }
+    if (self.telemetryTimer) {
+        [self.telemetryTimer invalidate];
+        self.telemetryTimer = nil;
+    }
+    if (self.container) {
+        [self.container removeFromSuperview];
+        self.container = nil;
+    }
 }
 
 - (void)togglePerfHud {
@@ -1923,11 +2550,17 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
     if (!([norm isEqualToString:@"off"] || [norm isEqualToString:@"nhdr"] || [norm isEqualToString:@"pumbo"] || [norm isEqualToString:@"bt2446a"])) {
         return;
     }
+    unsetenv("SHIM_AUTO_HDR");
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
     [ud setObject:norm forKey:@"MCAutoHDRMode"];
     [ud synchronize];
     ShimEnhancerReloadSettings();
     [self refreshHdrButtons];
+    [self refreshOverlayStatusLabel];
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [weakSelf refreshOverlayStatusLabel];
+    });
     NSLog(@"SHIM LIVE HDR switched -> %@", norm);
 }
 
@@ -2023,8 +2656,7 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
         return;
     }
     if (!self.padOn) [self togglePad];
-    self.panelOpen = NO;
-    self.panel.hidden = YES;
+    [self setPanelOpenState:NO fromGamepad:NO];
     self.editModeOn = YES;
     self.padView.editMode = YES;
     [self.container bringSubviewToFront:self.editBar];
@@ -2044,13 +2676,77 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
 - (void)editCycleAlpha      { [self.padView cyclePadAlpha]; }
 - (void)editResetLayout     { [self.padView resetCustomLayout]; }
 
+static GCControllerButtonInput *ShimResolveButtonByName(GCExtendedGamepad *gp, NSString *name, ShimHapticsButtonKind *outHK) {
+    if (!gp || !name.length) return nil;
+    NSString *b = name.lowercaseString;
+    if (outHK) *outHK = SHIM_HBTN_FACE;
+    if ([b isEqualToString:@"a"] || [b isEqualToString:@"cross"]) return gp.buttonA;
+    if ([b isEqualToString:@"b"] || [b isEqualToString:@"circle"]) return gp.buttonB;
+    if ([b isEqualToString:@"x"] || [b isEqualToString:@"square"]) return gp.buttonX;
+    if ([b isEqualToString:@"y"] || [b isEqualToString:@"triangle"]) return gp.buttonY;
+    if ([b isEqualToString:@"l1"] || [b isEqualToString:@"lb"]) { if (outHK) *outHK = SHIM_HBTN_SHOULDER; return gp.leftShoulder; }
+    if ([b isEqualToString:@"r1"] || [b isEqualToString:@"rb"]) { if (outHK) *outHK = SHIM_HBTN_SHOULDER; return gp.rightShoulder; }
+    if ([b isEqualToString:@"l2"] || [b isEqualToString:@"lt"]) { if (outHK) *outHK = SHIM_HBTN_TRIGGER; return gp.leftTrigger; }
+    if ([b isEqualToString:@"r2"] || [b isEqualToString:@"rt"]) { if (outHK) *outHK = SHIM_HBTN_TRIGGER; return gp.rightTrigger; }
+    if ([b isEqualToString:@"l3"] || [b isEqualToString:@"ls_click"]) { if (outHK) *outHK = SHIM_HBTN_STICK; return gp.leftThumbstickButton; }
+    if ([b isEqualToString:@"r3"] || [b isEqualToString:@"rs_click"]) { if (outHK) *outHK = SHIM_HBTN_STICK; return gp.rightThumbstickButton; }
+    if ([b isEqualToString:@"menu"] || [b isEqualToString:@"start"]) { if (outHK) *outHK = SHIM_HBTN_MENU; return gp.buttonMenu; }
+    if ([b isEqualToString:@"options"] || [b isEqualToString:@"select"] || [b isEqualToString:@"back"]) { if (outHK) *outHK = SHIM_HBTN_MENU; return gp.buttonOptions; }
+    return nil;
+}
+
+static void ShimEnsureLiveVirtualGC(void) {
+    if (!gVirtualGC || !gVirtualConnected) {
+        ShimConnectVirtualGC(gVirtualProfileLayout);
+    }
+}
+
+- (void)writeSignalTelemetryLineIfEnabled {
+    if (!self.signalLogEnabled) return;
+    NSMutableDictionary *entry = [NSMutableDictionary new];
+    entry[@"ts"] = @(CFAbsoluteTimeGetCurrent());
+    entry[@"pad_on"] = @(self.padOn);
+    if (ShimGetAutoHDRTelemetry) {
+        NSDictionary *vt = ShimGetAutoHDRTelemetry();
+        if ([vt isKindOfClass:NSDictionary.class]) entry[@"video"] = vt;
+    }
+    NSDictionary *at = ShimDynGetAudioTelemetry();
+    if ([at isKindOfClass:NSDictionary.class]) entry[@"audio"] = at;
+    if (ShimGetHapticsTelemetry) {
+        NSDictionary *ht = ShimGetHapticsTelemetry();
+        if ([ht isKindOfClass:NSDictionary.class]) entry[@"haptics"] = ht;
+    }
+    NSError *err = nil;
+    NSData *json = [NSJSONSerialization dataWithJSONObject:entry options:0 error:&err];
+    if (!json || err) return;
+    NSMutableData *line = [json mutableCopy];
+    [line appendBytes:"\n" length:1];
+    NSString *logPath = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/shim_signal_telemetry.jsonl"];
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (![fm fileExistsAtPath:logPath]) {
+        [fm createFileAtPath:logPath contents:line attributes:nil];
+    } else {
+        NSFileHandle *fh = [NSFileHandle fileHandleForWritingAtPath:logPath];
+        if (fh) {
+            [fh seekToEndOfFile];
+            [fh writeData:line];
+            [fh closeFile];
+        }
+    }
+}
+
 - (void)pollLiveControlFile {
     NSString *ctrlPath = [NSHomeDirectory() stringByAppendingPathComponent:@"Documents/.mc_live_hdr"];
+    if (access(ctrlPath.UTF8String, F_OK) != 0) return;
     NSFileManager *fm = NSFileManager.defaultManager;
-    if (![fm fileExistsAtPath:ctrlPath]) return;
     NSString *raw = [NSString stringWithContentsOfFile:ctrlPath encoding:NSUTF8StringEncoding error:nil];
     [fm removeItemAtPath:ctrlPath error:nil];
     if (!raw.length) return;
+
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    BOOL enhDirty = NO;
+    BOOL audDirty = NO;
+    BOOL hapDirty = NO;
     NSArray<NSString *> *tokens = [raw componentsSeparatedByCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
     for (NSString *tok in tokens) {
         if (!tok.length) continue;
@@ -2061,23 +2757,176 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
         } else if ([low isEqualToString:@"hud=1"] || [low isEqualToString:@"hud=on"]) {
             ShimPerfHUDSetEnabled(YES);
             [self refreshPerfButtons];
+        } else if ([low isEqualToString:@"telemetry=1"] || [low isEqualToString:@"telemetry=on"]) {
+            self.signalLogEnabled = YES;
+            [self writeSignalTelemetryLineIfEnabled];
+        } else if ([low isEqualToString:@"telemetry=0"] || [low isEqualToString:@"telemetry=off"]) {
+            self.signalLogEnabled = NO;
+        } else if ([low isEqualToString:@"pad=1"] || [low isEqualToString:@"pad=on"]) {
+            if (!self.padOn) [self togglePad];
+        } else if ([low isEqualToString:@"pad=0"] || [low isEqualToString:@"pad=off"]) {
+            if (self.padOn) [self togglePad];
+        } else if ([low hasPrefix:@"upscale="]) {
+            NSString *v = [low substringFromIndex:8];
+            if ([v isEqualToString:@"auto"] || [v isEqualToString:@"off"] || [v isEqualToString:@"quality"] ||
+                [v isEqualToString:@"balanced"] || [v isEqualToString:@"performance"]) {
+                unsetenv("SHIM_UPSCALE_MODE");
+                [ud setObject:v forKey:@"MCUpscaleMode"];
+                enhDirty = YES;
+            }
+        } else if ([low hasPrefix:@"cap="]) {
+            NSString *v = [low substringFromIndex:4];
+            if ([v isEqualToString:@"auto"] || [v isEqualToString:@"0"] || [v isEqualToString:@"30"] ||
+                [v isEqualToString:@"60"] || [v isEqualToString:@"80"] || [v isEqualToString:@"120"]) {
+                unsetenv("SHIM_FRAME_CAP");
+                [ud setObject:v forKey:@"MCFrameCap"];
+                NSMutableDictionary *pg = [[ud dictionaryForKey:@"MCPerGameFrameCaps"] mutableCopy];
+                if (pg && gActivePadGameId.length) {
+                    pg[gActivePadGameId] = v;
+                    [ud setObject:pg forKey:@"MCPerGameFrameCaps"];
+                }
+                enhDirty = YES;
+            }
+        } else if ([low hasPrefix:@"fg="]) {
+            NSString *v = [low substringFromIndex:3];
+            if ([v isEqualToString:@"off"] || [v isEqualToString:@"2x"] || [v isEqualToString:@"2x_force"]) {
+                unsetenv("SHIM_FRAMEGEN_MODE");
+                [ud setObject:v forKey:@"MCFrameGenMode"];
+                enhDirty = YES;
+            }
+        } else if ([low hasPrefix:@"rcas="]) {
+            NSString *v = [low substringFromIndex:5];
+            if ([v isEqualToString:@"off"] || [v isEqualToString:@"medium"] || [v isEqualToString:@"high"]) {
+                unsetenv("SHIM_SHARPNESS");
+                [ud setObject:v forKey:@"MCSharpnessMode"];
+                enhDirty = YES;
+            }
+        } else if ([low hasPrefix:@"hdr="]) {
+            [self applyLiveHdrMode:[low substringFromIndex:4]];
+        } else if ([low hasPrefix:@"audio="]) {
+            NSString *v = [low substringFromIndex:6];
+            if ([v isEqualToString:@"auto"] || [v isEqualToString:@"native"] || [v isEqualToString:@"off"]) {
+                unsetenv("SHIM_SPATIAL_AUDIO");
+                [ud setObject:v forKey:@"MCSpatialAudioMode"];
+                audDirty = YES;
+            }
+        } else if ([low hasPrefix:@"headtrack="]) {
+            NSString *v = [low substringFromIndex:10];
+            BOOL ht = ([v isEqualToString:@"1"] || [v isEqualToString:@"on"] || [v isEqualToString:@"true"]);
+            unsetenv("SHIM_HEAD_TRACKING");
+            [ud setBool:ht forKey:@"MCHeadTrackingEnabled"];
+            audDirty = YES;
         } else if ([low hasPrefix:@"haptics="]) {
             [self applyLiveHapticsMode:[low substringFromIndex:8]];
+        } else if ([low hasPrefix:@"haptics_str="]) {
+            NSString *v = [low substringFromIndex:12];
+            if ([v isEqualToString:@"low"] || [v isEqualToString:@"medium"] || [v isEqualToString:@"high"]) {
+                unsetenv("SHIM_HAPTICS_STRENGTH");
+                [ud setObject:v forKey:@"MCHapticsStrength"];
+                hapDirty = YES;
+            }
         } else if ([low hasPrefix:@"deband="]) {
             NSString *db = [low substringFromIndex:7];
             if ([db isEqualToString:@"off"] || [db isEqualToString:@"low"] || [db isEqualToString:@"medium"]) {
-                NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+                unsetenv("SHIM_DEBAND_MODE");
                 [ud setObject:db forKey:@"MCDebandMode"];
-                [ud synchronize];
-                ShimEnhancerReloadSettings();
-                NSLog(@"SHIM LIVE DEBAND switched -> %@", db);
+                enhDirty = YES;
             }
+        } else if ([low isEqualToString:@"clear_input"]) {
+            if (gVirtualGC && gVirtualConnected) {
+                GCExtendedGamepad *gp = gVirtualGC.extendedGamepad;
+                if (gp) {
+                    ShimDispatchVirtualPad(gp.leftThumbstick, 0.0f, 0.0f);
+                    ShimDispatchVirtualPad(gp.rightThumbstick, 0.0f, 0.0f);
+                    ShimDispatchVirtualPad(gp.dpad, 0.0f, 0.0f);
+                    NSArray<GCControllerButtonInput *> *allBtns = @[
+                        gp.buttonA, gp.buttonB, gp.buttonX, gp.buttonY,
+                        gp.leftShoulder, gp.rightShoulder, gp.leftTrigger, gp.rightTrigger, gp.buttonMenu
+                    ];
+                    for (GCControllerButtonInput *b in allBtns) ShimDispatchVirtualButton(b, 0.0f);
+                    if (gp.buttonOptions) ShimDispatchVirtualButton(gp.buttonOptions, 0.0f);
+                }
+            }
+        } else if ([low hasPrefix:@"ls="] || [low hasPrefix:@"rs="] || [low hasPrefix:@"dpad="]) {
+            ShimEnsureLiveVirtualGC();
+            BOOL isLS = [low hasPrefix:@"ls="];
+            BOOL isRS = [low hasPrefix:@"rs="];
+            NSString *coords = [low substringFromIndex:(isLS || isRS) ? 3 : 5];
+            NSArray<NSString *> *parts = [coords componentsSeparatedByString:@","];
+            if (parts.count == 2 && gVirtualGC.extendedGamepad) {
+                float x = fmaxf(-1.0f, fminf(1.0f, parts[0].floatValue));
+                float y = fmaxf(-1.0f, fminf(1.0f, parts[1].floatValue));
+                GCExtendedGamepad *gp = gVirtualGC.extendedGamepad;
+                GCControllerDirectionPad *pad = isLS ? gp.leftThumbstick : (isRS ? gp.rightThumbstick : gp.dpad);
+                ShimDispatchVirtualPad(pad, x, y);
+            }
+        } else if ([low hasPrefix:@"btn="] || [low hasPrefix:@"tap="]) {
+            ShimEnsureLiveVirtualGC();
+            BOOL isTap = [low hasPrefix:@"tap="];
+            NSString *arg = [low substringFromIndex:4];
+            NSArray<NSString *> *parts = [arg componentsSeparatedByString:@":"];
+            NSString *bName = parts.firstObject;
+            ShimHapticsButtonKind hk = SHIM_HBTN_FACE;
+            GCControllerButtonInput *btn = ShimResolveButtonByName(gVirtualGC.extendedGamepad, bName, &hk);
+            if (btn) {
+                if (isTap) {
+                    int ms = (parts.count >= 2) ? MAX(20, MIN(3000, parts[1].intValue)) : 80;
+                    ShimDispatchVirtualButton(btn, 1.0f);
+                    ShimHapticsPlayButtonPress((int)hk, 1.0f);
+                    ShimDynAudioNotifyActionButton(0);
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)ms * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                        ShimDispatchVirtualButton(btn, 0.0f);
+                    });
+                } else {
+                    float val = (parts.count >= 2) ? fmaxf(0.0f, fminf(1.0f, parts[1].floatValue)) : 1.0f;
+                    ShimDispatchVirtualButton(btn, val);
+                    if (val > 0.1f) {
+                        ShimHapticsPlayButtonPress((int)hk, val);
+                        ShimDynAudioNotifyActionButton(0);
+                    }
+                }
+            }
+        } else if ([low hasPrefix:@"key="]) {
+            NSString *arg = [low substringFromIndex:4];
+            NSArray<NSString *> *parts = [arg componentsSeparatedByString:@":"];
+            NSString *kName = parts.firstObject;
+            int ms = (parts.count >= 2) ? MAX(20, MIN(2000, parts[1].intValue)) : 60;
+            unsigned short kc = 0;
+            NSString *chars = @"";
+            if ([kName isEqualToString:@"enter"] || [kName isEqualToString:@"return"]) { kc = 36; chars = @"\r"; }
+            else if ([kName isEqualToString:@"esc"]) { kc = 53; chars = @"\x1b"; }
+            else if ([kName isEqualToString:@"space"]) { kc = 49; chars = @" "; }
+            else if ([kName isEqualToString:@"tab"]) { kc = 48; chars = @"\t"; }
+            else if (kName.length == 1) {
+                unichar ch = [kName characterAtIndex:0];
+                kc = ShimAsciiToKeyCode(ch);
+                chars = kName;
+            } else {
+                kc = (unsigned short)kName.intValue;
+            }
+            ShimInjectKey(kc, chars, YES);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)ms * NSEC_PER_MSEC), dispatch_get_main_queue(), ^{
+                ShimInjectKey(kc, chars, NO);
+            });
         } else if ([low isEqualToString:@"edit=1"] || [low isEqualToString:@"edit=on"]) {
             [self enterPadEditMode];
         } else if ([low isEqualToString:@"edit=0"] || [low isEqualToString:@"edit=off"]) {
             [self exitPadEditMode];
         } else {
             [self applyLiveHdrMode:low];
+        }
+    }
+    if (enhDirty || audDirty || hapDirty) {
+        [ud synchronize];
+        if (enhDirty) {
+            ShimEnhancerReloadSettings();
+            [self refreshHdrButtons];
+            [self refreshOverlayStatusLabel];
+        }
+        if (audDirty) ShimDynAudioReloadSettings();
+        if (hapDirty) {
+            ShimHapticsReloadSettings();
+            [self refreshHapticsButton];
         }
     }
 }
@@ -2174,6 +3023,61 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
 
 @end
 
+static UIWindow *ShimOverlayActiveKeyWindow(void) {
+    UIWindow *fallback = nil;
+    for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
+        if (![sc isKindOfClass:[UIWindowScene class]]) continue;
+        UIWindowScene *ws = (UIWindowScene *)sc;
+        if (ws.activationState != UISceneActivationStateForegroundActive && fallback) continue;
+        for (UIWindow *win in ws.windows) {
+            if (win.hidden || win.alpha < 0.01) continue;
+            if (win.isKeyWindow) return win;
+            if (!fallback) fallback = win;
+        }
+    }
+    return fallback;
+}
+
+__attribute__((visibility("default")))
+void ShimOverlayShowOpticalCursorAt(CGPoint uikitPt, BOOL visible) {
+    [gOpticalCursorHideTimer invalidate];
+    gOpticalCursorHideTimer = nil;
+    if (!visible) {
+        if (gOpticalCursorView) gOpticalCursorView.hidden = YES;
+        return;
+    }
+    UIWindow *win = ShimOverlayActiveKeyWindow();
+    if (!win) return;
+    UIView *cur = gOpticalCursorView;
+    if (!cur) {
+        cur = [[UIView alloc] initWithFrame:CGRectMake(0, 0, 26, 26)];
+        cur.userInteractionEnabled = NO;
+        cur.layer.cornerRadius = 13.0;
+        cur.backgroundColor = [UIColor colorWithRed:56.0 / 255.0 green:189.0 / 255.0 blue:248.0 / 255.0 alpha:0.82];
+        cur.layer.borderWidth = 2.5;
+        cur.layer.borderColor = UIColor.whiteColor.CGColor;
+        cur.layer.shadowColor = UIColor.blackColor.CGColor;
+        cur.layer.shadowOpacity = 0.45;
+        cur.layer.shadowRadius = 4.0;
+        cur.layer.shadowOffset = CGSizeMake(0, 1);
+        cur.layer.zPosition = 999999.0;
+        UIView *dot = [[UIView alloc] initWithFrame:CGRectMake(10, 10, 6, 6)];
+        dot.layer.cornerRadius = 3.0;
+        dot.backgroundColor = UIColor.whiteColor;
+        [cur addSubview:dot];
+        gOpticalCursorView = cur;
+    }
+    if (cur.superview != win) {
+        [win addSubview:cur];
+    }
+    [win bringSubviewToFront:cur];
+    cur.center = uikitPt;
+    cur.hidden = NO;
+    gOpticalCursorHideTimer = [NSTimer scheduledTimerWithTimeInterval:2.8 repeats:NO block:^(__unused NSTimer *t) {
+        gOpticalCursorView.hidden = YES;
+    }];
+}
+
 __attribute__((visibility("default")))
 void ShimPreviewVirtualPadInView(UIView *host, NSString *layoutName) {
     if (!host) return;
@@ -2185,7 +3089,25 @@ void ShimPreviewVirtualPadInView(UIView *host, NSString *layoutName) {
     if (!ctrl.padOn) [ctrl togglePad];
 }
 
+// Attach only the in-game overlay chrome (no virtual pad) — used by Simulator gamepad E2E.
+__attribute__((visibility("default")))
+void ShimPreviewOverlayInView(UIView *host) {
+    if (!host) return;
+    [[ShimInputOverlayController shared] attachToHostView:host];
+}
+
+__attribute__((visibility("default")))
+void ShimDetachOverlayPreview(void) {
+    [[ShimInputOverlayController shared] detachFromHostView];
+}
+
+__attribute__((visibility("default")))
+NSDictionary *ShimOverlayDebugSnapshot(void) {
+    return [[ShimInputOverlayController shared] debugPanelSnapshot];
+}
+
 __attribute__((constructor)) static void ShimInputOverlayInit(void) {
+    ShimInstallGuestInputGate();
     NSNumber *flag = NSBundle.mainBundle.infoDictionary[@"SHIMInputOverlay"];
     if (flag && !flag.boolValue) {
         NSLog(@"SHIM OVERLAY disabled by Info.plist");

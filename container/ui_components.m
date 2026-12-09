@@ -24,6 +24,19 @@ extern void ShimVirtualPadClearGlobalCustomLayout(void);
 extern NSArray<NSDictionary *> *ShimVirtualPadListGameOverrides(void);
 extern void ShimVirtualPadClearGameOverride(NSString *gameId);
 extern void ShimVirtualPadClearAllGameOverrides(void);
+extern BOOL ShimNS2IsEnabled(void);
+extern void ShimNS2SetEnabled(BOOL enabled);
+extern BOOL ShimNS2IsConnected(void);
+extern void ShimNS2ScanNow(void);
+extern BOOL ShimNS2IsOpticalMouseEnabled(void);
+extern void ShimNS2SetOpticalMouseEnabled(BOOL enabled);
+extern BOOL ShimNS2IsSwapABXYEnabled(void);
+extern void ShimNS2SetSwapABXYEnabled(BOOL swapABXY);
+extern BOOL ShimNS2IsSplitPlayersEnabled(void);
+extern void ShimNS2SetSplitPlayersEnabled(BOOL splitPlayers);
+extern NSString *ShimNS2StatusSummary(void);
+extern NSString *ShimNS2BondHostAddress(void);
+extern BOOL ShimNS2SetBondHostAddress(NSString *macOrEmpty);
 
 void MCApplyContinuousRadius(UIView *view, CGFloat radius) {
     view.layer.cornerRadius = radius;
@@ -1071,22 +1084,48 @@ static UIColor *MCDefaultAccent(void) {
         return;
     }
     if (action == MCGamepadActionUp) {
-        self.selectedIndex = (self.selectedIndex - 1 + (NSInteger)self.items.count) % (NSInteger)self.items.count;
-        MCHapticSelection();
-        [self.tableView reloadData];
-        [self.tableView scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:self.selectedIndex]
-                              atScrollPosition:UITableViewScrollPositionNone animated:YES];
+        if (self.selectedIndex > 0) {
+            self.selectedIndex -= 1;
+            MCHapticSelection();
+            [self.tableView reloadData];
+            [self.tableView scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:self.selectedIndex]
+                                  atScrollPosition:UITableViewScrollPositionNone animated:YES];
+        }
     } else if (action == MCGamepadActionDown) {
-        self.selectedIndex = (self.selectedIndex + 1) % (NSInteger)self.items.count;
-        MCHapticSelection();
-        [self.tableView reloadData];
-        [self.tableView scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:self.selectedIndex]
-                              atScrollPosition:UITableViewScrollPositionNone animated:YES];
+        if (self.selectedIndex + 1 < (NSInteger)self.items.count) {
+            self.selectedIndex += 1;
+            MCHapticSelection();
+            [self.tableView reloadData];
+            [self.tableView scrollToRowAtIndexPath:[NSIndexPath indexPathForRow:0 inSection:self.selectedIndex]
+                                  atScrollPosition:UITableViewScrollPositionNone animated:YES];
+        }
     } else if (action == MCGamepadActionConfirm) {
         [self triggerIndex:self.selectedIndex];
     } else if (action == MCGamepadActionBack || action == MCGamepadActionMenu) {
         [self closeMenu];
     }
+}
+
+- (NSDictionary *)debugGamepadFocusSnapshot {
+    NSString *lbl = (self.selectedIndex >= 0 && self.selectedIndex < (NSInteger)self.items.count)
+        ? (self.items[(NSUInteger)self.selectedIndex].title ?: @"") : @"";
+    BOOL vis = YES;
+    if (self.items.count > 0 && self.selectedIndex >= 0 && self.selectedIndex < (NSInteger)self.items.count) {
+        [self.tableView layoutIfNeeded];
+        CGRect r = [self.tableView rectForSection:self.selectedIndex];
+        CGRect vp = CGRectMake(0, self.tableView.contentOffset.y, self.tableView.bounds.size.width, self.tableView.bounds.size.height);
+        if (vp.size.height > 10.0) {
+            vis = CGRectContainsRect(CGRectInset(vp, -2.0, -4.0), r) || CGRectIntersectsRect(vp, r);
+        }
+    }
+    return @{
+        @"screen": @"action_menu",
+        @"menu_title": self.menuTitle ?: @"",
+        @"focused_row": @(self.selectedIndex),
+        @"items_count": @(self.items.count),
+        @"focused_label": lbl,
+        @"is_visible_in_scroll": @(vis),
+    };
 }
 
 - (void)triggerIndex:(NSInteger)idx {
@@ -1171,6 +1210,282 @@ static UIColor *MCDefaultAccent(void) {
 
 @end
 
+#pragma mark - S2Arm-Style Atomic Focus Engine (MCFocusRow)
+
+typedef NS_ENUM(NSInteger, MCFocusRowKind) {
+    MCFocusRowKindButtons = 0,
+    MCFocusRowKindSegment,
+    MCFocusRowKindSwitch,
+};
+
+@interface MCFocusRow : NSObject
+@property (nonatomic, copy) NSString *itemId;
+@property (nonatomic) MCFocusRowKind kind;
+@property (nonatomic, weak, nullable) MCGlassSurfaceView *parentCard;
+@property (nonatomic, strong) NSArray<MCGlassButton *> *buttons;
+@property (nonatomic, weak, nullable) UISegmentedControl *segment;
+@property (nonatomic, weak, nullable) UISwitch *toggleSwitch;
+@property (nonatomic) BOOL isFirstInCard;
+@property (nonatomic, copy, nullable) NSInteger (^defaultSubIndexBlock)(void);
+@end
+
+@implementation MCFocusRow
++ (instancetype)buttonsRowWithId:(NSString *)itemId
+                            card:(nullable UIView *)card
+                         buttons:(NSArray<MCGlassButton *> *)buttons
+                     firstInCard:(BOOL)first
+                      defaultSub:(nullable NSInteger (^)(void))defBlock {
+    MCFocusRow *r = [MCFocusRow new];
+    r.itemId = itemId;
+    r.kind = MCFocusRowKindButtons;
+    r.parentCard = [card isKindOfClass:MCGlassSurfaceView.class] ? (MCGlassSurfaceView *)card : nil;
+    r.buttons = buttons ?: @[];
+    r.isFirstInCard = first;
+    r.defaultSubIndexBlock = defBlock;
+    return r;
+}
+
++ (instancetype)segmentRowWithId:(NSString *)itemId
+                            card:(nullable UIView *)card
+                         segment:(UISegmentedControl *)seg
+                     firstInCard:(BOOL)first {
+    MCFocusRow *r = [MCFocusRow new];
+    r.itemId = itemId;
+    r.kind = MCFocusRowKindSegment;
+    r.parentCard = [card isKindOfClass:MCGlassSurfaceView.class] ? (MCGlassSurfaceView *)card : nil;
+    r.segment = seg;
+    r.buttons = @[];
+    r.isFirstInCard = first;
+    return r;
+}
+
++ (instancetype)switchRowWithId:(NSString *)itemId
+                           card:(nullable UIView *)card
+                         toggle:(UISwitch *)sw
+                    firstInCard:(BOOL)first {
+    MCFocusRow *r = [MCFocusRow new];
+    r.itemId = itemId;
+    r.kind = MCFocusRowKindSwitch;
+    r.parentCard = [card isKindOfClass:MCGlassSurfaceView.class] ? (MCGlassSurfaceView *)card : nil;
+    r.toggleSwitch = sw;
+    r.buttons = @[];
+    r.isFirstInCard = first;
+    return r;
+}
+@end
+
+static BOOL MCViewIsVisibleInsideRoot(UIView * _Nullable v, UIView * _Nullable root) {
+    if (!v) return NO;
+    UIView *cur = v;
+    while (cur && cur != root) {
+        if (cur.hidden || cur.alpha < 0.01) return NO;
+        cur = cur.superview;
+    }
+    return (root == nil) || (cur == root);
+}
+
+static NSArray<MCGlassButton *> *MCFocusRowActiveButtons(MCFocusRow *row, UIView * _Nullable root) {
+    if (!row || row.kind != MCFocusRowKindButtons) return @[];
+    NSMutableArray<MCGlassButton *> *out = [NSMutableArray new];
+    for (MCGlassButton *b in row.buttons) {
+        if (b.enabled && MCViewIsVisibleInsideRoot(b, root)) {
+            [out addObject:b];
+        }
+    }
+    return out;
+}
+
+static BOOL MCFocusRowIsAvailable(MCFocusRow *row, UIView * _Nullable root) {
+    if (!row) return NO;
+    if (row.kind == MCFocusRowKindButtons) {
+        return MCFocusRowActiveButtons(row, root).count > 0;
+    } else if (row.kind == MCFocusRowKindSegment) {
+        return row.segment != nil && row.segment.enabled && row.segment.numberOfSegments > 0 &&
+               MCViewIsVisibleInsideRoot(row.segment, root);
+    } else {
+        return row.toggleSwitch != nil && row.toggleSwitch.enabled &&
+               MCViewIsVisibleInsideRoot(row.toggleSwitch, root);
+    }
+}
+
+static UIView * _Nullable MCFocusRowPrimaryView(MCFocusRow *row, NSInteger subIndex, UIView * _Nullable root) {
+    if (!row) return nil;
+    if (row.kind == MCFocusRowKindButtons) {
+        NSArray<MCGlassButton *> *btns = MCFocusRowActiveButtons(row, root);
+        if (!btns.count) return nil;
+        NSInteger idx = MAX(0, MIN((NSInteger)btns.count - 1, subIndex));
+        return btns[(NSUInteger)idx];
+    } else if (row.kind == MCFocusRowKindSegment) {
+        return row.segment;
+    } else {
+        return row.toggleSwitch;
+    }
+}
+
+static void MCApplyFocusAppearanceToRows(NSArray<MCFocusRow *> *allRows,
+                                         MCFocusRow * _Nullable activeRow,
+                                         NSInteger subIndex,
+                                         UIView * _Nullable root,
+                                         BOOL hasHW,
+                                         UIColor *accent) {
+    UIColor *idleBorder = [UIColor colorWithWhite:1.0 alpha:0.15];
+    for (MCFocusRow *r in allRows) {
+        if (r.parentCard) {
+            [r.parentCard setBorderColor:idleBorder width:0.65];
+        }
+        for (MCGlassButton *b in r.buttons) {
+            [b setKeyboardFocused:NO accentColor:accent];
+        }
+        if (r.segment) {
+            r.segment.layer.borderWidth = 0.0;
+            r.segment.layer.shadowOpacity = 0.0;
+        }
+        if (r.toggleSwitch) {
+            r.toggleSwitch.layer.borderWidth = 0.0;
+            r.toggleSwitch.layer.shadowOpacity = 0.0;
+        }
+    }
+    if (!hasHW || !activeRow) return;
+
+    if (activeRow.parentCard) {
+        [activeRow.parentCard setBorderColor:[accent colorWithAlphaComponent:0.52] width:1.25];
+    }
+    if (activeRow.kind == MCFocusRowKindButtons) {
+        NSArray<MCGlassButton *> *btns = MCFocusRowActiveButtons(activeRow, root);
+        if (btns.count) {
+            NSInteger idx = MAX(0, MIN((NSInteger)btns.count - 1, subIndex));
+            [btns[(NSUInteger)idx] setKeyboardFocused:YES accentColor:accent];
+        }
+    } else if (activeRow.kind == MCFocusRowKindSegment && activeRow.segment) {
+        UISegmentedControl *seg = activeRow.segment;
+        MCApplyContinuousRadius(seg, 9.0);
+        seg.layer.masksToBounds = NO;
+        seg.layer.borderWidth = 2.2;
+        seg.layer.borderColor = accent.CGColor;
+        seg.layer.shadowColor = accent.CGColor;
+        seg.layer.shadowOpacity = 0.45;
+        seg.layer.shadowRadius = 10.0;
+        seg.layer.shadowOffset = CGSizeZero;
+    } else if (activeRow.kind == MCFocusRowKindSwitch && activeRow.toggleSwitch) {
+        UISwitch *sw = activeRow.toggleSwitch;
+        MCApplyContinuousRadius(sw, 16.0);
+        sw.layer.masksToBounds = NO;
+        sw.layer.borderWidth = 2.2;
+        sw.layer.borderColor = accent.CGColor;
+        sw.layer.shadowColor = accent.CGColor;
+        sw.layer.shadowOpacity = 0.50;
+        sw.layer.shadowRadius = 10.0;
+        sw.layer.shadowOffset = CGSizeZero;
+    }
+}
+
+static void MCScrollFocusedRowToVisible(UIScrollView * _Nullable scrollView,
+                                        MCFocusRow * _Nullable activeRow,
+                                        NSInteger subIndex,
+                                        BOOL isFirstRowOnPage,
+                                        BOOL animated) {
+    if (!scrollView || !activeRow) return;
+    [scrollView.superview layoutIfNeeded];
+    [scrollView layoutIfNeeded];
+
+    CGFloat viewH = scrollView.bounds.size.height;
+    CGFloat contentH = scrollView.contentSize.height;
+    if (viewH < 20.0 || contentH <= viewH + 1.0) {
+        if (scrollView.contentOffset.y != 0.0) {
+            scrollView.contentOffset = CGPointZero;
+        }
+        return;
+    }
+
+    UIView *focusView = MCFocusRowPrimaryView(activeRow, subIndex, scrollView);
+    if (!focusView) return;
+
+    CGRect focusRect = [focusView convertRect:focusView.bounds toView:scrollView];
+    CGRect targetRect = focusRect;
+    if (activeRow.isFirstInCard && activeRow.parentCard) {
+        CGRect cardRect = [activeRow.parentCard convertRect:activeRow.parentCard.bounds toView:scrollView];
+        if ((CGRectGetMaxY(focusRect) - CGRectGetMinY(cardRect) + 40.0) <= viewH) {
+            targetRect.size.height = CGRectGetMaxY(focusRect) - CGRectGetMinY(cardRect);
+            targetRect.origin.y = CGRectGetMinY(cardRect);
+        }
+    }
+
+    const CGFloat pad = 22.0;
+    CGFloat minVisibleY = scrollView.contentOffset.y;
+    CGFloat maxVisibleY = minVisibleY + viewH;
+    CGFloat desiredY = minVisibleY;
+
+    if (isFirstRowOnPage && (CGRectGetMaxY(focusRect) + pad) <= viewH) {
+        desiredY = 0.0;
+    } else if ((CGRectGetMinY(targetRect) - pad) < minVisibleY) {
+        desiredY = CGRectGetMinY(targetRect) - pad;
+    } else if ((CGRectGetMaxY(targetRect) + pad) > maxVisibleY) {
+        desiredY = CGRectGetMaxY(targetRect) + pad - viewH;
+    }
+
+    CGFloat maxOffset = MAX(0.0, contentH - viewH);
+    desiredY = MAX(0.0, MIN(maxOffset, round(desiredY)));
+    if (fabs(desiredY - scrollView.contentOffset.y) < 0.5) return;
+
+    if (animated && !UIAccessibilityIsReduceMotionEnabled()) {
+        [UIView animateWithDuration:0.18
+                              delay:0
+                            options:UIViewAnimationOptionCurveEaseOut | UIViewAnimationOptionBeginFromCurrentState | UIViewAnimationOptionAllowUserInteraction
+                         animations:^{
+            scrollView.contentOffset = CGPointMake(0.0, desiredY);
+        } completion:nil];
+    } else {
+        scrollView.contentOffset = CGPointMake(0.0, desiredY);
+    }
+}
+
+static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
+                                          NSInteger activeTab,
+                                          NSArray<MCFocusRow *> *availRows,
+                                          NSInteger focusedRow,
+                                          NSInteger focusedSubIndex,
+                                          UIScrollView * _Nullable scrollView) {
+    [scrollView.superview layoutIfNeeded];
+    [scrollView layoutIfNeeded];
+    MCFocusRow *cur = (focusedRow >= 0 && focusedRow < (NSInteger)availRows.count)
+        ? availRows[(NSUInteger)focusedRow] : nil;
+    UIView *fv = cur ? MCFocusRowPrimaryView(cur, focusedSubIndex, scrollView) : nil;
+    NSString *lbl = @"";
+    if ([fv isKindOfClass:MCGlassButton.class]) {
+        UILabel *tl = [fv valueForKey:@"titleLabel"];
+        lbl = [tl isKindOfClass:UILabel.class] ? (tl.text ?: @"") : @"";
+    } else if ([fv isKindOfClass:UISegmentedControl.class]) {
+        UISegmentedControl *seg = (UISegmentedControl *)fv;
+        NSInteger si = seg.selectedSegmentIndex;
+        lbl = (si >= 0 && si < (NSInteger)seg.numberOfSegments) ? ([seg titleForSegmentAtIndex:(NSUInteger)si] ?: @"") : @"";
+    } else if ([fv isKindOfClass:UISwitch.class]) {
+        lbl = ((UISwitch *)fv).isOn ? @"ON" : @"OFF";
+    }
+    CGRect fRect = (fv && scrollView) ? [fv convertRect:fv.bounds toView:scrollView] : CGRectZero;
+    CGFloat offY = scrollView ? scrollView.contentOffset.y : 0.0;
+    CGFloat vpH = scrollView ? scrollView.bounds.size.height : 0.0;
+    CGFloat ctH = scrollView ? scrollView.contentSize.height : 0.0;
+    BOOL visible = YES;
+    if (fv && scrollView && vpH > 10.0) {
+        visible = (CGRectGetMinY(fRect) >= offY - 2.0) && (CGRectGetMaxY(fRect) <= offY + vpH + 2.0);
+    }
+    return @{
+        @"screen": screen ?: @"",
+        @"active_tab": @(activeTab),
+        @"focused_row": @(focusedRow),
+        @"focused_sub_index": @(focusedSubIndex),
+        @"available_rows_count": @(availRows.count),
+        @"focused_id": cur ? (cur.itemId ?: @"") : @"",
+        @"focused_label": lbl,
+        @"scroll_offset_y": @(offY),
+        @"scroll_viewport_h": @(vpH),
+        @"scroll_content_h": @(ctH),
+        @"focused_rect_y": @(fRect.origin.y),
+        @"focused_rect_h": @(fRect.size.height),
+        @"is_visible_in_scroll": @(visible),
+    };
+}
+
 #pragma mark - MCGraphicsSettingsViewController
 
 @interface MCGraphicsSettingsViewController ()
@@ -1179,6 +1494,8 @@ static UIColor *MCDefaultAccent(void) {
 @property (nonatomic, strong) MCGlassSurfaceView *sheetContainer;
 @property (nonatomic, strong) NSLayoutConstraint *sheetWidthConstraint;
 @property (nonatomic, strong) UISegmentedControl *tabSeg;
+@property (nonatomic, strong) UIScrollView *scrollView;
+@property (nonatomic, strong) MCGlassButton *recApplyButton;
 @property (nonatomic, strong) UILabel *previewTitleLabel;
 @property (nonatomic, strong) UILabel *previewDetailLabel;
 @property (nonatomic, strong) UILabel *deviceRecTitleLabel;
@@ -1192,6 +1509,7 @@ static UIColor *MCDefaultAccent(void) {
 @property (nonatomic, strong) UISegmentedControl *frameCapSeg;
 @property (nonatomic, strong) UILabel *frameCapDescLabel;
 @property (nonatomic, strong) UISegmentedControl *frameGenSeg;
+@property (nonatomic, strong) UILabel *frameGenDescLabel;
 @property (nonatomic, strong) UISegmentedControl *autoHdrSeg;
 @property (nonatomic, strong) UILabel *hdrAlgoDescLabel;
 @property (nonatomic, strong) UILabel *hdrStatusLabel;
@@ -1204,6 +1522,13 @@ static UIColor *MCDefaultAccent(void) {
 @property (nonatomic, strong) UILabel *spatialAudioDescLabel;
 @property (nonatomic, strong) UISwitch *headTrackingSwitch;
 @property (nonatomic, strong) UILabel *headTrackingDescLabel;
+@property (nonatomic, strong) UISwitch *ns2BleSwitch;
+@property (nonatomic, strong) UILabel *ns2StatusLabel;
+@property (nonatomic, strong) MCGlassButton *ns2ScanBtn;
+@property (nonatomic, strong) MCGlassButton *ns2BondBtn;
+@property (nonatomic, strong) UISegmentedControl *ns2GripSeg;
+@property (nonatomic, strong) UISegmentedControl *ns2MouseSeg;
+@property (nonatomic, strong) UISegmentedControl *ns2AbxySeg;
 @property (nonatomic, strong) UISwitch *perfHudSwitch;
 @property (nonatomic, strong) UISegmentedControl *vpadLayoutSeg;
 @property (nonatomic, strong) UILabel *vpadProfileStatusLabel;
@@ -1219,9 +1544,10 @@ static UIColor *MCDefaultAccent(void) {
 @property (nonatomic, strong) MCGlassButton *updateOpenBtn;
 @property (nonatomic, copy) NSString *cachedUpdateURL;
 @property (nonatomic, strong) NSArray<UIView *> *tabPages;
-@property (nonatomic, strong) NSArray<NSArray<UIView *> *> *tabFocusRows;
+@property (nonatomic, strong) NSArray<NSArray<MCFocusRow *> *> *tabFocusItems;
 @property (nonatomic) NSInteger activeTab;
 @property (nonatomic) NSInteger focusedRow;
+@property (nonatomic) NSInteger focusedSubIndex;
 @property (nonatomic) NSInteger selectedPresetIndex;
 @end
 
@@ -1284,6 +1610,10 @@ static UIColor *MCDefaultAccent(void) {
                                            selector:@selector(onDisplaySnapshotChanged:)
                                                name:@"SHIMHapticsTelemetryDidChangeNotification"
                                              object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self
+                                           selector:@selector(onNS2StatusChanged:)
+                                               name:@"ShimNS2StatusDidChangeNotification"
+                                             object:nil];
     self.view.backgroundColor = UIColor.clearColor;
 
     UIView *scrim = [UIView new];
@@ -1340,9 +1670,9 @@ static UIColor *MCDefaultAccent(void) {
     [sc addSubview:doneBtn];
 
     UISegmentedControl *tSeg = [[UISegmentedControl alloc] initWithItems:@[
-        MCLoc(@"画质超分", @"Graphics"),
+        MCLoc(@"画质帧率", @"Graphics"),
         MCLoc(@"显示音频", @"Display"),
-        MCLoc(@"震动更新", @"System"),
+        MCLoc(@"震动系统", @"System"),
     ]];
     tSeg.translatesAutoresizingMaskIntoConstraints = NO;
     tSeg.selectedSegmentTintColor = [self effectiveAccent];
@@ -1357,6 +1687,7 @@ static UIColor *MCDefaultAccent(void) {
     scroll.translatesAutoresizingMaskIntoConstraints = NO;
     scroll.alwaysBounceVertical = YES;
     [sc addSubview:scroll];
+    self.scrollView = scroll;
 
     UIStackView *stack = [UIStackView new];
     stack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1451,6 +1782,7 @@ static UIColor *MCDefaultAccent(void) {
                                                           style:MCGlassButtonStylePrimary];
     recApplyBtn.accentColor = [self effectiveAccent];
     [recApplyBtn addTarget:self action:@selector(applyDeviceRecommendation) forControlEvents:UIControlEventTouchUpInside];
+    self.recApplyButton = recApplyBtn;
 
     NSArray<NSDictionary *> *presets = @[
         @{@"t": MCLoc(@"原生 120", @"Native 120"), @"s": @"sparkles"},
@@ -1510,6 +1842,72 @@ static UIColor *MCDefaultAccent(void) {
     uStack.spacing = 7;
     UIView *uRow = [self wrapGlassRow:uStack];
     [page0 addArrangedSubview:uRow];
+
+    // Global Frame Cap (placed directly on Graphics & FPS tab so any upscale × cap × FG combo is one tap away)
+    UILabel *cTitle = [UILabel new];
+    cTitle.text = MCLoc(@"全局锁帧 (VSync / 芯片算力感知)", @"Global Frame Cap (VSync / SoC-Aware)");
+    cTitle.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    cTitle.textColor = UIColor.whiteColor;
+    UISegmentedControl *cSeg = [[UISegmentedControl alloc] initWithItems:@[
+        MCLoc(@"自动", @"Auto"),
+        @"30",
+        @"60",
+        @"80",
+        @"120",
+    ]];
+    cSeg.selectedSegmentTintColor = [self effectiveAccent];
+    [cSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:0.86 alpha:1.0]} forState:UIControlStateNormal];
+    [cSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: UIColor.blackColor} forState:UIControlStateSelected];
+    NSString *curCRaw = [NSUserDefaults.standardUserDefaults stringForKey:@"MCFrameCap"];
+    NSString *curC = curCRaw ? ([curCRaw isEqualToString:@"0"] ? @"120" : curCRaw.lowercaseString) : @"auto";
+    NSUInteger cIdx = [[self.class frameCapKeys] indexOfObject:curC];
+    cSeg.selectedSegmentIndex = (cIdx != NSNotFound) ? (NSInteger)cIdx : 0;
+    [cSeg addTarget:self action:@selector(settingsChanged) forControlEvents:UIControlEventValueChanged];
+    self.frameCapSeg = cSeg;
+    UILabel *cDesc = [UILabel new];
+    cDesc.text = MCLoc(@"默认 60 FPS 控温护航；若局内连续监测 GPU/CPU 宽松，顶部会轻提示一键升至 80 / 120 FPS（ProMotion 240Hz 原生均匀档位）。",
+                       @"Defaults to 60 FPS for thermal stability; suggests a one-tap 80 / 120 FPS ProMotion boost in-game when GPU headroom is plentiful.");
+    cDesc.font = [UIFont systemFontOfSize:12];
+    cDesc.textColor = [UIColor colorWithWhite:0.68 alpha:1.0];
+    cDesc.numberOfLines = 0;
+    self.frameCapDescLabel = cDesc;
+    UIStackView *cStack = [[UIStackView alloc] initWithArrangedSubviews:@[cTitle, cSeg, cDesc]];
+    cStack.axis = UILayoutConstraintAxisVertical;
+    cStack.spacing = 7;
+    UIView *cRow = [self wrapGlassRow:cStack];
+    [page0 addArrangedSubview:cRow];
+
+    // Optical-Flow Frame Gen
+    UILabel *fTitle = [UILabel new];
+    fTitle.text = MCLoc(@"全局插帧 (Metal 光流 2× · 可自由叠加超分)", @"2× Frame Generation (Combines Freely w/ Upscale)");
+    fTitle.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    fTitle.textColor = UIColor.whiteColor;
+    fTitle.adjustsFontSizeToFitWidth = YES;
+    fTitle.minimumScaleFactor = 0.85;
+    UISegmentedControl *fSeg = [[UISegmentedControl alloc] initWithItems:@[
+        MCLoc(@"关闭", @"Off"),
+        MCLoc(@"开启 2×", @"On 2×"),
+    ]];
+    fSeg.selectedSegmentTintColor = [self effectiveAccent];
+    [fSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:0.86 alpha:1.0]} forState:UIControlStateNormal];
+    [fSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: UIColor.blackColor} forState:UIControlStateSelected];
+    NSString *curF = [NSUserDefaults.standardUserDefaults stringForKey:@"MCFrameGenMode"] ?: @"off";
+    NSUInteger fIdx = [[self.class frameGenKeys] indexOfObject:curF.lowercaseString];
+    fSeg.selectedSegmentIndex = (fIdx != NSNotFound) ? (NSInteger)fIdx : 0;
+    [fSeg addTarget:self action:@selector(settingsChanged) forControlEvents:UIControlEventValueChanged];
+    self.frameGenSeg = fSeg;
+    UILabel *fDesc = [UILabel new];
+    fDesc.text = MCLoc(@"可与任意超分档位自由组合（如 67% 超分 + 锁 30/60 + 2× 插帧）；基于相邻帧光流合成中间帧，繁忙时仅跳过合成帧。",
+                       @"Combines freely with any upscale tier; synthesizes mid-frames via optical flow and drops cleanly under heavy load.");
+    fDesc.font = [UIFont systemFontOfSize:12];
+    fDesc.textColor = [UIColor colorWithWhite:0.68 alpha:1.0];
+    fDesc.numberOfLines = 0;
+    self.frameGenDescLabel = fDesc;
+    UIStackView *fStack = [[UIStackView alloc] initWithArrangedSubviews:@[fTitle, fSeg, fDesc]];
+    fStack.axis = UILayoutConstraintAxisVertical;
+    fStack.spacing = 7;
+    UIView *fRow = [self wrapGlassRow:fStack];
+    [page0 addArrangedSubview:fRow];
 
     UILabel *shTitle = [UILabel new];
     shTitle.text = MCLoc(@"AMD RCAS 自适应锐化 (配合超分/原生提锐)", @"AMD RCAS Adaptive Sharpening (Denoised)");
@@ -1722,69 +2120,89 @@ static UIColor *MCDefaultAccent(void) {
     UIView *htRow = [self wrapGlassRow:htStack];
     [page1 addArrangedSubview:htRow];
 
-    // === TAB 2: 帧率与监控 ===
-    // Global Frame Cap
-    UILabel *cTitle = [UILabel new];
-    cTitle.text = MCLoc(@"全局锁帧 (VSync / 芯片算力感知)", @"Global Frame Cap (VSync / SoC-Aware)");
-    cTitle.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
-    cTitle.textColor = UIColor.whiteColor;
-    UISegmentedControl *cSeg = [[UISegmentedControl alloc] initWithItems:@[
-        MCLoc(@"自动", @"Auto"),
-        @"30",
-        @"60",
-        @"80",
-        @"120",
-    ]];
-    cSeg.selectedSegmentTintColor = [self effectiveAccent];
-    [cSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:0.86 alpha:1.0]} forState:UIControlStateNormal];
-    [cSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: UIColor.blackColor} forState:UIControlStateSelected];
-    NSString *curCRaw = [NSUserDefaults.standardUserDefaults stringForKey:@"MCFrameCap"];
-    NSString *curC = curCRaw ? ([curCRaw isEqualToString:@"0"] ? @"120" : curCRaw.lowercaseString) : @"auto";
-    NSUInteger cIdx = [[self.class frameCapKeys] indexOfObject:curC];
-    cSeg.selectedSegmentIndex = (cIdx != NSNotFound) ? (NSInteger)cIdx : 0;
-    [cSeg addTarget:self action:@selector(settingsChanged) forControlEvents:UIControlEventValueChanged];
-    self.frameCapSeg = cSeg;
-    UILabel *cDesc = [UILabel new];
-    cDesc.text = MCLoc(@"默认 60 FPS 控温护航；若局内连续监测 GPU/CPU 宽松，顶部会轻提示一键升至 80 / 120 FPS（ProMotion 240Hz 原生均匀档位）。",
-                       @"Defaults to 60 FPS for thermal stability; suggests a one-tap 80 / 120 FPS ProMotion boost in-game when GPU headroom is plentiful.");
-    cDesc.font = [UIFont systemFontOfSize:12];
-    cDesc.textColor = [UIColor colorWithWhite:0.68 alpha:1.0];
-    cDesc.numberOfLines = 0;
-    self.frameCapDescLabel = cDesc;
-    UIStackView *cStack = [[UIStackView alloc] initWithArrangedSubviews:@[cTitle, cSeg, cDesc]];
-    cStack.axis = UILayoutConstraintAxisVertical;
-    cStack.spacing = 7;
-    UIView *cRow = [self wrapGlassRow:cStack];
-    [page2 addArrangedSubview:cRow];
+    // === TAB 2: 震动与系统 ===
+    // Switch 2 Controller Direct BLE (Joy-Con 2 / Pro 2)
+    UILabel *ns2Title = [UILabel new];
+    ns2Title.text = MCLoc(@"Switch 2 手柄直连 (Joy-Con 2 / Pro 2 BLE)", @"Switch 2 Controller BLE (Joy-Con 2 / Pro 2)");
+    ns2Title.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    ns2Title.textColor = UIColor.whiteColor;
+    ns2Title.numberOfLines = 0;
+    UISwitch *ns2Sw = [UISwitch new];
+    ns2Sw.on = ShimNS2IsEnabled();
+    ns2Sw.onTintColor = [self effectiveAccent];
+    [ns2Sw addTarget:self action:@selector(ns2SwitchChanged:) forControlEvents:UIControlEventValueChanged];
+    self.ns2BleSwitch = ns2Sw;
+    UIStackView *ns2Top = [[UIStackView alloc] initWithArrangedSubviews:@[ns2Title, ns2Sw]];
+    ns2Top.axis = UILayoutConstraintAxisHorizontal;
+    ns2Top.alignment = UIStackViewAlignmentCenter;
+    ns2Top.spacing = 8;
 
-    // Optical-Flow Frame Gen
-    UILabel *fTitle = [UILabel new];
-    fTitle.text = MCLoc(@"全局插帧 (Metal 光流 2×)", @"2× Frame Generation (Metal Optical Flow)");
-    fTitle.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
-    fTitle.textColor = UIColor.whiteColor;
-    UISegmentedControl *fSeg = [[UISegmentedControl alloc] initWithItems:@[
-        MCLoc(@"关闭", @"Off"),
-        MCLoc(@"开启 2×", @"On 2×"),
+    UILabel *ns2Status = [UILabel new];
+    ns2Status.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+    ns2Status.numberOfLines = 0;
+    self.ns2StatusLabel = ns2Status;
+
+    MCGlassButton *ns2Scan = [MCGlassButton buttonWithTitle:MCLoc(@"扫描配对 (长按 SYNC 键)", @"Scan & Pair (Hold SYNC)")
+                                                 symbolName:@"dot.radiowaves.left.and.right"
+                                                      style:MCGlassButtonStylePrimary];
+    ns2Scan.accentColor = [self effectiveAccent];
+    [ns2Scan addTarget:self action:@selector(ns2ScanTapped) forControlEvents:UIControlEventTouchUpInside];
+    self.ns2ScanBtn = ns2Scan;
+
+    MCGlassButton *ns2Bond = [MCGlassButton buttonWithTitle:MCLoc(@"本机配对记忆 (免 SYNC 直连)", @"Host Pairing Memory")
+                                                 symbolName:@"link"
+                                                      style:MCGlassButtonStyleGlass];
+    [ns2Bond addTarget:self action:@selector(ns2BondTapped) forControlEvents:UIControlEventTouchUpInside];
+    self.ns2BondBtn = ns2Bond;
+
+    UISegmentedControl *ns2Grip = [[UISegmentedControl alloc] initWithItems:@[
+        MCLoc(@"自动拼对 (L+R 合一)", @"Auto Pair (L+R)"),
+        MCLoc(@"双人横握 (1P / 2P)", @"Split 2P (Sideways)"),
     ]];
-    fSeg.selectedSegmentTintColor = [self effectiveAccent];
-    [fSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:0.86 alpha:1.0]} forState:UIControlStateNormal];
-    [fSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: UIColor.blackColor} forState:UIControlStateSelected];
-    NSString *curF = [NSUserDefaults.standardUserDefaults stringForKey:@"MCFrameGenMode"] ?: @"off";
-    NSUInteger fIdx = [[self.class frameGenKeys] indexOfObject:curF.lowercaseString];
-    fSeg.selectedSegmentIndex = (fIdx != NSNotFound) ? (NSInteger)fIdx : 0;
-    [fSeg addTarget:self action:@selector(settingsChanged) forControlEvents:UIControlEventValueChanged];
-    self.frameGenSeg = fSeg;
-    UILabel *fDesc = [UILabel new];
-    fDesc.text = MCLoc(@"基于相邻帧亮度光流场合成中间帧，静止 UI 自动防撕裂混合，繁忙时仅跳过合成帧。",
-                       @"Synthesizes mid-frames from luma optical flow with static UI anti-tear blending; drops cleanly under heavy load.");
-    fDesc.font = [UIFont systemFontOfSize:12];
-    fDesc.textColor = [UIColor colorWithWhite:0.68 alpha:1.0];
-    fDesc.numberOfLines = 0;
-    UIStackView *fStack = [[UIStackView alloc] initWithArrangedSubviews:@[fTitle, fSeg, fDesc]];
-    fStack.axis = UILayoutConstraintAxisVertical;
-    fStack.spacing = 7;
-    UIView *fRow = [self wrapGlassRow:fStack];
-    [page2 addArrangedSubview:fRow];
+    ns2Grip.selectedSegmentTintColor = [self effectiveAccent];
+    [ns2Grip setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:0.86 alpha:1.0]} forState:UIControlStateNormal];
+    [ns2Grip setTitleTextAttributes:@{NSForegroundColorAttributeName: UIColor.blackColor} forState:UIControlStateSelected];
+    ns2Grip.selectedSegmentIndex = ShimNS2IsSplitPlayersEnabled() ? 1 : 0;
+    [ns2Grip addTarget:self action:@selector(ns2OptionsChanged) forControlEvents:UIControlEventValueChanged];
+    self.ns2GripSeg = ns2Grip;
+
+    UISegmentedControl *ns2Mouse = [[UISegmentedControl alloc] initWithItems:@[
+        MCLoc(@"贴桌自动鼠标: 开", @"Optical Mouse: On"),
+        MCLoc(@"仅手柄模式", @"Gamepad Only"),
+    ]];
+    ns2Mouse.selectedSegmentTintColor = [self effectiveAccent];
+    [ns2Mouse setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:0.86 alpha:1.0]} forState:UIControlStateNormal];
+    [ns2Mouse setTitleTextAttributes:@{NSForegroundColorAttributeName: UIColor.blackColor} forState:UIControlStateSelected];
+    ns2Mouse.selectedSegmentIndex = ShimNS2IsOpticalMouseEnabled() ? 0 : 1;
+    [ns2Mouse addTarget:self action:@selector(ns2OptionsChanged) forControlEvents:UIControlEventValueChanged];
+    self.ns2MouseSeg = ns2Mouse;
+
+    UISegmentedControl *ns2Abxy = [[UISegmentedControl alloc] initWithItems:@[
+        MCLoc(@"Xbox 键位 (B下A右)", @"Xbox Map (B/A Swap)"),
+        MCLoc(@"任天堂原位 (A右B下)", @"Nintendo Native"),
+    ]];
+    ns2Abxy.selectedSegmentTintColor = [self effectiveAccent];
+    [ns2Abxy setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:0.86 alpha:1.0]} forState:UIControlStateNormal];
+    [ns2Abxy setTitleTextAttributes:@{NSForegroundColorAttributeName: UIColor.blackColor} forState:UIControlStateSelected];
+    ns2Abxy.selectedSegmentIndex = ShimNS2IsSwapABXYEnabled() ? 0 : 1;
+    [ns2Abxy addTarget:self action:@selector(ns2OptionsChanged) forControlEvents:UIControlEventValueChanged];
+    self.ns2AbxySeg = ns2Abxy;
+
+    UILabel *ns2Hint = [UILabel new];
+    ns2Hint.text = MCLoc(@"绕过 iOS 系统蓝牙限制直接连接 Joy-Con 2 / Pro 2：支持单只横握、L+R 自动合体、SL+SR 一键分拆、HD Rumble 2 震动与放平桌面光学鼠标（R/L 左键、ZR/ZL 右键、摇杆滚轮）。设置本机蓝牙地址后，下次只需按手柄任意键即可自动重连。",
+                         @"Direct BLE for Switch 2 Joy-Con 2 & Pro 2: sideways/paired, HD Rumble 2, optical mouse. After setting this device's Bluetooth address (or syncing via Companion), press any button next time to reconnect without holding SYNC.");
+    ns2Hint.font = [UIFont systemFontOfSize:11.5];
+    ns2Hint.textColor = [UIColor colorWithWhite:0.68 alpha:1.0];
+    ns2Hint.numberOfLines = 0;
+
+    UIStackView *ns2Stack = [[UIStackView alloc] initWithArrangedSubviews:@[
+        ns2Top, ns2Status, ns2Scan, ns2Bond, ns2Grip, ns2Mouse, ns2Abxy, ns2Hint
+    ]];
+    ns2Stack.axis = UILayoutConstraintAxisVertical;
+    ns2Stack.spacing = 7;
+    UIView *ns2Row = [self wrapGlassRow:ns2Stack];
+    [page2 addArrangedSubview:ns2Row];
+    [self refreshNS2Section];
 
     // Live PerfHUD Switch
     UILabel *pTitle = [UILabel new];
@@ -1995,21 +2413,65 @@ static UIColor *MCDefaultAccent(void) {
     [page2 addArrangedSubview:updRow];
     [self refreshUpdateRowWithSnapshot:MCCachedUpdateSnapshot()];
 
-    self.tabFocusRows = @[
-        @[preRow, uRow, shRow, tmpRow],
-        @[hRow, dbRow, mRow, saRow, htRow],
-        @[cRow, fRow, pRow, vpRow, hapRow, hapStrRow, langRow, updRow],
+    __weak typeof(self) weakFocusSelf = self;
+    self.tabFocusItems = @[
+        @[
+            [MCFocusRow buttonsRowWithId:@"rec_apply" card:preRow buttons:@[recApplyBtn] firstInCard:YES defaultSub:nil],
+            [MCFocusRow buttonsRowWithId:@"presets" card:preRow buttons:pBtns firstInCard:NO defaultSub:^NSInteger{
+                MCGraphicsSettingsViewController *s = weakFocusSelf;
+                return (s && s.selectedPresetIndex >= 0) ? s.selectedPresetIndex : 0;
+            }],
+            [MCFocusRow segmentRowWithId:@"upscale" card:uRow segment:uSeg firstInCard:YES],
+            [MCFocusRow segmentRowWithId:@"frame_cap" card:cRow segment:cSeg firstInCard:YES],
+            [MCFocusRow segmentRowWithId:@"frame_gen" card:fRow segment:fSeg firstInCard:YES],
+            [MCFocusRow segmentRowWithId:@"sharpness" card:shRow segment:shSeg firstInCard:YES],
+            [MCFocusRow switchRowWithId:@"temporal_passthrough" card:tmpRow toggle:tmpSwitch firstInCard:YES],
+        ],
+        @[
+            [MCFocusRow segmentRowWithId:@"auto_hdr" card:hRow segment:hSeg firstInCard:YES],
+            [MCFocusRow segmentRowWithId:@"deband" card:dbRow segment:dbSeg firstInCard:YES],
+            [MCFocusRow segmentRowWithId:@"ext_mirror" card:mRow segment:mSeg firstInCard:YES],
+            [MCFocusRow buttonsRowWithId:@"open_mirror_window" card:mRow buttons:@[mirBtn] firstInCard:NO defaultSub:nil],
+            [MCFocusRow segmentRowWithId:@"spatial_audio" card:saRow segment:saSeg firstInCard:YES],
+            [MCFocusRow switchRowWithId:@"head_tracking" card:htRow toggle:htSw firstInCard:YES],
+        ],
+        @[
+            [MCFocusRow switchRowWithId:@"ns2_ble" card:ns2Row toggle:ns2Sw firstInCard:YES],
+            [MCFocusRow buttonsRowWithId:@"ns2_scan" card:ns2Row buttons:@[ns2Scan] firstInCard:NO defaultSub:nil],
+            [MCFocusRow buttonsRowWithId:@"ns2_bond" card:ns2Row buttons:@[ns2Bond] firstInCard:NO defaultSub:nil],
+            [MCFocusRow segmentRowWithId:@"ns2_grip" card:ns2Row segment:ns2Grip firstInCard:NO],
+            [MCFocusRow segmentRowWithId:@"ns2_mouse" card:ns2Row segment:ns2Mouse firstInCard:NO],
+            [MCFocusRow segmentRowWithId:@"ns2_abxy" card:ns2Row segment:ns2Abxy firstInCard:NO],
+            [MCFocusRow switchRowWithId:@"perf_hud" card:pRow toggle:pSwitch firstInCard:YES],
+            [MCFocusRow segmentRowWithId:@"vpad_layout" card:vpRow segment:vpSeg firstInCard:YES],
+            [MCFocusRow buttonsRowWithId:@"vpad_actions" card:vpRow buttons:@[vpResetBtn, vpManageBtn] firstInCard:NO defaultSub:nil],
+            [MCFocusRow segmentRowWithId:@"haptics_mode" card:hapRow segment:hapSeg firstInCard:YES],
+            [MCFocusRow segmentRowWithId:@"haptics_strength" card:hapStrRow segment:hsSeg firstInCard:YES],
+            [MCFocusRow segmentRowWithId:@"language" card:langRow segment:langSeg firstInCard:YES],
+            [MCFocusRow segmentRowWithId:@"update_channel" card:updRow segment:upSeg firstInCard:YES],
+            [MCFocusRow buttonsRowWithId:@"update_actions" card:updRow buttons:@[chkBtn, dlBtn] firstInCard:NO defaultSub:nil],
+        ],
     ];
     NSInteger initTab = MAX(0, MIN(2, self.initialTabIndex));
     self.activeTab = initTab;
     self.focusedRow = 0;
-    [self selectTabIndex:initTab];
+    self.focusedSubIndex = 0;
     [self refreshPreviewAndPresetHighlight];
+    [self selectTabIndex:initTab];
+    if (self.initialFocusItemId.length) {
+        NSArray<MCFocusRow *> *avail = [self availableFocusRowsForActiveTab];
+        for (NSInteger i = 0; i < (NSInteger)avail.count; i++) {
+            if ([avail[(NSUInteger)i].itemId isEqualToString:self.initialFocusItemId]) {
+                self.focusedRow = i;
+                break;
+            }
+        }
+    }
     [self refreshFocusHighlight];
 
     UILabel *footer = [UILabel new];
-    footer.text = MCLoc(@"手柄快捷键：LB / RB 切换分类 · ↑↓ 切换行 · ←→ / A 调整选项 · B 关闭",
-                        @"Gamepad: LB / RB Switch Tab · ↑↓ Row · ←→ / A Adjust · B Close");
+    footer.text = MCLoc(@"手柄：LB / RB 切分类 · ↑↓ 逐项移动 · ←→ 选档位/按钮 · A 确认/开关 · B 关闭",
+                        @"Gamepad: LB / RB Tab · ↑↓ Item · ←→ Option · A Confirm/Toggle · B Close");
     footer.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
     footer.textColor = [self effectiveAccent];
     footer.textAlignment = NSTextAlignmentCenter;
@@ -2041,6 +2503,105 @@ static UIColor *MCDefaultAccent(void) {
             self.sheetShadowHost.alpha = 1.0;
         }, nil);
     }
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [self refreshFocusHighlight];
+    NSArray<MCFocusRow *> *avail = [self availableFocusRowsForActiveTab];
+    MCFocusRow *cur = (self.focusedRow >= 0 && self.focusedRow < (NSInteger)avail.count)
+        ? avail[(NSUInteger)self.focusedRow] : nil;
+    MCScrollFocusedRowToVisible(self.scrollView, cur, self.focusedSubIndex, (self.focusedRow == 0), NO);
+}
+
+- (void)onNS2StatusChanged:(NSNotification *)n {
+    (void)n;
+    [self refreshNS2Section];
+}
+
+- (void)refreshNS2Section {
+    BOOL en = ShimNS2IsEnabled();
+    BOOL conn = ShimNS2IsConnected();
+    if (self.ns2BleSwitch) self.ns2BleSwitch.on = en;
+    if (self.ns2GripSeg) self.ns2GripSeg.selectedSegmentIndex = ShimNS2IsSplitPlayersEnabled() ? 1 : 0;
+    if (self.ns2MouseSeg) self.ns2MouseSeg.selectedSegmentIndex = ShimNS2IsOpticalMouseEnabled() ? 0 : 1;
+    if (self.ns2AbxySeg) self.ns2AbxySeg.selectedSegmentIndex = ShimNS2IsSwapABXYEnabled() ? 0 : 1;
+    if (self.ns2StatusLabel) {
+        self.ns2StatusLabel.text = ShimNS2StatusSummary();
+        self.ns2StatusLabel.textColor = conn
+            ? [self effectiveAccent]
+            : (en ? [UIColor colorWithWhite:0.84 alpha:1.0] : [UIColor colorWithWhite:0.65 alpha:1.0]);
+    }
+    if (self.ns2ScanBtn) {
+        [self.ns2ScanBtn setTitleText:conn
+            ? MCLoc(@"继续扫描另一只 (长按 SYNC)", @"Scan Partner Joy-Con (Hold SYNC)")
+            : MCLoc(@"扫描配对 (长按 SYNC 键)", @"Scan & Pair (Hold SYNC)")
+                           symbolName:@"dot.radiowaves.left.and.right"];
+    }
+    if (self.ns2BondBtn) {
+        NSString *bondHost = ShimNS2BondHostAddress();
+        NSString *bondTitle = bondHost.length
+            ? [NSString stringWithFormat:MCLoc(@"已记住本机 (%@) · 按任意键直连", @"Host Bonded (%@) · Button Wake"), bondHost]
+            : MCLoc(@"设置本机蓝牙地址 (免按 SYNC 重连)", @"Set Device Bluetooth MAC (Auto-Wake)");
+        [self.ns2BondBtn setTitleText:bondTitle
+                           symbolName:(bondHost.length ? @"checkmark.circle.fill" : @"link")];
+    }
+}
+
+- (void)ns2SwitchChanged:(UISwitch *)sender {
+    ShimNS2SetEnabled(sender.isOn);
+    [self refreshNS2Section];
+}
+
+- (void)ns2ScanTapped {
+    MCHapticImpact(UIImpactFeedbackStyleMedium);
+    if (!ShimNS2IsEnabled()) ShimNS2SetEnabled(YES);
+    ShimNS2ScanNow();
+    [self refreshNS2Section];
+}
+
+- (void)ns2BondTapped {
+    MCHapticImpact(UIImpactFeedbackStyleLight);
+    NSString *current = ShimNS2BondHostAddress();
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:MCLoc(@"本机配对记忆 (Switch 2 手柄)", @"Host Pairing Memory (Switch 2)")
+                                                                message:MCLoc(@"填入本台 iPhone / iPad 的蓝牙地址后，Joy-Con 2 / Pro 2 首次长按 SYNC 连上时会自动记住本机，之后无需每次再按导轨 SYNC，按任意键即可自动重连。\n查看路径：iOS 设置 → 通用 → 关于本机 → 蓝牙；也可连接电脑端 Companion 通过 USB 自动同步。",
+                                                                              @"Enter this iPhone/iPad Bluetooth MAC address (Settings → General → About → Bluetooth), or auto-sync via USB Companion. Once paired via SYNC, pressing any button wakes and reconnects automatically.")
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"aa:bb:cc:dd:ee:ff";
+        tf.text = current;
+        tf.autocorrectionType = UITextAutocorrectionTypeNo;
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+    }];
+    __weak typeof(self) weakSelf = self;
+    [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"保存并应用", @"Save") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+        NSString *val = ac.textFields.firstObject.text ?: @"";
+        if (!ShimNS2SetBondHostAddress(val)) {
+            UIAlertController *errAc = [UIAlertController alertControllerWithTitle:MCLoc(@"蓝牙地址格式无效", @"Invalid Bluetooth MAC")
+                                                                           message:MCLoc(@"请输入形如 xx:xx:xx:xx:xx:xx 的 6 字节十六进制蓝牙地址。", @"Please enter a 6-byte hex address such as xx:xx:xx:xx:xx:xx.")
+                                                                    preferredStyle:UIAlertControllerStyleAlert];
+            [errAc addAction:[UIAlertAction actionWithTitle:MCLoc(@"好", @"OK") style:UIAlertActionStyleDefault handler:nil]];
+            [weakSelf presentViewController:errAc animated:YES completion:nil];
+            return;
+        }
+        [weakSelf refreshNS2Section];
+    }]];
+    if (current.length) {
+        [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"清除记忆", @"Clear") style:UIAlertActionStyleDestructive handler:^(__unused UIAlertAction *a) {
+            ShimNS2SetBondHostAddress(@"");
+            [weakSelf refreshNS2Section];
+        }]];
+    }
+    [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)ns2OptionsChanged {
+    ShimNS2SetSplitPlayersEnabled(self.ns2GripSeg.selectedSegmentIndex == 1);
+    ShimNS2SetOpticalMouseEnabled(self.ns2MouseSeg.selectedSegmentIndex == 0);
+    ShimNS2SetSwapABXYEnabled(self.ns2AbxySeg.selectedSegmentIndex == 0);
+    [self refreshNS2Section];
 }
 
 - (void)onDisplaySnapshotChanged:(NSNotification *)n {
@@ -2081,12 +2642,16 @@ static UIColor *MCDefaultAccent(void) {
 - (void)selectTabIndex:(NSInteger)idx {
     NSInteger n = (NSInteger)self.tabPages.count;
     if (n <= 0) return;
-    NSInteger clamped = (idx + n) % n;
+    NSInteger clamped = MAX(0, MIN(n - 1, idx));
     self.activeTab = clamped;
     self.tabSeg.selectedSegmentIndex = clamped;
     self.focusedRow = 0;
+    self.focusedSubIndex = 0;
     for (NSInteger i = 0; i < n; i++) {
         self.tabPages[(NSUInteger)i].hidden = (i != clamped);
+    }
+    if (self.scrollView) {
+        self.scrollView.contentOffset = CGPointZero;
     }
     [self refreshFocusHighlight];
 }
@@ -2119,13 +2684,11 @@ static UIColor *MCDefaultAccent(void) {
         self.frameCapSeg.selectedSegmentIndex = 4; // 120 FPS
         self.frameGenSeg.selectedSegmentIndex = 0; // off
     } else if (idx == 1) {
-        self.upscaleSeg.selectedSegmentIndex = 1; // off
-        self.sharpnessSeg.selectedSegmentIndex = 0;
+        // Preserve user's chosen upscale & sharpness so 60->120 combines freely with upscale
         self.frameCapSeg.selectedSegmentIndex = 2; // 60
         self.frameGenSeg.selectedSegmentIndex = 1; // 2x
     } else if (idx == 2) {
-        self.upscaleSeg.selectedSegmentIndex = 1; // off
-        self.sharpnessSeg.selectedSegmentIndex = 0;
+        // Preserve user's chosen upscale & sharpness so 30->60 combines freely with upscale
         self.frameCapSeg.selectedSegmentIndex = 1; // 30
         self.frameGenSeg.selectedSegmentIndex = 1; // 2x
     } else if (idx == 3) {
@@ -2146,10 +2709,10 @@ static UIColor *MCDefaultAccent(void) {
     NSInteger h = self.autoHdrSeg.selectedSegmentIndex;
 
     NSInteger matchPreset = -1;
-    if (u == 1 && c == 0 && f == 0) matchPreset = 0;
-    else if (u == 1 && c == 2 && f == 1) matchPreset = 1;
-    else if (u == 1 && c == 1 && f == 1) matchPreset = 2;
+    if (u == 1 && c == 4 && f == 0) matchPreset = 0;
     else if (u == 3 && c == 2 && f == 1) matchPreset = 3;
+    else if (c == 2 && f == 1) matchPreset = 1;
+    else if (c == 1 && f == 1) matchPreset = 2;
     self.selectedPresetIndex = (matchPreset >= 0) ? matchPreset : self.selectedPresetIndex;
 
     for (NSInteger i = 0; i < (NSInteger)self.presetButtons.count; i++) {
@@ -2161,8 +2724,24 @@ static UIColor *MCDefaultAccent(void) {
         : (u == 3 ? MCLoc(@"MetalFX 平衡67%", @"MetalFX Bal 67%")
         : (u == 4 ? MCLoc(@"MetalFX 性能50%", @"MetalFX Perf 50%") : MCLoc(@"原生渲染", @"Native"))));
     NSString *shTxt = (sh == 2) ? MCLoc(@"+RCAS高", @"+RCAS Hi") : (sh == 1 ? MCLoc(@"+RCAS中", @"+RCAS Med") : @"");
-    NSString *cTxt = (c == 1) ? MCLoc(@"锁 30 帧", @"Cap 30") : (c == 2 ? MCLoc(@"锁 60 帧", @"Cap 60") : MCLoc(@"不限帧", @"Uncapped"));
-    NSString *fTxt = (f == 1) ? (c == 1 ? MCLoc(@"光流2×→60", @"OF 2×→60") : (c == 2 ? MCLoc(@"光流2×→120", @"OF 2×→120") : MCLoc(@"自适应2×", @"Auto 2×"))) : MCLoc(@"插帧关", @"FG Off");
+    NSString *cTxt = (c == 1) ? MCLoc(@"锁 30 帧", @"Cap 30")
+        : (c == 2 ? MCLoc(@"锁 60 帧", @"Cap 60")
+        : (c == 3 ? MCLoc(@"锁 80 帧", @"Cap 80")
+        : (c == 4 ? MCLoc(@"锁 120 帧", @"Cap 120") : MCLoc(@"智能帧率", @"Auto FPS"))));
+    NSString *fTxt = (f == 1)
+        ? (c == 1 ? MCLoc(@"光流2×→60", @"OF 2×→60")
+        : (c == 2 ? MCLoc(@"光流2×→120", @"OF 2×→120")
+        : ((c == 3 || c == 4) ? MCLoc(@"2×待命(80/120直出)", @"2× Standby") : MCLoc(@"自适应2×", @"Auto 2×"))))
+        : MCLoc(@"插帧关", @"FG Off");
+    if (self.frameGenDescLabel) {
+        if (f == 1 && (c == 3 || c == 4)) {
+            self.frameGenDescLabel.text = MCLoc(@"当前锁帧为 80 / 120 FPS（已接近或达到屏幕上限），插帧已自动旁路直出；改选「自动 / 30 / 60」即可实时介入 2× 插帧。",
+                                                @"Cap is 80 / 120 FPS so 2× FG is automatically bypassed; switch Cap to Auto / 30 / 60 to engage 2× interpolation.");
+        } else {
+            self.frameGenDescLabel.text = MCLoc(@"可与任意超分档位自由组合（如 67% 超分 + 锁 30/60 + 2× 插帧）；基于相邻帧光流合成中间帧，繁忙时仅跳过合成帧。",
+                                                @"Combines freely with any upscale tier; synthesizes mid-frames via optical flow and drops cleanly under heavy load.");
+        }
+    }
     NSString *hTxt = (h == 1) ? @"NHDR" : (h == 2 ? @"Pumbo" : (h == 3 ? @"BT.2446A" : MCLoc(@"HDR关", @"HDR Off")));
     NSInteger sa = self.spatialAudioSeg.selectedSegmentIndex;
     NSString *saTxt = (sa == 0) ? MCLoc(@"空间自动", @"Spatial Auto") : (sa == 1 ? MCLoc(@"原生7.1", @"7.1 Native") : @"2.0");
@@ -2412,166 +2991,206 @@ static UIColor *MCDefaultAccent(void) {
 
 - (void)manageVPadOverridesTapped {
     NSArray<NSDictionary *> *ovList = ShimVirtualPadListGameOverrides();
-    UIAlertController *ac = [UIAlertController
-        alertControllerWithTitle:MCLoc(@"单独配置虚拟手柄的游戏", @"Per-Game Virtual Gamepad Layouts")
-                       message:ovList.count
-                           ? MCLoc(@"以下游戏拥有独立的手柄键位/风格（修改全局设置不会覆盖它们）。点击任意一项可恢复跟随全局默认：",
-                                   @"These games use their own independent gamepad layout/style. Tap one to restore global inheritance:")
-                           : MCLoc(@"暂无单独配置的游戏，目前所有游戏都继承上方全局默认布局。\n\n在游戏内打开「编辑按键布局」→ 点击左上角「全局默认」即可为当前游戏创建独立布局。",
-                                   @"No per-game overrides yet; all games currently follow the Global Default.\n\nOpen Edit Pad Layout inside any game and toggle to Per-Game to fork a custom layout.")
-                preferredStyle:UIAlertControllerStyleActionSheet];
+    __weak typeof(self) weakSelf = self;
+    NSMutableArray<MCActionMenuItem *> *items = [NSMutableArray new];
     for (NSDictionary *entry in ovList) {
         NSString *gid = entry[@"gameId"] ?: @"";
         NSString *gName = entry[@"gameName"] ?: gid;
         NSString *st = [entry[@"layoutStyle"] ?: @"xbox" uppercaseString];
         NSInteger cnt = [entry[@"customCount"] integerValue];
-        NSString *lbl = [NSString stringWithFormat:
-            MCLoc(@"%@ · %@ (%ld 键调整) → 恢复跟随全局", @"%@ · %@ (%ld custom) → Follow Global"),
-            gName, st, (long)cnt];
-        [ac addAction:[UIAlertAction actionWithTitle:lbl style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *act) {
+        NSString *sub = [NSString stringWithFormat:
+            MCLoc(@"%@ · %ld 键自定义 → 按 A 恢复跟随全局", @"%@ · %ld custom → Press A to Follow Global"),
+            st, (long)cnt];
+        [items addObject:[MCActionMenuItem itemWithTitle:gName
+                                                subtitle:sub
+                                              symbolName:@"gamecontroller"
+                                             destructive:NO
+                                                 handler:^{
             ShimVirtualPadClearGameOverride(gid);
-            [self refreshVPadProfileStatus];
-            if (self.onSettingsChanged) self.onSettingsChanged();
+            [weakSelf refreshVPadProfileStatus];
+            [weakSelf refreshFocusHighlight];
+            if (weakSelf.onSettingsChanged) weakSelf.onSettingsChanged();
         }]];
     }
     if (ovList.count > 1) {
-        [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"全部恢复跟随全局", @"Clear All Overrides")
-                                               style:UIAlertActionStyleDestructive
-                                             handler:^(__unused UIAlertAction *act) {
+        [items addObject:[MCActionMenuItem itemWithTitle:MCLoc(@"全部恢复跟随全局", @"Clear All Overrides")
+                                                subtitle:MCLoc(@"移除所有游戏的独立手柄配置", @"Reset all per-game custom pad profiles")
+                                              symbolName:@"arrow.counterclockwise"
+                                             destructive:YES
+                                                 handler:^{
             ShimVirtualPadClearAllGameOverrides();
-            [self refreshVPadProfileStatus];
-            if (self.onSettingsChanged) self.onSettingsChanged();
+            [weakSelf refreshVPadProfileStatus];
+            [weakSelf refreshFocusHighlight];
+            if (weakSelf.onSettingsChanged) weakSelf.onSettingsChanged();
         }]];
     }
-    [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"关闭", @"Close") style:UIAlertActionStyleCancel handler:nil]];
-    if (ac.popoverPresentationController && self.vpadManageOverridesBtn) {
-        ac.popoverPresentationController.sourceView = self.vpadManageOverridesBtn;
-        ac.popoverPresentationController.sourceRect = self.vpadManageOverridesBtn.bounds;
+    [items addObject:[MCActionMenuItem itemWithTitle:MCLoc(@"返回控制中心", @"Back to Control Center")
+                                            subtitle:ovList.count ? nil : MCLoc(@"暂无单独配置的游戏，所有游戏均继承全局默认布局", @"No per-game overrides yet; all games follow Global Default")
+                                          symbolName:@"xmark.circle"
+                                         destructive:NO
+                                             handler:^{}]];
+
+    MCActionMenuViewController *menu = [MCActionMenuViewController new];
+    menu.menuTitle = MCLoc(@"单独配置虚拟手柄的游戏", @"Per-Game Virtual Gamepad Layouts");
+    menu.menuSubtitle = ovList.count
+        ? MCLoc(@"↑↓ 选择游戏 · A 恢复跟随全局 · B 返回", @"↑↓ Select · A Restore Global · B Back")
+        : MCLoc(@"在游戏内打开「编辑按键布局」切换为「仅此游戏」即可创建独立配置", @"Toggle Per-Game inside in-game Edit Pad Layout to create an override");
+    menu.items = items;
+    menu.modalPresentationStyle = UIModalPresentationFormSheet;
+    [self presentViewController:menu animated:YES completion:nil];
+}
+
+- (NSArray<MCFocusRow *> *)allFocusRowsAcrossTabs {
+    NSMutableArray<MCFocusRow *> *all = [NSMutableArray new];
+    for (NSArray<MCFocusRow *> *tab in self.tabFocusItems) {
+        [all addObjectsFromArray:tab];
     }
-    [self presentViewController:ac animated:YES completion:nil];
+    return all;
+}
+
+- (NSArray<MCFocusRow *> *)availableFocusRowsForActiveTab {
+    if (self.activeTab < 0 || self.activeTab >= (NSInteger)self.tabFocusItems.count) return @[];
+    NSMutableArray<MCFocusRow *> *avail = [NSMutableArray new];
+    for (MCFocusRow *r in self.tabFocusItems[(NSUInteger)self.activeTab]) {
+        if (MCFocusRowIsAvailable(r, self.scrollView)) {
+            [avail addObject:r];
+        }
+    }
+    return avail;
 }
 
 - (void)refreshFocusHighlight {
     BOOL hasHW = [[MCGamepadNavigator shared] isHardwareNavigationActive];
-    NSArray<UIView *> *rows = (self.activeTab < (NSInteger)self.tabFocusRows.count)
-        ? self.tabFocusRows[(NSUInteger)self.activeTab] : @[];
-    for (NSInteger t = 0; t < (NSInteger)self.tabFocusRows.count; t++) {
-        for (MCGlassSurfaceView *box in self.tabFocusRows[(NSUInteger)t]) {
-            [box setBorderColor:[UIColor colorWithWhite:1.0 alpha:0.16] width:0.5];
-        }
+    NSArray<MCFocusRow *> *avail = [self availableFocusRowsForActiveTab];
+    if (avail.count > 0) {
+        self.focusedRow = MAX(0, MIN((NSInteger)avail.count - 1, self.focusedRow));
+    } else {
+        self.focusedRow = 0;
     }
-    for (NSInteger i = 0; i < (NSInteger)rows.count; i++) {
-        MCGlassSurfaceView *box = (MCGlassSurfaceView *)rows[(NSUInteger)i];
-        BOOL focused = hasHW && (i == self.focusedRow);
-        [box setBorderColor:focused ? [self effectiveAccent] : [UIColor colorWithWhite:1.0 alpha:0.16]
-                      width:focused ? 2.0 : 0.5];
+    MCFocusRow *cur = (avail.count > 0) ? avail[(NSUInteger)self.focusedRow] : nil;
+    if (cur && cur.kind == MCFocusRowKindButtons) {
+        NSArray<MCGlassButton *> *btns = MCFocusRowActiveButtons(cur, self.scrollView);
+        self.focusedSubIndex = btns.count ? MAX(0, MIN((NSInteger)btns.count - 1, self.focusedSubIndex)) : 0;
+    } else {
+        self.focusedSubIndex = 0;
     }
+    MCApplyFocusAppearanceToRows([self allFocusRowsAcrossTabs], cur, self.focusedSubIndex, self.scrollView, hasHW, [self effectiveAccent]);
 }
 
 - (void)handleGamepadAction:(MCGamepadAction)action {
     if (action == MCGamepadActionLB) {
-        MCHapticSelection();
-        [self selectTabIndex:self.activeTab - 1];
+        if (self.activeTab > 0) {
+            MCHapticSelection();
+            [self selectTabIndex:self.activeTab - 1];
+        }
         return;
     } else if (action == MCGamepadActionRB) {
-        MCHapticSelection();
-        [self selectTabIndex:self.activeTab + 1];
-        return;
-    }
-    NSArray<UIView *> *rows = (self.activeTab < (NSInteger)self.tabFocusRows.count)
-        ? self.tabFocusRows[(NSUInteger)self.activeTab] : @[];
-    NSInteger count = MAX(1, (NSInteger)rows.count);
-    if (action == MCGamepadActionUp) {
-        self.focusedRow = (self.focusedRow - 1 + count) % count;
-        MCHapticSelection();
-        [self refreshFocusHighlight];
-    } else if (action == MCGamepadActionDown) {
-        self.focusedRow = (self.focusedRow + 1) % count;
-        MCHapticSelection();
-        [self refreshFocusHighlight];
-    } else if (action == MCGamepadActionLeft || action == MCGamepadActionRight || action == MCGamepadActionConfirm) {
-        NSInteger step = (action == MCGamepadActionLeft) ? -1 : 1;
-        if (self.activeTab == 0) {
-            if (self.focusedRow == 0) {
-                if (action == MCGamepadActionConfirm) {
-                    [self applyDeviceRecommendation];
-                    return;
-                }
-                NSInteger np = (NSInteger)self.presetButtons.count;
-                NSInteger nextP = (self.selectedPresetIndex + step + np) % np;
-                [self applyPresetAtIndex:nextP];
-                return;
-            } else if (self.focusedRow == 1) {
-                NSInteger n = self.upscaleSeg.numberOfSegments;
-                self.upscaleSeg.selectedSegmentIndex = (self.upscaleSeg.selectedSegmentIndex + step + n) % n;
-            } else if (self.focusedRow == 2) {
-                NSInteger n = self.sharpnessSeg.numberOfSegments;
-                self.sharpnessSeg.selectedSegmentIndex = (self.sharpnessSeg.selectedSegmentIndex + step + n) % n;
-            } else if (self.focusedRow == 3) {
-                self.temporalPassthroughSwitch.on = !self.temporalPassthroughSwitch.on;
-            }
-        } else if (self.activeTab == 1) {
-            if (self.focusedRow == 0) {
-                NSInteger n = self.autoHdrSeg.numberOfSegments;
-                self.autoHdrSeg.selectedSegmentIndex = (self.autoHdrSeg.selectedSegmentIndex + step + n) % n;
-            } else if (self.focusedRow == 1) {
-                NSInteger n = self.debandSeg.numberOfSegments;
-                self.debandSeg.selectedSegmentIndex = (self.debandSeg.selectedSegmentIndex + step + n) % n;
-            } else if (self.focusedRow == 2) {
-                NSInteger n = self.extMirrorSeg.numberOfSegments;
-                self.extMirrorSeg.selectedSegmentIndex = (self.extMirrorSeg.selectedSegmentIndex + step + n) % n;
-            } else if (self.focusedRow == 3) {
-                NSInteger n = self.spatialAudioSeg.numberOfSegments;
-                self.spatialAudioSeg.selectedSegmentIndex = (self.spatialAudioSeg.selectedSegmentIndex + step + n) % n;
-            } else if (self.focusedRow == 4) {
-                self.headTrackingSwitch.on = !self.headTrackingSwitch.on;
-            }
-        } else if (self.activeTab == 2) {
-            if (self.focusedRow == 0) {
-                NSInteger n = self.frameCapSeg.numberOfSegments;
-                self.frameCapSeg.selectedSegmentIndex = (self.frameCapSeg.selectedSegmentIndex + step + n) % n;
-            } else if (self.focusedRow == 1) {
-                NSInteger n = self.frameGenSeg.numberOfSegments;
-                self.frameGenSeg.selectedSegmentIndex = (self.frameGenSeg.selectedSegmentIndex + step + n) % n;
-            } else if (self.focusedRow == 2) {
-                self.perfHudSwitch.on = !self.perfHudSwitch.on;
-            } else if (self.focusedRow == 3) {
-                NSInteger n = self.vpadLayoutSeg.numberOfSegments;
-                self.vpadLayoutSeg.selectedSegmentIndex = (self.vpadLayoutSeg.selectedSegmentIndex + step + n) % n;
-            } else if (self.focusedRow == 4) {
-                NSInteger n = self.hapticsModeSeg.numberOfSegments;
-                self.hapticsModeSeg.selectedSegmentIndex = (self.hapticsModeSeg.selectedSegmentIndex + step + n) % n;
-            } else if (self.focusedRow == 5) {
-                NSInteger n = self.hapticsStrengthSeg.numberOfSegments;
-                self.hapticsStrengthSeg.selectedSegmentIndex = (self.hapticsStrengthSeg.selectedSegmentIndex + step + n) % n;
-            } else if (self.focusedRow == 6) {
-                NSInteger n = self.languageSeg.numberOfSegments;
-                self.languageSeg.selectedSegmentIndex = (self.languageSeg.selectedSegmentIndex + step + n) % n;
-                MCHapticSelection();
-                [self languageSegmentChanged:self.languageSeg];
-                return;
-            } else if (self.focusedRow == 7) {
-                if (action == MCGamepadActionConfirm) {
-                    MCHapticSelection();
-                    if (!self.updateOpenBtn.hidden) {
-                        [self openUpdateDownloadTapped];
-                    } else {
-                        [self checkUpdatesTapped];
-                    }
-                    return;
-                }
-                NSInteger n = self.updateChannelSeg.numberOfSegments;
-                self.updateChannelSeg.selectedSegmentIndex = (self.updateChannelSeg.selectedSegmentIndex + step + n) % n;
-                MCHapticSelection();
-                [self updateChannelChanged:self.updateChannelSeg];
-                return;
-            }
+        if (self.activeTab + 1 < (NSInteger)self.tabPages.count) {
+            MCHapticSelection();
+            [self selectTabIndex:self.activeTab + 1];
         }
-        MCHapticSelection();
-        [self settingsChanged];
+        return;
     } else if (action == MCGamepadActionBack || action == MCGamepadActionMenu) {
         [self closeModal];
+        return;
     }
+
+    NSArray<MCFocusRow *> *avail = [self availableFocusRowsForActiveTab];
+    if (!avail.count) return;
+    self.focusedRow = MAX(0, MIN((NSInteger)avail.count - 1, self.focusedRow));
+
+    if (action == MCGamepadActionUp) {
+        if (self.focusedRow > 0) {
+            self.focusedRow -= 1;
+            MCFocusRow *nextRow = avail[(NSUInteger)self.focusedRow];
+            self.focusedSubIndex = nextRow.defaultSubIndexBlock ? nextRow.defaultSubIndexBlock() : 0;
+            MCHapticSelection();
+            [self refreshFocusHighlight];
+            MCScrollFocusedRowToVisible(self.scrollView, nextRow, self.focusedSubIndex, (self.focusedRow == 0), YES);
+        }
+        return;
+    } else if (action == MCGamepadActionDown) {
+        if (self.focusedRow + 1 < (NSInteger)avail.count) {
+            self.focusedRow += 1;
+            MCFocusRow *nextRow = avail[(NSUInteger)self.focusedRow];
+            self.focusedSubIndex = nextRow.defaultSubIndexBlock ? nextRow.defaultSubIndexBlock() : 0;
+            MCHapticSelection();
+            [self refreshFocusHighlight];
+            MCScrollFocusedRowToVisible(self.scrollView, nextRow, self.focusedSubIndex, NO, YES);
+        }
+        return;
+    }
+
+    MCFocusRow *cur = avail[(NSUInteger)self.focusedRow];
+    if (cur.kind == MCFocusRowKindButtons) {
+        NSArray<MCGlassButton *> *btns = MCFocusRowActiveButtons(cur, self.scrollView);
+        if (!btns.count) return;
+        self.focusedSubIndex = MAX(0, MIN((NSInteger)btns.count - 1, self.focusedSubIndex));
+        if (action == MCGamepadActionLeft) {
+            if (self.focusedSubIndex > 0) {
+                self.focusedSubIndex -= 1;
+                MCHapticSelection();
+                [self refreshFocusHighlight];
+                MCScrollFocusedRowToVisible(self.scrollView, cur, self.focusedSubIndex, (self.focusedRow == 0), YES);
+            }
+        } else if (action == MCGamepadActionRight) {
+            if (self.focusedSubIndex + 1 < (NSInteger)btns.count) {
+                self.focusedSubIndex += 1;
+                MCHapticSelection();
+                [self refreshFocusHighlight];
+                MCScrollFocusedRowToVisible(self.scrollView, cur, self.focusedSubIndex, (self.focusedRow == 0), YES);
+            }
+        } else if (action == MCGamepadActionConfirm) {
+            MCHapticImpact(UIImpactFeedbackStyleLight);
+            [btns[(NSUInteger)self.focusedSubIndex] sendActionsForControlEvents:UIControlEventTouchUpInside];
+            [self refreshFocusHighlight];
+        }
+    } else if (cur.kind == MCFocusRowKindSegment && cur.segment) {
+        UISegmentedControl *seg = cur.segment;
+        NSInteger n = (NSInteger)seg.numberOfSegments;
+        if (n <= 0) return;
+        NSInteger curIdx = MAX(0, MIN(n - 1, seg.selectedSegmentIndex));
+        NSInteger nextIdx = curIdx;
+        if (action == MCGamepadActionLeft) {
+            nextIdx = MAX(0, curIdx - 1);
+        } else if (action == MCGamepadActionRight) {
+            nextIdx = MIN(n - 1, curIdx + 1);
+        } else if (action == MCGamepadActionConfirm) {
+            nextIdx = (curIdx + 1) % n;
+        }
+        if (nextIdx != curIdx) {
+            seg.selectedSegmentIndex = nextIdx;
+            MCHapticSelection();
+            [seg sendActionsForControlEvents:UIControlEventValueChanged];
+            [self refreshFocusHighlight];
+            NSArray<MCFocusRow *> *postAvail = [self availableFocusRowsForActiveTab];
+            if (self.focusedRow < (NSInteger)postAvail.count) {
+                MCScrollFocusedRowToVisible(self.scrollView, postAvail[(NSUInteger)self.focusedRow], self.focusedSubIndex, (self.focusedRow == 0), YES);
+            }
+        }
+    } else if (cur.kind == MCFocusRowKindSwitch && cur.toggleSwitch) {
+        UISwitch *sw = cur.toggleSwitch;
+        BOOL curOn = sw.isOn;
+        BOOL nextOn = curOn;
+        if (action == MCGamepadActionConfirm) nextOn = !curOn;
+        else if (action == MCGamepadActionLeft) nextOn = NO;
+        else if (action == MCGamepadActionRight) nextOn = YES;
+        if (nextOn != curOn) {
+            [sw setOn:nextOn animated:YES];
+            MCHapticSelection();
+            [sw sendActionsForControlEvents:UIControlEventValueChanged];
+            [self refreshFocusHighlight];
+        }
+    }
+}
+
+- (NSDictionary *)debugGamepadFocusSnapshot {
+    return MCBuildFocusSnapshot(@"control_center",
+                                self.activeTab,
+                                [self availableFocusRowsForActiveTab],
+                                self.focusedRow,
+                                self.focusedSubIndex,
+                                self.scrollView);
 }
 
 - (void)refreshUpdateRowWithSnapshot:(NSDictionary *)snap {
@@ -2949,6 +3568,18 @@ static UIColor *MCDefaultAccent(void) {
     }
 }
 
+- (NSDictionary *)debugGamepadFocusSnapshot {
+    BOOL running = MCLanServerIsRunning();
+    NSString *fid = (self.focusedBtnIndex == 1 && running) ? @"copy_url" : @"toggle_server";
+    return @{
+        @"screen": @"lan_companion",
+        @"server_running": @(running),
+        @"focused_row": @(self.focusedBtnIndex),
+        @"focused_id": fid,
+        @"is_visible_in_scroll": @YES,
+    };
+}
+
 - (void)closeModal {
     [self dismissViewControllerAnimated:YES completion:nil];
 }
@@ -2969,16 +3600,23 @@ static NSString *MCSaveFormatByteCount(unsigned long long bytes) {
 @property (nonatomic, strong) MCGlassSurfaceView *sheetContainer;
 @property (nonatomic, strong) NSLayoutConstraint *sheetWidthConstraint;
 @property (nonatomic, strong) MCStatusChipView *gameChip;
+@property (nonatomic, strong) UIScrollView *scrollView;
 @property (nonatomic, strong) MCGlassSurfaceView *shieldCard;
+@property (nonatomic, strong) MCGlassSurfaceView *channelCard;
 @property (nonatomic, strong) UILabel *shieldTitleLabel;
 @property (nonatomic, strong) UILabel *shieldDetailLabel;
 @property (nonatomic, strong) MCGlassButton *crashClearBtn;
+@property (nonatomic, strong) MCGlassButton *backupBtn;
+@property (nonatomic, strong) MCGlassButton *syncBtn;
 @property (nonatomic, strong) UISegmentedControl *channelSeg;
 @property (nonatomic, strong) UILabel *channelDescLabel;
 @property (nonatomic, strong) MCGlassButton *channelPrimaryBtn;
 @property (nonatomic, strong) MCGlassButton *channelSecondaryBtn;
 @property (nonatomic, strong) UIStackView *snapshotsStack;
 @property (nonatomic, strong) NSMutableArray<NSString *> *displayedSnapshotIds;
+@property (nonatomic, strong) NSMutableArray<MCFocusRow *> *focusRows;
+@property (nonatomic) NSInteger focusedRow;
+@property (nonatomic) NSInteger focusedSubIndex;
 @end
 
 @implementation MCSaveVaultViewController
@@ -3011,7 +3649,13 @@ static NSString *MCSaveFormatByteCount(unsigned long long bytes) {
     [super viewDidLoad];
     self.controllerUserInteractionEnabled = NO;
     self.displayedSnapshotIds = [NSMutableArray new];
+    self.focusRows = [NSMutableArray new];
     self.view.backgroundColor = UIColor.clearColor;
+
+    [NSNotificationCenter.defaultCenter addObserver:self
+                                           selector:@selector(refreshFocusHighlight)
+                                               name:MCInputDeviceStateDidChangeNotification
+                                             object:nil];
 
     [NSNotificationCenter.defaultCenter addObserver:self
                                            selector:@selector(onCloudUpdate:)
@@ -3085,6 +3729,7 @@ static NSString *MCSaveFormatByteCount(unsigned long long bytes) {
     scroll.translatesAutoresizingMaskIntoConstraints = NO;
     scroll.alwaysBounceVertical = YES;
     [sc addSubview:scroll];
+    self.scrollView = scroll;
 
     UIStackView *stack = [UIStackView new];
     stack.translatesAutoresizingMaskIntoConstraints = NO;
@@ -3147,12 +3792,14 @@ static NSString *MCSaveFormatByteCount(unsigned long long bytes) {
                                                         style:MCGlassButtonStylePrimary];
     backupBtn.accentColor = [self effectiveAccent];
     [backupBtn addTarget:self action:@selector(backupNowTapped) forControlEvents:UIControlEventTouchUpInside];
+    self.backupBtn = backupBtn;
 
     MCGlassButton *syncBtn = [MCGlassButton buttonWithTitle:MCLoc(@"立即同步", @"Sync Now")
                                                  symbolName:@"arrow.triangle.2.circlepath"
                                                       style:MCGlassButtonStyleGlass];
     syncBtn.accentColor = [self effectiveAccent];
     [syncBtn addTarget:self action:@selector(syncNowTapped) forControlEvents:UIControlEventTouchUpInside];
+    self.syncBtn = syncBtn;
 
     UIStackView *btnRow = [[UIStackView alloc] initWithArrangedSubviews:@[backupBtn, syncBtn]];
     btnRow.axis = UILayoutConstraintAxisHorizontal;
@@ -3209,9 +3856,11 @@ static NSString *MCSaveFormatByteCount(unsigned long long bytes) {
     UIStackView *chInner = [[UIStackView alloc] initWithArrangedSubviews:@[chTitle, chSeg, chDesc, chBtnRow]];
     chInner.axis = UILayoutConstraintAxisVertical;
     chInner.spacing = 6;
-    [stack addArrangedSubview:[self wrapGlassCard:chInner
-                                             tint:[UIColor colorWithWhite:1.0 alpha:0.06]
-                                           border:[UIColor colorWithWhite:1.0 alpha:0.14]]];
+    MCGlassSurfaceView *chCard = (MCGlassSurfaceView *)[self wrapGlassCard:chInner
+                                                                      tint:[UIColor colorWithWhite:1.0 alpha:0.06]
+                                                                    border:[UIColor colorWithWhite:1.0 alpha:0.14]];
+    self.channelCard = chCard;
+    [stack addArrangedSubview:chCard];
 
     // Card 3: Time Machine Snapshot History & 1-Click Rollback
     UILabel *tmTitle = [UILabel new];
@@ -3262,6 +3911,15 @@ static NSString *MCSaveFormatByteCount(unsigned long long bytes) {
             self.sheetShadowHost.transform = CGAffineTransformIdentity;
         }, nil);
     }
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    [self refreshFocusHighlight];
+    NSArray<MCFocusRow *> *avail = [self availableFocusRows];
+    MCFocusRow *cur = (self.focusedRow >= 0 && self.focusedRow < (NSInteger)avail.count)
+        ? avail[(NSUInteger)self.focusedRow] : nil;
+    MCScrollFocusedRowToVisible(self.scrollView, cur, self.focusedSubIndex, (self.focusedRow == 0), NO);
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
@@ -3351,12 +4009,23 @@ static NSString *MCSaveFormatByteCount(unsigned long long bytes) {
         self.channelSecondaryBtn.hidden = !MCCloudIsConfigured();
     }
 
+    // Preserve previously focused itemId across state rebuilds
+    NSArray<MCFocusRow *> *prevAvail = [self availableFocusRows];
+    NSString *prevFocusId = (self.focusedRow >= 0 && self.focusedRow < (NSInteger)prevAvail.count)
+        ? prevAvail[(NSUInteger)self.focusedRow].itemId : nil;
+
     // Rebuild Time Machine snapshot list
     for (UIView *v in [self.snapshotsStack.arrangedSubviews copy]) {
         [self.snapshotsStack removeArrangedSubview:v];
         [v removeFromSuperview];
     }
     [self.displayedSnapshotIds removeAllObjects];
+    [self.focusRows removeAllObjects];
+
+    [self.focusRows addObject:[MCFocusRow buttonsRowWithId:@"crash_clear" card:self.shieldCard buttons:(self.crashClearBtn ? @[self.crashClearBtn] : @[]) firstInCard:YES defaultSub:nil]];
+    [self.focusRows addObject:[MCFocusRow buttonsRowWithId:@"vault_quick_actions" card:self.shieldCard buttons:((self.backupBtn && self.syncBtn) ? @[self.backupBtn, self.syncBtn] : @[]) firstInCard:clean defaultSub:nil]];
+    [self.focusRows addObject:[MCFocusRow segmentRowWithId:@"sync_channel" card:self.channelCard segment:self.channelSeg firstInCard:YES]];
+    [self.focusRows addObject:[MCFocusRow buttonsRowWithId:@"channel_actions" card:self.channelCard buttons:((self.channelPrimaryBtn && self.channelSecondaryBtn) ? @[self.channelPrimaryBtn, self.channelSecondaryBtn] : @[]) firstInCard:NO defaultSub:nil]];
 
     NSArray<NSDictionary *> *snaps = MCSaveListSnapshots(gid);
     if (!snaps.count) {
@@ -3367,6 +4036,8 @@ static NSString *MCSaveFormatByteCount(unsigned long long bytes) {
         empty.text = MCLoc(@"暂无历史快照。点上方「立即备份」即可保留首份永久锁定的原始存档。",
                            @"No snapshots yet. Tap 'Backup Now' above to lock your first master save copy.");
         [self.snapshotsStack addArrangedSubview:empty];
+        [self restoreFocusItemId:prevFocusId];
+        [self refreshFocusHighlight];
         return;
     }
 
@@ -3425,7 +4096,11 @@ static NSString *MCSaveFormatByteCount(unsigned long long bytes) {
                                           tint:(locked ? [UIColor colorWithRed:0.18 green:0.88 blue:0.81 alpha:0.08] : [UIColor colorWithWhite:1.0 alpha:0.03])
                                         border:(locked ? [UIColor colorWithRed:0.18 green:0.88 blue:0.81 alpha:0.34] : [UIColor colorWithWhite:1.0 alpha:0.09])];
         [self.snapshotsStack addArrangedSubview:pillCard];
+        NSString *fId = [NSString stringWithFormat:@"snapshot_%lu", (unsigned long)idx];
+        [self.focusRows addObject:[MCFocusRow buttonsRowWithId:fId card:pillCard buttons:@[lockBtn, rbBtn] firstInCard:YES defaultSub:^NSInteger{ return 1; }]];
     }
+    [self restoreFocusItemId:prevFocusId];
+    [self refreshFocusHighlight];
 }
 
 - (void)showVaultAlert:(NSString *)title message:(NSString *)msg {
@@ -3478,35 +4153,44 @@ static NSString *MCSaveFormatByteCount(unsigned long long bytes) {
         return;
     }
 
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:MCLoc(@"选择同步方向", @"Choose Sync Direction")
-                                                                   message:MCLoc(@"每次拉取覆盖前，系统都会自动先留一份本地备份快照。",
-                                                                                 @"Before pulling remote saves over local files, a safety backup snapshot is saved automatically.")
-                                                            preferredStyle:UIAlertControllerStyleActionSheet];
     __weak typeof(self) weakSelf = self;
-    [sheet addAction:[UIAlertAction actionWithTitle:MCLoc(@"拉取云端存档到本机 (先自动备份本地)", @"Pull Cloud Saves (Auto-Backup First)")
-                                              style:UIAlertActionStyleDefault
-                                            handler:^(__unused UIAlertAction *act) {
-        MCCloudSyncGame(weakSelf.gameDir, [weakSelf effectiveManifest], YES, ^(BOOL ok, MCCloudSyncStats st, NSString *sum) {
-            (void)st;
-            [weakSelf refreshState];
-            if (weakSelf.onStateChanged) weakSelf.onStateChanged();
-            [weakSelf showVaultAlert:(ok ? MCLoc(@"拉取完成", @"Pull Complete") : MCLoc(@"拉取失败", @"Pull Failed")) message:sum];
-        });
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:MCLoc(@"上传本机最新存档到云端", @"Push Local Saves to Cloud")
-                                              style:UIAlertActionStyleDefault
-                                            handler:^(__unused UIAlertAction *act) {
-        MCCloudSyncGame(weakSelf.gameDir, [weakSelf effectiveManifest], NO, ^(BOOL ok, MCCloudSyncStats st, NSString *sum) {
-            (void)st;
-            [weakSelf refreshState];
-            if (weakSelf.onStateChanged) weakSelf.onStateChanged();
-            [weakSelf showVaultAlert:(ok ? MCLoc(@"上传完成", @"Push Complete") : MCLoc(@"上传失败", @"Push Failed")) message:sum];
-        });
-    }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:MCLoc(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
-    sheet.popoverPresentationController.sourceView = self.view;
-    sheet.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
-    [self presentViewController:sheet animated:YES completion:nil];
+    NSArray<MCActionMenuItem *> *items = @[
+        [MCActionMenuItem itemWithTitle:MCLoc(@"拉取云端存档到本机 (先自动备份本地)", @"Pull Cloud Saves (Auto-Backup First)")
+                               subtitle:MCLoc(@"覆盖前自动拍摄本地时光机快照", @"Automatically creates a local Time Machine snapshot first")
+                             symbolName:@"icloud.and.arrow.down"
+                            destructive:NO
+                                handler:^{
+            MCCloudSyncGame(weakSelf.gameDir, [weakSelf effectiveManifest], YES, ^(BOOL ok, MCCloudSyncStats st, NSString *sum) {
+                (void)st;
+                [weakSelf refreshState];
+                if (weakSelf.onStateChanged) weakSelf.onStateChanged();
+                [weakSelf showVaultAlert:(ok ? MCLoc(@"拉取完成", @"Pull Complete") : MCLoc(@"拉取失败", @"Pull Failed")) message:sum];
+            });
+        }],
+        [MCActionMenuItem itemWithTitle:MCLoc(@"上传本机最新存档到云端", @"Push Local Saves to Cloud")
+                               subtitle:MCLoc(@"将当前本机存档推送至远端目录", @"Uploads your latest local save files to cloud storage")
+                             symbolName:@"icloud.and.arrow.up"
+                            destructive:NO
+                                handler:^{
+            MCCloudSyncGame(weakSelf.gameDir, [weakSelf effectiveManifest], NO, ^(BOOL ok, MCCloudSyncStats st, NSString *sum) {
+                (void)st;
+                [weakSelf refreshState];
+                if (weakSelf.onStateChanged) weakSelf.onStateChanged();
+                [weakSelf showVaultAlert:(ok ? MCLoc(@"上传完成", @"Push Complete") : MCLoc(@"上传失败", @"Push Failed")) message:sum];
+            });
+        }],
+        [MCActionMenuItem itemWithTitle:MCLoc(@"取消", @"Cancel")
+                               subtitle:nil
+                             symbolName:@"xmark.circle"
+                            destructive:NO
+                                handler:^{}],
+    ];
+    MCActionMenuViewController *menu = [MCActionMenuViewController new];
+    menu.menuTitle = MCLoc(@"选择同步方向", @"Choose Sync Direction");
+    menu.menuSubtitle = MCLoc(@"↑↓ 选择 · A 确认 · B 返回", @"↑↓ Select · A Confirm · B Back");
+    menu.items = items;
+    menu.modalPresentationStyle = UIModalPresentationFormSheet;
+    [self presentViewController:menu animated:YES completion:nil];
 }
 
 - (void)channelChanged:(UISegmentedControl *)seg {
@@ -3616,44 +4300,172 @@ static NSString *MCSaveFormatByteCount(unsigned long long bytes) {
     NSInteger idx = sender.tag;
     if (idx < 0 || idx >= (NSInteger)self.displayedSnapshotIds.count) return;
     NSString *snapId = self.displayedSnapshotIds[(NSUInteger)idx];
-    UIAlertController *a = [UIAlertController alertControllerWithTitle:MCLoc(@"确认一键回滚存档？", @"Confirm 1-Click Rollback?")
-                                                               message:MCLoc(@"回滚前会自动将当前存档再拍一份快照保存，即使反悔也能随时切回来。",
-                                                                             @"Your current saves will be backed up first before restoring, so rollback is 100% undoable.")
-                                                        preferredStyle:UIAlertControllerStyleAlert];
     __weak typeof(self) weakSelf = self;
-    [a addAction:[UIAlertAction actionWithTitle:MCLoc(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
-    [a addAction:[UIAlertAction actionWithTitle:MCLoc(@"先备份并回滚", @"Backup & Rollback")
-                                          style:UIAlertActionStyleDestructive
-                                        handler:^(__unused UIAlertAction *act) {
-        NSError *err = nil;
-        NSDictionary *pre = nil;
-        BOOL ok = MCSaveRollbackToSnapshot(weakSelf.gameDir, [weakSelf effectiveManifest], snapId, &pre, &err);
-        MCHapticImpact(UIImpactFeedbackStyleHeavy);
-        [weakSelf refreshState];
-        if (weakSelf.onStateChanged) weakSelf.onStateChanged();
-        if (ok) {
-            [weakSelf showVaultAlert:MCLoc(@"已一键回滚 ✓", @"Rolled Back ✓")
-                             message:MCLoc(@"已恢复所选时间点存档，并已为您自动保留了回滚前现场。",
-                                           @"Restored selected snapshot cleanly and saved a pre-rollback backup.")];
-        } else {
-            [weakSelf showVaultAlert:MCLoc(@"回滚失败", @"Rollback Failed")
-                             message:err.localizedDescription ?: @"Unknown error"];
+    NSArray<MCActionMenuItem *> *items = @[
+        [MCActionMenuItem itemWithTitle:MCLoc(@"先自动备份当前存档，再回滚到此快照", @"Backup Current Save & Roll Back")
+                               subtitle:MCLoc(@"回滚前会为您保留当前现场，100% 可撤销反悔", @"Snapshots current progress first so rollback is always undoable")
+                             symbolName:@"arrow.uturn.backward.circle.fill"
+                            destructive:YES
+                                handler:^{
+            NSError *err = nil;
+            NSDictionary *pre = nil;
+            BOOL ok = MCSaveRollbackToSnapshot(weakSelf.gameDir, [weakSelf effectiveManifest], snapId, &pre, &err);
+            MCHapticImpact(UIImpactFeedbackStyleHeavy);
+            [weakSelf refreshState];
+            if (weakSelf.onStateChanged) weakSelf.onStateChanged();
+            if (ok) {
+                [weakSelf showVaultAlert:MCLoc(@"已一键回滚 ✓", @"Rolled Back ✓")
+                                 message:MCLoc(@"已恢复所选时间点存档，并已为您自动保留了回滚前现场。",
+                                               @"Restored selected snapshot cleanly and saved a pre-rollback backup.")];
+            } else {
+                [weakSelf showVaultAlert:MCLoc(@"回滚失败", @"Rollback Failed")
+                                 message:err.localizedDescription ?: @"Unknown error"];
+            }
+        }],
+        [MCActionMenuItem itemWithTitle:MCLoc(@"取消", @"Cancel")
+                               subtitle:MCLoc(@"保持当前本地存档不变", @"Keep current local save files unchanged")
+                             symbolName:@"xmark.circle"
+                            destructive:NO
+                                handler:^{}],
+    ];
+    MCActionMenuViewController *menu = [MCActionMenuViewController new];
+    menu.menuTitle = MCLoc(@"确认一键回滚存档？", @"Confirm 1-Click Rollback?");
+    menu.menuSubtitle = MCLoc(@"↑↓ 选择 · A 确认 · B 取消返回", @"↑↓ Select · A Confirm · B Cancel");
+    menu.items = items;
+    menu.selectedIndex = 1; // Default focus on Cancel for safety against double-confirm
+    menu.modalPresentationStyle = UIModalPresentationFormSheet;
+    [self presentViewController:menu animated:YES completion:nil];
+}
+
+- (NSArray<MCFocusRow *> *)availableFocusRows {
+    NSMutableArray<MCFocusRow *> *avail = [NSMutableArray new];
+    for (MCFocusRow *r in self.focusRows) {
+        if (MCFocusRowIsAvailable(r, self.scrollView)) {
+            [avail addObject:r];
         }
-    }]];
-    [self presentViewController:a animated:YES completion:nil];
+    }
+    return avail;
+}
+
+- (void)restoreFocusItemId:(nullable NSString *)itemId {
+    if (!itemId.length) return;
+    NSArray<MCFocusRow *> *avail = [self availableFocusRows];
+    for (NSInteger i = 0; i < (NSInteger)avail.count; i++) {
+        if ([avail[(NSUInteger)i].itemId isEqualToString:itemId]) {
+            self.focusedRow = i;
+            return;
+        }
+    }
+}
+
+- (void)refreshFocusHighlight {
+    BOOL hasHW = [[MCGamepadNavigator shared] isHardwareNavigationActive];
+    NSArray<MCFocusRow *> *avail = [self availableFocusRows];
+    if (avail.count > 0) {
+        self.focusedRow = MAX(0, MIN((NSInteger)avail.count - 1, self.focusedRow));
+    } else {
+        self.focusedRow = 0;
+    }
+    MCFocusRow *cur = (avail.count > 0) ? avail[(NSUInteger)self.focusedRow] : nil;
+    if (cur && cur.kind == MCFocusRowKindButtons) {
+        NSArray<MCGlassButton *> *btns = MCFocusRowActiveButtons(cur, self.scrollView);
+        self.focusedSubIndex = btns.count ? MAX(0, MIN((NSInteger)btns.count - 1, self.focusedSubIndex)) : 0;
+    } else {
+        self.focusedSubIndex = 0;
+    }
+    MCApplyFocusAppearanceToRows(self.focusRows, cur, self.focusedSubIndex, self.scrollView, hasHW, [self effectiveAccent]);
+    // Restore shieldCard custom status border when shieldCard is not currently focused
+    if (self.shieldCard && (!hasHW || !cur || cur.parentCard != self.shieldCard)) {
+        BOOL clean = MCSaveLastSessionWasClean([self effectiveGameId]);
+        [self.shieldCard setBorderColor:(clean ? [UIColor colorWithRed:0.24 green:0.86 blue:0.60 alpha:0.36] : [UIColor systemOrangeColor])
+                                  width:(clean ? 0.85 : 1.0)];
+    }
 }
 
 - (void)handleGamepadAction:(MCGamepadAction)action {
     if (action == MCGamepadActionBack || action == MCGamepadActionMenu) {
         [self closeModal];
-    } else if (action == MCGamepadActionLeft || action == MCGamepadActionRight) {
-        NSInteger step = (action == MCGamepadActionRight) ? 1 : -1;
-        NSInteger n = (NSInteger)self.channelSeg.numberOfSegments;
-        self.channelSeg.selectedSegmentIndex = (self.channelSeg.selectedSegmentIndex + step + n) % n;
-        [self channelChanged:self.channelSeg];
+        return;
     } else if (action == MCGamepadActionX) {
         [self backupNowTapped];
+        return;
     }
+
+    NSArray<MCFocusRow *> *avail = [self availableFocusRows];
+    if (!avail.count) return;
+    self.focusedRow = MAX(0, MIN((NSInteger)avail.count - 1, self.focusedRow));
+
+    if (action == MCGamepadActionUp) {
+        if (self.focusedRow > 0) {
+            self.focusedRow -= 1;
+            MCFocusRow *nextRow = avail[(NSUInteger)self.focusedRow];
+            self.focusedSubIndex = nextRow.defaultSubIndexBlock ? nextRow.defaultSubIndexBlock() : 0;
+            MCHapticSelection();
+            [self refreshFocusHighlight];
+            MCScrollFocusedRowToVisible(self.scrollView, nextRow, self.focusedSubIndex, (self.focusedRow == 0), YES);
+        }
+        return;
+    } else if (action == MCGamepadActionDown) {
+        if (self.focusedRow + 1 < (NSInteger)avail.count) {
+            self.focusedRow += 1;
+            MCFocusRow *nextRow = avail[(NSUInteger)self.focusedRow];
+            self.focusedSubIndex = nextRow.defaultSubIndexBlock ? nextRow.defaultSubIndexBlock() : 0;
+            MCHapticSelection();
+            [self refreshFocusHighlight];
+            MCScrollFocusedRowToVisible(self.scrollView, nextRow, self.focusedSubIndex, NO, YES);
+        }
+        return;
+    }
+
+    MCFocusRow *cur = avail[(NSUInteger)self.focusedRow];
+    if (cur.kind == MCFocusRowKindButtons) {
+        NSArray<MCGlassButton *> *btns = MCFocusRowActiveButtons(cur, self.scrollView);
+        if (!btns.count) return;
+        self.focusedSubIndex = MAX(0, MIN((NSInteger)btns.count - 1, self.focusedSubIndex));
+        if (action == MCGamepadActionLeft) {
+            if (self.focusedSubIndex > 0) {
+                self.focusedSubIndex -= 1;
+                MCHapticSelection();
+                [self refreshFocusHighlight];
+                MCScrollFocusedRowToVisible(self.scrollView, cur, self.focusedSubIndex, (self.focusedRow == 0), YES);
+            }
+        } else if (action == MCGamepadActionRight) {
+            if (self.focusedSubIndex + 1 < (NSInteger)btns.count) {
+                self.focusedSubIndex += 1;
+                MCHapticSelection();
+                [self refreshFocusHighlight];
+                MCScrollFocusedRowToVisible(self.scrollView, cur, self.focusedSubIndex, (self.focusedRow == 0), YES);
+            }
+        } else if (action == MCGamepadActionConfirm) {
+            MCHapticImpact(UIImpactFeedbackStyleLight);
+            [btns[(NSUInteger)self.focusedSubIndex] sendActionsForControlEvents:UIControlEventTouchUpInside];
+            [self refreshFocusHighlight];
+        }
+    } else if (cur.kind == MCFocusRowKindSegment && cur.segment) {
+        UISegmentedControl *seg = cur.segment;
+        NSInteger n = (NSInteger)seg.numberOfSegments;
+        if (n <= 0) return;
+        NSInteger curIdx = MAX(0, MIN(n - 1, seg.selectedSegmentIndex));
+        NSInteger nextIdx = curIdx;
+        if (action == MCGamepadActionLeft) nextIdx = MAX(0, curIdx - 1);
+        else if (action == MCGamepadActionRight) nextIdx = MIN(n - 1, curIdx + 1);
+        else if (action == MCGamepadActionConfirm) nextIdx = (curIdx + 1) % n;
+        if (nextIdx != curIdx) {
+            seg.selectedSegmentIndex = nextIdx;
+            MCHapticSelection();
+            [seg sendActionsForControlEvents:UIControlEventValueChanged];
+            [self refreshFocusHighlight];
+        }
+    }
+}
+
+- (NSDictionary *)debugGamepadFocusSnapshot {
+    return MCBuildFocusSnapshot(@"save_vault",
+                                0,
+                                [self availableFocusRows],
+                                self.focusedRow,
+                                self.focusedSubIndex,
+                                self.scrollView);
 }
 
 - (void)closeModal {

@@ -48,6 +48,9 @@ static atomic_uint_fast64_t gAddFailed;
 static atomic_uint_fast64_t gFlushes;
 
 static BOOL ShimPSOCacheEnabled(void) {
+#if TARGET_OS_SIMULATOR
+    return NO;
+#endif
     const char *env = getenv("SHIM_PSO_CACHE");
     if (env && !strcmp(env, "0")) return NO;
     NSNumber *flag = NSBundle.mainBundle.infoDictionary[@"SHIMPSOCache"];
@@ -326,7 +329,16 @@ static void ShimPSOFlushOnQueue(void) {
     if (!serOk) {
         [NSFileManager.defaultManager removeItemAtPath:tmpPath error:nil];
         tInPSOHook = NO;
-        NSLog(@"SHIM PSO serialize FAILED game=%@ (batch=%lu): %@", gGameId, (unsigned long)batch.count, err);
+        gNextShardIndex--;
+        // OpenGL->GLES (AppleMetalGLRenderer) internal pipelines produce no archivable functions and
+        // MTLBinaryArchive reports "Nothing to serialize"; that's expected, not a failure — log once only.
+        BOOL nothing = err && [err.domain isEqualToString:MTLBinaryArchiveDomain] && err.code == 3;
+        static _Atomic int sNothingLogged = 0;
+        if (!nothing) {
+            NSLog(@"SHIM PSO serialize FAILED game=%@ (batch=%lu): %@", gGameId, (unsigned long)batch.count, err);
+        } else if (atomic_fetch_add(&sNothingLogged, 1) == 0) {
+            NSLog(@"SHIM PSO nothing archivable game=%@ (GL bridge / non-archivable pipelines); suppressing further notices", gGameId);
+        }
         return;
     }
 

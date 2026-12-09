@@ -28,6 +28,7 @@ extern void ShimRuntimeConfigureGame(NSString *macRoot, NSString *exeName, BOOL 
 extern void ShimPSOCacheConfigureGame(NSString *gameId);
 extern void ShimReservationsConfigure(BOOL enabled, NSArray<NSDictionary *> *sites);
 extern void ShimAttachGameHostWindow(UIWindow *window, const char *guestImagePath);
+extern void ShimTriggerColdBootLaunchSequence(void);
 extern void ShimSetGuestImagePath(const char *guestImagePath);
 extern void ShimIMLSummary(char *buf, size_t n);
 extern NSString *ShimEnhancerSummary(void);
@@ -42,13 +43,16 @@ extern BOOL ShimIsExternalMirrorAttached(void);
 extern int ShimGetExternalDisplayMode(void);
 extern void ShimSetActiveGameScreen(UIScreen * _Nullable screen);
 extern UIWindow * _Nullable ShimGetExternalDisplayWindow(void);
+extern void ShimAudioPrepareSessionForGuestLaunch(void) __attribute__((weak_import));
 extern void ShimRegisterExternalDisplayHost(UIWindow * _Nullable window, UIScreen * _Nullable screen);
 extern UIViewController * _Nullable ShimGetRootVC(void);
 extern void ShimRegisterExternalAccessoryOnVC(UIViewController *vc);
 extern void MCRegisterGuestCxxDelete(void (*delFn)(void *), void (*delArrFn)(void *));
 extern void ShimPreviewVirtualPadInView(UIView *host, NSString * _Nullable layoutName) __attribute__((weak_import));
+extern void ShimPreviewOverlayInView(UIView *host) __attribute__((weak_import));
 extern void ShimVirtualPadConfigureGame(NSString * _Nullable gameId, NSString * _Nullable gameName) __attribute__((weak_import));
 extern void ShimEnhancerConfigureGame(NSString * _Nullable gameId, NSString * _Nullable gameName, NSDictionary * _Nullable hardwareProfile) __attribute__((weak_import));
+extern void ShimNS2BootIfEnabled(void);
 
 static __weak UIWindow *gMainIpadWindow = nil;
 
@@ -111,6 +115,20 @@ static MCGuestMainFn MCLoadAndResolveGuest(NSString *gameDir, NSDictionary *mani
     ShimLibSystemConfigureGame(macRoot.fileSystemRepresentation, exeName.UTF8String,
                                redirects, parentRedirect ? parentRedirect.UTF8String : NULL);
     ShimRuntimeConfigureGame(macRoot, exeName, blockNet);
+    NSString *guestBid = [manifest[@"bundle_id"] isKindOfClass:NSString.class] ? manifest[@"bundle_id"] : nil;
+    if (!guestBid.length) {
+        NSDictionary *appPlist = [NSDictionary dictionaryWithContentsOfFile:
+            [macRoot stringByAppendingPathComponent:@"Contents/Info.plist"]];
+        if ([appPlist[@"CFBundleIdentifier"] isKindOfClass:NSString.class]) {
+            guestBid = appPlist[@"CFBundleIdentifier"];
+        }
+    }
+    if (!guestBid.length) {
+        guestBid = NSBundle.mainBundle.bundleIdentifier;
+    }
+    if (guestBid.length) {
+        setenv("__CFBundleIdentifier", guestBid.UTF8String, 1);
+    }
     NSString *gameId = [manifest[@"id"] isKindOfClass:NSString.class] ? manifest[@"id"] : gameDir.lastPathComponent;
     NSString *gameDisplayName = [manifest[@"name"] isKindOfClass:NSString.class] ? manifest[@"name"] : gameId;
     ShimPSOCacheConfigureGame(gameId);
@@ -122,8 +140,41 @@ static MCGuestMainFn MCLoadAndResolveGuest(NSString *gameDir, NSDictionary *mani
     ShimReservationsConfigure(bounded, resSites);
     ShimSetGuestImagePath(dylibPath.fileSystemRepresentation);
 
+    NSString *steamAppId = [manifest[@"steam_app_id"] description];
+    if (!steamAppId.length) {
+        NSData *sdData = [NSData dataWithContentsOfFile:[macRoot stringByAppendingPathComponent:@"steam_data.json"]];
+        if (sdData.length) {
+            NSDictionary *sd = [NSJSONSerialization JSONObjectWithData:sdData options:0 error:nil];
+            if ([sd isKindOfClass:NSDictionary.class] && [sd[@"app_id"] description].length) {
+                steamAppId = [sd[@"app_id"] description];
+            }
+        }
+    }
+    if (!steamAppId.length) {
+        NSString *txt = [NSString stringWithContentsOfFile:[macRoot stringByAppendingPathComponent:@"steam_appid.txt"]
+                                                  encoding:NSUTF8StringEncoding error:nil];
+        txt = [txt stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (txt.length) steamAppId = txt;
+    }
+    if (steamAppId.length > 0) {
+        setenv("SteamAppId", steamAppId.UTF8String, 1);
+        setenv("SteamGameId", steamAppId.UTF8String, 1);
+        NSString *appIdBody = [NSString stringWithFormat:@"%@\n", steamAppId];
+        NSFileManager *sfm = NSFileManager.defaultManager;
+        for (NSString *dir in @[macRoot, [macRoot stringByAppendingPathComponent:@"Contents/MacOS"]]) {
+            NSString *p = [dir stringByAppendingPathComponent:@"steam_appid.txt"];
+            if ([sfm fileExistsAtPath:dir] && ![sfm fileExistsAtPath:p]) {
+                [appIdBody writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            }
+        }
+    }
+
     if (chdir(macRoot.fileSystemRepresentation) != 0) {
         NSLog(@"MC chdir %@ failed (errno %d)", macRoot, errno);
+    }
+
+    if (ShimAudioPrepareSessionForGuestLaunch) {
+        ShimAudioPrepareSessionForGuestLaunch();
     }
 
     void *handle = dlopen(dylibPath.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
@@ -1507,6 +1558,13 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
         ShimPreviewVirtualPadInView(self.view, @(vpadPreviewEnv));
     }
 
+    static BOOL overlayPreviewed;
+    const char *ovPreviewEnv = getenv("MC_PREVIEW_OVERLAY");
+    if (ovPreviewEnv && ovPreviewEnv[0] == '1' && !overlayPreviewed && ShimPreviewOverlayInView) {
+        overlayPreviewed = YES;
+        ShimPreviewOverlayInView(self.view);
+    }
+
     static BOOL saveVaultPreviewed;
     const char *svPreviewEnv = getenv("MC_PREVIEW_SAVE_VAULT");
     if (svPreviewEnv && svPreviewEnv[0] && !saveVaultPreviewed) {
@@ -1864,6 +1922,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     [self refreshAllFocusRingsAnimated:animated];
 
     if (scroll && [self.collectionView numberOfItemsInSection:0] > clamped) {
+        [self.collectionView layoutIfNeeded];
         UICollectionViewScrollPosition pos = (self.viewMode == MCLibraryViewModeCarousel)
             ? UICollectionViewScrollPositionCenteredHorizontally
             : UICollectionViewScrollPositionCenteredVertically;
@@ -1871,6 +1930,36 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
                                     atScrollPosition:pos
                                             animated:animated];
     }
+}
+
+- (NSDictionary *)debugGamepadFocusSnapshot {
+    NSInteger totalItems = [self.collectionView numberOfItemsInSection:0];
+    BOOL cellVisible = NO;
+    if (self.selectedIndex >= 0 && self.selectedIndex < totalItems) {
+        NSIndexPath *ip = [NSIndexPath indexPathForItem:self.selectedIndex inSection:0];
+        UICollectionViewLayoutAttributes *attr = [self.collectionView layoutAttributesForItemAtIndexPath:ip];
+        if (attr) {
+            CGRect vis = CGRectMake(self.collectionView.contentOffset.x,
+                                    self.collectionView.contentOffset.y,
+                                    self.collectionView.bounds.size.width,
+                                    self.collectionView.bounds.size.height);
+            cellVisible = CGRectIntersectsRect(CGRectInset(vis, -4.0, -4.0), attr.frame);
+        }
+    }
+    NSString *zoneStr = (self.focusZone == MCFocusZoneTopBar) ? @"top_bar"
+        : ((self.focusZone == MCFocusZoneHeroActions) ? @"hero_actions" : @"game_shelf");
+    return @{
+        @"screen": @"library",
+        @"view_mode": (self.viewMode == MCLibraryViewModeCarousel) ? @"carousel" : @"grid",
+        @"focus_zone": zoneStr,
+        @"top_bar_index": @(self.topBarFocusIndex),
+        @"hero_index": @(self.heroFocusIndex),
+        @"selected_game_index": @(self.selectedIndex),
+        @"games_count": @(self.games.count),
+        @"total_shelf_items": @(totalItems),
+        @"is_visible_in_scroll": @(cellVisible),
+        @"perf_hud": @(ShimPerfHUDIsEnabled()),
+    };
 }
 
 - (void)reloadLibrary {
@@ -2301,12 +2390,17 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
 }
 
 - (void)openGraphicsSettings {
-    [self openGraphicsSettingsAtTab:0];
+    [self openGraphicsSettingsAtTab:0 focusItemId:nil];
 }
 
 - (void)openGraphicsSettingsAtTab:(NSInteger)tabIdx {
+    [self openGraphicsSettingsAtTab:tabIdx focusItemId:nil];
+}
+
+- (void)openGraphicsSettingsAtTab:(NSInteger)tabIdx focusItemId:(nullable NSString *)focusId {
     MCGraphicsSettingsViewController *vc = [MCGraphicsSettingsViewController new];
     vc.initialTabIndex = tabIdx;
+    vc.initialFocusItemId = focusId;
     if (self.selectedIndex < (NSInteger)self.games.count) {
         vc.accentColor = self.games[(NSUInteger)self.selectedIndex].artwork.accentColor;
     }
@@ -2317,12 +2411,12 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     };
     vc.onLanguageChanged = ^(NSInteger selectedTab) {
         [weakSelf dismissViewControllerAnimated:NO completion:^{
-            [weakSelf openGraphicsSettingsAtTab:selectedTab];
+            [weakSelf openGraphicsSettingsAtTab:selectedTab focusItemId:@"language"];
         }];
     };
     vc.modalPresentationStyle = UIModalPresentationOverFullScreen;
     vc.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
-    [self presentViewController:vc animated:(tabIdx == 0) completion:nil];
+    [self presentViewController:vc animated:(tabIdx == 0 && !focusId.length) completion:nil];
 }
 
 - (void)presentGameMenuForEntry:(MCGameEntry *)g {
@@ -3035,6 +3129,9 @@ interfaceOrientation:(UIInterfaceOrientation)previousInterfaceOrientation
 }
 @end
 
+static BOOL gMCColdBootActive = NO;
+static NSString *gMCColdBootDylibPath = nil;
+
 @interface MCSceneDelegate : UIResponder <UIWindowSceneDelegate>
 @property (nonatomic, strong) UIWindow *window;
 @end
@@ -3044,6 +3141,15 @@ interfaceOrientation:(UIInterfaceOrientation)previousInterfaceOrientation
     (void)session; (void)options;
     UIWindowScene *ws = (UIWindowScene *)scene;
     MCWindow *w = [[MCWindow alloc] initWithWindowScene:ws];
+    UIApplication.sharedApplication.idleTimerDisabled = YES;
+    ShimNS2BootIfEnabled();
+    if (gMCColdBootActive) {
+        self.window = w;
+        gMainIpadWindow = w;
+        ShimAttachGameHostWindow(w, gMCColdBootDylibPath ? gMCColdBootDylibPath.fileSystemRepresentation : "");
+        ShimTriggerColdBootLaunchSequence();
+        return;
+    }
     MCLibraryViewController *vc = [MCLibraryViewController new];
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
     nav.navigationBarHidden = YES;
@@ -3122,6 +3228,8 @@ int main(int argc, char *argv[]) {
                 MCGuestMainFn entry = MCLoadAndResolveGuest(gameDir, manifest, &dylibPath, &err);
                 if (entry) {
                     NSLog(@"MC cold-booting %@ (%@)", gameDir.lastPathComponent, dylibPath.lastPathComponent);
+                    gMCColdBootActive = YES;
+                    gMCColdBootDylibPath = [dylibPath copy];
                     MCSaveMarkGameSessionStarted([manifest[@"id"] isKindOfClass:NSString.class] ? manifest[@"id"] : gameDir.lastPathComponent);
                     return entry(argc, argv);
                 }

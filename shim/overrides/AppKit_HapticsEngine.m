@@ -16,6 +16,16 @@
 
 typedef void (*ShimAudioNotifyFn)(uint64_t nowMs);
 typedef int (*ShimAudioPollFn)(float *outIntensity, float *outSharpness);
+typedef BOOL (*ShimNS2IsConnectedFn)(void);
+typedef void (*ShimNS2SendRumbleFn)(float lowAmp, float highAmp);
+
+static inline ShimNS2IsConnectedFn ShimResolveNS2IsConnected(void) {
+    return (ShimNS2IsConnectedFn)dlsym(RTLD_DEFAULT, "ShimNS2IsConnected");
+}
+
+static inline ShimNS2SendRumbleFn ShimResolveNS2SendRumble(void) {
+    return (ShimNS2SendRumbleFn)dlsym(RTLD_DEFAULT, "ShimNS2SendRumble");
+}
 
 static inline uint64_t ShimHapticsNowMs(void) {
     struct timespec ts = {0};
@@ -87,6 +97,7 @@ static NSString *ShimHapticsProfileDirPath(void) {
 @property (nonatomic) BOOL engineRunning;
 @property (nonatomic) BOOL bedPlaying;
 @property (nonatomic) BOOL supportsHardwareHaptics;
+@property (nonatomic) BOOL simTelemetryEnabled;
 @property (nonatomic) ShimHapticsMode mode;
 @property (nonatomic) ShimHapticsStrength strength;
 @property (nonatomic, strong) NSMutableArray<CHHapticPattern *> *fpPatterns;
@@ -95,11 +106,19 @@ static NSString *ShimHapticsProfileDirPath(void) {
 @property (nonatomic) BOOL timerRunning;
 @property (nonatomic) uint64_t lastNativeRumbleMs;
 @property (nonatomic) uint64_t lastActionButtonMs;
+@property (nonatomic) uint64_t activeSinceMs;
 @property (nonatomic) uint64_t totalAudioFires;
 @property (nonatomic) uint64_t totalNativeFires;
 @property (nonatomic) uint64_t totalFingerprintFires;
+@property (nonatomic) uint64_t outOfRangeEvents;
+@property (nonatomic) uint64_t stuckMotorEvents;
+@property (nonatomic) float leftPeak;
+@property (nonatomic) float rightPeak;
+@property (nonatomic) float lastIntensity;
+@property (nonatomic) uint64_t lastDurationMs;
 @property (nonatomic, copy) NSString *lastTriggerSource;
 @property (nonatomic, copy) NSString *loadedProfileId;
+@property (nonatomic) BOOL ns2RumbleActive;
 
 + (instancetype)shared;
 - (void)reloadSettingsAndProfiles;
@@ -125,6 +144,13 @@ static NSString *ShimHapticsProfileDirPath(void) {
         shim_dual_motor_reset(&_motorState);
         _fpPatterns = [NSMutableArray new];
         _supportsHardwareHaptics = CHHapticEngine.capabilitiesForHardware.supportsHaptics;
+        const char *simEnv = getenv("SHIM_SIM_HAPTICS_TELEMETRY");
+#if TARGET_OS_SIMULATOR
+        _simTelemetryEnabled = (!_supportsHardwareHaptics);
+#else
+        _simTelemetryEnabled = (!_supportsHardwareHaptics && simEnv && simEnv[0] && simEnv[0] != '0');
+#endif
+        if (simEnv && simEnv[0] == '0') _simTelemetryEnabled = NO;
         _queue = dispatch_queue_create("com.macosgametoios.haptics", DISPATCH_QUEUE_SERIAL);
         _lastTriggerSource = @"idle";
         _loadedProfileId = @"";
@@ -313,7 +339,9 @@ static void ShimFireUIKitImpactFallback(float intensity, float sharpness) {
 }
 
 - (void)ensureTickTimerRunningLocked {
-    if (self.timerRunning || !self.supportsHardwareHaptics || self.mode == SHIM_HAPTICS_OFF) return;
+    ShimNS2IsConnectedFn ns2IsConn = ShimResolveNS2IsConnected();
+    BOOL ns2Connected = ns2IsConn ? ns2IsConn() : NO;
+    if (self.timerRunning || (!self.supportsHardwareHaptics && !self.simTelemetryEnabled && !ns2Connected) || self.mode == SHIM_HAPTICS_OFF) return;
     if (!self.tickTimer) {
         dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self.queue);
         dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 0), 16ULL * NSEC_PER_MSEC, 2ULL * NSEC_PER_MSEC);
@@ -332,9 +360,17 @@ static void ShimFireUIKitImpactFallback(float intensity, float sharpness) {
     uint64_t nowMs = ShimHapticsNowMs();
     ShimHapticsMode mode = self.mode;
     ShimHapticsStrength strength = self.strength;
+    ShimNS2IsConnectedFn ns2IsConn = ShimResolveNS2IsConnected();
+    ShimNS2SendRumbleFn ns2Send = ShimResolveNS2SendRumble();
+    BOOL ns2Connected = ns2IsConn ? ns2IsConn() : NO;
+    BOOL canProcess = self.supportsHardwareHaptics || self.simTelemetryEnabled || ns2Connected;
 
-    if (!self.supportsHardwareHaptics || mode == SHIM_HAPTICS_OFF) {
+    if (!canProcess || mode == SHIM_HAPTICS_OFF) {
         [self stopBedLocked];
+        if (self.ns2RumbleActive && ns2Send) {
+            ns2Send(0.0f, 0.0f);
+            self.ns2RumbleActive = NO;
+        }
         if (self.tickTimer && self.timerRunning) {
             dispatch_suspend(self.tickTimer);
             self.timerRunning = NO;
@@ -351,19 +387,47 @@ static void ShimFireUIKitImpactFallback(float intensity, float sharpness) {
                           (mode == SHIM_HAPTICS_AUTO && (self.lastNativeRumbleMs == 0ULL || nowMs > self.lastNativeRumbleMs + 1200ULL));
         if (allowAudio) {
             float scale = shim_haptics_strength_scale(strength);
-            [self playOneShotTransientLockedWithIntensity:tInt * scale sharpness:tSharp];
+            if (self.supportsHardwareHaptics) {
+                [self playOneShotTransientLockedWithIntensity:tInt * scale sharpness:tSharp];
+            }
             self.totalAudioFires += 1ULL;
+            self.lastIntensity = tInt * scale;
+            self.lastDurationMs = 20ULL;
             self.lastTriggerSource = @"audio_transient";
             if (self.totalAudioFires == 1ULL) {
-                NSLog(@"SHIM HAPTICS first audio-transient pulse fired (int=%.2f sharp=%.2f)", tInt * scale, tSharp);
+                NSLog(@"SHIM HAPTICS first audio-transient pulse fired (int=%.2f sharp=%.2f sim=%d)", tInt * scale, tSharp, (int)self.simTelemetryEnabled);
             }
         }
     }
 
     ShimDualLayerCmd cmd;
     shim_dual_motor_step(&_motorState, strength, nowMs, &cmd);
+    if (ns2Connected && ns2Send) {
+        float scale = shim_haptics_strength_scale(strength);
+        float leftAmp = shim_haptics_clamp01(fmaxf(_motorState.leftMotor, _motorState.triggerMotor * 0.5f)) * scale;
+        float rightAmp = shim_haptics_clamp01(fmaxf(_motorState.rightMotor, _motorState.triggerMotor * 0.5f)) * scale;
+        if (cmd.anyActive && (leftAmp > 0.01f || rightAmp > 0.01f)) {
+            ns2Send(leftAmp, rightAmp);
+            self.ns2RumbleActive = YES;
+        } else if (self.ns2RumbleActive) {
+            ns2Send(0.0f, 0.0f);
+            self.ns2RumbleActive = NO;
+        }
+    } else if (self.ns2RumbleActive && ns2Send) {
+        ns2Send(0.0f, 0.0f);
+        self.ns2RumbleActive = NO;
+    }
+    if (cmd.anyActive) {
+        if (self.activeSinceMs == 0ULL) self.activeSinceMs = nowMs;
+        else if (nowMs > self.activeSinceMs + 6000ULL) {
+            self.stuckMotorEvents += 1ULL;
+            self.activeSinceMs = nowMs;
+        }
+    } else {
+        self.activeSinceMs = 0ULL;
+    }
 
-    if (cmd.contIntensity > 0.01f) {
+    if (cmd.contIntensity > 0.01f && self.supportsHardwareHaptics) {
         [self ensureEngineReadyLocked];
         if (self.bedPlayer && self.engineRunning) {
             CHHapticDynamicParameter *dpInt = [[CHHapticDynamicParameter alloc] initWithParameterID:CHHapticDynamicParameterIDHapticIntensityControl
@@ -399,7 +463,7 @@ static void ShimFireUIKitImpactFallback(float intensity, float sharpness) {
         [self stopBedLocked];
     }
 
-    if (cmd.emitTransient && cmd.transientIntensity >= 0.05f) {
+    if (cmd.emitTransient && cmd.transientIntensity >= 0.05f && self.supportsHardwareHaptics) {
         [self playOneShotTransientLockedWithIntensity:cmd.transientIntensity sharpness:cmd.transientSharpness];
     }
 
@@ -492,13 +556,15 @@ static void ShimFireUIKitImpactFallback(float intensity, float sharpness) {
 - (void)playButtonKind:(ShimHapticsButtonKind)kind value:(float)value {
     float scale = 1.0f;
     ShimHapticsMode mode = SHIM_HAPTICS_AUTO;
-    BOOL supports = NO;
+    BOOL canProcess = NO;
 
     pthread_mutex_lock(&_lock);
     mode = self.mode;
     scale = shim_haptics_strength_scale(self.strength);
-    supports = self.supportsHardwareHaptics;
-    if (supports && mode != SHIM_HAPTICS_OFF) {
+    ShimNS2IsConnectedFn ns2IsConn = ShimResolveNS2IsConnected();
+    BOOL ns2Connected = ns2IsConn ? ns2IsConn() : NO;
+    canProcess = self.supportsHardwareHaptics || self.simTelemetryEnabled || ns2Connected;
+    if (canProcess && mode != SHIM_HAPTICS_OFF) {
         uint64_t nowMs = ShimHapticsNowMs();
         if (kind == SHIM_HBTN_FACE || kind == SHIM_HBTN_SHOULDER || kind == SHIM_HBTN_TRIGGER || kind == SHIM_HBTN_STICK) {
             self.lastActionButtonMs = nowMs;
@@ -509,7 +575,7 @@ static void ShimFireUIKitImpactFallback(float intensity, float sharpness) {
             }
         }
 
-        if ([NSUserDefaults.standardUserDefaults boolForKey:@"MCVirtualPadButtonClick"]) {
+        if (self.supportsHardwareHaptics && [NSUserDefaults.standardUserDefaults boolForKey:@"MCVirtualPadButtonClick"]) {
             float baseInt = 0.45f;
             float sharp = 0.75f;
             switch (kind) {
@@ -529,9 +595,16 @@ static void ShimFireUIKitImpactFallback(float intensity, float sharpness) {
 
 - (void)submitMotorIsRight:(BOOL)isRight isTrigger:(BOOL)isTrigger intensity:(float)intensity durationMs:(uint64_t)durationMs {
     pthread_mutex_lock(&_lock);
-    if (!self.supportsHardwareHaptics || self.mode == SHIM_HAPTICS_OFF || self.mode == SHIM_HAPTICS_AUDIO_ASSIST) {
+    ShimNS2IsConnectedFn ns2IsConn = ShimResolveNS2IsConnected();
+    ShimNS2SendRumbleFn ns2Send = ShimResolveNS2SendRumble();
+    BOOL ns2Connected = ns2IsConn ? ns2IsConn() : NO;
+    BOOL canProcess = self.supportsHardwareHaptics || self.simTelemetryEnabled || ns2Connected;
+    if (!canProcess || self.mode == SHIM_HAPTICS_OFF || self.mode == SHIM_HAPTICS_AUDIO_ASSIST) {
         pthread_mutex_unlock(&_lock);
         return;
+    }
+    if (!isfinite(intensity) || intensity < -0.01f || intensity > 1.05f) {
+        self.outOfRangeEvents += 1ULL;
     }
 
     uint64_t nowMs = ShimHapticsNowMs();
@@ -540,14 +613,23 @@ static void ShimFireUIKitImpactFallback(float intensity, float sharpness) {
     if (intensity >= 0.02f) {
         self.lastNativeRumbleMs = nowMs;
         self.totalNativeFires += 1ULL;
+        self.lastIntensity = intensity;
+        self.lastDurationMs = durationMs;
+        if (isRight) {
+            if (intensity > self.rightPeak) self.rightPeak = intensity;
+        } else {
+            if (intensity > self.leftPeak) self.leftPeak = intensity;
+        }
         if (self.totalNativeFires == 1ULL) {
-            NSLog(@"SHIM HAPTICS first native rumble (right=%d trig=%d int=%.2f dur=%llu)",
-                  (int)isRight, (int)isTrigger, intensity, (unsigned long long)durationMs);
+            NSLog(@"SHIM HAPTICS first native rumble (right=%d trig=%d int=%.2f dur=%llu sim=%d)",
+                  (int)isRight, (int)isTrigger, intensity, (unsigned long long)durationMs, (int)self.simTelemetryEnabled);
         }
 
         int fpIdx = shim_haptics_match_fingerprint(_fpRules, _fpCount, _motorState.leftMotor, _motorState.rightMotor, nowMs);
         if (fpIdx >= 0 && (NSUInteger)fpIdx < self.fpPatterns.count) {
-            [self playPatternLocked:self.fpPatterns[(NSUInteger)fpIdx]];
+            if (self.supportsHardwareHaptics) {
+                [self playPatternLocked:self.fpPatterns[(NSUInteger)fpIdx]];
+            }
             self.totalFingerprintFires += 1ULL;
             self.lastTriggerSource = @"fingerprint_ahap";
         } else {
@@ -555,6 +637,18 @@ static void ShimFireUIKitImpactFallback(float intensity, float sharpness) {
         }
     }
     [self ensureTickTimerRunningLocked];
+    if (ns2Connected && ns2Send) {
+        float scale = shim_haptics_strength_scale(self.strength);
+        float leftAmp = shim_haptics_clamp01(fmaxf(_motorState.leftMotor, _motorState.triggerMotor * 0.5f)) * scale;
+        float rightAmp = shim_haptics_clamp01(fmaxf(_motorState.rightMotor, _motorState.triggerMotor * 0.5f)) * scale;
+        if (leftAmp > 0.01f || rightAmp > 0.01f) {
+            ns2Send(leftAmp, rightAmp);
+            self.ns2RumbleActive = YES;
+        } else if (self.ns2RumbleActive) {
+            ns2Send(0.0f, 0.0f);
+            self.ns2RumbleActive = NO;
+        }
+    }
     pthread_mutex_unlock(&_lock);
 }
 
@@ -571,6 +665,7 @@ static void ShimFireUIKitImpactFallback(float intensity, float sharpness) {
 
     NSDictionary *snap = @{
         @"supports_taptic": @(self.supportsHardwareHaptics),
+        @"sim_telemetry": @(self.simTelemetryEnabled),
         @"mode": modeKey,
         @"strength": strKey,
         @"last_source": self.lastTriggerSource ?: @"idle",
@@ -579,6 +674,12 @@ static void ShimFireUIKitImpactFallback(float intensity, float sharpness) {
         @"native_fires": @(self.totalNativeFires),
         @"audio_fires": @(self.totalAudioFires),
         @"fingerprint_fires": @(self.totalFingerprintFires),
+        @"left_peak": @(self.leftPeak),
+        @"right_peak": @(self.rightPeak),
+        @"last_intensity": @(self.lastIntensity),
+        @"last_duration_ms": @(self.lastDurationMs),
+        @"out_of_range_events": @(self.outOfRangeEvents),
+        @"stuck_motor_events": @(self.stuckMotorEvents),
     };
     pthread_mutex_unlock(&_lock);
     return snap;
@@ -843,7 +944,13 @@ static void ShimFireUIKitImpactFallback(float intensity, float sharpness) {
 #pragma mark - Exported Bridge APIs
 
 EXPORT id ShimHapticsCreateVirtualDeviceHaptics(void) {
-    if (!CHHapticEngine.capabilitiesForHardware.supportsHaptics) return nil;
+    const char *simEnv = getenv("SHIM_SIM_HAPTICS_TELEMETRY");
+    BOOL simTelemetry = (simEnv && simEnv[0] && simEnv[0] != '0');
+#if TARGET_OS_SIMULATOR
+    if (!simEnv || simEnv[0] != '0') simTelemetry = YES;
+#endif
+    BOOL hasNS2Bridge = (ShimResolveNS2IsConnected() != NULL);
+    if (!CHHapticEngine.capabilitiesForHardware.supportsHaptics && !simTelemetry && !hasNS2Bridge) return nil;
     static ShimVirtualDeviceHaptics *sharedHaptics = nil;
     static dispatch_once_t once;
     dispatch_once(&once, ^{

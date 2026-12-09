@@ -37,6 +37,11 @@ void ShimGetStatsSnapshot(ShimStatsSnapshot *outSnap) {
 static atomic_uint gDrawables;
 static IMP gNextDrawable;
 
+__attribute__((visibility("default")))
+void ShimStatsRecordPresent(void) {
+    atomic_fetch_add(&gDrawables, 1);
+}
+
 static id ShimNextDrawable(id self, SEL _cmd) {
     // Metal HUD follows a layer; games that swap or reconfigure layers lose it (Crimson Desert)
     static int hud = -1;
@@ -119,10 +124,21 @@ __attribute__((constructor)) static void ShimStatsInit(void) {
         logDrawables += d;
         logLoops += loops;
         tickCount++;
+#if TARGET_OS_SIMULATOR
+        extern void ShimSimDumpAllocStats(const char *tag) __attribute__((weak_import));
+        if (mem > 6144.0) {
+            if (ShimSimDumpAllocStats) ShimSimDumpAllocStats("FUSE");
+            NSLog(@"SHIM SIM SAFETY FUSE: phys_footprint %.0f MB > 6144 MB — aborting Simulator app to protect host RAM", mem);
+            _exit(2);
+        }
+#endif
         if (tickCount % 2 == 0) {
             NSLog(@"SHIM STATS fps=%u cpu=%.0f mem=%.0f avail=%.0f threads=%d controllers=%d loops=%u thermal=%s",
                   logDrawables, cpu, mem, avail, threads, ctrls, logLoops,
                   thermal[MIN(3, MAX(0, th))]);
+#if TARGET_OS_SIMULATOR
+            if (ShimSimDumpAllocStats) ShimSimDumpAllocStats("tick");
+#endif
             logDrawables = 0;
             logLoops = 0;
         }

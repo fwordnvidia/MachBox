@@ -16,6 +16,7 @@ CPU_TYPE_ARM = 12
 CPU_TYPE_I386 = 7
 
 PLATFORM_IOS = 2
+PLATFORM_IOSSIMULATOR = 7
 
 LC_SYMTAB = 0x2
 LC_DYSYMTAB = 0xB
@@ -300,8 +301,8 @@ def _pack_version(ver):
     return ((parts[0] & 0xFFFF) << 16) | ((parts[1] & 0xFF) << 8) | (parts[2] & 0xFF)
 
 
-def set_build_version_ios(path, minos=(17, 0, 0), sdk=(18, 0, 0)):
-    """Set Mach-O LC_BUILD_VERSION to iOS in place (or upgrade LC_VERSION_MIN_MACOSX)."""
+def set_build_version_ios(path, minos=(17, 0, 0), sdk=(18, 0, 0), platform=PLATFORM_IOS):
+    """Set Mach-O LC_BUILD_VERSION to iOS or iOSSimulator in place (or upgrade LC_VERSION_MIN_MACOSX)."""
     p = Path(path)
     data = bytearray(p.read_bytes())
     hdr, min_data_off, cmds = _parse_load_commands(data)
@@ -313,17 +314,17 @@ def set_build_version_ios(path, minos=(17, 0, 0), sdk=(18, 0, 0)):
     for c in cmds:
         cb = bytearray(c["bytes"])
         if c["cmd"] == LC_BUILD_VERSION and c["size"] >= 24:
-            struct.pack_into("<III", cb, 8, PLATFORM_IOS, minos_v, sdk_v)
+            struct.pack_into("<III", cb, 8, platform, minos_v, sdk_v)
             replaced = True
             new_cmds.append(bytes(cb))
         elif c["cmd"] == LC_VERSION_MIN_MACOSX and not replaced:
-            new_cmds.append(struct.pack("<6I", LC_BUILD_VERSION, 24, PLATFORM_IOS, minos_v, sdk_v, 0))
+            new_cmds.append(struct.pack("<6I", LC_BUILD_VERSION, 24, platform, minos_v, sdk_v, 0))
             replaced = True
         else:
             new_cmds.append(bytes(cb))
 
     if not replaced:
-        new_cmds.append(struct.pack("<6I", LC_BUILD_VERSION, 24, PLATFORM_IOS, minos_v, sdk_v, 0))
+        new_cmds.append(struct.pack("<6I", LC_BUILD_VERSION, 24, platform, minos_v, sdk_v, 0))
 
     blob = b"".join(new_cmds)
     new_end = 32 + len(blob)
