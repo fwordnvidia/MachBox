@@ -211,17 +211,16 @@ class AutoResignTests(unittest.TestCase):
         resources = conf.get("bundle", {}).get("resources", {})
         targets = set(resources.values())
         for required in (
-            "companion/maccontainer_companion.py",
-            "tools/pack_game.py",
-            "tools/store_discovery.py",
-            "tools/save_vault.py",
-            "tools/auto_resign.py",
-            "tools/engine_inspector.py",
-            "tools/engine_repack.py",
+            "VERSION",
+            "tools/base_shims.json",
             "tools/compat_index.json.xz",
+            "tools/ios_sdk_index.txt.xz",
             "tools/runners/RpgMakerHost",
+            "tools/runners/FNAHost",
+            "tools/runners/libsteam_api.dylib",
         ):
             self.assertIn(required, targets)
+        self.assertFalse(any(t.endswith(".py") for t in targets), "Pure-Rust Desktop bundle should not require .py files")
         conf_dir = os.path.dirname(tauri_conf)
         for rel_src in resources.keys():
             self.assertTrue(os.path.exists(os.path.join(conf_dir, rel_src)), f"Missing Tauri bundled file: {rel_src}")

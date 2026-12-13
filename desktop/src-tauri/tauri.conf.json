@@ -33,24 +33,13 @@
       "icons/icon.ico"
     ],
     "resources": {
-      "../../companion/maccontainer_companion.py": "companion/maccontainer_companion.py",
-      "../../tools/pack_game.py": "tools/pack_game.py",
-      "../../tools/macho.py": "tools/macho.py",
-      "../../tools/stub_emitter.py": "tools/stub_emitter.py",
-      "../../tools/gap.py": "tools/gap.py",
-      "../../tools/scan_reservations.py": "tools/scan_reservations.py",
-      "../../tools/store_discovery.py": "tools/store_discovery.py",
-      "../../tools/store_fetcher.py": "tools/store_fetcher.py",
-      "../../tools/save_vault.py": "tools/save_vault.py",
-      "../../tools/auto_resign.py": "tools/auto_resign.py",
-      "../../tools/updater.py": "tools/updater.py",
-      "../../tools/engine_inspector.py": "tools/engine_inspector.py",
-      "../../tools/engine_repack.py": "tools/engine_repack.py",
-      "../../tools/runners/RpgMakerHost": "tools/runners/RpgMakerHost",
       "../../VERSION": "VERSION",
       "../../tools/base_shims.json": "tools/base_shims.json",
       "../../tools/compat_index.json.xz": "tools/compat_index.json.xz",
-      "../../tools/ios_sdk_index.txt.xz": "tools/ios_sdk_index.txt.xz"
+      "../../tools/ios_sdk_index.txt.xz": "tools/ios_sdk_index.txt.xz",
+      "../../tools/runners/RpgMakerHost": "tools/runners/RpgMakerHost",
+      "../../tools/runners/FNAHost": "tools/runners/FNAHost",
+      "../../tools/runners/libsteam_api.dylib": "tools/runners/libsteam_api.dylib"
     }
   }
 }

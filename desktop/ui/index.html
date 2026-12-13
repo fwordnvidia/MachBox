@@ -1,5 +1,5 @@
 <!doctype html>
-<html lang="en">
+<html lang="zh-CN">
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width,initial-scale=1" />
@@ -13,247 +13,271 @@
         <img src="icon.png" class="brand-logo" alt="MachBox" />
         <div>
           <h1 data-i18n="app_title">MachBox Desktop</h1>
-          <small data-i18n="app_sub">Zero-Xcode Packager · Steam/Epic ARM64 Fetcher · 7-Day Auto-Resign</small>
+          <small data-i18n="app_sub">纯 Rust 原生客户端 · 零 Xcode 打包 · 扫码拉取 macOS ARM64 · 7 天自动续签</small>
         </div>
       </div>
       <div class="conn-bar">
-        <input id="ipadUrl" style="width:185px;margin-top:0" placeholder="192.168.1.50:18420" />
-        <button class="btn sm" onclick="refreshAll()" data-i18n="btn_connect">Connect</button>
-        <span class="pill" id="lanPill">LAN: --</span>
-        <span class="pill" id="usbPill">USB: --</span>
-        <span class="pill" id="certPill">Cert: --</span>
-        <span class="pill" id="updatePill" style="cursor:pointer" onclick="switchTab('updates')">v0.2.2</span>
-        <button class="btn sec sm" id="langBtn" onclick="toggleLang()">中文</button>
+        <input id="ipadUrl" style="width:185px;margin-top:0" placeholder="192.168.1.12:18420" />
+        <button class="btn sec sm" id="scanDevBtn" onclick="scanLanDevices()" data-i18n="btn_auto_scan">自动找设备</button>
+        <button class="btn sm" onclick="refreshAll()" data-i18n="btn_connect">连接设备</button>
+        <span class="pill" id="lanPill">手机: 未连接</span>
+        <span class="pill" id="usbPill">USB: 未插线</span>
+        <span class="pill" id="certPill">证书: --</span>
+        <span class="pill" id="updatePill" style="cursor:pointer" onclick="switchTab('updates')">v0.3.0</span>
+        <button class="btn sec sm" id="langBtn" onclick="toggleLang()">English</button>
       </div>
     </div>
 
+    <div id="discoveredDevicesBar" class="discovered-bar" style="display:none;"></div>
+    <div id="globalToast" class="toast-banner" style="display:none;"></div>
+
     <div class="tabs">
-      <button class="tab-btn active" data-tab="onboarding" onclick="switchTab('onboarding')" data-i18n="tab_onboard">1. Free Account Setup</button>
-      <button class="tab-btn" data-tab="games" onclick="switchTab('games')" data-i18n="tab_games">2. Steam / Epic &amp; ARM64 Fetch</button>
-      <button class="tab-btn" data-tab="saves" onclick="switchTab('saves')" data-i18n="tab_saves">3. Save Vault &amp; Sync</button>
-      <button class="tab-btn" data-tab="resign" onclick="switchTab('resign')" data-i18n="tab_resign">4. 7-Day Auto-Resign</button>
-      <button class="tab-btn" data-tab="remote" onclick="switchTab('remote')" data-i18n="tab_remote">5. Remote Control Center</button>
-      <button class="tab-btn" data-tab="updates" onclick="switchTab('updates')" data-i18n="tab_updates">6. Updates &amp; Channels</button>
+      <button class="tab-btn active" data-tab="onboarding" onclick="switchTab('onboarding')" data-i18n="tab_onboard">1. 新手安装与免费账号</button>
+      <button class="tab-btn" data-tab="games" onclick="switchTab('games')" data-i18n="tab_games">2. 游戏扫描与扫码拉取</button>
+      <button class="tab-btn" data-tab="saves" onclick="switchTab('saves')" data-i18n="tab_saves">3. 存档保险箱与同步</button>
+      <button class="tab-btn" data-tab="resign" onclick="switchTab('resign')" data-i18n="tab_resign">4. 7 天自动续签</button>
+      <button class="tab-btn" data-tab="remote" onclick="switchTab('remote')" data-i18n="tab_remote">5. 远程画质/音频/手柄</button>
+      <button class="tab-btn" data-tab="updates" onclick="switchTab('updates')" data-i18n="tab_updates">6. 更新与通道</button>
     </div>
 
-    <!-- TAB 1: S2Arm-Inspired Free Account Onboarding -->
+    <!-- TAB 1: Free Account Onboarding -->
     <section id="tab-onboarding" class="tab-panel active">
       <div class="card">
-        <h2 data-i18n="ob_title">Free Apple Account Interactive Setup Guide (7-Day Developer Profile)</h2>
-        <div class="muted" data-i18n="ob_desc">All imported games live inside the single MachBox app, consuming only 1 App slot and 1 App ID on a free 7-day Apple ID.</div>
+        <h2 data-i18n="ob_title">免费 Apple 账号安装引导（无需购买 688 开发者账号）</h2>
+        <div class="muted" data-i18n="ob_desc">所有导入的游戏都运行在同一个 MachBox 容器内，在免费 7 天签名规则下只占 1 个 App 名额。</div>
 
         <div class="step-card">
           <div class="step-head">
-            <span class="step-title" data-i18n="ob_s1_title">Step 1 · USB Connection &amp; iOS Developer Mode</span>
-            <span class="pill" id="obStep1Pill">--</span>
+            <span class="step-title" data-i18n="ob_s1_title">第 1 步 · USB 连接并开启 iOS 开发者模式</span>
+            <span class="pill" id="obStep1Pill">检测中</span>
           </div>
-          <div class="muted" data-i18n="ob_s1_desc">Connect your iPad/iPhone with USB so iOS reveals Settings → Privacy &amp; Security → Developer Mode. Turn Developer Mode ON and reboot if prompted.</div>
+          <div class="muted" data-i18n="ob_s1_desc">用数据线连接 iPhone / iPad，在手机端进入「设置 → 隐私与安全性 → 开发者模式」打开开关并重启。</div>
           <div id="usbListText" class="muted" style="margin-top:6px;"></div>
         </div>
 
         <div class="step-card">
           <div class="step-head">
-            <span class="step-title" data-i18n="ob_s2_title">Step 2 · Trust Developer App (VPN &amp; Device Management Visual Guide)</span>
-            <span class="pill" id="obStep2Pill">--</span>
+            <span class="step-title" data-i18n="ob_s2_title">第 2 步 · 信任开发者证书（必做）</span>
+            <span class="pill" id="obStep2Pill">未连接</span>
           </div>
-          <div class="muted" data-i18n="ob_s2_desc">After installing MachBox via Sideloadly, SideStore, or Xcode, trust your developer certificate on the iOS device before opening:</div>
+          <div class="muted" data-i18n="ob_s2_desc">使用 Sideloadly / SideStore 安装好 MachBox 后，打开前先在手机上信任证书：</div>
 
           <div class="ios-mock">
-            <div class="ios-crumb" data-i18n="ob_crumb">iOS Settings → General → VPN &amp; Device Management</div>
-            <div class="ios-row"><span data-i18n="ob_mock_r1">DEVELOPER APP</span><span class="muted">Apple Development</span></div>
-            <div class="ios-row highlight"><span class="ios-action" data-i18n="ob_mock_r2">Trust "your-apple-id@..."</span><span class="pill ok" data-i18n="ob_mock_tap">Tap &amp; Trust</span></div>
-            <div class="ios-row"><span>MachBox</span><span style="color:#3cd483;font-weight:700" data-i18n="ob_mock_r3">Verified ✓</span></div>
+            <div class="ios-crumb" data-i18n="ob_crumb">iOS 设置 → 通用 → VPN 与设备管理</div>
+            <div class="ios-row"><span data-i18n="ob_mock_r1">开发者 APP</span><span class="muted">Apple Development</span></div>
+            <div class="ios-row highlight"><span class="ios-action" data-i18n="ob_mock_r2">信任 "你的 Apple ID 邮箱..."</span><span class="pill ok" data-i18n="ob_mock_tap">点击并信任</span></div>
+            <div class="ios-row"><span>MachBox</span><span style="color:#3cd483;font-weight:700" data-i18n="ob_mock_r3">已验证 ✓</span></div>
           </div>
 
           <div class="inline-row">
-            <button class="btn sec" onclick="openSideloadly()" data-i18n="ob_btn_sideloadly">Launch Sideloadly with IPA</button>
-            <button class="btn" onclick="checkOnboarding()" data-i18n="ob_btn_verify">I Trusted It · Verify Connection</button>
+            <button class="btn sec" onclick="openSideloadly()" data-i18n="ob_btn_sideloadly">启动 Sideloadly 安装 IPA</button>
+            <button class="btn" onclick="checkOnboarding()" data-i18n="ob_btn_verify">我已信任 · 验证设备状态</button>
           </div>
         </div>
 
         <div class="step-card">
           <div class="step-head">
-            <span class="step-title" data-i18n="ob_s3_title">Step 3 · High Memory (IML) &amp; Zero-Friction .p12 Sync</span>
+            <span class="step-title" data-i18n="ob_s3_title">第 3 步 · 大内存权限与免重签同步（可选）</span>
             <span class="pill" id="obStep3Pill">--</span>
           </div>
-          <div class="muted" data-i18n="ob_s3_desc">Checks whether increased-memory-limit (IML) is active on your profile and syncs your signing certificate to on-device selfsign.c so every imported game matches the container signature.</div>
+          <div class="muted" data-i18n="ob_s3_desc">核对大内存扩展权限（IML），并可将签名证书 .p12 通过局域网发给手机端，让新导入的游戏与容器保持同一签名。</div>
           <div class="inline-row" style="margin-top:8px;">
-            <button class="btn sec" onclick="syncP12Now()" data-i18n="ob_btn_syncp12">Sync .p12 Certificate to Device</button>
-            <button class="btn sec" onclick="openExternal('https://sideloadly.io/')" data-i18n="ob_btn_dl_sl">Get Sideloadly</button>
-            <button class="btn sec" onclick="openExternal('https://sidestore.io/')" data-i18n="ob_btn_dl_ss">Get SideStore</button>
+            <button class="btn sec" onclick="syncP12Now()" data-i18n="ob_btn_syncp12">同步 .p12 证书到设备</button>
+            <button class="btn sec" onclick="openExternal('https://sideloadly.io/')" data-i18n="ob_btn_dl_sl">下载 Sideloadly</button>
+            <button class="btn sec" onclick="openExternal('https://sidestore.io/')" data-i18n="ob_btn_dl_ss">下载 SideStore</button>
           </div>
         </div>
       </div>
     </section>
 
-    <!-- TAB 2: Steam/Epic Scan & Windows ARM64 Fetch -->
+    <!-- TAB 2: Games Scan & Steam ARM64 QR Fetch -->
     <section id="tab-games" class="tab-panel">
       <div class="card">
-        <h2 data-i18n="g_local_title">Local Steam &amp; Epic / Heroic One-Click Import (Zero Xcode)</h2>
-        <div class="grid2">
+        <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;">
+          <div>
+            <h2 data-i18n="g_local_title">本机游戏库扫描与一键导入（无需 Xcode）</h2>
+            <div class="muted" data-i18n="g_local_sub">自动识别本机可直跑 macOS ARM64 游戏、可零 JIT 转制的轻量引擎游戏（RPG Maker / Love2D / Godot），以及 Windows 下官方支持 macOS 版的热门游戏。</div>
+          </div>
+        </div>
+
+        <div class="grid2" style="margin-top:8px;">
           <select id="storeFilter">
-            <option value="all" data-i18n="st_all">All Stores (Steam + Epic)</option>
+            <option value="all" data-i18n="st_all">全部平台 (Steam + Epic)</option>
             <option value="steam">Steam</option>
             <option value="epic">Epic / Heroic</option>
           </select>
-          <input id="extraDir" data-i18n-ph="extra_ph" placeholder="Optional custom SteamLibrary / Epic path" />
+          <input id="extraDir" data-i18n-ph="extra_ph" placeholder="可选：自定义 SteamLibrary 或 Epic 游戏文件夹路径" />
         </div>
-        <div class="inline-row" style="margin-top:8px;flex-wrap:wrap;gap:12px;">
-          <label class="chk-row" style="margin-top:0"><input type="checkbox" id="compatOnly" /> <span data-i18n="compat_only">Show zero-JIT / 1-click ready (Green) only</span></label>
-          <label class="chk-row" style="margin-top:0"><input type="checkbox" id="incUninstalled" /> <span data-i18n="inc_uninst">Include owned uninstalled Steam games</span></label>
-          <label class="chk-row" style="margin-top:0"><input type="checkbox" id="showGeek" /> <span data-i18n="show_geek">Show Geek Lab (L4)</span></label>
-          <button class="btn" onclick="scanLocalStores()" data-i18n="btn_scan">Scan Local Libraries</button>
+        <div class="inline-row" style="margin-top:10px;flex-wrap:wrap;gap:14px;">
+          <label class="chk-row" style="margin-top:0">
+            <input type="checkbox" id="compatOnly" />
+            <span data-i18n="compat_only">只看可导入游戏（可直跑 / 可重打包 / 可扫码拉取 macOS 版）</span>
+          </label>
+          <label class="chk-row" style="margin-top:0">
+            <input type="checkbox" id="showGeek" />
+            <span data-i18n="show_geek">显示仅 Windows 不适用游戏</span>
+          </label>
+          <button class="btn" onclick="scanLocalStores()" data-i18n="btn_scan">扫描本机游戏库</button>
         </div>
-        <div id="scanSummary" class="muted" style="margin-top:8px;"></div>
+        <div id="scanSummary" class="muted" style="margin-top:10px;"></div>
         <div id="gamesGrid" class="games-grid"></div>
       </div>
 
       <div class="card">
-        <h2 data-i18n="fetch_title">Cross-Platform macOS ARM64 Fetcher (Windows &amp; Mac)</h2>
-        <div class="muted" data-i18n="fetch_desc">On Windows, native Steam/Epic clients only download Windows binaries. Check whether a game has a macOS version, download its macOS depot with your own account, verify arm64 slices automatically, pack with Zero Xcode, and push to iOS.</div>
+        <h2 data-i18n="fetch_title">跨平台 Steam macOS ARM64 扫码拉取（Windows 玩家专用）</h2>
+        <div class="muted" data-i18n="fetch_desc">Windows 版 Steam 默认只下载 .exe。输入任意 Steam AppID，或点击上方卡片的「扫码拉取 macOS 版」，即可用手机 Steam 扫码登录你自己的账号，自动拉取正版 macOS Apple Silicon (arm64) 游戏包并零 Xcode 打包推送到手机。</div>
 
         <div id="fetchToolsRow" class="inline-row" style="margin-top:10px;"></div>
 
         <div class="grid3" style="margin-top:8px;">
           <div>
-            <label class="lbl" data-i18n="lbl_store">Store</label>
-            <select id="fetchStore">
-              <option value="steam">Steam (DepotDownloader / SteamCMD)</option>
-              <option value="epic">Epic Games (Legendary --platform Mac)</option>
+            <label class="lbl" data-i18n="lbl_appid">Steam AppID（纯数字）</label>
+            <input id="fetchAppId" placeholder="例如 1091500 (赛博朋克) 或 2379780 (小丑牌)" />
+          </div>
+          <div>
+            <label class="lbl" data-i18n="lbl_auth_mode">登录方式</label>
+            <select id="fetchAuthMode" onchange="toggleFetchUserField()">
+              <option value="qr" selected data-i18n="auth_qr">手机 Steam 扫码登录（推荐 · 无需输密码）</option>
+              <option value="password" data-i18n="auth_pw">账号密码登录</option>
             </select>
           </div>
-          <div>
-            <label class="lbl" data-i18n="lbl_appid">Steam AppID / Epic App Name</label>
-            <input id="fetchAppId" placeholder="e.g. 1145350 (Hades II) or 2379780 (Balatro)" />
-          </div>
-          <div>
-            <label class="lbl" data-i18n="lbl_user">Account Username (for Steam fetch)</label>
-            <input id="fetchUser" placeholder="Steam account name" />
+          <div id="fetchUserWrap" style="display:none;">
+            <label class="lbl" data-i18n="lbl_user">Steam 账号用户名</label>
+            <input id="fetchUser" placeholder="Steam 登录用户名" />
           </div>
         </div>
-        <div class="inline-row" style="margin-top:8px;">
-          <button class="btn sec" onclick="checkMacSupport()" data-i18n="btn_check_mac">1. Check macOS Support</button>
-          <button class="btn" onclick="startFetchJob(false)" data-i18n="btn_fetch_push">2. Fetch macOS ARM64 + Pack &amp; Push</button>
-          <button class="btn sec" onclick="startFetchJob(true)" data-i18n="btn_fetch_zip">Fetch &amp; Pack ZIP Only</button>
+        <div class="inline-row" style="margin-top:10px;">
+          <button class="btn sec" onclick="checkMacSupport()" data-i18n="btn_check_mac">1. 查询是否支持 macOS</button>
+          <button class="btn" onclick="startFetchJob(false)" data-i18n="btn_fetch_push">2. 扫码拉取并打包推送到手机</button>
+          <button class="btn sec" onclick="startFetchJob(true)" data-i18n="btn_fetch_zip">仅拉取并生成 ZIP</button>
         </div>
-        <div id="fetchCheckResult" class="muted" style="margin-top:8px;"></div>
+        <div id="fetchCheckCard" style="display:none;margin-top:12px;"></div>
       </div>
 
       <div class="card">
-        <h2 data-i18n="manual_title">Manual Push: .app Bundle / Packed Dir / .zip</h2>
+        <h2 data-i18n="manual_title">手动导入本地游戏（.app / 解压目录 / 已打包 ZIP）</h2>
         <div class="inline-row">
-          <input id="manualPath" style="flex:1;margin-top:0" placeholder="/path/to/Game.app or packed.zip" />
-          <button class="btn sm" onclick="pushManualPath()" data-i18n="btn_push_manual">Pack / Push</button>
+          <input id="manualPath" style="flex:1;margin-top:0" placeholder="粘贴本地游戏文件夹、Game.app 或 packed.zip 路径" />
+          <button class="btn sm" onclick="pushManualPath(false)" data-i18n="btn_push_manual">一键打包并推送</button>
+          <button class="btn sec sm" onclick="pushManualPath(true)" data-i18n="btn_zip_manual">仅打 ZIP</button>
         </div>
+
         <div id="jobWrap" class="prog-wrap" style="display:none;">
-          <div id="jobText" class="muted"></div>
+          <div style="display:flex;justify-content:space-between;align-items:center;gap:8px;">
+            <strong id="jobText" style="font-size:13px;">准备中...</strong>
+            <span id="jobPct" class="pill">0%</span>
+          </div>
           <div class="prog-bar"><div id="jobFill" class="prog-fill"></div></div>
-          <pre id="jobLog"></pre>
+          <div id="jobResultAction" class="inline-row" style="margin-top:6px;display:none;"></div>
+          <details style="margin-top:6px;">
+            <summary class="muted" style="cursor:pointer;font-size:12px;" data-i18n="toggle_logs">查看详细处理日志</summary>
+            <pre id="jobLog"></pre>
+          </details>
         </div>
       </div>
     </section>
 
-    <!-- TAB 3: Safe Save Vault, Cloud/LAN Sync & One-Click Rollback -->
+    <!-- TAB 3: Save Vault -->
     <section id="tab-saves" class="tab-panel">
       <div class="vault-hero">
         <div>
           <div class="vault-hero-title">
             <span>🛡️</span>
-            <span data-i18n="sv_hero_title">PC Master Save Protection &amp; Time Machine Vault</span>
+            <span data-i18n="sv_hero_title">PC 原始存档保险箱 &amp; 时光机回滚</span>
           </div>
-          <div class="vault-hero-sub" id="svHeroSub" data-i18n="sv_hero_sub">PC master protection is active: original PC saves are auto-locked, and every overwrite or rollback saves an undoable snapshot first.</div>
+          <div class="vault-hero-sub" id="svHeroSub" data-i18n="sv_hero_sub">已开启防误覆盖保护：电脑首次主档自动锁定，每次写入前必拍快照，随时可一键撤销。</div>
         </div>
         <div class="inline-row">
           <span class="pill ok" id="svSummaryPill">--</span>
-          <button class="btn sm" onclick="loadSaveVault(true)" data-i18n="sv_refresh">Refresh Vault</button>
+          <button class="btn sm" onclick="loadSaveVault(true)" data-i18n="sv_refresh">刷新保险箱</button>
         </div>
       </div>
 
       <div id="svToast" class="toast-banner" style="display:none;"></div>
 
       <div class="card">
-        <h2 data-i18n="sv_ch_title">Step 1 · Choose How Your Devices Share Saves</h2>
-        <div class="muted" id="svOsHint" data-i18n="sv_ch_desc">Pick the simplest sync path for your PC + iPhone/iPad setup. No awkward workarounds needed.</div>
+        <h2 data-i18n="sv_ch_title">第 1 步 · 选择电脑与手机存档同步方式</h2>
+        <div class="muted" id="svOsHint">--</div>
         <div class="choice-grid">
           <button type="button" class="choice-card" id="svChLan" onclick="selectSaveChannel('lan')">
             <div class="choice-head">
-              <span data-i18n="sv_ch_lan_t">Same Wi-Fi (LAN Direct)</span>
-              <span class="pill ok" id="svRecLan" style="display:none;" data-i18n="sv_rec_badge">Recommended</span>
+              <span data-i18n="sv_ch_lan_t">同 Wi-Fi 局域网直传</span>
+              <span class="pill ok" id="svRecLan" style="display:none;" data-i18n="sv_rec_badge">推荐</span>
             </div>
-            <div class="choice-desc" data-i18n="sv_ch_lan_d">Best for Windows + iPhone. Zero cloud accounts, no VPN/proxy, transfers straight over home Wi-Fi.</div>
+            <div class="choice-desc" data-i18n="sv_ch_lan_d">Windows + iPhone 最省心，免注册网盘账号，在家同一 Wi-Fi 点一下即可同步。</div>
           </button>
           <button type="button" class="choice-card" id="svChIcloud" onclick="selectSaveChannel('icloud')">
             <div class="choice-head">
-              <span data-i18n="sv_ch_ic_t">iCloud Drive (Apple Native)</span>
-              <span class="pill ok" id="svRecIcloud" style="display:none;" data-i18n="sv_rec_badge">Recommended</span>
+              <span data-i18n="sv_ch_ic_t">iCloud Drive（苹果原生）</span>
+              <span class="pill ok" id="svRecIcloud" style="display:none;" data-i18n="sv_rec_badge">推荐</span>
             </div>
-            <div class="choice-desc" data-i18n="sv_ch_ic_d">Best for Mac + iPhone. Zero login, works anywhere. Not recommended on Windows due to iCloud Windows instability.</div>
+            <div class="choice-desc" data-i18n="sv_ch_ic_d">Mac 玩家首选，国内直连无需翻墙。Windows 版 iCloud 易卡顿，Win 用户建议选局域网或 WebDAV。</div>
           </button>
           <button type="button" class="choice-card" id="svChWebdav" onclick="selectSaveChannel('webdav')">
             <div class="choice-head">
-              <span data-i18n="sv_ch_wd_t">WebDAV Cloud (Jianguoyun / NAS)</span>
-              <span class="pill" data-i18n="sv_cross_badge">Win · Mac · iOS</span>
+              <span data-i18n="sv_ch_wd_t">WebDAV 网盘（坚果云 / NAS）</span>
+              <span class="pill" data-i18n="sv_cross_badge">全平台</span>
             </div>
-            <div class="choice-desc" data-i18n="sv_ch_wd_d">Direct connection across Win, Mac &amp; iPhone without proxy. Works with Jianguoyun, Synology, fnOS, or Alist.</div>
+            <div class="choice-desc" data-i18n="sv_ch_wd_d">支持坚果云、群晖、飞牛 NAS、Alist 等标准 WebDAV，外出也能跨设备同步。</div>
           </button>
         </div>
 
         <div id="svIcloudBox" class="sub-config-box" style="display:none;">
-          <label class="lbl" data-i18n="sv_ic_lbl">iCloud Drive Sync Folder (Mac)</label>
+          <label class="lbl" data-i18n="sv_ic_lbl">iCloud Drive 同步目录（Mac）</label>
           <div class="inline-row" style="margin-top:6px;">
             <input id="svIcloudDir" style="flex:1;margin-top:0;" placeholder="~/Library/Mobile Documents/com~apple~CloudDocs/MachBox_Saves" />
-            <button class="btn sm" onclick="saveVaultChannelConfig()" data-i18n="sv_save_cfg">Save Settings</button>
+            <button class="btn sm" onclick="saveVaultChannelConfig()" data-i18n="sv_save_cfg">保存设置</button>
           </div>
         </div>
 
         <div id="svWebdavBox" class="sub-config-box" style="display:none;">
           <div class="grid2">
             <div>
-              <label class="lbl" data-i18n="sv_wd_url">WebDAV Server URL</label>
+              <label class="lbl" data-i18n="sv_wd_url">WebDAV 服务器地址</label>
               <input id="svWdUrl" placeholder="https://dav.jianguoyun.com/dav" />
             </div>
             <div>
-              <label class="lbl" data-i18n="sv_wd_path">Remote Folder</label>
+              <label class="lbl" data-i18n="sv_wd_path">远程文件夹</label>
               <input id="svWdPath" placeholder="/MachBox_Saves" />
             </div>
             <div>
-              <label class="lbl" data-i18n="sv_wd_user">Username / Email</label>
+              <label class="lbl" data-i18n="sv_wd_user">账号 / 邮箱</label>
               <input id="svWdUser" placeholder="user@example.com" />
             </div>
             <div>
-              <label class="lbl" data-i18n="sv_wd_pass">App Password</label>
-              <input id="svWdPass" type="password" placeholder="App-specific password" />
+              <label class="lbl" data-i18n="sv_wd_pass">应用专用密码</label>
+              <input id="svWdPass" type="password" placeholder="安全设置里生成的应用密码" />
             </div>
           </div>
-          <div class="muted" style="margin-top:8px;" data-i18n="sv_wd_tip">Tip: On Jianguoyun (坚果云), create a third-party App Password in Security Settings instead of your login password.</div>
+          <div class="muted" style="margin-top:8px;" data-i18n="sv_wd_tip">提示：使用坚果云时请在网页端「账户信息 → 安全选项」新建第三方应用密码。</div>
           <div class="inline-row" style="margin-top:8px;">
-            <button class="btn sec sm" onclick="testWebdavConn()" data-i18n="sv_wd_test">Test Connection</button>
-            <button class="btn sm" onclick="saveVaultChannelConfig()" data-i18n="sv_save_cfg">Save Settings</button>
+            <button class="btn sec sm" onclick="testWebdavConn()" data-i18n="sv_wd_test">测试读写连接</button>
+            <button class="btn sm" onclick="saveVaultChannelConfig()" data-i18n="sv_save_cfg">保存设置</button>
             <span id="svWdTestResult" class="muted"></span>
           </div>
         </div>
       </div>
 
       <div class="card">
-        <h2 data-i18n="sv_sec_title">Step 2 · PC Master Safety Policy (Prevent Accidental Overwrites)</h2>
+        <h2 data-i18n="sv_sec_title">第 2 步 · PC 存档防误覆盖策略</h2>
         <div class="choice-grid">
           <button type="button" class="choice-card" id="svModeConfirm" onclick="selectSafetyMode('safe_confirm')">
             <div class="choice-head">
-              <span data-i18n="sv_m_conf_t">🛡️ Write-Protected (Recommended)</span>
+              <span data-i18n="sv_m_conf_t">🛡️ 写保护 · 回写前确认（推荐）</span>
             </div>
-            <div class="choice-desc" data-i18n="sv_m_conf_d">PC → Mobile pushes freely. Mobile → PC pauses for your 1-click confirmation and auto-snapshots PC before writing.</div>
+            <div class="choice-desc" data-i18n="sv_m_conf_d">PC → 手机自由推送；手机 → PC 先停在暂存区做 6 项体检，经你确认且先快照当前 PC 后再写入。</div>
           </button>
           <button type="button" class="choice-card" id="svModeReadonly" onclick="selectSafetyMode('pc_readonly')">
             <div class="choice-head">
-              <span data-i18n="sv_m_ro_t">🔒 PC Read-Only Vault</span>
+              <span data-i18n="sv_m_ro_t">🔒 PC 只读保险模式</span>
             </div>
-            <div class="choice-desc" data-i18n="sv_m_ro_d">Strict 1-way PC → Mobile mirror. Never writes back to your Steam/Epic PC save folder automatically.</div>
+            <div class="choice-desc" data-i18n="sv_m_ro_d">严格单向只把 PC 存档镜像到手机，永远不会改动电脑 Steam/Epic 原存档目录。</div>
           </button>
           <button type="button" class="choice-card" id="svModeAuto" onclick="selectSafetyMode('auto_apply')">
             <div class="choice-head">
-              <span data-i18n="sv_m_auto_t">⚡ Smart Auto (Clean Only)</span>
+              <span data-i18n="sv_m_auto_t">⚡ 智能自动双向</span>
             </div>
-            <div class="choice-desc" data-i18n="sv_m_auto_d">Auto-applies mobile progress only when all 6 safety checks pass cleanly; still blocks crashes, 0-byte files &amp; conflicts.</div>
+            <div class="choice-desc" data-i18n="sv_m_auto_d">手机正常退出且 6 项安全体检全部通过时自动备份并应用；发现闪退、0 字节或冲突时仍强制拦截。</div>
           </button>
         </div>
       </div>
@@ -261,30 +285,30 @@
       <div class="card">
         <div style="display:flex;flex-wrap:wrap;justify-content:space-between;align-items:center;gap:10px;">
           <div>
-            <h2 data-i18n="sv_games_title">Step 3 · Game Save Vault &amp; One-Click Rollback</h2>
+            <h2 data-i18n="sv_games_title">第 3 步 · 游戏存档管理与时光机回滚</h2>
             <div class="muted" id="svVaultRootHint">--</div>
           </div>
-          <button class="btn sec sm" onclick="toggleCustomSaveForm()" data-i18n="sv_btn_add_custom">+ Add Custom Save Folder</button>
+          <button class="btn sec sm" onclick="toggleCustomSaveForm()" data-i18n="sv_btn_add_custom">+ 添加自定义游戏存档目录</button>
         </div>
 
         <div id="svCustomForm" class="sub-config-box" style="display:none;">
           <div class="grid3">
             <div>
-              <label class="lbl" data-i18n="sv_cf_name">Game Name</label>
-              <input id="svCfName" placeholder="e.g. Hades II" />
+              <label class="lbl" data-i18n="sv_cf_name">游戏名称</label>
+              <input id="svCfName" placeholder="例如 Hades II" />
             </div>
             <div>
-              <label class="lbl" data-i18n="sv_cf_pc">PC Save Folder Path</label>
-              <input id="svCfPcDir" placeholder="/Users/... or C:\Users\..." />
+              <label class="lbl" data-i18n="sv_cf_pc">电脑存档文件夹路径</label>
+              <input id="svCfPcDir" placeholder="C:\Users\...\Saved Games\..." />
             </div>
             <div>
-              <label class="lbl" data-i18n="sv_cf_ios">iOS Relative Path (Optional)</label>
+              <label class="lbl" data-i18n="sv_cf_ios">手机端相对路径（可选）</label>
               <input id="svCfIosRel" placeholder="Library/Application Support/..." />
             </div>
           </div>
           <div class="inline-row" style="margin-top:8px;">
-            <button class="btn sm" onclick="submitCustomGameSave()" data-i18n="sv_cf_save">Register Save Folder</button>
-            <button class="btn sec sm" onclick="toggleCustomSaveForm()" data-i18n="sv_cf_cancel">Cancel</button>
+            <button class="btn sm" onclick="submitCustomGameSave()" data-i18n="sv_cf_save">添加到保险箱</button>
+            <button class="btn sec sm" onclick="toggleCustomSaveForm()" data-i18n="sv_cf_cancel">取消</button>
           </div>
         </div>
 
@@ -292,212 +316,210 @@
       </div>
     </section>
 
-    <!-- TAB 4: 7-Day Free Account Auto-Resign -->
+    <!-- TAB 4: 7-Day Auto-Resign -->
     <section id="tab-resign" class="tab-panel">
       <div class="card">
-        <h2 data-i18n="rs_title">7-Day Free Account Auto-Resign (USB Plug-in &amp; Same-LAN Wi-Fi)</h2>
-        <div class="muted" data-i18n="rs_desc">Minimizes to the system tray and automatically renews your MachBox signature + syncs .p12 before the 7-day free certificate expires.</div>
-        <pre id="profileInspectPre">No profile configured.</pre>
+        <h2 data-i18n="rs_title">7 天免费签名自动续签（插线 / 同 Wi-Fi 自动提醒与续期）</h2>
+        <div class="muted" data-i18n="rs_desc">关闭主窗口后自动缩入系统托盘，每 30 分钟检查描述文件剩余有效期，到期前自动拉起 Sideloadly 或推送局域网 .p12 证书。</div>
 
-        <div class="grid2" style="margin-top:10px;">
+        <div id="profileSummaryCard" class="sub-config-box" style="margin-top:12px;">
+          <div class="muted">尚未配置签名描述文件（.mobileprovision）。如果您使用免费 7 天签名，下方填好路径或让软件自动检测下载的 IPA 即可。</div>
+        </div>
+
+        <div class="grid2" style="margin-top:12px;">
           <div>
-            <label class="lbl" data-i18n="rs_backend">Signing Backend</label>
+            <label class="lbl" data-i18n="rs_backend">续签方式</label>
             <select id="rsBackend">
-              <option value="auto">Auto (Xcode / LAN .p12 / Sideloadly)</option>
-              <option value="xcode">Xcode + devicectl (macOS)</option>
-              <option value="sideloadly">Sideloadly (macOS &amp; Windows)</option>
-              <option value="lan_p12">LAN .p12 Cert Sync Only</option>
+              <option value="auto">自动选择（优先局域网 .p12 / Sideloadly）</option>
+              <option value="sideloadly">Sideloadly（Windows / macOS 通用）</option>
+              <option value="lan_p12">仅同步局域网 .p12 证书</option>
+              <option value="xcode">Xcode + devicectl（仅 macOS）</option>
             </select>
           </div>
           <div>
-            <label class="lbl" data-i18n="rs_thresh">Auto-Renew When Remaining Hours ≤</label>
+            <label class="lbl" data-i18n="rs_thresh">提前多久触发续签提醒</label>
             <select id="rsThresh">
-              <option value="24">24h (1 day)</option>
-              <option value="48" selected>48h (2 days · Recommended)</option>
-              <option value="72">72h (3 days)</option>
+              <option value="24">剩余 ≤ 24 小时（1 天）</option>
+              <option value="48" selected>剩余 ≤ 48 小时（2 天 · 推荐）</option>
+              <option value="72">剩余 ≤ 72 小时（3 天）</option>
             </select>
           </div>
         </div>
 
         <div class="grid2">
           <div>
-            <label class="lbl">.mobileprovision Path</label>
-            <input id="rsProfilePath" placeholder="/path/to/com.example.maccontainer.mobileprovision" />
+            <label class="lbl">.mobileprovision 描述文件路径（可选）</label>
+            <input id="rsProfilePath" placeholder="例如 C:\...\MachBox.mobileprovision" />
           </div>
           <div>
-            <label class="lbl">.p12 Certificate Path</label>
-            <input id="rsP12Path" placeholder="/path/to/dev_cert.p12" />
+            <label class="lbl">.p12 证书路径（可选）</label>
+            <input id="rsP12Path" placeholder="例如 C:\...\dev_cert.p12" />
           </div>
           <div>
-            <label class="lbl">Bundle Identifier</label>
+            <label class="lbl">MachBox IPA 安装包路径（自动识别最新下载）</label>
+            <input id="rsIpaPath" placeholder="留空将自动使用下载目录中的最新 IPA" />
+          </div>
+          <div>
+            <label class="lbl">Bundle Identifier（可选）</label>
             <input id="rsBundleId" placeholder="com.example.maccontainer" />
           </div>
-          <div>
-            <label class="lbl">Unsigned IPA Path (for Sideloadly)</label>
-            <input id="rsIpaPath" placeholder="/path/to/MachBox-iPad.ipa" />
-          </div>
-          <div>
-            <label class="lbl">Apple Team ID (Optional for Xcode)</label>
-            <input id="rsTeamId" placeholder="10-char Team ID" />
-          </div>
-          <div>
-            <label class="lbl">Signing Identity (Optional for Xcode)</label>
-            <input id="rsIdentity" placeholder="Apple Development: ..." />
-          </div>
         </div>
 
-        <div class="inline-row" style="margin-top:10px;">
-          <label class="chk-row"><input type="checkbox" id="rsEnabled" checked /> <span data-i18n="rs_en">Enable Tray Auto-Resign</span></label>
-          <label class="chk-row"><input type="checkbox" id="rsUsb" checked /> <span data-i18n="rs_usb">Trigger on USB Plug-in</span></label>
-          <label class="chk-row"><input type="checkbox" id="rsLan" checked /> <span data-i18n="rs_lan">Trigger on Same-LAN Wi-Fi</span></label>
-          <label class="chk-row"><input type="checkbox" id="rsIphone" /> <span data-i18n="rs_iphone">iPhone Landscape Build</span></label>
+        <div class="inline-row" style="margin-top:12px;">
+          <label class="chk-row"><input type="checkbox" id="rsEnabled" checked /> <span data-i18n="rs_en">开启托盘定时检查</span></label>
+          <label class="chk-row"><input type="checkbox" id="rsUsb" checked /> <span data-i18n="rs_usb">插线时自动触发</span></label>
+          <label class="chk-row"><input type="checkbox" id="rsLan" checked /> <span data-i18n="rs_lan">同 Wi-Fi 时自动触发</span></label>
+          <label class="chk-row"><input type="checkbox" id="rsIphone" /> <span data-i18n="rs_iphone">设备是 iPhone（非 iPad）</span></label>
         </div>
 
-        <div class="inline-row" style="margin-top:10px;">
-          <button class="btn" onclick="saveResignCfg()" data-i18n="rs_save">Save Auto-Resign Policy</button>
-          <button class="btn sec" onclick="runResignTick(false)" data-i18n="rs_check">Check Auto-Resign Now</button>
-          <button class="btn sec" onclick="runResignTick(true)" data-i18n="rs_force">Force Renew Now</button>
+        <div class="inline-row" style="margin-top:12px;">
+          <button class="btn" onclick="saveResignCfg()" data-i18n="rs_save">保存续签策略</button>
+          <button class="btn sec" onclick="runResignTick(false)" data-i18n="rs_check">检查是否需要续签</button>
+          <button class="btn sec" onclick="runResignTick(true)" data-i18n="rs_force">立即触发续签</button>
         </div>
-        <pre id="resignLogPre" style="display:none;"></pre>
+        <div id="resignResultCard" style="display:none;margin-top:12px;"></div>
       </div>
     </section>
 
     <!-- TAB 5: Remote Control Center -->
     <section id="tab-remote" class="tab-panel">
       <div class="card">
-        <h2 data-i18n="rc_title">Remote Graphics, Audio &amp; Core Haptics Presets</h2>
-        <div class="grid3">
+        <h2 data-i18n="rc_title">手机端画质超分、空间音频与触感远程配置</h2>
+        <div class="muted" data-i18n="rc_desc">无需在手机小屏幕上点来点去，一键下发到已连接的 iPhone / iPad。</div>
+        <div class="grid3" style="margin-top:10px;">
           <div>
-            <label class="lbl">MetalFX Upscaling</label>
+            <label class="lbl">MetalFX 画质超分</label>
             <select id="rcUpscale">
-              <option value="auto">Auto (Per-Device)</option>
-              <option value="off">Native 100%</option>
-              <option value="quality">Quality 75%</option>
-              <option value="balanced">Balanced 67%</option>
-              <option value="performance">Performance 50%</option>
+              <option value="auto">自动（按机型推荐）</option>
+              <option value="off">原生 100% 分辨率</option>
+              <option value="quality">质量档 75%</option>
+              <option value="balanced">平衡档 67%</option>
+              <option value="performance">性能档 50%</option>
             </select>
           </div>
           <div>
-            <label class="lbl">AMD RCAS Sharpening</label>
+            <label class="lbl">AMD RCAS 锐化</label>
             <select id="rcSharp">
-              <option value="off">Off</option>
-              <option value="medium" selected>Medium (Scaled)</option>
-              <option value="high">High (Global)</option>
+              <option value="off">关闭</option>
+              <option value="medium" selected>中等（推荐）</option>
+              <option value="high">高锐化</option>
             </select>
           </div>
           <div>
-            <label class="lbl">Auto HDR (Inverse Tone Mapping)</label>
+            <label class="lbl">自动 HDR 映射</label>
             <select id="rcHdr">
-              <option value="off">Off</option>
+              <option value="off">关闭</option>
               <option value="nhdr">NHDR Pure</option>
-              <option value="pumbo" selected>Pumbo Balanced</option>
-              <option value="bt2446a">BT.2446A Vivid</option>
+              <option value="pumbo" selected>Pumbo 平衡（推荐）</option>
+              <option value="bt2446a">BT.2446A 鲜艳</option>
             </select>
           </div>
           <div>
-            <label class="lbl">Inline Debanding</label>
+            <label class="lbl">色彩去带（Debanding）</label>
             <select id="rcDeband">
-              <option value="off">Off</option>
-              <option value="low" selected>Low (Rec)</option>
-              <option value="medium">Medium</option>
+              <option value="off">关闭</option>
+              <option value="low" selected>轻度（推荐）</option>
+              <option value="medium">中度</option>
             </select>
           </div>
           <div>
-            <label class="lbl">Frame Cap</label>
+            <label class="lbl">帧率上限</label>
             <select id="rcFps">
-              <option value="0">Unlimited</option>
-              <option value="30">30 FPS</option>
-              <option value="60">60 FPS</option>
+              <option value="0">不限制</option>
+              <option value="30">锁定 30 FPS（省电降热）</option>
+              <option value="60">锁定 60 FPS</option>
             </select>
           </div>
           <div>
-            <label class="lbl">Optical Flow 2× Frame Gen</label>
+            <label class="lbl">2× 补帧（Optical Flow）</label>
             <select id="rcFg">
-              <option value="off">Off</option>
-              <option value="2x">On 2×</option>
+              <option value="off">关闭</option>
+              <option value="2x">开启 2× 补帧</option>
             </select>
           </div>
           <div>
-            <label class="lbl">External Display Dock</label>
+            <label class="lbl">外接屏幕策略</label>
             <select id="rcExt">
-              <option value="tv_only" selected>TV-Only (Rec)</option>
-              <option value="mirror">Async Mirror</option>
-              <option value="off">Off</option>
+              <option value="tv_only" selected>仅外接屏显示（推荐）</option>
+              <option value="mirror">镜像双屏</option>
+              <option value="off">关闭外接扩展</option>
             </select>
           </div>
           <div>
-            <label class="lbl">Spatial Audio &amp; 7.1</label>
+            <label class="lbl">空间音频与 7.1 环绕</label>
             <select id="rcAudio">
-              <option value="auto" selected>Auto 7.1 / Personalized HRTF</option>
-              <option value="native">Native 7.1 Only</option>
-              <option value="off">Off (2.0 Stereo)</option>
+              <option value="auto" selected>自动 7.1 / 个性化 HRTF</option>
+              <option value="native">仅原生 7.1</option>
+              <option value="off">关闭（立体声 2.0）</option>
             </select>
           </div>
           <div>
-            <label class="lbl">AirPods Head Tracking</label>
+            <label class="lbl">AirPods 头部追踪</label>
             <select id="rcHt">
-              <option value="false" selected>Off (Fixed Soundstage)</option>
-              <option value="true">On</option>
+              <option value="false" selected>关闭（固定声场）</option>
+              <option value="true">开启头部追踪</option>
             </select>
           </div>
           <div>
-            <label class="lbl">Core Haptics (iPhone Taptic)</label>
+            <label class="lbl">Core Haptics 震动反馈</label>
             <select id="rcHap">
-              <option value="auto" selected>Auto (Dual-Layer + Audio Gate)</option>
-              <option value="native">Native Rumble Only</option>
-              <option value="audio">Audio Transient Assist</option>
-              <option value="off">Off</option>
+              <option value="auto" selected>智能双层震动（推荐）</option>
+              <option value="native">仅原生手柄震动</option>
+              <option value="audio">仅音频低频辅助震动</option>
+              <option value="off">关闭震动</option>
             </select>
           </div>
           <div>
-            <label class="lbl">Haptics Strength</label>
+            <label class="lbl">震动强度</label>
             <select id="rcHapStr">
-              <option value="low">Low (55%)</option>
-              <option value="medium" selected>Medium (85%)</option>
-              <option value="high">High (100%)</option>
+              <option value="low">轻柔 55%</option>
+              <option value="medium" selected>适中 85%</option>
+              <option value="high">强烈 100%</option>
             </select>
           </div>
           <div>
-            <label class="lbl">PerfHUD Overlay</label>
+            <label class="lbl">帧率性能浮窗 (PerfHUD)</label>
             <select id="rcHud">
-              <option value="true" selected>On</option>
-              <option value="false">Off</option>
+              <option value="true" selected>显示</option>
+              <option value="false">隐藏</option>
             </select>
           </div>
         </div>
-        <button class="btn" onclick="applyRemoteConfig()" data-i18n="rc_apply">Apply Presets to Connected Device</button>
-        <pre id="remoteStatusPre">Not connected.</pre>
+        <div class="inline-row" style="margin-top:12px;">
+          <button class="btn" onclick="applyRemoteConfig()" data-i18n="rc_apply">立即下发配置到已连接设备</button>
+        </div>
+        <div id="remoteStatusBox" class="sub-config-box" style="margin-top:12px;">尚未连接手机或尚未下发配置。</div>
       </div>
     </section>
 
-    <!-- TAB 6: Dual-Channel Auto-Update & Download -->
+    <!-- TAB 6: Dual-Channel Updates -->
     <section id="tab-updates" class="tab-panel">
       <div class="card">
-        <h2 data-i18n="up_title">Dual-Channel Auto-Update &amp; Channel Switcher</h2>
-        <div class="muted" data-i18n="up_desc">Choose Stable (device-verified core) or Beta (Early Access for Spatial Audio, Core Haptics &amp; Debanding previews). Downloading a new IPA automatically updates the 7-Day Auto-Resign path.</div>
+        <h2 data-i18n="up_title">双通道在线更新（桌面端与手机端 IPA 一站下载）</h2>
+        <div class="muted" data-i18n="up_desc">下载最新手机端 IPA 后，将自动关联至「7 天自动续签」路径，点击即可拉起 Sideloadly 覆盖更新，保留手机内已有游戏和存档。</div>
 
         <div class="grid2" style="margin-top:12px;">
           <div>
-            <label class="lbl" data-i18n="up_channel_lbl">Update Channel</label>
+            <label class="lbl" data-i18n="up_channel_lbl">更新通道</label>
             <select id="upChannel" onchange="saveUpdateCfg()">
-              <option value="stable" data-i18n="up_ch_stable">Stable (Device-Verified Release)</option>
-              <option value="beta" data-i18n="up_ch_beta">Early Access / Beta (Pre-release Previews)</option>
+              <option value="stable" data-i18n="up_ch_stable">正式版 Stable（真机验证稳定）</option>
+              <option value="beta" data-i18n="up_ch_beta">抢先体验 Beta（最新特性与测试）</option>
             </select>
           </div>
           <div style="display:flex;align-items:flex-end;gap:12px;">
             <label class="chk-row" style="margin-bottom:8px;">
               <input type="checkbox" id="upAutoCheck" checked onchange="saveUpdateCfg()" />
-              <span data-i18n="up_auto_lbl">Auto-check on startup</span>
+              <span data-i18n="up_auto_lbl">启动软件时自动检查更新</span>
             </label>
           </div>
         </div>
 
         <div class="inline-row" style="margin-top:12px;">
-          <button class="btn" onclick="checkUpdates(true)" data-i18n="up_btn_check">Check for Updates Now</button>
-          <button class="btn sec" id="upBtnDesktop" style="display:none;" onclick="downloadSelectedAsset('desktop')" data-i18n="up_btn_dl_desktop">Download Desktop Update</button>
-          <button class="btn sec" id="upBtnIpad" style="display:none;" onclick="downloadSelectedAsset('ipad_ipa')" data-i18n="up_btn_dl_ipad">Download iPad IPA</button>
-          <button class="btn sec" id="upBtnIphone" style="display:none;" onclick="downloadSelectedAsset('iphone_ipa')" data-i18n="up_btn_dl_iphone">Download iPhone IPA</button>
-          <button class="btn sec" id="upBtnWeb" onclick="openUpdateReleasePage()" data-i18n="up_btn_web">Open Release Page</button>
+          <button class="btn" onclick="checkUpdates(true)" data-i18n="up_btn_check">立即检查更新</button>
+          <button class="btn sec" id="upBtnDesktop" style="display:none;" onclick="downloadSelectedAsset('desktop')" data-i18n="up_btn_dl_desktop">下载桌面端安装包</button>
+          <button class="btn sec" id="upBtnIpad" style="display:none;" onclick="downloadSelectedAsset('ipad_ipa')" data-i18n="up_btn_dl_ipad">下载 iPad IPA</button>
+          <button class="btn sec" id="upBtnIphone" style="display:none;" onclick="downloadSelectedAsset('iphone_ipa')" data-i18n="up_btn_dl_iphone">下载 iPhone IPA</button>
+          <button class="btn sec" id="upBtnWeb" onclick="openUpdateReleasePage()" data-i18n="up_btn_web">打开 GitHub 发布页</button>
         </div>
 
         <div id="upJobWrap" class="prog-wrap" style="display:none;">
@@ -505,10 +527,33 @@
           <div class="prog-bar"><div id="upJobFill" class="prog-fill"></div></div>
         </div>
 
-        <pre id="upStatusPre" style="margin-top:12px;">Ready to check GitHub Releases.</pre>
+        <div id="upStatusCard" class="sub-config-box" style="margin-top:12px;">点击「立即检查更新」获取最新版本信息。</div>
       </div>
     </section>
   </div>
+
+  <!-- Steam QR Login Modal -->
+  <div id="qrModal" class="modal-backdrop" style="display:none;">
+    <div class="modal-card">
+      <div class="modal-head">
+        <h3>📱 使用手机 Steam 扫码登录</h3>
+        <button class="btn sec sm" onclick="closeQrModal()">后台运行 / 关闭弹窗</button>
+      </div>
+      <div class="muted" id="qrHintText">
+        打开手机上的 <strong>Steam App</strong> → 点击底部菜单「确认」或右上角扫码图标 → 扫描下方二维码即可安全登录，无需输入账号密码。
+      </div>
+      <div id="qrSvgBox" class="qr-box">正在获取二维码...</div>
+      <div id="qrStatusText" class="muted" style="text-align:center;">等待扫码确认...</div>
+      <div id="qrInputWrap" class="sub-config-box" style="display:none;margin-top:10px;">
+        <div id="qrInputPrompt" style="font-size:13px;font-weight:700;margin-bottom:6px;"></div>
+        <div class="inline-row">
+          <input id="qrInputField" type="password" style="flex:1;margin-top:0;" placeholder="输入验证码或密码后点击提交" />
+          <button class="btn sm" onclick="submitJobInteractiveInput()">提交</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <script src="app.js"></script>
 </body>
 </html>

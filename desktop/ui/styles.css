@@ -476,3 +476,131 @@ pre {
   color: #ffd2d4;
 }
 label.lbl { display: block; font-size: 12px; color: var(--muted); margin-top: 8px; }
+
+/* Discovered LAN Devices Quick-Select Bar */
+.discovered-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 10px;
+  padding: 10px 14px;
+  border-radius: 13px;
+  background: rgba(46, 224, 206, 0.08);
+  border: 1px solid rgba(46, 224, 206, 0.28);
+}
+.dev-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: var(--panel);
+  border: 1px solid rgba(46, 224, 206, 0.45);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 600;
+  cursor: pointer;
+}
+.dev-chip:hover {
+  background: rgba(46, 224, 206, 0.18);
+}
+.dev-chip.selected {
+  background: var(--accent);
+  color: #061316;
+}
+
+.b-mac {
+  background: rgba(78, 161, 255, 0.18);
+  color: #8cc2ff;
+  border: 1px solid rgba(78, 161, 255, 0.38);
+}
+
+/* Steam Mac Support Check Card */
+.check-card {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 14px;
+  padding: 14px;
+  border-radius: 14px;
+  background: var(--panel);
+  border: 1px solid var(--card-border);
+  align-items: center;
+}
+.check-card img {
+  width: 210px;
+  height: 98px;
+  object-fit: cover;
+  border-radius: 10px;
+  flex-shrink: 0;
+  background: #141c2b;
+}
+.check-card-body {
+  flex: 1;
+  min-width: 220px;
+}
+
+.kv-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(180px, 1fr));
+  gap: 10px;
+}
+.kv-item {
+  padding: 8px 10px;
+  border-radius: 10px;
+  background: rgba(255, 255, 255, 0.03);
+  border: 1px solid rgba(255, 255, 255, 0.06);
+}
+.kv-k { font-size: 11px; color: var(--muted); }
+.kv-v { font-size: 13px; font-weight: 700; margin-top: 2px; word-break: break-word; }
+
+/* Steam QR Modal */
+.modal-backdrop {
+  position: fixed;
+  inset: 0;
+  background: rgba(5, 8, 14, 0.78);
+  backdrop-filter: blur(8px);
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 16px;
+  z-index: 9999;
+}
+.modal-card {
+  width: 100%;
+  max-width: 440px;
+  background: #121a28;
+  border: 1px solid rgba(46, 224, 206, 0.38);
+  border-radius: 18px;
+  padding: 20px;
+  box-shadow: 0 24px 60px rgba(0, 0, 0, 0.65);
+}
+.modal-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-bottom: 10px;
+}
+.modal-head h3 {
+  margin: 0;
+  font-size: 16px;
+  color: var(--accent);
+}
+.qr-box {
+  width: 248px;
+  height: 248px;
+  margin: 14px auto;
+  padding: 12px;
+  border-radius: 14px;
+  background: #ffffff;
+  color: #0b1220;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+.qr-box svg {
+  width: 224px;
+  height: 224px;
+  display: block;
+}
