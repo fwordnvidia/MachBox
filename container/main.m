@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later WITH MachBox-Linking-Runtime-Exception
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
@@ -10,11 +11,16 @@
 #import <stdlib.h>
 #import <stdio.h>
 #import <string.h>
+#import <time.h>
 #import <unistd.h>
 #import <zlib.h>
 
 #include "selfsign.h"
 #include "machbox_core.h"
+#include "boot_dispatcher.h"
+#include "crash_blackbox.h"
+#include "jit_probe.h"
+#include "include/madeira_bridge.h"
 #import "cloud_saves.h"
 #import "lan_import.h"
 #import "gamepad_nav.h"
@@ -23,43 +29,24 @@
 #import "mc_i18n.h"
 #import "keychain_vault.h"
 #import "ondevice_packager.h"
+#import "preflight_guard.h"
+#import "shim_loader.h"
 #import "steam_store_ui.h"
 
 #define SURROUND_AUDIO_PROBE_EMBEDDED 1
 #include "../tools/surround_audio_probe.c"
 
-extern void ShimLibSystemConfigureGame(const char *macRoot, const char *exeName,
-                                       NSDictionary<NSString *, NSString *> *redirects,
-                                       const char *appParentRedirect);
-extern void ShimRuntimeConfigureGame(NSString *macRoot, NSString *exeName, BOOL blockNetwork);
-extern void ShimPSOCacheConfigureGame(NSString *gameId);
-extern void ShimReservationsConfigure(BOOL enabled, NSArray<NSDictionary *> *sites);
-extern void ShimAttachGameHostWindow(UIWindow *window, const char *guestImagePath);
-extern void ShimTriggerColdBootLaunchSequence(void);
-extern void ShimSetGuestImagePath(const char *guestImagePath);
-extern void ShimIMLSummary(char *buf, size_t n);
-extern NSString *ShimEnhancerSummary(void);
-extern void ShimEnhancerReloadSettings(void);
-extern BOOL ShimPerfHUDIsEnabled(void);
-extern void ShimPerfHUDSetEnabled(BOOL enabled);
-extern void ShimRefreshScreenSnapshotNow(void);
-extern NSDictionary *ShimGetAutoHDRTelemetry(void);
-extern void ShimRegisterExternalMirrorLayer(CAMetalLayer * _Nullable layer, UIScreen * _Nullable screen);
-extern void ShimSetExternalMirrorActivityHandler(void (^ _Nullable handler)(BOOL active));
-extern BOOL ShimIsExternalMirrorAttached(void);
-extern int ShimGetExternalDisplayMode(void);
-extern void ShimSetActiveGameScreen(UIScreen * _Nullable screen);
-extern UIWindow * _Nullable ShimGetExternalDisplayWindow(void);
-extern void ShimAudioPrepareSessionForGuestLaunch(void) __attribute__((weak_import));
-extern void ShimRegisterExternalDisplayHost(UIWindow * _Nullable window, UIScreen * _Nullable screen);
-extern UIViewController * _Nullable ShimGetRootVC(void);
-extern void ShimRegisterExternalAccessoryOnVC(UIViewController *vc);
+// Defined directly in container/cxx_alloc.mm (compiled into MacContainer).
 extern void MCRegisterGuestCxxDelete(void (*delFn)(void *), void (*delArrFn)(void *));
-extern void ShimPreviewVirtualPadInView(UIView *host, NSString * _Nullable layoutName) __attribute__((weak_import));
-extern void ShimPreviewOverlayInView(UIView *host) __attribute__((weak_import));
-extern void ShimVirtualPadConfigureGame(NSString * _Nullable gameId, NSString * _Nullable gameName) __attribute__((weak_import));
-extern void ShimEnhancerConfigureGame(NSString * _Nullable gameId, NSString * _Nullable gameName, NSDictionary * _Nullable hardwareProfile) __attribute__((weak_import));
-extern void ShimNS2BootIfEnabled(void);
+
+static MachBoxBootMode gBootMode = BOOT_MODE_LAUNCHER;
+static MachBoxBootTicket gBootTicket;
+static bool gBootTicketExpired = false;
+static bool gBootGameActive = false;
+static void *gMadeiraHandle = NULL;
+static bool gMadeiraEarlyVAReserved = false;
+static uint64_t gMadeiraEarlyVABytes = 0;
+static char gMadeiraEarlyBootErr[512] = "";
 
 static __weak UIWindow *gMainIpadWindow = nil;
 
@@ -75,8 +62,8 @@ static NSString *MCAppSupportDir(void) {
     return [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/MacContainer"];
 }
 
-static NSString *MCPendingLaunchPath(void) {
-    return [MCDocsDir() stringByAppendingPathComponent:@".pending_launch.json"];
+static NSString *MCBootHome(void) {
+    return NSHomeDirectory();
 }
 
 static NSString *MCLastErrorPath(void) {
@@ -145,9 +132,9 @@ static MCGuestMainFn MCLoadAndResolveGuest(NSString *gameDir, NSDictionary *mani
     NSString *gameId = [manifest[@"id"] isKindOfClass:NSString.class] ? manifest[@"id"] : gameDir.lastPathComponent;
     NSString *gameDisplayName = [manifest[@"name"] isKindOfClass:NSString.class] ? manifest[@"name"] : gameId;
     ShimPSOCacheConfigureGame(gameId);
-    if (ShimVirtualPadConfigureGame) ShimVirtualPadConfigureGame(gameId, gameDisplayName);
+    ShimVirtualPadConfigureGame(gameId, gameDisplayName);
     NSDictionary *hwProf = [manifest[@"hardware_profile"] isKindOfClass:NSDictionary.class] ? manifest[@"hardware_profile"] : nil;
-    if (ShimEnhancerConfigureGame) ShimEnhancerConfigureGame(gameId, gameDisplayName, hwProf);
+    ShimEnhancerConfigureGame(gameId, gameDisplayName, hwProf);
     BOOL bounded = [manifest[@"bounded_reservations"] boolValue];
     NSArray<NSDictionary *> *resSites = [manifest[@"reservation_sites"] isKindOfClass:NSArray.class] ? manifest[@"reservation_sites"] : nil;
     ShimReservationsConfigure(bounded, resSites);
@@ -186,9 +173,7 @@ static MCGuestMainFn MCLoadAndResolveGuest(NSString *gameDir, NSDictionary *mani
         NSLog(@"MC chdir %@ failed (errno %d)", macRoot, errno);
     }
 
-    if (ShimAudioPrepareSessionForGuestLaunch) {
-        ShimAudioPrepareSessionForGuestLaunch();
-    }
+    ShimAudioPrepareSessionForGuestLaunch();
 
     void *handle = dlopen(dylibPath.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
     if (!handle) {
@@ -539,7 +524,8 @@ BOOL MCExtractZip(NSString *zipPath, NSString *destDir, NSString **outErr) {
 typedef NS_ENUM(NSInteger, MCPickerMode) {
     MCPickerModeGame = 0,
     MCPickerModeCert,
-    MCPickerModeCloudFolder
+    MCPickerModeCloudFolder,
+    MCPickerModeMadeiraHotSwap
 };
 
 typedef NS_ENUM(NSInteger, MCLibraryViewMode) {
@@ -1534,6 +1520,20 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     [super viewDidAppear:animated];
     [self becomeFirstResponder];
 
+    static BOOL bootGuardsShown;
+    if (!bootGuardsShown) {
+        bootGuardsShown = YES;
+        BOOL expired = gBootTicketExpired;
+        gBootTicketExpired = false;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (expired) {
+                MCPresentExpiredTicketAlertIfNeededOnVC(self, YES);
+            } else {
+                MCPresentBlackboxDiagnosisIfNeededOnVC(self, MCBootHome().fileSystemRepresentation);
+            }
+        });
+    }
+
     NSString *errFile = MCLastErrorPath();
     if ([NSFileManager.defaultManager fileExistsAtPath:errFile]) {
         NSString *msg = [NSString stringWithContentsOfFile:errFile encoding:NSUTF8StringEncoding error:nil];
@@ -1572,14 +1572,14 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
 
     static BOOL vpadPreviewed;
     const char *vpadPreviewEnv = getenv("MC_PREVIEW_VPAD");
-    if (vpadPreviewEnv && vpadPreviewEnv[0] && !vpadPreviewed && ShimPreviewVirtualPadInView) {
+    if (vpadPreviewEnv && vpadPreviewEnv[0] && !vpadPreviewed) {
         vpadPreviewed = YES;
         ShimPreviewVirtualPadInView(self.view, @(vpadPreviewEnv));
     }
 
     static BOOL overlayPreviewed;
     const char *ovPreviewEnv = getenv("MC_PREVIEW_OVERLAY");
-    if (ovPreviewEnv && ovPreviewEnv[0] == '1' && !overlayPreviewed && ShimPreviewOverlayInView) {
+    if (ovPreviewEnv && ovPreviewEnv[0] == '1' && !overlayPreviewed) {
         overlayPreviewed = YES;
         ShimPreviewOverlayInView(self.view);
     }
@@ -1606,7 +1606,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
             void (*prepFn)(void) = auHandle ? (void (*)(void))dlsym(auHandle, "ShimAudioPrepareSessionForGuestLaunch") : NULL;
             if (prepFn) {
                 prepFn();
-            } else if (&ShimAudioPrepareSessionForGuestLaunch != NULL) {
+            } else {
                 ShimAudioPrepareSessionForGuestLaunch();
             }
             int rc = surround_audio_probe_run_with_handle(auHandle, probeCh, probeSec);
@@ -2338,6 +2338,18 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
                              symbolName:@"key.fill"
                             destructive:NO
                                 handler:^{ [weakSelf pickCert]; }],
+        [MCActionMenuItem itemWithTitle:MCLoc(@"热插拔更新 Madeira x86 引擎 (.dylib)", @"Hot-Swap Madeira x86 Engine (.dylib)")
+                               subtitle:([MCRunnerRegistry isMadeiraFullRuntimeAvailable]
+                                         ? MCLoc(@"完整 Wine/FEX Madeira 运行时已就绪", @"Full Madeira Wine/FEX runtime ready")
+                                         : MCLoc(@"当前为轻量诊断插件 · 选择完整 libMadeiraEngine.dylib 并重签", @"Lightweight stub active · Pick full libMadeiraEngine.dylib to sign & swap"))
+                             symbolName:@"shippingbox.fill"
+                            destructive:NO
+                                handler:^{ [weakSelf pickMadeiraHotSwap]; }],
+        [MCActionMenuItem itemWithTitle:MCLoc(@"开源许可证与 GPLv3 豁免声明", @"Open-Source Licenses & GPLv3 Exceptions")
+                               subtitle:MCLoc(@"查看 GPL-3.0、Commercial Binary 与 Apple Converter 豁免", @"View GPL-3.0, Commercial Binary & Apple Converter Exceptions")
+                             symbolName:@"doc.text.fill"
+                            destructive:NO
+                                handler:^{ MCPresentLicensesViewerOnVC(weakSelf); }],
         [MCActionMenuItem itemWithTitle:MCLoc(@"刷新游戏库与图标缓存", @"Refresh Library & Artwork Cache")
                                subtitle:MCLoc(@"重新扫描 Documents/Games", @"Rescan Documents/Games")
                              symbolName:@"arrow.clockwise"
@@ -2589,6 +2601,13 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     [self presentViewController:p animated:YES completion:nil];
 }
 
+- (void)pickMadeiraHotSwap {
+    self.pickerMode = MCPickerModeMadeiraHotSwap;
+    UIDocumentPickerViewController *p = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:@[UTTypeData] asCopy:YES];
+    p.delegate = self;
+    [self presentViewController:p animated:YES completion:nil];
+}
+
 - (void)importP12Data:(NSData *)data filename:(NSString *)name password:(NSString *)password {
     char team[64] = "", cn[256] = "", why[256] = "";
     int rc = mc_p12_import(MCAppSupportDir().fileSystemRepresentation,
@@ -2652,6 +2671,22 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
         [self showAlert:MCLoc(@"iCloud Drive 同步已启用", @"iCloud Drive Sync Enabled")
                 message:[NSString stringWithFormat:MCLoc(@"已绑定目录「%@」。启动游戏前将自动拉取最新存档，切后台时自动回传。",
                                                          @"Linked folder \"%@\". Saves pull automatically before launch and push on background."), MCCloudFolderDisplayName() ?: u.lastPathComponent]];
+        return;
+    }
+
+    if (self.pickerMode == MCPickerModeMadeiraHotSwap) {
+        NSString *team = nil, *err = nil;
+        if ([MCOnDevicePackager installHotSwapMadeiraDylibFromPath:u.path
+                                                    appSupportDir:MCAppSupportDir()
+                                                          outTeam:&team
+                                                         outError:&err]) {
+            [self showAlert:MCLoc(@"Madeira 热插拔成功", @"Madeira Hot-Swap Complete")
+                    message:[NSString stringWithFormat:MCLoc(@"已通过新 Inode 原子重签并安装至 Documents/Runners/Madeira/libMadeiraEngine.dylib (团队: %@)",
+                                                             @"Signed with a new inode and installed to Documents/Runners/Madeira/libMadeiraEngine.dylib (Team: %@)"), team ?: @"default"]];
+        } else {
+            [self showAlert:MCLoc(@"Madeira 热插拔失败", @"Madeira Hot-Swap Failed")
+                    message:err ?: MCLoc(@"无法签名所选动态库", @"Could not sign selected dylib")];
+        }
         return;
     }
 
@@ -2749,64 +2784,139 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     }];
 }
 
+- (void)armColdBootForGame:(MCGameEntry *)g
+                      mode:(NSString *)modeStr
+               requiresJit:(BOOL)requiresJit
+                 entryPath:(NSString *)entryPath
+               runnerDylib:(NSString *)runnerDylib
+            bypassMemGuard:(BOOL)bypassMemGuard {
+    BOOL isX86 = [modeStr isEqualToString:@"x86_madeira"];
+    if (requiresJit && !machbox_is_jit_enabled()) {
+        MCJitWizardViewController *wiz = [MCJitWizardViewController new];
+        wiz.gameTitle = g.manifest[@"name"] ?: g.gameId;
+        wiz.accentColor = g.artwork.accentColor;
+        wiz.modalPresentationStyle = UIModalPresentationOverFullScreen;
+        __weak typeof(self) weakSelf = self;
+        wiz.onJitReady = ^{
+            [weakSelf armColdBootForGame:g
+                                    mode:modeStr
+                             requiresJit:requiresJit
+                               entryPath:entryPath
+                             runnerDylib:runnerDylib
+                          bypassMemGuard:bypassMemGuard];
+        };
+        [self presentViewController:wiz animated:YES completion:nil];
+        return;
+    }
+
+    MCPreflightMemoryStatus memSt = MCPreflightCheckMemoryForMode(modeStr, bypassMemGuard);
+    if (memSt.shouldWarn) {
+        NSString *gTitle = [g.manifest[@"name"] description] ?: g.gameId;
+        __weak typeof(self) weakSelf = self;
+        MCPresentMemoryGuardAlertOnVC(self, memSt, gTitle, ^{
+            [weakSelf armColdBootForGame:g
+                                    mode:modeStr
+                             requiresJit:requiresJit
+                               entryPath:entryPath
+                             runnerDylib:runnerDylib
+                          bypassMemGuard:YES];
+        }, nil);
+        return;
+    }
+
+    MachBoxBootTicket ticket;
+    memset(&ticket, 0, sizeof(ticket));
+    ticket.schema_version = MACHBOX_BOOT_TICKET_SCHEMA_VERSION;
+    snprintf(ticket.ticket_id, sizeof(ticket.ticket_id), "%s", NSUUID.UUID.UUIDString.UTF8String);
+    snprintf(ticket.game_id, sizeof(ticket.game_id), "%s", (g.gameId ?: @"game").UTF8String);
+    NSString *title = [g.manifest[@"name"] description] ?: g.gameId ?: @"Game";
+    snprintf(ticket.game_title, sizeof(ticket.game_title), "%s", title.UTF8String);
+    snprintf(ticket.mode_str, sizeof(ticket.mode_str), "%s", modeStr.UTF8String);
+    snprintf(ticket.entry_path, sizeof(ticket.entry_path), "%s", (entryPath ?: @"").fileSystemRepresentation);
+    snprintf(ticket.working_dir, sizeof(ticket.working_dir), "%s", (g.dirPath ?: @"").fileSystemRepresentation);
+    snprintf(ticket.runner_dylib, sizeof(ticket.runner_dylib), "%s", (runnerDylib ?: @"").UTF8String);
+    ticket.requires_jit = (requiresJit == YES);
+    ticket.bypass_mem_guard = (bypassMemGuard == YES);
+    ticket.created_at_unix = (uint64_t)time(NULL);
+
+    char errBuf[256] = "";
+    if (machbox_boot_write_ticket(MCBootHome().fileSystemRepresentation, &ticket, errBuf, sizeof(errBuf)) != 0) {
+        [self showAlert:MCLoc(@"写入冷启动票据失败", @"Failed Writing Boot Ticket") message:@(errBuf)];
+        return;
+    }
+
+    // Attempt clean pre-launch registration of cloud saves before terminating to cold-boot.
+    MCCloudRegisterActiveGame(g.dirPath, g.manifest);
+    [[NSUserDefaults standardUserDefaults] synchronize];
+
+    NSString *madeiraHint = @"";
+    if (isX86 && ![MCRunnerRegistry isMadeiraFullRuntimeAvailable]) {
+        madeiraHint = MCLoc(@"\n\n提示：当前 IPA 为纯 ARM 轻量包（未内嵌 Wine/FEX 运行时包），冷启动将执行 Madeira Early-VA 探针与诊断校验。",
+                            @"\n\nNote: This lightweight IPA bundles the Madeira stub plugin (no Wine/FEX payload); cold boot will run early-VA probe & diagnostics.");
+    }
+    NSString *msg = [NSString stringWithFormat:
+        MCLoc(@"已为「%@」写入一次性干净冷启动票据（模式: %@，有效期 45 秒）。\n"
+              "为彻底隔离 Wine/FEX 虚拟地址空间与 AppKit Swizzle 状态，请退出本进程并重新打开 MachBox 图标即刻启动。%@",
+              @"One-shot cold-boot ticket armed for \"%@\" (mode: %@, 45s TTL).\n"
+              "To keep Madeira VA and AppKit shim states cleanly isolated, exit now and reopen MachBox.%@"),
+        title, modeStr, madeiraHint];
+
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:MCLoc(@"干净冷启动已就绪 (45s)", @"Clean Cold Boot Armed (45s)")
+                                                                message:msg
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"立即退出以冷启动", @"Exit Now for Clean Cold Boot")
+                                           style:UIAlertActionStyleDestructive
+                                         handler:^(__unused UIAlertAction *act) {
+        MCCloudTriggerActiveGamePushIfNeeded("coldBootArmedExit");
+        exit(0);
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"稍后手动重启", @"I'll Reopen Manually")
+                                           style:UIAlertActionStyleCancel
+                                         handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
 - (void)launchGame:(MCGameEntry *)g coldBoot:(BOOL)coldBoot {
+    (void)coldBoot;
     void (^launchNow)(void) = ^{
-        if (coldBoot) {
-            NSDictionary *pending = @{@"game_dir": g.dirPath, @"manifest": g.manifest};
-            NSData *jd = [NSJSONSerialization dataWithJSONObject:pending options:0 error:nil];
-            [jd writeToFile:MCPendingLaunchPath() atomically:YES];
-            [self showAlert:MCLoc(@"冷启动已就绪", @"Cold Boot Armed")
-                    message:MCLoc(@"请上滑关闭 MachBox 并重新打开，将直接冷启动该游戏。",
-                                  @"Force-quit MachBox and reopen it to cold-boot this game.")];
-            return;
+        NSString *execMode = [[g.manifest[@"execution_mode"] description] lowercaseString] ?: @"";
+        if (!execMode.length) {
+            execMode = [[g.manifest[@"mode"] description] lowercaseString] ?: @"";
         }
-
-        MCLanServerStop();
-        [[MCGamepadNavigator shared] suspendForGameLaunch];
-        MCCloudRegisterActiveGame(g.dirPath, g.manifest);
-
-        NSString *dylibPath = nil, *err = nil;
-        MCGuestMainFn entry = MCLoadAndResolveGuest(g.dirPath, g.manifest, &dylibPath, &err);
-        if (!entry) {
-            NSLog(@"MC launch failed (%@): %@", g.gameId, err ?: @"unknown");
-            [[MCGamepadNavigator shared] start];
-            [self showAlert:MCLoc(@"启动失败", @"Launch Failed")
-                    message:err ?: MCLoc(@"未知加载错误", @"Unknown loader error")];
-            return;
+        NSString *engine = [[g.manifest[@"engine"] description] lowercaseString] ?: @"";
+        NSString *modeStr = @"arm_native";
+        if ([execMode isEqualToString:@"x86_madeira"] || [engine containsString:@"madeira"]) {
+            modeStr = @"x86_madeira";
+        } else if ([execMode isEqualToString:@"arm_repack"] ||
+                   [engine isEqualToString:@"rpgmaker"] ||
+                   [engine isEqualToString:@"fna"] ||
+                   [engine isEqualToString:@"monogame"] ||
+                   [engine isEqualToString:@"godot"] ||
+                   [engine isEqualToString:@"love"] ||
+                   [engine isEqualToString:@"renpy"] ||
+                   [engine isEqualToString:@"gamemaker"]) {
+            modeStr = @"arm_repack";
         }
+        BOOL reqJit = [modeStr isEqualToString:@"x86_madeira"] || [g.manifest[@"requires_jit"] boolValue];
 
-        UIWindow *win = self.view.window;
-        UIWindow *extWin = (ShimGetExternalDisplayMode() == 2) ? ShimGetExternalDisplayWindow() : nil;
-        if (extWin) {
-            NSString *dockSummary = [NSString stringWithFormat:@"%@", ShimEnhancerSummary() ?: @""];
-            UIViewController *dockVC = nil;
-            Class dockCls = NSClassFromString(@"MCConsoleDockViewController");
-            if (dockCls) {
-                dockVC = [dockCls new];
-                [dockVC setValue:(g.manifest[@"name"] ?: g.gameId) forKey:@"gameTitle"];
-                [dockVC setValue:dockSummary forKey:@"tvSummary"];
-            }
-            if (dockVC && self.navigationController) {
-                [self.navigationController pushViewController:dockVC animated:NO];
-            }
-            ShimAttachGameHostWindow(extWin, dylibPath.fileSystemRepresentation);
-            NSLog(@"MC launching guest %@ in TV-exclusive mode (%@ -> extWin=%p) at entry=%p",
-                  g.gameId, dockSummary, extWin, (void *)entry);
-        } else {
-            ShimAttachGameHostWindow(win, dylibPath.fileSystemRepresentation);
-            NSLog(@"MC launching guest %@ at entry=%p", g.gameId, (void *)entry);
+        NSString *entryRel = [g.manifest[@"entry_exe"] description];
+        if (!entryRel.length) entryRel = [g.manifest[@"exe_rel"] description];
+        if (!entryRel.length) entryRel = [g.manifest[@"dylib_rel"] description];
+        if (!entryRel.length) entryRel = [g.manifest[@"exe_name"] description] ?: @"";
+        NSString *entryPath = entryRel;
+        if (entryRel.length && ![entryRel hasPrefix:@"/"] && ![entryRel hasPrefix:@"@"]) {
+            entryPath = [g.dirPath stringByAppendingPathComponent:entryRel];
         }
+        NSString *runnerDylib = [modeStr isEqualToString:@"x86_madeira"]
+            ? ([MCRunnerRegistry resolvedMadeiraEngineDylibPath] ?: @"")
+            : ([g.manifest[@"dylib_rel"] description] ?: @"");
 
-        CFRunLoopTimerRef t = CFRunLoopTimerCreateWithHandler(NULL, CFAbsoluteTimeGetCurrent() + 0.01, 0, 0, 0,
-                                                              ^(__unused CFRunLoopTimerRef timer) {
-            MCSaveMarkGameSessionStarted(g.gameId);
-            NSString *exePath = [NSBundle.mainBundle executablePath];
-            char *arg0 = strdup(exePath.fileSystemRepresentation);
-            char *argv[] = {arg0, NULL};
-            entry(1, argv);
-        });
-        CFRunLoopAddTimer(CFRunLoopGetMain(), t, kCFRunLoopCommonModes);
-        CFRelease(t);
+        [self armColdBootForGame:g
+                            mode:modeStr
+                     requiresJit:reqJit
+                       entryPath:entryPath
+                     runnerDylib:runnerDylib
+                  bypassMemGuard:NO];
     };
 
     void (^syncThenLaunch)(void) = ^{
@@ -3214,6 +3324,54 @@ interfaceOrientation:(UIInterfaceOrientation)previousInterfaceOrientation
 }
 @end
 
+static int32_t gMadeiraLaunchRc = 0;
+
+static void MCRecordBlackboxWithTicket(const char *home,
+                                       MachBoxBlackboxStage stage,
+                                       const MachBoxBootTicket *t,
+                                       uint32_t availMB,
+                                       uint32_t physMB,
+                                       bool jitEnabled,
+                                       const char *errDetail) {
+    MachBoxBlackboxRecord bb;
+    memset(&bb, 0, sizeof(bb));
+    bb.stage = stage;
+    snprintf(bb.stage_name, sizeof(bb.stage_name), "%s", machbox_blackbox_stage_name(stage));
+    if (t) {
+        snprintf(bb.game_id, sizeof(bb.game_id), "%s", t->game_id);
+        snprintf(bb.game_title, sizeof(bb.game_title), "%s", t->game_title);
+        snprintf(bb.mode, sizeof(bb.mode), "%s", t->mode_str);
+    }
+    bb.boot_avail_mem_mb = availMB;
+    bb.physical_mem_mb = physMB;
+    bb.jit_enabled = jitEnabled;
+    bb.timestamp_unix = (uint64_t)time(NULL);
+    if (errDetail && errDetail[0]) {
+        snprintf(bb.last_error_detail, sizeof(bb.last_error_detail), "%s", errDetail);
+    }
+    machbox_blackbox_record(home, &bb);
+}
+
+static bool MCResolveMadeiraEnginePathC(const char *home, char *outPath, size_t outLen) {
+    if (!outPath || outLen < 64) return false;
+    outPath[0] = '\0';
+    if (home && home[0]) {
+        snprintf(outPath, outLen, "%s/Documents/Runners/Madeira/libMadeiraEngine.dylib", home);
+        if (access(outPath, R_OK) == 0) return true;
+    }
+    char exePath[2048];
+    uint32_t sz = (uint32_t)sizeof(exePath);
+    if (_NSGetExecutablePath(exePath, &sz) == 0) {
+        char *slash = strrchr(exePath, '/');
+        if (slash) {
+            *slash = '\0';
+            snprintf(outPath, outLen, "%s/Frameworks/libMadeiraEngine.dylib", exePath);
+            if (access(outPath, R_OK) == 0) return true;
+        }
+    }
+    return false;
+}
+
 static BOOL gMCColdBootActive = NO;
 static NSString *gMCColdBootDylibPath = nil;
 
@@ -3223,18 +3381,23 @@ static NSString *gMCColdBootDylibPath = nil;
 
 @implementation MCSceneDelegate
 - (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options {
-    (void)session; (void)options;
+    (void)session;
     UIWindowScene *ws = (UIWindowScene *)scene;
     MCWindow *w = [[MCWindow alloc] initWithWindowScene:ws];
     UIApplication.sharedApplication.idleTimerDisabled = YES;
-    ShimNS2BootIfEnabled();
-    if (gMCColdBootActive) {
-        self.window = w;
-        gMainIpadWindow = w;
-        ShimAttachGameHostWindow(w, gMCColdBootDylibPath ? gMCColdBootDylibPath.fileSystemRepresentation : "");
-        ShimTriggerColdBootLaunchSequence();
-        return;
+
+    // Strict isolation: ONLY activate MachBox Shim when running in BOOT_MODE_ARM with libMachBoxShim loaded.
+    if (gBootMode == BOOT_MODE_ARM && MCShimIsLoaded()) {
+        ShimNS2BootIfEnabled();
+        if (gMCColdBootActive) {
+            self.window = w;
+            gMainIpadWindow = w;
+            ShimAttachGameHostWindow(w, gMCColdBootDylibPath ? gMCColdBootDylibPath.fileSystemRepresentation : "");
+            ShimTriggerColdBootLaunchSequence();
+            return;
+        }
     }
+
     MCLibraryViewController *vc = [MCLibraryViewController new];
     UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
     nav.navigationBarHidden = YES;
@@ -3242,8 +3405,39 @@ static NSString *gMCColdBootDylibPath = nil;
     [w makeKeyAndVisible];
     self.window = w;
     gMainIpadWindow = w;
-    ShimRegisterExternalAccessoryOnVC(nav);
-    ShimRefreshScreenSnapshotNow();
+
+    if (gBootMode == BOOT_MODE_ARM && MCShimIsLoaded()) {
+        ShimRegisterExternalAccessoryOnVC(nav);
+        ShimRefreshScreenSnapshotNow();
+    }
+
+    if (gBootMode == BOOT_MODE_X86 && gMadeiraEarlyBootErr[0] != '\0') {
+        NSString *errText = @(gMadeiraEarlyBootErr);
+        int32_t rc = gMadeiraLaunchRc;
+        gMadeiraEarlyBootErr[0] = '\0';
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if (rc == MACHBOX_MADEIRA_ERR_JIT_MISSING) {
+                MCJitWizardViewController *wiz = [MCJitWizardViewController new];
+                wiz.gameTitle = @(gBootTicket.game_title);
+                wiz.modalPresentationStyle = UIModalPresentationOverFullScreen;
+                [nav presentViewController:wiz animated:YES completion:nil];
+            } else {
+                UIAlertController *ac = [UIAlertController alertControllerWithTitle:MCLoc(@"Madeira x86 引擎状态", @"Madeira x86 Runtime Notice")
+                                                                            message:errText
+                                                                     preferredStyle:UIAlertControllerStyleAlert];
+                [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"确定", @"OK") style:UIAlertActionStyleDefault handler:nil]];
+                [nav presentViewController:ac animated:YES completion:nil];
+            }
+        });
+    }
+
+    (void)options;
+}
+- (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)URLContexts {
+    (void)scene;
+    for (UIOpenURLContext *ctx in URLContexts) {
+        NSLog(@"MC opened URL scheme: %@", ctx.URL.absoluteString);
+    }
 }
 - (void)windowScene:(UIWindowScene *)windowScene
 didUpdateCoordinateSpace:(id<UICoordinateSpace>)previousCoordinateSpace
@@ -3251,7 +3445,9 @@ interfaceOrientation:(UIInterfaceOrientation)previousInterfaceOrientation
     traitCollection:(UITraitCollection *)previousTraitCollection {
     (void)windowScene; (void)previousCoordinateSpace;
     (void)previousInterfaceOrientation; (void)previousTraitCollection;
-    ShimRefreshScreenSnapshotNow();
+    if (MCShimIsLoaded()) {
+        ShimRefreshScreenSnapshotNow();
+    }
 }
 - (void)sceneWillResignActive:(UIScene *)scene {
     (void)scene;
@@ -3280,7 +3476,7 @@ configurationForConnectingSceneSession:(UISceneSession *)connectingSceneSession
             }
         }
     }
-    if (wantExternal) {
+    if (wantExternal && MCShimIsLoaded()) {
         UISceneConfiguration *cfg = [[UISceneConfiguration alloc] initWithName:@"ExternalMirror"
                                                                     sessionRole:connectingSceneSession.role];
         cfg.delegateClass = MCExternalMirrorSceneDelegate.class;
@@ -3293,39 +3489,172 @@ configurationForConnectingSceneSession:(UISceneSession *)connectingSceneSession
 }
 - (void)applicationWillTerminate:(UIApplication *)application {
     (void)application;
-    MCSaveMarkGameSessionCleanExit(nil);
+    if (gBootGameActive) {
+        const char *home = getenv("HOME");
+        MCRecordBlackboxWithTicket(home ? home : ".", MB_STAGE_06_CLEAN_EXIT, &gBootTicket, 0, 0,
+                                   machbox_is_jit_enabled(), "");
+        MCSaveMarkGameSessionCleanExit(nil);
+    }
     MCCloudTriggerActiveGamePushIfNeeded("applicationWillTerminate");
 }
 @end
 
 int main(int argc, char *argv[]) {
-    @autoreleasepool {
-        NSLog(@"MC machbox-core v%s ready", machbox_core_version());
-        MCSaveDetectUncleanPreviousSessionOnBoot();
-        NSString *pendingPath = MCPendingLaunchPath();
-        if ([NSFileManager.defaultManager fileExistsAtPath:pendingPath]) {
-            NSData *pd = [NSData dataWithContentsOfFile:pendingPath];
-            [NSFileManager.defaultManager removeItemAtPath:pendingPath error:nil];
-            NSDictionary *pending = pd ? [NSJSONSerialization JSONObjectWithData:pd options:0 error:nil] : nil;
-            NSString *gameDir = pending[@"game_dir"];
-            NSDictionary *manifest = pending[@"manifest"];
-            if ([gameDir isKindOfClass:NSString.class] && [manifest isKindOfClass:NSDictionary.class]) {
-                NSString *dylibPath = nil, *err = nil;
-                MCGuestMainFn entry = MCLoadAndResolveGuest(gameDir, manifest, &dylibPath, &err);
-                if (entry) {
-                    NSLog(@"MC cold-booting %@ (%@)", gameDir.lastPathComponent, dylibPath.lastPathComponent);
-                    gMCColdBootActive = YES;
-                    gMCColdBootDylibPath = [dylibPath copy];
-                    MCSaveMarkGameSessionStarted([manifest[@"id"] isKindOfClass:NSString.class] ? manifest[@"id"] : gameDir.lastPathComponent);
-                    return entry(argc, argv);
+    // LINE 1 PURE POSIX BOOT DISPATCHER (Zero Foundation / ObjC / heap allocation before ticket unlink)
+    const char *home = getenv("HOME");
+    if (!home || !home[0]) home = ".";
+    gBootMode = machbox_boot_consume_ticket(home, (uint64_t)time(NULL), &gBootTicket, &gBootTicketExpired);
+
+    if (gBootMode == BOOT_MODE_X86) {
+        // Branch C: Madeira x86_madeira cold boot — reserve early VA BEFORE Objective-C / UIKit allocations.
+        // NEVER loads libMachBoxShim.dylib (strict isolation).
+        char madeiraPath[2048];
+        if (MCResolveMadeiraEnginePathC(home, madeiraPath, sizeof(madeiraPath))) {
+            gMadeiraHandle = dlopen(madeiraPath, RTLD_NOW | RTLD_LOCAL);
+            if (gMadeiraHandle) {
+                typedef int32_t (*reserve_fn_t)(uint64_t *, char *, size_t);
+                reserve_fn_t reserveFn = (reserve_fn_t)dlsym(gMadeiraHandle, "machbox_madeira_reserve_early_va");
+                if (reserveFn &&
+                    reserveFn(&gMadeiraEarlyVABytes, gMadeiraEarlyBootErr, sizeof(gMadeiraEarlyBootErr)) == MACHBOX_MADEIRA_OK) {
+                    gMadeiraEarlyVAReserved = true;
+                    MCRecordBlackboxWithTicket(home, MB_STAGE_02_EARLY_VA_RESERVED, &gBootTicket,
+                                               0, 0, machbox_is_jit_enabled(), "");
+                } else if (gMadeiraEarlyBootErr[0] == '\0') {
+                    snprintf(gMadeiraEarlyBootErr, sizeof(gMadeiraEarlyBootErr),
+                             "Madeira early VA reservation failed");
                 }
-                [err ?: @"Cold-boot dlopen failed" writeToFile:MCLastErrorPath()
-                                                    atomically:YES
-                                                      encoding:NSUTF8StringEncoding
-                                                         error:nil];
-                NSLog(@"MC cold-boot error: %@", err);
+            } else {
+                const char *de = dlerror();
+                snprintf(gMadeiraEarlyBootErr, sizeof(gMadeiraEarlyBootErr),
+                         "dlopen libMadeiraEngine.dylib failed: %s", de ? de : "unknown");
             }
+        } else {
+            snprintf(gMadeiraEarlyBootErr, sizeof(gMadeiraEarlyBootErr),
+                     "libMadeiraEngine.dylib not found in Frameworks or Documents/Runners/Madeira");
         }
+    }
+
+    @autoreleasepool {
+        NSLog(@"MC machbox-core v%s boot_mode=%d", machbox_core_version(), (int)gBootMode);
+
+        if (gBootMode == BOOT_MODE_X86) {
+            MCPreflightMemoryStatus memSt = MCPreflightCheckMemoryForMode(@"x86_madeira", gBootTicket.bypass_mem_guard);
+            bool jitOk = machbox_is_jit_enabled();
+            if (!gMadeiraEarlyVAReserved) {
+                MCRecordBlackboxWithTicket(home, MB_STAGE_01_TICKET_CONSUMED, &gBootTicket,
+                                           (uint32_t)memSt.availableMB, (uint32_t)(memSt.physicalGB * 1024.0),
+                                           jitOk, gMadeiraEarlyBootErr);
+            } else if (!jitOk) {
+                gMadeiraLaunchRc = MACHBOX_MADEIRA_ERR_JIT_MISSING;
+                snprintf(gMadeiraEarlyBootErr, sizeof(gMadeiraEarlyBootErr),
+                         "JIT not active (CS_DEBUGGED == 0); attach StikDebug or wireless debugger.");
+                MCRecordBlackboxWithTicket(home, MB_STAGE_02_EARLY_VA_RESERVED, &gBootTicket,
+                                           (uint32_t)memSt.availableMB, (uint32_t)(memSt.physicalGB * 1024.0),
+                                           false, gMadeiraEarlyBootErr);
+            } else if (memSt.shouldWarn) {
+                snprintf(gMadeiraEarlyBootErr, sizeof(gMadeiraEarlyBootErr),
+                         "High-memory quota (< 3584 MB, avail %llu MB) missing; enable Increased Memory Limit or bypass once.",
+                         (unsigned long long)memSt.availableMB);
+                MCRecordBlackboxWithTicket(home, MB_STAGE_02_EARLY_VA_RESERVED, &gBootTicket,
+                                           (uint32_t)memSt.availableMB, (uint32_t)(memSt.physicalGB * 1024.0),
+                                           jitOk, gMadeiraEarlyBootErr);
+            } else {
+                MCRecordBlackboxWithTicket(home, MB_STAGE_03_PREFLIGHT_PASSED, &gBootTicket,
+                                           (uint32_t)memSt.availableMB, (uint32_t)(memSt.physicalGB * 1024.0),
+                                           jitOk, "");
+                typedef int32_t (*launch_fn_t)(const MachBoxMadeiraLaunchConfig *, char *, size_t);
+                launch_fn_t launchFn = gMadeiraHandle
+                    ? (launch_fn_t)dlsym(gMadeiraHandle, "machbox_madeira_launch_game")
+                    : NULL;
+                if (launchFn) {
+                    MCRecordBlackboxWithTicket(home, MB_STAGE_04_ENGINE_DLOPEN_OK, &gBootTicket,
+                                               (uint32_t)memSt.availableMB, (uint32_t)(memSt.physicalGB * 1024.0),
+                                               jitOk, "");
+                    MachBoxMadeiraLaunchConfig cfg;
+                    memset(&cfg, 0, sizeof(cfg));
+                    cfg.struct_size = (uint32_t)sizeof(cfg);
+                    cfg.exe_path = gBootTicket.entry_path;
+                    cfg.working_dir = gBootTicket.working_dir;
+                    NSString *prefixDir = [MCAppSupportDir() stringByAppendingPathComponent:
+                                           [NSString stringWithFormat:@"wineprefix_%s", gBootTicket.game_id]];
+                    [NSFileManager.defaultManager createDirectoryAtPath:prefixDir withIntermediateDirectories:YES attributes:nil error:nil];
+                    cfg.wine_prefix_dir = prefixDir.fileSystemRepresentation;
+                    cfg.game_id = gBootTicket.game_id;
+                    cfg.target_fps_cap = (memSt.physicalGB < 6.5) ? 30 : 60;
+                    cfg.low_memory_mode = (memSt.physicalGB < 6.5);
+                    cfg.shift_jis_locale = true;
+
+                    gMadeiraLaunchRc = launchFn(&cfg, gMadeiraEarlyBootErr, sizeof(gMadeiraEarlyBootErr));
+                    if (gMadeiraLaunchRc == MACHBOX_MADEIRA_OK) {
+                        gBootGameActive = true;
+                        MCRecordBlackboxWithTicket(home, MB_STAGE_06_CLEAN_EXIT, &gBootTicket,
+                                                   (uint32_t)memSt.availableMB, (uint32_t)(memSt.physicalGB * 1024.0),
+                                                   jitOk, "");
+                        return 0;
+                    }
+                    MCRecordBlackboxWithTicket(home, MB_STAGE_04_ENGINE_DLOPEN_OK, &gBootTicket,
+                                               (uint32_t)memSt.availableMB, (uint32_t)(memSt.physicalGB * 1024.0),
+                                               jitOk, gMadeiraEarlyBootErr);
+                } else {
+                    gMadeiraLaunchRc = MACHBOX_MADEIRA_ERR_LAUNCH_FAILED;
+                    snprintf(gMadeiraEarlyBootErr, sizeof(gMadeiraEarlyBootErr),
+                             "Missing machbox_madeira_launch_game symbol in libMadeiraEngine.dylib");
+                }
+            }
+            // Fall through into clean Launcher UI window to display JIT Wizard or Madeira diagnostic alert.
+            return UIApplicationMain(argc, argv, nil, NSStringFromClass(MCAppDelegate.class));
+        }
+
+        if (gBootMode == BOOT_MODE_ARM) {
+            // Branch B: ARM Native / Repack cold boot — dynamically dlopen libMachBoxShim.dylib.
+            // NEVER loads libMadeiraEngine.dylib (strict isolation).
+            MCPreflightMemoryStatus memSt = MCPreflightCheckMemoryForMode(@(gBootTicket.mode_str), gBootTicket.bypass_mem_guard);
+            NSString *shimErr = nil;
+            if (!MCShimEnsureLoaded(&shimErr)) {
+                MCRecordBlackboxWithTicket(home, MB_STAGE_01_TICKET_CONSUMED, &gBootTicket,
+                                           (uint32_t)memSt.availableMB, (uint32_t)(memSt.physicalGB * 1024.0),
+                                           false, (shimErr ?: @"libMachBoxShim dlopen failed").UTF8String);
+            } else {
+                MCRecordBlackboxWithTicket(home, MB_STAGE_03_PREFLIGHT_PASSED, &gBootTicket,
+                                           (uint32_t)memSt.availableMB, (uint32_t)(memSt.physicalGB * 1024.0),
+                                           false, "");
+                NSString *gameDir = @(gBootTicket.working_dir);
+                NSData *manData = [NSData dataWithContentsOfFile:[gameDir stringByAppendingPathComponent:@"game_manifest.json"]];
+                NSDictionary *manifest = manData ? [NSJSONSerialization JSONObjectWithData:manData options:0 error:nil] : nil;
+                if ([gameDir length] && [manifest isKindOfClass:NSDictionary.class]) {
+                    NSString *dylibPath = nil, *err = nil;
+                    MCGuestMainFn entry = MCLoadAndResolveGuest(gameDir, manifest, &dylibPath, &err);
+                    if (entry) {
+                        NSLog(@"MC ARM cold-booting %@ (%@)", gameDir.lastPathComponent, dylibPath.lastPathComponent);
+                        gMCColdBootActive = YES;
+                        gMCColdBootDylibPath = [dylibPath copy];
+                        gBootGameActive = true;
+                        MCRecordBlackboxWithTicket(home, MB_STAGE_04_ENGINE_DLOPEN_OK, &gBootTicket,
+                                                   (uint32_t)memSt.availableMB, (uint32_t)(memSt.physicalGB * 1024.0),
+                                                   false, "");
+                        MachBoxBootTicket savedTicket = gBootTicket;
+                        uint32_t avMB = (uint32_t)memSt.availableMB;
+                        uint32_t phMB = (uint32_t)(memSt.physicalGB * 1024.0);
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                            MCRecordBlackboxWithTicket(home, MB_STAGE_05_FIRST_FRAME_PRESENTED, &savedTicket,
+                                                       avMB, phMB, false, "");
+                        });
+                        MCSaveMarkGameSessionStarted([manifest[@"id"] isKindOfClass:NSString.class]
+                                                         ? manifest[@"id"]
+                                                         : gameDir.lastPathComponent);
+                        return entry(argc, argv);
+                    }
+                    MCRecordBlackboxWithTicket(home, MB_STAGE_03_PREFLIGHT_PASSED, &gBootTicket,
+                                               (uint32_t)memSt.availableMB, (uint32_t)(memSt.physicalGB * 1024.0),
+                                               false, (err ?: @"Guest dlopen failed").UTF8String);
+                    NSLog(@"MC ARM cold-boot error: %@", err);
+                }
+            }
+            return UIApplicationMain(argc, argv, nil, NSStringFromClass(MCAppDelegate.class));
+        }
+
+        // Branch A: BOOT_MODE_LAUNCHER — Pure native UI (neither libMachBoxShim nor libMadeiraEngine loaded).
+        MCSaveDetectUncleanPreviousSessionOnBoot();
         return UIApplicationMain(argc, argv, nil, NSStringFromClass(MCAppDelegate.class));
     }
 }

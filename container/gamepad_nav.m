@@ -1,5 +1,6 @@
 #import "gamepad_nav.h"
 #import "mc_i18n.h"
+#import "shim_loader.h"
 #import <GameController/GameController.h>
 #import <QuartzCore/QuartzCore.h>
 
@@ -8,15 +9,6 @@
 #include <netinet/in.h>
 #include <sys/socket.h>
 #include <unistd.h>
-
-extern GCController *ShimCreateProgrammaticGCController(NSString *vendorName, NSString *productCategory, NSInteger playerIndex);
-extern void ShimSetProgrammaticGCControllerConnected(GCController *gc, BOOL connected);
-extern void ShimDispatchProgrammaticButton(GCController *gc, GCControllerButtonInput *btn, float value);
-extern void ShimDispatchProgrammaticPad(GCController *gc, GCControllerDirectionPad *pad, float x, float y);
-extern void ShimZeroProgrammaticController(GCController *gc);
-extern void ShimPreviewOverlayInView(UIView *host) __attribute__((weak_import));
-extern void ShimDetachOverlayPreview(void) __attribute__((weak_import));
-extern NSDictionary *ShimOverlayDebugSnapshot(void) __attribute__((weak_import));
 #endif
 
 NSString *const MCInputDeviceStateDidChangeNotification = @"MCInputDeviceStateDidChangeNotification";
@@ -660,7 +652,7 @@ static GCControllerButtonInput *MCSimResolveButton(GCExtendedGamepad *gp, NSStri
         @"alert_info": alertInfo,
         @"target_state": targetState,
         @"defaults": defaultsSnap,
-        @"overlay_panel": (ShimOverlayDebugSnapshot ? (ShimOverlayDebugSnapshot() ?: @{}) : @{}),
+        @"overlay_panel": (ShimOverlayDebugSnapshot() ?: @{}),
     };
 }
 
@@ -792,19 +784,15 @@ static GCControllerButtonInput *MCSimResolveButton(GCExtendedGamepad *gp, NSStri
                 dispatch_sync(dispatch_get_main_queue(), ^{
                     if (attach) {
                         UIView *hostView = [weakSelf topmostPresentedViewController].view;
-                        if (hostView && ShimPreviewOverlayInView) {
+                        if (hostView) {
                             ShimPreviewOverlayInView(hostView);
                         }
                         [weakSelf suspendForGameLaunch];
                     } else {
-                        if (ShimDetachOverlayPreview) {
-                            ShimDetachOverlayPreview();
-                        }
+                        ShimDetachOverlayPreview();
                         [weakSelf start];
                     }
-                    if (ShimOverlayDebugSnapshot) {
-                        ovSnap = ShimOverlayDebugSnapshot() ?: @{};
-                    }
+                    ovSnap = ShimOverlayDebugSnapshot() ?: @{};
                 });
                 MCSimSendJSON(cfd, 200, @{@"ok": @YES, @"attached": @(attach), @"overlay_panel": ovSnap});
             } else {

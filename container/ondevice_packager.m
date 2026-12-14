@@ -39,6 +39,8 @@
     BOOL renpy = [self hasFile:@"libRenPyHost.dylib" inDirs:@[fw, [sr stringByAppendingPathComponent:@"renpy"], sr]];
     BOOL gm = [self hasFile:@"libGameMakerHost.dylib" inDirs:@[fw, [sr stringByAppendingPathComponent:@"gamemaker"], sr]];
     BOOL steam = [self hasFile:@"libsteam_api.dylib" inDirs:baseDirs];
+    BOOL madeira = ([self resolvedMadeiraEngineDylibPath] != nil);
+    BOOL madeiraFull = [self isMadeiraFullRuntimeAvailable];
 
     return @{
         @"RpgMaker": @(rpgm),
@@ -49,7 +51,31 @@
         @"RenPy": @(renpy),
         @"GameMaker": @(gm),
         @"SteamAPI": @(steam),
+        @"Madeira": @(madeira),
+        @"MadeiraFull": @(madeiraFull),
     };
+}
+
++ (nullable NSString *)resolvedMadeiraEngineDylibPath {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *hotSwap = [[self sandboxRunnersDir] stringByAppendingPathComponent:@"Madeira/libMadeiraEngine.dylib"];
+    if ([fm fileExistsAtPath:hotSwap]) return hotSwap;
+    NSString *bundled = [[self bundledFrameworksDir] stringByAppendingPathComponent:@"libMadeiraEngine.dylib"];
+    if ([fm fileExistsAtPath:bundled]) return bundled;
+    return nil;
+}
+
++ (BOOL)isMadeiraFullRuntimeAvailable {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *hotSwap = [[self sandboxRunnersDir] stringByAppendingPathComponent:@"Madeira/libMadeiraEngine.dylib"];
+    if ([fm fileExistsAtPath:hotSwap]) return YES;
+    NSString *modeFile = [[NSBundle mainBundle].bundlePath stringByAppendingPathComponent:@"LICENSES/madeira_mode.txt"];
+    if (![fm fileExistsAtPath:modeFile]) {
+        modeFile = [[NSBundle mainBundle].bundlePath stringByAppendingPathComponent:@"madeira_mode.txt"];
+    }
+    NSString *modeTxt = [[NSString stringWithContentsOfFile:modeFile encoding:NSUTF8StringEncoding error:nil]
+                         stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    return [modeTxt isEqualToString:@"prebuilt"];
 }
 
 + (BOOL)isEngineReady:(NSString *)engine {
@@ -61,6 +87,7 @@
     if ([low containsString:@"love"]) return [m[@"Love"] boolValue];
     if ([low containsString:@"ren"]) return [m[@"RenPy"] boolValue];
     if ([low containsString:@"gamemaker"]) return [m[@"GameMaker"] boolValue];
+    if ([low containsString:@"madeira"] || [low containsString:@"x86"]) return [m[@"Madeira"] boolValue];
     return YES;
 }
 
@@ -69,6 +96,11 @@
     NSMutableArray<NSString *> *ready = [NSMutableArray array];
     for (NSString *k in @[@"RpgMaker", @"FNA", @"SteamAPI", @"Godot4", @"Godot3", @"Love", @"RenPy", @"GameMaker"]) {
         if ([m[k] boolValue]) [ready addObject:k];
+    }
+    if ([m[@"MadeiraFull"] boolValue]) {
+        [ready addObject:@"Madeira(Full)"];
+    } else if ([m[@"Madeira"] boolValue]) {
+        [ready addObject:@"Madeira(Light)"];
     }
     if (!ready.count) {
         return MCLoc(@"未检测到预置引擎宿主", @"No pre-bundled engine runners detected");
@@ -320,6 +352,72 @@
 
     if (outSignedCnt) *outSignedCnt = signedCnt;
     return MCStageSignStatusSuccess;
+}
+
++ (BOOL)installHotSwapMadeiraDylibFromPath:(NSString *)sourceDylibPath
+                             appSupportDir:(NSString *)appSupportDir
+                                   outTeam:(NSString * _Nullable * _Nullable)outTeam
+                                  outError:(NSString * _Nullable * _Nullable)outError {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    if (!sourceDylibPath.length || ![fm fileExistsAtPath:sourceDylibPath]) {
+        if (outError) *outError = MCLoc(@"找不到 Madeira 引擎动态库文件", @"Madeira dylib file not found");
+        return NO;
+    }
+
+    SecKeyRef key = NULL;
+    CFArrayRef chain = NULL;
+    char team[64] = "", cn[256] = "";
+    if (![self ensureIdentityLoadedFromAppSupport:appSupportDir
+                                           outKey:&key
+                                         outChain:&chain
+                                          outTeam:team
+                                         teamSize:sizeof(team)
+                                            outCN:cn
+                                           cnSize:sizeof(cn)]) {
+        if (outError) *outError = MCLoc(@"热插拔 Madeira 引擎前需先导入个人 .p12 证书", @"A valid .p12 certificate is required to sign the hot-swapped Madeira engine");
+        return NO;
+    }
+
+    NSString *dstDir = [[MCRunnerRegistry sandboxRunnersDir] stringByAppendingPathComponent:@"Madeira"];
+    [fm createDirectoryAtPath:dstDir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSString *tmpPath = [dstDir stringByAppendingPathComponent:
+                         [NSString stringWithFormat:@"libMadeiraEngine.dylib.signing_tmp_%@", NSUUID.UUID.UUIDString]];
+    NSString *finalPath = [dstDir stringByAppendingPathComponent:@"libMadeiraEngine.dylib"];
+
+    NSError *cpErr = nil;
+    if (![fm copyItemAtPath:sourceDylibPath toPath:tmpPath error:&cpErr]) {
+        CFRelease(key);
+        CFRelease(chain);
+        if (outError) *outError = cpErr.localizedDescription ?: MCLoc(@"复制动态库失败", @"Failed copying dylib");
+        return NO;
+    }
+
+    char hostTeam[64] = "";
+    mc_read_profile_team(NSBundle.mainBundle.bundlePath.fileSystemRepresentation, hostTeam, sizeof(hostTeam));
+    const char *signTeam = hostTeam[0] ? hostTeam : team;
+
+    uint64_t oldIno = 0, newIno = 0;
+    char why[256] = "";
+    int rc = mc_sign_new_inode_atomic(tmpPath.fileSystemRepresentation,
+                                      finalPath.fileSystemRepresentation,
+                                      "com.macosgametoios.madeiraengine",
+                                      signTeam,
+                                      key,
+                                      chain,
+                                      &oldIno,
+                                      &newIno,
+                                      why, sizeof(why));
+    CFRelease(key);
+    CFRelease(chain);
+
+    if (rc != 0) {
+        unlink(tmpPath.fileSystemRepresentation);
+        if (outError) *outError = [NSString stringWithFormat:MCLoc(@"Madeira 热插拔签名失败: %s", @"Madeira hot-swap signing failed: %s"), why];
+        return NO;
+    }
+
+    if (outTeam) *outTeam = @(signTeam);
+    return YES;
 }
 
 @end

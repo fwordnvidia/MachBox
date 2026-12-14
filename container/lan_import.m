@@ -3,6 +3,7 @@
 #import "cloud_saves.h"
 #import "mc_i18n.h"
 #import "ui_components.h"
+#import "shim_loader.h"
 
 #import <arpa/inet.h>
 #import <ifaddrs.h>
@@ -16,20 +17,6 @@ NSString *const MCLanServerDidImportNotification = @"MCLanServerDidImportNotific
 NSString *const MCLanServerStateDidChangeNotification = @"MCLanServerStateDidChangeNotification";
 
 extern BOOL MCExtractZip(NSString *zipPath, NSString *destDir, NSString **outErr);
-extern void ShimEnhancerReloadSettings(void);
-extern NSString *ShimEnhancerSummary(void);
-extern NSDictionary *ShimGetAutoHDRTelemetry(void);
-extern NSDictionary *ShimGetAudioTelemetry(void);
-extern void ShimAudioReloadSettings(void);
-extern NSDictionary *ShimGetHapticsTelemetry(void);
-extern void ShimHapticsReloadSettings(void);
-extern BOOL ShimPerfHUDIsEnabled(void);
-extern void ShimPerfHUDSetEnabled(BOOL enabled);
-extern BOOL ShimNS2IsEnabled(void);
-extern void ShimNS2SetEnabled(BOOL enabled);
-extern BOOL ShimNS2IsConnected(void);
-extern NSString *ShimNS2BondHostAddress(void);
-extern BOOL ShimNS2SetBondHostAddress(NSString *macOrEmpty);
 
 static int gListenFd = -1;
 static uint16_t gListenPort = 0;

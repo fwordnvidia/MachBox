@@ -17,6 +17,7 @@ CONTAINER_DIR = os.path.join(ROOT, "container")
 sys.path.insert(0, HERE)
 import gap  # noqa: E402
 import macho  # noqa: E402
+import build_madeira_engine  # noqa: E402
 
 os.environ.setdefault("IPHONEOS_DEPLOYMENT_TARGET", "17.0")
 SDK = gap.get_sdk_path()
@@ -100,6 +101,7 @@ def main():
     ap.add_argument("--channel", choices=["stable", "beta"], default=None, help="Release channel (stable or beta)")
     ap.add_argument("--no-increased-memory-limit", action="store_true")
     ap.add_argument("--overflow-margin-mb", type=int, default=512)
+    ap.add_argument("--madeira-prebuilt", default=None, help="Optional directory containing prebuilt libMadeiraEngine.dylib + Wine/FEX payload")
     a = ap.parse_args()
 
     if not a.version:
@@ -222,6 +224,28 @@ def main():
             if fn.endswith(".dylib"):
                 shutil.copy2(os.path.join(opt_fna_dir, fn), os.path.join(fw_dir, fn))
 
+    licenses_dir = os.path.join(out, "LICENSES")
+    os.makedirs(licenses_dir, exist_ok=True)
+    for lic_src in (
+        os.path.join(ROOT, "LICENSE"),
+        os.path.join(ROOT, "LICENSE-GPL-3.0.txt"),
+        os.path.join(ROOT, "LICENSE-MACHBOX-EXCEPTIONS.md"),
+        os.path.join(ROOT, "LICENSE-THIRD-PARTY.md"),
+        os.path.join(ROOT, "upstream", "madeira", "LICENSE-EXCEPTION.md"),
+        os.path.join(ROOT, "upstream", "madeira", "THIRD-PARTY-NOTICES.md"),
+    ):
+        if os.path.isfile(lic_src):
+            shutil.copy2(lic_src, os.path.join(licenses_dir, os.path.basename(lic_src)))
+
+    madeira_info = build_madeira_engine.build_madeira_engine(
+        out_dylib=os.path.join(fw_dir, "libMadeiraEngine.dylib"),
+        sdk_name=sdk_name,
+        target_triple=target_triple,
+        prebuilt_dir=a.madeira_prebuilt,
+        mode_file_out=os.path.join(licenses_dir, "madeira_mode.txt"),
+    )
+    print(f"madeira engine ({madeira_info['mode']}): {madeira_info['output']}")
+
     cxx_alloc_o = os.path.join(tmp, "mc_cxx_alloc.o")
     run(
         "xcrun", "-sdk", sdk_name, "clang++", "-std=c++17", "-fobjc-arc", "-target", target_triple,
@@ -247,14 +271,16 @@ def main():
         os.path.join(CONTAINER_DIR, "keychain_vault.m"),
         os.path.join(CONTAINER_DIR, "ondevice_packager.m"),
         os.path.join(CONTAINER_DIR, "steam_store_ui.m"),
+        os.path.join(CONTAINER_DIR, "shim_loader.m"),
+        os.path.join(CONTAINER_DIR, "preflight_guard.m"),
+        os.path.join(CONTAINER_DIR, "boot_dispatcher.c"),
+        os.path.join(CONTAINER_DIR, "crash_blackbox.c"),
+        os.path.join(CONTAINER_DIR, "jit_probe.c"),
         os.path.join(CONTAINER_DIR, "selfsign.c"),
         cxx_alloc_o,
         machbox_core_lib,
         "-Wl,-export_dynamic",
         "-Wl,-rpath,@executable_path/Frameworks",
-        os.path.join(fw_dir, "libShim_AppKit.dylib"),
-        os.path.join(fw_dir, "libShim_AudioUnit.dylib"),
-        os.path.join(fw_dir, "libShim_libSystem.dylib"),
         "-lc++",
         "-lz",
         "-lSystem",
@@ -298,6 +324,11 @@ def main():
         CFBundleIdentifier=a.bundle_id,
         CFBundleShortVersionString=a.version,
         CFBundleVersion="22",
+        CFBundleURLTypes=[{
+            "CFBundleTypeRole": "Editor",
+            "CFBundleURLName": a.bundle_id,
+            "CFBundleURLSchemes": ["machbox"],
+        }],
         MCReleaseChannel=a.channel,
         MCUpdateRepo="fwordnvidia/MachBox",
         UIFileSharingEnabled=True,

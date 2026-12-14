@@ -828,8 +828,13 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
                                   @"🟢 ARM Repack (L1/L2) · Zero JIT · Cert-Free Play");
             } else {
                 chipColor = [UIColor systemOrangeColor];
-                badgeText = MCLoc(@"🟡 x86 动态模式 (L4) · 免证书 · 启动需 JIT",
-                                  @"🟡 x86 Dynamic Mode (L4) · Cert-Free · Requires JIT");
+                if ([MCRunnerRegistry isMadeiraFullRuntimeAvailable]) {
+                    badgeText = MCLoc(@"🟡 x86 动态模式 (L4 · Madeira 就绪) · 免证书 · 启动需 JIT",
+                                      @"🟡 x86 Dynamic Mode (L4 · Madeira Full) · Cert-Free · Requires JIT");
+                } else {
+                    badgeText = MCLoc(@"🟡 x86 动态模式 (L4) · 当前 IPA 为纯 ARM 轻量包（未内嵌 Wine/FEX 运行时包）",
+                                      @"🟡 x86 Dynamic (L4) · Lightweight ARM-Only IPA (No Wine/FEX Payload)");
+                }
             }
 
             [self.planBadgeChip updateWithDotColor:chipColor symbolName:@"cpu" text:badgeText textColor:UIColor.whiteColor];

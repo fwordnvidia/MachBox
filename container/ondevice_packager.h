@@ -9,10 +9,12 @@ typedef NS_ENUM(NSInteger, MCStageSignStatus) {
 };
 
 /// Inspects pre-bundled `MacContainer.app/Frameworks/` and sandbox `Documents/Runners/`
-/// to report available native ARM64 engine hosts.
+/// to report available native ARM64 engine hosts & Madeira x86 runtime status.
 @interface MCRunnerRegistry : NSObject
 + (NSDictionary<NSString *, NSNumber *> *)availabilityMap;
 + (BOOL)isEngineReady:(NSString *)engine;
++ (BOOL)isMadeiraFullRuntimeAvailable;
++ (nullable NSString *)resolvedMadeiraEngineDylibPath;
 + (NSString *)runnerStatusSummary;
 @end
 
@@ -37,6 +39,13 @@ typedef NS_ENUM(NSInteger, MCStageSignStatus) {
                                outManifestDir:(NSString * _Nullable * _Nullable)outManifestDir
                                  outSignedCnt:(NSInteger * _Nullable)outSignedCnt
                                      outError:(NSString * _Nullable * _Nullable)outError;
+
+/// Hot-swaps an updated `libMadeiraEngine.dylib` into `Documents/Runners/Madeira/libMadeiraEngine.dylib`
+/// after re-signing via Step 3's `mc_sign_new_inode_atomic` pipeline.
++ (BOOL)installHotSwapMadeiraDylibFromPath:(NSString *)sourceDylibPath
+                             appSupportDir:(NSString *)appSupportDir
+                                   outTeam:(NSString * _Nullable * _Nullable)outTeam
+                                  outError:(NSString * _Nullable * _Nullable)outError;
 
 @end
 

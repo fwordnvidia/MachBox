@@ -1,0 +1,101 @@
+// SPDX-License-Identifier: GPL-3.0-or-later WITH MachBox-Linking-Runtime-Exception
+#include "include/madeira_bridge.h"
+
+#include <dlfcn.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#include <sys/mman.h>
+#include <unistd.h>
+
+#ifndef CS_OPS_STATUS
+#define CS_OPS_STATUS 0
+#endif
+#ifndef CS_DEBUGGED
+#define CS_DEBUGGED 0x10000000U
+#endif
+
+static void *g_reserved_probe_addr = NULL;
+static size_t g_reserved_probe_len = 0;
+
+static void write_err(char *buf, size_t len, const char *msg) {
+    if (!buf || len == 0 || !msg) return;
+    snprintf(buf, len, "%s", msg);
+}
+
+static bool probe_cs_debugged(void) {
+    typedef int (*csops_fn_t)(pid_t, unsigned int, void *, size_t);
+    csops_fn_t fn = (csops_fn_t)dlsym(RTLD_DEFAULT, "csops");
+    if (!fn) return false;
+    uint32_t flags = 0;
+    if (fn(getpid(), CS_OPS_STATUS, &flags, sizeof(flags)) != 0) {
+        return false;
+    }
+    return (flags & CS_DEBUGGED) != 0;
+}
+
+uint32_t machbox_madeira_abi_version(void) {
+    return MACHBOX_MADEIRA_ABI_VERSION;
+}
+
+bool machbox_madeira_is_full_runtime(void) {
+    return false;
+}
+
+int32_t machbox_madeira_reserve_early_va(uint64_t *reserved_bytes_out,
+                                         char *err_buf,
+                                         size_t err_buf_len) {
+    if (reserved_bytes_out) *reserved_bytes_out = 0;
+
+    if (g_reserved_probe_addr && g_reserved_probe_len > 0) {
+        munmap(g_reserved_probe_addr, g_reserved_probe_len);
+        g_reserved_probe_addr = NULL;
+        g_reserved_probe_len = 0;
+    }
+
+    const size_t candidates[] = {
+        (size_t)64ULL * 1024ULL * 1024ULL,
+        (size_t)16ULL * 1024ULL * 1024ULL,
+        (size_t)4ULL * 1024ULL * 1024ULL,
+    };
+
+    for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+        size_t sz = candidates[i];
+        void *p = mmap(NULL, sz, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
+        if (p != MAP_FAILED) {
+            g_reserved_probe_addr = p;
+            g_reserved_probe_len = sz;
+            if (reserved_bytes_out) *reserved_bytes_out = (uint64_t)sz;
+            if (err_buf && err_buf_len > 0) err_buf[0] = '\0';
+            return MACHBOX_MADEIRA_OK;
+        }
+    }
+
+    write_err(err_buf, err_buf_len, "mmap(PROT_NONE, MAP_ANON) early VA probe failed");
+    return MACHBOX_MADEIRA_ERR_VA_RESERVE;
+}
+
+int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
+                                    char *err_buf,
+                                    size_t err_buf_len) {
+    if (!cfg || cfg->struct_size < sizeof(MachBoxMadeiraLaunchConfig) ||
+        !cfg->exe_path || cfg->exe_path[0] == '\0') {
+        write_err(err_buf, err_buf_len, "Invalid Madeira launch config: missing exe_path");
+        return MACHBOX_MADEIRA_ERR_LAUNCH_FAILED;
+    }
+
+    if (access(cfg->exe_path, F_OK) != 0) {
+        write_err(err_buf, err_buf_len, "Target Windows executable does not exist on disk");
+        return MACHBOX_MADEIRA_ERR_LAUNCH_FAILED;
+    }
+
+    if (!probe_cs_debugged()) {
+        write_err(err_buf, err_buf_len,
+                  "JIT not active (CS_DEBUGGED == 0); attach StikDebug or wireless debugger before launching Madeira x86 games.");
+        return MACHBOX_MADEIRA_ERR_JIT_MISSING;
+    }
+
+    write_err(err_buf, err_buf_len,
+              "Madeira x86 runtime payload not bundled in this lightweight build; drop prebuilt Madeira bundle or build with --madeira-prebuilt");
+    return MACHBOX_MADEIRA_ERR_PAYLOAD_MISSING;
+}

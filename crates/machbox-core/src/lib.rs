@@ -1,3 +1,5 @@
+//! SPDX-License-Identifier: MIT OR GPL-3.0-or-later
+//!
 //! Cross-platform pure-Rust core library for MachBox.
 //!
 //! Provides Mach-O parsing/retagging with the iOS XNU new-inode safety contract,

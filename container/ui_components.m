@@ -2,41 +2,8 @@
 #import "cloud_saves.h"
 #import "lan_import.h"
 #import "mc_i18n.h"
+#import "shim_loader.h"
 #import <QuartzCore/QuartzCore.h>
-
-extern NSString *ShimEnhancerSummary(void);
-extern void ShimEnhancerReloadSettings(void);
-extern NSDictionary *ShimGetAutoHDRTelemetry(void);
-extern NSDictionary *ShimGetAudioTelemetry(void);
-extern void ShimAudioReloadSettings(void);
-extern NSDictionary *ShimGetHapticsTelemetry(void);
-extern void ShimHapticsReloadSettings(void);
-extern BOOL ShimPerfHUDIsEnabled(void);
-extern void ShimPerfHUDSetEnabled(BOOL enabled);
-extern void ShimRefreshScreenSnapshotNow(void);
-extern BOOL ShimIsExternalMirrorAttached(void);
-extern NSString *ShimVirtualPadGetLayout(void);
-extern void ShimVirtualPadSetLayout(NSString *layout);
-extern NSString *ShimVirtualPadGetGlobalLayout(void);
-extern void ShimVirtualPadSetGlobalLayout(NSString *layout);
-extern BOOL ShimVirtualPadHasGlobalCustomGeometry(void);
-extern void ShimVirtualPadClearGlobalCustomLayout(void);
-extern NSArray<NSDictionary *> *ShimVirtualPadListGameOverrides(void);
-extern void ShimVirtualPadClearGameOverride(NSString *gameId);
-extern void ShimVirtualPadClearAllGameOverrides(void);
-extern BOOL ShimNS2IsEnabled(void);
-extern void ShimNS2SetEnabled(BOOL enabled);
-extern BOOL ShimNS2IsConnected(void);
-extern void ShimNS2ScanNow(void);
-extern BOOL ShimNS2IsOpticalMouseEnabled(void);
-extern void ShimNS2SetOpticalMouseEnabled(BOOL enabled);
-extern BOOL ShimNS2IsSwapABXYEnabled(void);
-extern void ShimNS2SetSwapABXYEnabled(BOOL swapABXY);
-extern BOOL ShimNS2IsSplitPlayersEnabled(void);
-extern void ShimNS2SetSplitPlayersEnabled(BOOL splitPlayers);
-extern NSString *ShimNS2StatusSummary(void);
-extern NSString *ShimNS2BondHostAddress(void);
-extern BOOL ShimNS2SetBondHostAddress(NSString *macOrEmpty);
 
 void MCApplyContinuousRadius(UIView *view, CGFloat radius) {
     view.layer.cornerRadius = radius;
