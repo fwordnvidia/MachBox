@@ -53,6 +53,22 @@ int mc_resign_macho_file(const char *path,
                          SecKeyRef key, CFArrayRef chain,
                          char *why, size_t why_n);
 
+// 6-step iOS XNU new-inode atomic signing sequence:
+// 1. stat final_target_path (capture old st_ino if existing) & assert tmp_unsigned_path != final inode;
+// 2. sign tmp_unsigned_path with zero host entitlements (appid = NULL) for dlopen safety;
+// 3. fsync(fd); 4. chmod(0755); 5. unlink(final_target_path) if present + rename(tmp, final);
+// 6. stat final_target_path and verify size > 0 and st_ino changed when overwriting.
+// Returns 0 on success, -1 on failure (cleans up tmp_unsigned_path on error).
+int mc_sign_new_inode_atomic(const char *tmp_unsigned_path,
+                             const char *final_target_path,
+                             const char *ident,
+                             const char *team,
+                             SecKeyRef key,
+                             CFArrayRef chain,
+                             uint64_t *old_ino_out,
+                             uint64_t *new_ino_out,
+                             char *why, size_t why_n);
+
 // Recursively sign all arm64 Mach-O files under <game_dir>/Mac and <game_dir>/Shims
 // whose TeamIdentifier does not match host_team (or all if force != 0).
 // Returns 0 on success, -1 on failure.

@@ -21,6 +21,9 @@
 #import "game_artwork.h"
 #import "ui_components.h"
 #import "mc_i18n.h"
+#import "keychain_vault.h"
+#import "ondevice_packager.h"
+#import "steam_store_ui.h"
 
 #define SURROUND_AUDIO_PROBE_EMBEDDED 1
 #include "../tools/surround_audio_probe.c"
@@ -111,7 +114,13 @@ static MCGuestMainFn MCLoadAndResolveGuest(NSString *gameDir, NSDictionary *mani
     }
 
     NSString *macRoot = [gameDir stringByAppendingPathComponent:macRootRel];
-    NSString *dylibPath = [gameDir stringByAppendingPathComponent:dylibRel];
+    NSString *dylibPath = [dylibRel hasPrefix:@"@executable_path/"]
+        ? [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:[dylibRel substringFromIndex:@"@executable_path/".length]]
+        : [gameDir stringByAppendingPathComponent:dylibRel];
+    if ([[manifest[@"engine"] description].lowercaseString isEqualToString:@"rpgmaker"]) {
+        NSString *wwwDir = [macRoot stringByAppendingPathComponent:@"Contents/Resources/www"];
+        setenv("MACHBOX_RPGM_WWW", wwwDir.fileSystemRepresentation, 1);
+    }
     NSDictionary *redirects = [manifest[@"redirects"] isKindOfClass:NSDictionary.class] ? manifest[@"redirects"] : @{};
     NSString *parentRedirect = [manifest[@"app_parent_redirect"] isKindOfClass:NSString.class] ? manifest[@"app_parent_redirect"] : nil;
     BOOL blockNet = manifest[@"block_network"] ? [manifest[@"block_network"] boolValue] : YES;
@@ -590,6 +599,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
 @property (nonatomic, strong) MCGlassSurfaceView *viewModePill;
 @property (nonatomic, strong) MCGlassButton *gfxTopBtn;
 @property (nonatomic, strong) MCGlassButton *toolsTopBtn;
+@property (nonatomic, strong) MCGlassButton *steamTopBtn;
 @property (nonatomic, strong) MCGlassButton *importTopBtn;
 
 // Hero Spotlight Stage (Carousel Mode)
@@ -945,11 +955,15 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     [toolsBtn addTarget:self action:@selector(openQuickToolsMenu) forControlEvents:UIControlEventTouchUpInside];
     self.toolsTopBtn = toolsBtn;
 
+    MCGlassButton *steamBtn = [MCGlassButton buttonWithTitle:MCLoc(@"Steam 直装", @"Steam") symbolName:@"arrow.down.circle.fill" style:MCGlassButtonStylePrimary];
+    [steamBtn addTarget:self action:@selector(openSteamStore) forControlEvents:UIControlEventTouchUpInside];
+    self.steamTopBtn = steamBtn;
+
     MCGlassButton *impBtn = [MCGlassButton buttonWithTitle:MCLoc(@"导入游戏", @"Import") symbolName:@"plus" style:MCGlassButtonStyleGlass];
     [impBtn addTarget:self action:@selector(pickGame) forControlEvents:UIControlEventTouchUpInside];
     self.importTopBtn = impBtn;
 
-    UIStackView *rightGroup = [[UIStackView alloc] initWithArrangedSubviews:@[modePill, gfxBtn, toolsBtn, impBtn]];
+    UIStackView *rightGroup = [[UIStackView alloc] initWithArrangedSubviews:@[modePill, gfxBtn, toolsBtn, steamBtn, impBtn]];
     rightGroup.axis = UILayoutConstraintAxisHorizontal;
     rightGroup.alignment = UIStackViewAlignmentCenter;
     rightGroup.spacing = 8;
@@ -967,6 +981,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
         [modePill.heightAnchor constraintEqualToConstant:34],
         [gfxBtn.heightAnchor constraintEqualToConstant:34],
         [toolsBtn.heightAnchor constraintEqualToConstant:34],
+        [steamBtn.heightAnchor constraintEqualToConstant:34],
         [impBtn.heightAnchor constraintEqualToConstant:34],
     ]];
 }
@@ -1936,7 +1951,8 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
                                 width:(inTop && self.topBarFocusIndex == 0) ? 2.0 : 0.75];
     [self.gfxTopBtn setKeyboardFocused:(inTop && self.topBarFocusIndex == 1) accentColor:accent];
     [self.toolsTopBtn setKeyboardFocused:(inTop && self.topBarFocusIndex == 2) accentColor:accent];
-    [self.importTopBtn setKeyboardFocused:(inTop && self.topBarFocusIndex == 3) accentColor:accent];
+    [self.steamTopBtn setKeyboardFocused:(inTop && self.topBarFocusIndex == 3) accentColor:accent];
+    [self.importTopBtn setKeyboardFocused:(inTop && self.topBarFocusIndex == 4) accentColor:accent];
 
     // Zone 1: Hero Actions
     BOOL inHero = hw && (self.focusZone == MCFocusZoneHeroActions) && !self.heroStage.hidden;
@@ -2032,12 +2048,12 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
         NSString *dylibRel = [m[@"dylib_rel"] isKindOfClass:NSString.class] ? m[@"dylib_rel"] : nil;
         NSString *dylibPath = dylibRel ? [dir stringByAppendingPathComponent:dylibRel] : nil;
         char tbuf[64] = "";
-        if (dylibPath && mc_read_macho_team(dylibPath.fileSystemRepresentation, tbuf, sizeof tbuf) == 0) {
-            e.signedTeam = @(tbuf);
+        e.signedTeam = (dylibPath && mc_read_macho_team(dylibPath.fileSystemRepresentation, tbuf, sizeof tbuf) == 0) ? @(tbuf) : @"";
+        if (m[@"requires_p12_signing"] != nil && ![m[@"requires_p12_signing"] boolValue]) {
+            e.needsResign = NO;
         } else {
-            e.signedTeam = @"";
+            e.needsResign = self.hostTeam.length > 0 && ![e.signedTeam isEqualToString:self.hostTeam];
         }
-        e.needsResign = self.hostTeam.length > 0 && ![e.signedTeam isEqualToString:self.hostTeam];
         e.artwork = MCLoadArtworkForGame(dir, m);
         if (!e.artwork.isSynthesized) decodedIconCount++;
         [self.games addObject:e];
@@ -2128,6 +2144,8 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     } else if (idx == 2) {
         [self openQuickToolsMenu];
     } else if (idx == 3) {
+        [self openSteamStore];
+    } else if (idx == 4) {
         [self pickGame];
     }
 }
@@ -2179,7 +2197,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
             MCHapticSelection();
             [self refreshAllFocusRingsAnimated:YES];
         } else if (action == MCGamepadActionRight) {
-            self.topBarFocusIndex = MIN(3, self.topBarFocusIndex + 1);
+            self.topBarFocusIndex = MIN(4, self.topBarFocusIndex + 1);
             MCHapticSelection();
             [self refreshAllFocusRingsAnimated:YES];
         } else if (action == MCGamepadActionDown) {
@@ -2285,6 +2303,11 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
         ? [NSString stringWithFormat:MCLoc(@"运行中: %@", @"Running: %@"), MCLanServerURLString() ?: MCLoc(@"已开启", @"Active")]
         : MCLoc(@"支持 Mac / Windows / Android 浏览器无线推送", @"Push games wirelessly from Mac / Windows / Android browsers");
     NSArray<MCActionMenuItem *> *items = @[
+        [MCActionMenuItem itemWithTitle:MCLoc(@"Steam 端侧直装 (免电脑换壳/签名)", @"On-Device Steam Store (Direct Download & Repack)")
+                               subtitle:[MCRunnerRegistry runnerStatusSummary]
+                             symbolName:@"arrow.down.circle.fill"
+                            destructive:NO
+                                handler:^{ [weakSelf openSteamStore]; }],
         [MCActionMenuItem itemWithTitle:MCLoc(@"局域网导入伴侣面板", @"LAN Companion & Wireless Push")
                                subtitle:lanSub
                              symbolName:@"wifi"
@@ -2339,6 +2362,22 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
         [weakSelf updateStatusUI];
     };
     vc.modalPresentationStyle = UIModalPresentationFormSheet;
+    [self presentViewController:vc animated:YES completion:nil];
+}
+
+- (void)openSteamStore {
+    MCSteamStoreViewController *vc = [MCSteamStoreViewController new];
+    vc.appSupportDir = MCAppSupportDir();
+    vc.gamesDir = MCGamesDir();
+    if (self.selectedIndex < (NSInteger)self.games.count) {
+        vc.accentColor = self.games[(NSUInteger)self.selectedIndex].artwork.accentColor;
+    }
+    __weak typeof(self) weakSelf = self;
+    vc.onLibraryUpdated = ^{
+        [weakSelf reloadLibrary];
+    };
+    vc.modalPresentationStyle = UIModalPresentationOverFullScreen;
+    vc.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
     [self presentViewController:vc animated:YES completion:nil];
 }
 
@@ -2576,6 +2615,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
         [self showAlert:MCLoc(@"导入证书失败", @"Certificate Import Failed") message:@(why)];
         return;
     }
+    MCKeychainSaveP12Data(data, password);
     [self reloadLibrary];
     NSString *mismatch = (self.hostTeam.length && team[0] && ![self.hostTeam isEqualToString:@(team)])
         ? [NSString stringWithFormat:MCLoc(@"\n\n注意：证书团队 (%s) 与当前容器团队 (%@) 不同，iOS 不允许加载不同团队签名的二进制。",

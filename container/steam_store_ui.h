@@ -1,0 +1,18 @@
+#import <UIKit/UIKit.h>
+#import <GameController/GameController.h>
+#import "gamepad_nav.h"
+
+NS_ASSUME_NONNULL_BEGIN
+
+/// Native iOS Steam login, Store/Owned search, L0-L5 pre-flight inspection,
+/// streaming CDN downloader (with background keepalive), and on-device packager UI.
+@interface MCSteamStoreViewController : GCEventViewController <MCGamepadNavTarget, UIDocumentPickerDelegate, UITableViewDataSource, UITableViewDelegate, UITextFieldDelegate>
+
+@property (nonatomic, copy, nullable) NSString *appSupportDir;
+@property (nonatomic, copy, nullable) NSString *gamesDir;
+@property (nonatomic, strong, nullable) UIColor *accentColor;
+@property (nonatomic, copy, nullable) void (^onLibraryUpdated)(void);
+
+@end
+
+NS_ASSUME_NONNULL_END

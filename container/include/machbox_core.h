@@ -154,6 +154,28 @@ int32_t machbox_steam_download_depot_json(uint64_t task_id,
  */
 int32_t machbox_steam_cancel_task(uint64_t task_id);
 
+/**
+ * Stages a downloaded game directory (`L0` `.app`, `L1` repack, `L2` FNA/GM, or `L4` Madeira PE) for iOS launch.
+ * Writes any modified Mach-O or generated stub `.dylib` strictly to brand-new `.signing_tmp_*` paths listed in `files_to_sign`.
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_stage_game_for_ios_json(const char *raw_download_dir,
+                                      const char *staged_game_dir,
+                                      const char *bundled_frameworks_dir,
+                                      const char *install_plan_json);
+
+/**
+ * Searches public Steam Store games matching `query` (`{ ok, items }`).
+ * Ownership: Heap-allocated C string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_steam_search_apps_json(const char *query, uint32_t limit);
+
+/**
+ * Fetches Steam applications owned by the authenticated session (`{ ok, items }`).
+ * Ownership: Heap-allocated C string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_steam_list_owned_apps_json(const char *session_json);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus

@@ -3,10 +3,17 @@
 // serving Contents/Resources/www/ over rpgm://app/ (zero CORS issues, zero JIT).
 // Works seamlessly both natively on macOS and inside MachBox iOS container (where
 // WKWebView is a UIView attached to NSView.hostView).
+#import <TargetConditionals.h>
+#if TARGET_OS_IPHONE
+#import <UIKit/UIKit.h>
+#else
 #import <Cocoa/Cocoa.h>
+#endif
 #import <WebKit/WebKit.h>
 #import <dlfcn.h>
 #import <objc/message.h>
+#import <stdlib.h>
+#import <unistd.h>
 
 int main(int argc, const char *argv[]);
 
@@ -93,8 +100,11 @@ int main(int argc, const char *argv[]);
 - (void)webView:(WKWebView *)webView stopURLSchemeTask:(id<WKURLSchemeTask>)urlSchemeTask {}
 @end
 
-@interface RpgMakerAppDelegate : NSObject <NSApplicationDelegate>
+@interface RpgMakerAppDelegate : NSObject
+#if !TARGET_OS_IPHONE
+    <NSApplicationDelegate>
 @property (nonatomic, strong) NSWindow *window;
+#endif
 @property (nonatomic, strong) WKWebView *webView;
 @property (nonatomic, strong) RpgMakerSchemeHandler *schemeHandler;
 @end
@@ -103,7 +113,25 @@ int main(int argc, const char *argv[]);
 
 + (NSString *)resolveWwwDirectory {
     NSFileManager *fm = [NSFileManager defaultManager];
-    // 1. Resolve relative to guest binary path (works inside MachBox iOS container & standalone macOS)
+    const char *envWww = getenv("MACHBOX_RPGM_WWW");
+    if (envWww && envWww[0]) {
+        NSString *p = [NSString stringWithUTF8String:envWww];
+        if ([fm fileExistsAtPath:[p stringByAppendingPathComponent:@"index.html"]]) {
+            return [p stringByStandardizingPath];
+        }
+    }
+    // 1. Resolve relative to current working directory (MachBox iOS chdir(macRoot))
+    char cwd[1024];
+    if (getcwd(cwd, sizeof(cwd))) {
+        NSString *cwdStr = [NSString stringWithUTF8String:cwd];
+        for (NSString *rel in @[@"Contents/Resources/www", @"www", @"."]) {
+            NSString *cand = [[cwdStr stringByAppendingPathComponent:rel] stringByStandardizingPath];
+            if ([fm fileExistsAtPath:[cand stringByAppendingPathComponent:@"index.html"]]) {
+                return cand;
+            }
+        }
+    }
+    // 2. Resolve relative to binary path (works inside MachBox iOS container & standalone macOS)
     Dl_info dlInfo = {0};
     if (dladdr((const void *)&main, &dlInfo) && dlInfo.dli_fname) {
         NSString *binPath = [NSString stringWithUTF8String:dlInfo.dli_fname];
@@ -117,12 +145,78 @@ int main(int argc, const char *argv[]);
             return resDir;
         }
     }
-    // 2. Fallback to NSBundle mainBundle
+    // 3. Fallback to NSBundle mainBundle
     NSString *resDir = [[NSBundle mainBundle] resourcePath] ?: @".";
     NSString *wwwDir = [[resDir stringByAppendingPathComponent:@"www"] stringByStandardizingPath];
     if ([fm fileExistsAtPath:wwwDir]) return wwwDir;
     return [resDir stringByStandardizingPath];
 }
+
+#if TARGET_OS_IPHONE
+
+static RpgMakerSchemeHandler *gIOSSchemeHandler = nil;
+static WKWebView *gIOSWebView = nil;
+
+__attribute__((visibility("default")))
+int MachBoxRpgMakerHostLaunch(const char *www_dir, void *parent_view_ptr) {
+    NSString *wwwRoot = (www_dir && www_dir[0])
+        ? [[NSString stringWithUTF8String:www_dir] stringByStandardizingPath]
+        : [RpgMakerAppDelegate resolveWwwDirectory];
+    dispatch_block_t launchBlock = ^{
+        UIView *hostView = (__bridge UIView *)parent_view_ptr;
+        if (!hostView) {
+            for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
+                if ([scene isKindOfClass:UIWindowScene.class]) {
+                    UIWindowScene *ws = (UIWindowScene *)scene;
+                    hostView = ws.windows.firstObject.rootViewController.view;
+                    if (hostView) break;
+                }
+            }
+        }
+        if (!hostView) return;
+
+        WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
+        cfg.allowsInlineMediaPlayback = YES;
+        cfg.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
+        gIOSSchemeHandler = [[RpgMakerSchemeHandler alloc] init];
+        gIOSSchemeHandler.wwwRoot = wwwRoot;
+        [cfg setURLSchemeHandler:gIOSSchemeHandler forURLScheme:@"rpgm"];
+
+        WKWebView *wv = [[WKWebView alloc] initWithFrame:hostView.bounds configuration:cfg];
+        wv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        wv.scrollView.scrollEnabled = NO;
+        [hostView addSubview:wv];
+        gIOSWebView = wv;
+        [wv loadRequest:[NSURLRequest requestWithURL:[NSURL URLWithString:@"rpgm://app/index.html"]]];
+    };
+    if ([NSThread isMainThread]) {
+        launchBlock();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), launchBlock);
+    }
+    return 0;
+}
+
+- (void)applicationDidFinishLaunching:(NSNotification *)notification {
+    (void)notification;
+}
+
+- (BOOL)applicationShouldTerminateAfterLastWindowClosed:(id)sender {
+    (void)sender;
+    return YES;
+}
+@end
+
+__attribute__((visibility("default")))
+int main(int argc, const char *argv[]) {
+    (void)argc;
+    (void)argv;
+    @autoreleasepool {
+        return MachBoxRpgMakerHostLaunch(NULL, NULL);
+    }
+}
+
+#else
 
 - (void)applicationDidFinishLaunching:(NSNotification *)notification {
     NSString *wwwDir = [RpgMakerAppDelegate resolveWwwDirectory];
@@ -189,3 +283,4 @@ int main(int argc, const char *argv[]) {
     }
     return 0;
 }
+#endif

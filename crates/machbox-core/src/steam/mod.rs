@@ -11,6 +11,7 @@ pub mod downloader;
 pub mod manifest;
 pub mod planner;
 pub mod proto;
+pub mod store;
 
 use std::collections::HashMap;
 use std::fmt;

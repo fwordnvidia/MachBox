@@ -17,11 +17,13 @@ use crate::inspector::{self, CompatIndex};
 use crate::macho::{self, MachoError};
 use crate::repack::{self, LocalRunnerPaths};
 use crate::save_vault;
+use crate::stage;
 use crate::steam;
 use crate::steam::auth::{self, CredentialsLoginRequest, HttpAuthApiTransport, SteamSession};
 use crate::steam::cm::{HttpCdnTransport, LiveSteamCmBackend, SteamBackend};
 use crate::steam::downloader::{download_depot_manifest, DownloadConfig};
-use crate::steam::planner;
+use crate::steam::planner::{self, InstallPlan};
+use crate::steam::store::{self, HttpStoreTransport};
 
 pub const MACHBOX_OK: i32 = 0;
 pub const MACHBOX_ERR_NULL_PTR: i32 = -1;
@@ -555,5 +557,75 @@ pub unsafe extern "C" fn machbox_steam_cancel_task(task_id: u64) -> i32 {
         Ok(false) => MACHBOX_ERR_OPERATION_FAILED,
         Err(_) => MACHBOX_ERR_PANIC,
     }
+}
+
+/// Stages a downloaded game directory (`L0` `.app`, `L1` repack, `L2` FNA/GM, or `L4` Madeira PE) for iOS launch.
+/// Writes any modified Mach-O or generated stub `.dylib` strictly to brand-new `.signing_tmp_*` paths listed in `files_to_sign`.
+/// Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn machbox_stage_game_for_ios_json(
+    raw_download_dir: *const c_char,
+    staged_game_dir: *const c_char,
+    bundled_frameworks_dir: *const c_char,
+    install_plan_json: *const c_char,
+) -> *mut c_char {
+    ffi_guard_json(|| {
+        let raw_dir = read_required_str(raw_download_dir, "raw_download_dir").map_err(|(_, m)| m)?;
+        let staged_dir = read_required_str(staged_game_dir, "staged_game_dir").map_err(|(_, m)| m)?;
+        let fw_dir = read_optional_str(bundled_frameworks_dir).map_err(|(_, m)| m)?;
+        let plan_raw = read_required_str(install_plan_json, "install_plan_json").map_err(|(_, m)| m)?;
+        let plan: InstallPlan = serde_json::from_str(&plan_raw)
+            .map_err(|e| format!("invalid install_plan_json: {e}"))?;
+        let res = stage::stage_game_for_ios(
+            Path::new(&raw_dir),
+            Path::new(&staged_dir),
+            fw_dir.as_deref().map(Path::new),
+            &plan,
+        )?;
+        serde_json::to_value(&res).map_err(|e| e.to_string())
+    })
+}
+
+/// Searches public Steam Store games matching `query` (`{ ok, items }`).
+/// Ownership: Heap-allocated C string — caller MUST free with `machbox_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn machbox_steam_search_apps_json(
+    query: *const c_char,
+    limit: u32,
+) -> *mut c_char {
+    ffi_guard_json(|| {
+        let q = read_required_str(query, "query").map_err(|(_, m)| m)?;
+        let rt = steam::shared_runtime().map_err(|e| e.to_string())?;
+        let transport = HttpStoreTransport::new().map_err(|e| e.to_string())?;
+        let items = rt
+            .block_on(store::search_steam_store(&transport, &q, limit as usize))
+            .map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "items": items,
+        }))
+    })
+}
+
+/// Fetches Steam applications owned by the authenticated session (`{ ok, items }`).
+/// Ownership: Heap-allocated C string — caller MUST free with `machbox_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn machbox_steam_list_owned_apps_json(
+    session_json: *const c_char,
+) -> *mut c_char {
+    ffi_guard_json(|| {
+        let raw = read_required_str(session_json, "session_json").map_err(|(_, m)| m)?;
+        let session: SteamSession =
+            serde_json::from_str(&raw).map_err(|e| format!("invalid session_json: {e}"))?;
+        let rt = steam::shared_runtime().map_err(|e| e.to_string())?;
+        let transport = HttpStoreTransport::new().map_err(|e| e.to_string())?;
+        let items = rt
+            .block_on(store::list_owned_steam_apps(&transport, &session))
+            .map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "items": items,
+        }))
+    })
 }
 

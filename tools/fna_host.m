@@ -3,6 +3,7 @@
 // zero-JIT interpreter-only mode (MONO_AOT_MODE_INTERP_ONLY = 8) so managed games
 // run cleanly both natively on macOS arm64 and inside MachBox iOS without JIT.
 #import <Foundation/Foundation.h>
+#import <TargetConditionals.h>
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <signal.h>
@@ -290,6 +291,7 @@ static NSArray<NSString *> *mc_collect_tpa_array(NSString *bclDir, NSString *gam
     return paths;
 }
 
+__attribute__((visibility("default")))
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
         NSFileManager *fm = [NSFileManager defaultManager];
@@ -299,6 +301,19 @@ int main(int argc, const char *argv[]) {
         NSString *bclDir = [resDir stringByAppendingPathComponent:@"mono_bcl"];
         NSString *gameDir = [resDir stringByAppendingPathComponent:@"game"];
         NSString *manifestPath = [resDir stringByAppendingPathComponent:@"fna_manifest.json"];
+#if TARGET_OS_IPHONE
+        // Also support Documents/Runners/fna supplemental MonoVM/BCL pack when running on device.
+        NSString *docsDir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+        NSString *sandboxFnaRunner = [docsDir stringByAppendingPathComponent:@"Runners/fna"];
+        if (![fm fileExistsAtPath:[fwDir stringByAppendingPathComponent:@"libcoreclr.dylib"]] &&
+            [fm fileExistsAtPath:[sandboxFnaRunner stringByAppendingPathComponent:@"libcoreclr.dylib"]]) {
+            fwDir = sandboxFnaRunner;
+        }
+        if (![fm fileExistsAtPath:bclDir] &&
+            [fm fileExistsAtPath:[sandboxFnaRunner stringByAppendingPathComponent:@"mono_bcl"]]) {
+            bclDir = [sandboxFnaRunner stringByAppendingPathComponent:@"mono_bcl"];
+        }
+#endif
 
         NSDictionary *manifest = @{};
         NSData *mData = [NSData dataWithContentsOfFile:manifestPath];
@@ -504,4 +519,9 @@ int main(int argc, const char *argv[]) {
         }
         return (rc == 0) ? (int)exitCode : 5;
     }
+}
+
+__attribute__((visibility("default")))
+int MachBoxFnaHostMain(int argc, const char *argv[]) {
+    return main(argc, argv);
 }

@@ -5,6 +5,7 @@
 #include <CommonCrypto/CommonHMAC.h>
 #include <dirent.h>
 #include <errno.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -1547,4 +1548,113 @@ int mc_resign_game_dir(const char *game_dir,
     CFRelease(chain);
     if (signed_count_out) *signed_count_out = count;
     return r;
+}
+
+int mc_sign_new_inode_atomic(const char *tmp_unsigned_path,
+                             const char *final_target_path,
+                             const char *ident,
+                             const char *team,
+                             SecKeyRef key,
+                             CFArrayRef chain,
+                             uint64_t *old_ino_out,
+                             uint64_t *new_ino_out,
+                             char *why, size_t why_n) {
+    if (old_ino_out) *old_ino_out = 0;
+    if (new_ino_out) *new_ino_out = 0;
+    if (why && why_n) why[0] = 0;
+
+    if (!tmp_unsigned_path || !tmp_unsigned_path[0] || !final_target_path || !final_target_path[0]) {
+        if (why && why_n) snprintf(why, why_n, "Missing tmp_unsigned_path or final_target_path");
+        return -1;
+    }
+
+    struct stat st_tmp = {0};
+    if (lstat(tmp_unsigned_path, &st_tmp) != 0 || !S_ISREG(st_tmp.st_mode)) {
+        if (why && why_n) snprintf(why, why_n, "Staged temporary Mach-O missing: %s", tmp_unsigned_path);
+        return -1;
+    }
+
+    // Step 1: capture old st_ino if final_target_path exists and verify distinct vnode/inode.
+    struct stat st_old = {0};
+    int had_old = (lstat(final_target_path, &st_old) == 0);
+    if (had_old) {
+        if (old_ino_out) *old_ino_out = (uint64_t)st_old.st_ino;
+        if (st_old.st_dev == st_tmp.st_dev && st_old.st_ino == st_tmp.st_ino) {
+            if (why && why_n) snprintf(why, why_n, "In-place vnode overwrite forbidden (same inode %llu)", (unsigned long long)st_tmp.st_ino);
+            return -1;
+        }
+    }
+
+    // Ensure parent directory exists for final_target_path
+    char dir_buf[1024];
+    snprintf(dir_buf, sizeof dir_buf, "%s", final_target_path);
+    char *slash = strrchr(dir_buf, '/');
+    if (slash && slash != dir_buf) {
+        *slash = '\0';
+        ensure_dir(dir_buf);
+    }
+
+    // Derive default identifier from final_target_path basename when NULL
+    const char *eff_ident = ident;
+    char ident_buf[512] = "";
+    if (!eff_ident || !eff_ident[0]) {
+        const char *base = strrchr(final_target_path, '/');
+        snprintf(ident_buf, sizeof ident_buf, "%s", base ? base + 1 : final_target_path);
+        eff_ident = ident_buf;
+    }
+
+    // Step 2: sign tmp_unsigned_path with appid=NULL so NO restricted host entitlements are injected into dlopen binaries.
+    if (mc_resign_macho_file(tmp_unsigned_path, eff_ident, team, NULL, key, chain, why, why_n) != 0) {
+        unlink(tmp_unsigned_path);
+        return -1;
+    }
+
+    // Step 3: fsync(fd) to flush signed code pages + CMS blob to APFS storage.
+    int fd = open(tmp_unsigned_path, O_RDONLY);
+    if (fd < 0) {
+        if (why && why_n) snprintf(why, why_n, "Failed opening signed file for fsync (%s)", strerror(errno));
+        unlink(tmp_unsigned_path);
+        return -1;
+    }
+    int fsync_rc = fsync(fd);
+    close(fd);
+    if (fsync_rc != 0) {
+        if (why && why_n) snprintf(why, why_n, "fsync failed before atomic rename (%s)", strerror(errno));
+        unlink(tmp_unsigned_path);
+        return -1;
+    }
+
+    // Step 4: chmod(0755)
+    if (chmod(tmp_unsigned_path, 0755) != 0) {
+        if (why && why_n) snprintf(why, why_n, "chmod 0755 failed (%s)", strerror(errno));
+        unlink(tmp_unsigned_path);
+        return -1;
+    }
+
+    // Step 5: unlink(old) then atomic rename(tmp, final)
+    if (had_old) {
+        if (unlink(final_target_path) != 0 && errno != ENOENT) {
+            if (why && why_n) snprintf(why, why_n, "unlink existing target failed (%s)", strerror(errno));
+            unlink(tmp_unsigned_path);
+            return -1;
+        }
+    }
+    if (rename(tmp_unsigned_path, final_target_path) != 0) {
+        if (why && why_n) snprintf(why, why_n, "atomic rename failed (%s)", strerror(errno));
+        unlink(tmp_unsigned_path);
+        return -1;
+    }
+
+    // Step 6: verify non-empty and fresh st_ino
+    struct stat st_after = {0};
+    if (stat(final_target_path, &st_after) != 0 || st_after.st_size <= 0) {
+        if (why && why_n) snprintf(why, why_n, "Post-rename verification failed (missing or empty target)");
+        return -1;
+    }
+    if (new_ino_out) *new_ino_out = (uint64_t)st_after.st_ino;
+    if (had_old && st_after.st_ino == st_old.st_ino) {
+        if (why && why_n) snprintf(why, why_n, "Safety invariant violated: st_ino unchanged after replace (%llu)", (unsigned long long)st_after.st_ino);
+        return -1;
+    }
+    return 0;
 }

@@ -1238,7 +1238,7 @@ pub fn repack_game_local(
     }
 }
 
-fn lib_name(path: &str) -> String {
+pub(crate) fn lib_name(path: &str) -> String {
     let base = Path::new(path)
         .file_name()
         .and_then(|s| s.to_str())
@@ -1246,7 +1246,7 @@ fn lib_name(path: &str) -> String {
     base.split('.').next().unwrap_or(base).to_string()
 }
 
-fn ios_path(mac_path: &str, ios_names: &HashSet<String>) -> String {
+pub(crate) fn ios_path(mac_path: &str, ios_names: &HashSet<String>) -> String {
     if ios_names.contains(mac_path) {
         return mac_path.to_string();
     }
@@ -1262,7 +1262,7 @@ fn ios_path(mac_path: &str, ios_names: &HashSet<String>) -> String {
     mac_path.to_string()
 }
 
-fn rel_loader(from_file: &Path, target_dir: &Path) -> String {
+pub(crate) fn rel_loader(from_file: &Path, target_dir: &Path) -> String {
     let from_dir = from_file.parent().unwrap_or(from_file);
     let f_comps: Vec<_> = from_dir.components().collect();
     let t_comps: Vec<_> = target_dir.components().collect();
@@ -1284,7 +1284,7 @@ fn rel_loader(from_file: &Path, target_dir: &Path) -> String {
     }
 }
 
-fn discover_local_steam_app_id(source_dir: &Path) -> String {
+pub(crate) fn discover_local_steam_app_id(source_dir: &Path) -> String {
     if !source_dir.is_dir() {
         return String::new();
     }
@@ -1347,7 +1347,7 @@ fn discover_local_steam_app_id(source_dir: &Path) -> String {
     String::new()
 }
 
-fn mutate_via_new_inode<T>(
+pub(crate) fn mutate_via_new_inode<T>(
     target: &Path,
     op: impl FnOnce(&Path, &Path) -> Result<T, macho::MachoError>,
 ) -> Result<T, String> {

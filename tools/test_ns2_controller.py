@@ -404,7 +404,8 @@ class TestNS2ControllerCodecs(unittest.TestCase):
         self.assertGreaterEqual(transport_src.count("[self connectRememberedPeripherals]"), 2)
         self.assertIn("if (w && [w idle])", transport_src)
         self.assertIn("wake == NS2_WAKE_US", transport_src)
-        self.assertIn('UIBackgroundModes=["bluetooth-central"]', build_src)
+        self.assertIn("UIBackgroundModes=[", build_src)
+        self.assertIn('"bluetooth-central"', build_src)
 
 
 if __name__ == "__main__":

@@ -12,6 +12,8 @@ permissions:
 jobs:
   release-artifacts:
     runs-on: macos-15
+    env:
+      IPHONEOS_DEPLOYMENT_TARGET: "17.0"
     outputs:
       version: ${{ steps.meta.outputs.version }}
       channel: ${{ steps.meta.outputs.channel }}

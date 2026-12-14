@@ -18,11 +18,14 @@ sys.path.insert(0, HERE)
 import gap  # noqa: E402
 import macho  # noqa: E402
 
+os.environ.setdefault("IPHONEOS_DEPLOYMENT_TARGET", "17.0")
 SDK = gap.get_sdk_path()
 
 
 def run(*cmd, cwd=None, env=None):
-    r = subprocess.run(cmd, capture_output=True, text=True, cwd=cwd, env=env)
+    merged_env = (env if env is not None else os.environ).copy()
+    merged_env.setdefault("IPHONEOS_DEPLOYMENT_TARGET", "17.0")
+    r = subprocess.run(cmd, capture_output=True, text=True, cwd=cwd, env=merged_env)
     if r.returncode:
         sys.exit(f"FAILED: {' '.join(cmd[:8])}...\n{r.stderr[-3000:]}")
     return r.stdout
@@ -179,6 +182,46 @@ def main():
 
     json.dump({"shims": exported}, open(os.path.join(out, "base_shims.json"), "w"), indent=2)
 
+    # Pre-bundle native ARM64 engine hosts & offline Steam stub into MacContainer.app/Frameworks/
+    run(
+        "xcrun", "-sdk", sdk_name, "clang", "-fobjc-arc", "-target", target_triple,
+        "-dynamiclib", "-O2", "-Wall", "-Werror",
+        "-install_name", "@rpath/libMachBoxShim.dylib",
+        "-Wl,-reexport_library," + os.path.join(fw_dir, "libShim_AppKit.dylib"),
+        "-Wl,-reexport_library," + os.path.join(fw_dir, "libShim_AudioUnit.dylib"),
+        "-Wl,-reexport_library," + os.path.join(fw_dir, "libShim_libSystem.dylib"),
+        empty_c,
+        "-o", os.path.join(fw_dir, "libMachBoxShim.dylib"),
+    )
+    run(
+        "xcrun", "-sdk", sdk_name, "clang", "-fobjc-arc", "-target", target_triple,
+        "-dynamiclib", "-O2", "-Wall", "-Werror",
+        "-install_name", "@rpath/libRpgMakerHost.dylib",
+        "-framework", "Foundation", "-framework", "UIKit", "-framework", "WebKit",
+        os.path.join(HERE, "rpgmaker_host.m"),
+        "-o", os.path.join(fw_dir, "libRpgMakerHost.dylib"),
+    )
+    run(
+        "xcrun", "-sdk", sdk_name, "clang", "-fobjc-arc", "-target", target_triple,
+        "-dynamiclib", "-O2", "-Wall", "-Werror",
+        "-install_name", "@rpath/libFNAHost.dylib",
+        "-framework", "Foundation",
+        os.path.join(HERE, "fna_host.m"),
+        "-o", os.path.join(fw_dir, "libFNAHost.dylib"),
+    )
+    run(
+        "xcrun", "-sdk", sdk_name, "clang", "-target", target_triple,
+        "-dynamiclib", "-O2", "-Wall", "-Werror",
+        "-install_name", "@rpath/libsteam_api.dylib",
+        os.path.join(HERE, "steam_api_stub.c"),
+        "-o", os.path.join(fw_dir, "libsteam_api.dylib"),
+    )
+    opt_fna_dir = os.path.join(HERE, "runners", "fna_ios")
+    if os.path.isdir(opt_fna_dir):
+        for fn in sorted(os.listdir(opt_fna_dir)):
+            if fn.endswith(".dylib"):
+                shutil.copy2(os.path.join(opt_fna_dir, fn), os.path.join(fw_dir, fn))
+
     cxx_alloc_o = os.path.join(tmp, "mc_cxx_alloc.o")
     run(
         "xcrun", "-sdk", sdk_name, "clang++", "-std=c++17", "-fobjc-arc", "-target", target_triple,
@@ -201,6 +244,9 @@ def main():
         os.path.join(CONTAINER_DIR, "gamepad_nav.m"),
         os.path.join(CONTAINER_DIR, "game_artwork.m"),
         os.path.join(CONTAINER_DIR, "ui_components.m"),
+        os.path.join(CONTAINER_DIR, "keychain_vault.m"),
+        os.path.join(CONTAINER_DIR, "ondevice_packager.m"),
+        os.path.join(CONTAINER_DIR, "steam_store_ui.m"),
         os.path.join(CONTAINER_DIR, "selfsign.c"),
         cxx_alloc_o,
         machbox_core_lib,
@@ -215,6 +261,7 @@ def main():
         "-lresolv",
         "-framework", "Foundation", "-framework", "UIKit", "-framework", "CoreGraphics", "-framework", "Security",
         "-framework", "UniformTypeIdentifiers", "-framework", "QuartzCore",
+        "-framework", "AVFoundation", "-framework", "CoreImage",
         "-framework", "Metal", *([] if a.simulator else ["-framework", "MetalFX"]), "-framework", "GameController",
         "-o", exe_path,
     )
@@ -257,7 +304,7 @@ def main():
         LSSupportsOpeningDocumentsInPlace=True,
         NSLocalNetworkUsageDescription="Receive packed game bundles, signing certificates, and presets over your local network from the Companion app.",
         NSBluetoothAlwaysUsageDescription="连接 Nintendo Switch 2 Joy-Con 2 与 Pro 2 蓝牙手柄（支持单只横握、双只自动拼对、HD 震动与贴桌光学鼠标）。",
-        UIBackgroundModes=["bluetooth-central"],
+        UIBackgroundModes=["bluetooth-central", "audio"],
         LSSupportsGameMode=True,
         CADisableMinimumFrameDurationOnPhone=True,
         GCSupportsGameMode=True,
