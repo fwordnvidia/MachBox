@@ -154,6 +154,38 @@ static inline int shim_recommend_initial_fps_cap(const ShimDevicePerfProfile *de
     return 60;
 }
 
+/* Adjusts GPU frame-time upgrade threshold to compensate for iOS GPU DVFS low-clock
+ * states on thin-chassis devices (e.g. iPhone Air sustainedFactor <= 0.85) where a 60 FPS
+ * cap runs at lower GPU frequency and inflates gpu_ms slightly without saturating p95. */
+static inline double shim_compute_dvfs_adjusted_gpu_limit(const ShimDevicePerfProfile *dev,
+                                                          double baseLimitMs,
+                                                          double p95Ms,
+                                                          double targetBudgetMs) {
+    if (!dev || baseLimitMs <= 0.0 || targetBudgetMs <= 0.0) return baseLimitMs;
+    double currentLikeLimit = targetBudgetMs * 1.55;
+    if (p95Ms > 0.0 && p95Ms > currentLikeLimit) return baseLimitMs;
+    double scale = (dev->sustainedFactor <= 0.85) ? 1.12 : 1.0;
+    double adjusted = baseLimitMs * scale;
+    double budgetCeiling = targetBudgetMs * 0.82;
+    if (adjusted > budgetCeiling) {
+        adjusted = (budgetCeiling > baseLimitMs) ? budgetCeiling : baseLimitMs;
+    }
+    return adjusted;
+}
+
+/* Returns 1 when boost prompts should be suppressed due to Serious/Critical thermal state
+ * (thermalState >= 2) or sustained render FPS falling more than 8 FPS below targetCap.
+ * Does not silently mutate a user-selected frame cap. */
+static inline int shim_should_downgrade_or_suppress_boost(double renderFps,
+                                                          int targetCap,
+                                                          double p95Ms,
+                                                          int thermalState) {
+    (void)p95Ms;
+    if (thermalState >= 2) return 1;
+    if (targetCap > 0 && renderFps < (double)targetCap - 8.0) return 1;
+    return 0;
+}
+
 /* Evaluates sustained runtime headroom to decide whether to show a gentle 80/120 FPS boost toast.
  * Returns 1 if an upgrade recommendation is warranted, 0 otherwise. */
 static inline int shim_evaluate_runtime_fps_upgrade(const ShimDevicePerfProfile *dev,
@@ -171,14 +203,18 @@ static inline int shim_evaluate_runtime_fps_upgrade(const ShimDevicePerfProfile 
     if (outPrimaryCap) *outPrimaryCap = 0;
     if (outSecondaryCap) *outSecondaryCap = 0;
     if (!dev || screenHz < 100.0 || thermalState != 0 || lowPowerMode != 0) return 0;
+    if (shim_should_downgrade_or_suppress_boost(renderFps, currentCap, p95Ms, thermalState)) return 0;
     if (currentCap != 60 && currentCap != 80) return 0;
 
     if (renderFps < (double)currentCap - 2.5) return 0;
     double budgetLimit = (1000.0 / (double)currentCap) + 2.5;
     if (p95Ms > 0.0 && p95Ms > budgetLimit) return 0;
 
+    int suppress120ForThermalEnvelope = (dev->sustainedFactor < 0.85 && steamDemandScore > 35);
+
     if (currentCap == 60) {
-        int veryLight = ((gpuMs > 0.05 && gpuMs <= 6.2) ||
+        double veryLightGpuLimit = shim_compute_dvfs_adjusted_gpu_limit(dev, 6.2, p95Ms, 1000.0 / 120.0);
+        int veryLight = ((gpuMs > 0.05 && gpuMs <= veryLightGpuLimit) ||
                          (gpuMs <= 0.05 && cpuPercent > 0.1 && cpuPercent <= 185.0)) &&
                         (cpuPercent <= 280.0);
         if (veryLight) {
@@ -187,11 +223,12 @@ static inline int shim_evaluate_runtime_fps_upgrade(const ShimDevicePerfProfile 
                 if (outSecondaryCap) *outSecondaryCap = 80;
             } else {
                 if (outPrimaryCap) *outPrimaryCap = 80;
-                if (outSecondaryCap) *outSecondaryCap = 120;
+                if (outSecondaryCap) *outSecondaryCap = suppress120ForThermalEnvelope ? 0 : 120;
             }
             return 1;
         }
-        int modLight = ((gpuMs > 0.05 && gpuMs <= 9.6) ||
+        double modLightGpuLimit = shim_compute_dvfs_adjusted_gpu_limit(dev, 9.6, p95Ms, 1000.0 / 80.0);
+        int modLight = ((gpuMs > 0.05 && gpuMs <= modLightGpuLimit) ||
                         (gpuMs <= 0.05 && cpuPercent > 0.1 && cpuPercent <= 260.0)) &&
                        (cpuPercent <= 340.0);
         if (modLight) {
@@ -203,7 +240,9 @@ static inline int shim_evaluate_runtime_fps_upgrade(const ShimDevicePerfProfile 
     }
 
     /* currentCap == 80 */
-    int roomFor120 = ((gpuMs > 0.05 && gpuMs <= 5.5) ||
+    if (suppress120ForThermalEnvelope) return 0;
+    double room120GpuLimit = shim_compute_dvfs_adjusted_gpu_limit(dev, 5.5, p95Ms, 1000.0 / 120.0);
+    int roomFor120 = ((gpuMs > 0.05 && gpuMs <= room120GpuLimit) ||
                       (gpuMs <= 0.05 && cpuPercent > 0.1 && cpuPercent <= 170.0)) &&
                      (cpuPercent <= 250.0) &&
                      (steamDemandScore == 0 || steamDemandScore <= 58);

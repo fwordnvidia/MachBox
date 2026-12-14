@@ -413,6 +413,32 @@ static inline const char *shim_audio_route_name(ShimAudioRouteKind r) {
     }
 }
 
+/* 10-slice AUSpatialMixer silence detector & direct-stereo fallback guard.
+ * Returns 1 when spatial mixer output should be bypassed to direct stereo downmix. */
+static inline int shim_spatial_silence_guard_step(uint32_t *ioSilentStreak,
+                                                  uint8_t *ioBypassed,
+                                                  float inputMaxAbs,
+                                                  float outputPeak) {
+    if (!ioSilentStreak || !ioBypassed) return 0;
+    if (*ioBypassed) return 1;
+    if (inputMaxAbs > 1e-4f && outputPeak <= 1e-6f) {
+        (*ioSilentStreak)++;
+        if (*ioSilentStreak >= 10u) {
+            *ioBypassed = 1u;
+            return 1;
+        }
+    } else if (outputPeak > 1e-6f) {
+        *ioSilentStreak = 0u;
+    }
+    return 0;
+}
+
+static inline void shim_spatial_silence_guard_reset(uint32_t *ioSilentStreak,
+                                                    uint8_t *ioBypassed) {
+    if (ioSilentStreak) *ioSilentStreak = 0u;
+    if (ioBypassed) *ioBypassed = 0u;
+}
+
 #ifdef __cplusplus
 }
 #endif

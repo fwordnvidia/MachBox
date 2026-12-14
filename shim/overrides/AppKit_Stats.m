@@ -11,6 +11,8 @@
 #import <pthread.h>
 #import <stdatomic.h>
 
+extern void ShimEnhancerGetTelemetrySnapshot(int *outFpsCap, double *outP95Ms, double *outJitterMs) __attribute__((weak_import));
+
 typedef struct {
     double fps;
     double frameMs;
@@ -133,9 +135,14 @@ __attribute__((constructor)) static void ShimStatsInit(void) {
         }
 #endif
         if (tickCount % 2 == 0) {
-            NSLog(@"SHIM STATS fps=%u cpu=%.0f mem=%.0f avail=%.0f threads=%d controllers=%d loops=%u thermal=%s",
-                  logDrawables, cpu, mem, avail, threads, ctrls, logLoops,
-                  thermal[MIN(3, MAX(0, th))]);
+            int fpsCap = 0;
+            double p95Ms = 0.0, jitterMs = 0.0;
+            if (ShimEnhancerGetTelemetrySnapshot) {
+                ShimEnhancerGetTelemetrySnapshot(&fpsCap, &p95Ms, &jitterMs);
+            }
+            NSLog(@"SHIM STATS fps=%u fps_cap=%d p95_ms=%.2f jitter_ms=%.2f cpu=%.0f mem=%.0f avail=%.0f threads=%d controllers=%d loops=%u thermal=%d thermal_name=%s",
+                  logDrawables, fpsCap, p95Ms, jitterMs, cpu, mem, avail, threads, ctrls, logLoops,
+                  th, thermal[MIN(3, MAX(0, th))]);
 #if TARGET_OS_SIMULATOR
             if (ShimSimDumpAllocStats) ShimSimDumpAllocStats("tick");
 #endif

@@ -90,6 +90,27 @@ int main(void) {
         double fps120 = ShimTsRingFPS(&ring120, 21.503, 1.0, &cnt120, &p95_120);
         assert(Near(fps120, 120.0, 0.5));
         assert(Near(p95_120, 1000.0 / 120.0, 0.2));
+
+        // 4. Stage 01: 80 FPS (12.50 ms) steady pacing & jitter_ms < 0.35 ms
+        ShimTsRing ring80 = {0};
+        uint64_t capState80 = 0;
+        uint64_t curTicks = ShimSecToMachTicks(30.0);
+        for (int i = 0; i <= 120; i++) {
+            // Simulate minor +/- 0.12 ms render completion variance fed through debt-free 80 FPS limiter
+            double renderDur = 0.0045 + ((i % 3 == 0) ? 0.00012 : ((i % 3 == 1) ? -0.00010 : 0.0));
+            uint64_t readyTicks = (i == 0) ? curTicks : (curTicks + ShimSecToMachTicks(renderDur));
+            uint64_t targetTicks = ShimComputeCapTargetTicks(&capState80, readyTicks, 80, 120.0);
+            curTicks = targetTicks;
+            ShimTsRingPush(&ring80, ShimMachTicksToSec(targetTicks));
+        }
+        double now80 = ShimMachTicksToSec(curTicks) + 0.001;
+        int cnt80 = 0;
+        double p95_80 = 0.0;
+        double fps80 = ShimTsRingFPS(&ring80, now80, 1.0, &cnt80, &p95_80);
+        double jit80 = ShimTsRingJitterMs(&ring80, now80, 1.0);
+        assert(Near(fps80, 80.0, 0.6));
+        assert(Near(p95_80, 12.50, 0.25));
+        assert(jit80 >= 0.0 && jit80 < 0.35);
     }
     return 0;
 }
@@ -116,6 +137,38 @@ class FramePacingTests(unittest.TestCase):
             self.assertEqual(r.returncode, 0, msg=f"compile failed:\n{r.stderr}")
             run = subprocess.run([bin_path], capture_output=True, text=True)
             self.assertEqual(run.returncode, 0, msg=f"test failed:\n{run.stderr}\n{run.stdout}")
+
+    def test_per_game_fps_cap_persistence_key_and_boost_pill_contracts(self):
+        with open(ENHANCER_M, encoding="utf-8") as f:
+            enh_src = f.read()
+        overlay_m = os.path.join(ROOT, "shim", "overrides", "AppKit_InputOverlay.m")
+        hud_m = os.path.join(ROOT, "shim", "overrides", "AppKit_PerfHUD.m")
+        stats_m = os.path.join(ROOT, "shim", "overrides", "AppKit_Stats.m")
+        with open(overlay_m, encoding="utf-8") as f:
+            ovl_src = f.read()
+        with open(hud_m, encoding="utf-8") as f:
+            hud_src = f.read()
+        with open(stats_m, encoding="utf-8") as f:
+            stats_src = f.read()
+
+        # Per-game FPS cap persistence key must match between boost pill setter, reloader, and Control Center overlay
+        self.assertGreaterEqual(enh_src.count('"MCPerGameFrameCaps"'), 2)
+        self.assertIn('"MCPerGameFrameCaps"', ovl_src)
+        self.assertIn("ShimEnhancerSetGameFrameCap", enh_src)
+        self.assertIn("ShimEnhancerSetGameFrameCap", hud_src)
+
+        # Boost pill Stage 01 UI geometry & auto-fade lifecycle
+        self.assertIn("self.userInteractionEnabled = YES", hud_src)
+        self.assertIn("constraintGreaterThanOrEqualToConstant:36.0", hud_src)
+        self.assertIn("constant:8.0", hud_src)
+        self.assertIn("8.0 * NSEC_PER_SEC", hud_src)
+        self.assertIn("[self removeFromSuperview]", hud_src)
+
+        # STATS telemetry fields & 30 FPS guest presentAfterMinimumDuration preservation
+        self.assertIn("fps_cap=%d p95_ms=%.2f jitter_ms=%.2f", stats_src)
+        self.assertIn("thermal=%d", stats_src)
+        self.assertIn("pending.kind == ShimPresentAfterMinDuration && pending.value > effMinDur", enh_src)
+        self.assertIn("CAFrameRateRangeMake(minHz, hz, hz)", enh_src)
 
 
 if __name__ == "__main__":

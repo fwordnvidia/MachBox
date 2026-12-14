@@ -174,6 +174,84 @@ int test_channel_meter(void) {
     if (fabsf(dbfs[6] - (-12.0412f)) > 0.1f || fabsf(dbfs[7] - (-12.0412f)) > 0.1f) return -36;
     return 0;
 }
+
+int test_stage01_masks_beds_and_spatial_silence_fallback(void) {
+    /* Verify 0x3F -> spatial_bed_5_1, 0xFF -> spatial_bed_7_1, hysteresis downgrade, and 10-slice spatialBypassed recovery */
+    float buf[8][480];
+    float *planes[8];
+    const float amp24dbfsPeak = 0.0892308f; /* -24 dBFS RMS sine peak */
+    for (int c = 0; c < 8; c++) {
+        planes[c] = buf[c];
+        for (int i = 0; i < 480; i++) buf[c][i] = 0.0f;
+    }
+
+    ShimAudioChannelMeter meter;
+    ShimSurroundDetector det;
+    shim_audio_meter_reset(&meter);
+    shim_surround_detector_reset(&det);
+
+    /* 6-channel -24 dBFS active signal for 120 ms (12 * 10ms @ 48kHz) -> mask 0x3F & spatial_bed_5_1 */
+    for (int c = 0; c < 6; c++) {
+        for (int i = 0; i < 480; i++) buf[c][i] = (i & 1) ? amp24dbfsPeak : -amp24dbfsPeak;
+    }
+    uint8_t isMulti = 0;
+    for (int k = 0; k < 12; k++) {
+        shim_audio_meter_accumulate(&meter, planes, 6, 480);
+        isMulti = shim_surround_detector_update(&det, planes, 6, 480, 48000.0);
+    }
+    float dbfs[8];
+    uint8_t mask = 0;
+    shim_audio_meter_snapshot(&meter, dbfs, &mask);
+    if (mask != 0x3F || isMulti != 1) return -40;
+    ShimAudioAction act51 = shim_audio_decide_route(SHIM_SPATIAL_AUTO, SHIM_ROUTE_HEADPHONES, 2, 6, isMulti);
+    if (act51 != SHIM_ACT_SPATIAL_BED_5_1 || strcmp(shim_audio_action_name(act51), "spatial_bed_5_1") != 0) return -41;
+
+    /* 8-channel -24 dBFS active signal -> mask 0xFF & spatial_bed_7_1 */
+    for (int c = 6; c < 8; c++) {
+        for (int i = 0; i < 480; i++) buf[c][i] = (i & 1) ? amp24dbfsPeak : -amp24dbfsPeak;
+    }
+    for (int k = 0; k < 12; k++) {
+        shim_audio_meter_accumulate(&meter, planes, 8, 480);
+        isMulti = shim_surround_detector_update(&det, planes, 8, 480, 48000.0);
+    }
+    shim_audio_meter_snapshot(&meter, dbfs, &mask);
+    if (mask != 0xFF || isMulti != 1) return -42;
+    ShimAudioAction act71 = shim_audio_decide_route(SHIM_SPATIAL_AUTO, SHIM_ROUTE_HEADPHONES, 2, 8, isMulti);
+    if (act71 != SHIM_ACT_SPATIAL_BED_7_1 || strcmp(shim_audio_action_name(act71), "spatial_bed_7_1") != 0) return -43;
+
+    /* Surround channels go silent (> 4.0s = 410 * 10ms) -> hysteresis downgrades 7.1 bed to 2.0 */
+    for (int c = 2; c < 8; c++) {
+        for (int i = 0; i < 480; i++) buf[c][i] = 0.0f;
+    }
+    for (int k = 0; k < 410; k++) {
+        isMulti = shim_surround_detector_update(&det, planes, 8, 480, 48000.0);
+    }
+    if (isMulti != 0) return -44;
+    ShimAudioAction actDown = shim_audio_decide_route(SHIM_SPATIAL_AUTO, SHIM_ROUTE_HEADPHONES, 2, 8, isMulti);
+    if (actDown != SHIM_ACT_SPATIAL_BED_STEREO) return -45;
+
+    /* 10-slice AUSpatialMixer silence fallback guard & route-rebuild recovery */
+    uint32_t streak = 0;
+    uint8_t bypassed = 0;
+    /* 9 silent output slices on active input -> not bypassed yet; single audible slice resets streak */
+    for (int s = 0; s < 9; s++) {
+        if (shim_spatial_silence_guard_step(&streak, &bypassed, 0.08f, 0.0f) != 0) return -46;
+    }
+    if (streak != 9u || bypassed != 0u) return -47;
+    if (shim_spatial_silence_guard_step(&streak, &bypassed, 0.08f, 0.05f) != 0 || streak != 0u) return -48;
+
+    /* 10 consecutive silent output slices on active input -> triggers spatialBypassed = 1 */
+    for (int s = 0; s < 9; s++) {
+        if (shim_spatial_silence_guard_step(&streak, &bypassed, 0.08f, 0.0f) != 0) return -49;
+    }
+    if (shim_spatial_silence_guard_step(&streak, &bypassed, 0.08f, 0.0f) != 1 || bypassed != 1u) return -50;
+    /* Stays bypassed on subsequent slices until mixer rebuild resets guard */
+    if (shim_spatial_silence_guard_step(&streak, &bypassed, 0.08f, 0.05f) != 1) return -51;
+    shim_spatial_silence_guard_reset(&streak, &bypassed);
+    if (streak != 0u || bypassed != 0u) return -52;
+    if (shim_spatial_silence_guard_step(&streak, &bypassed, 0.08f, 0.05f) != 0) return -53;
+    return 0;
+}
 """
 
 
@@ -195,6 +273,7 @@ class AudioPipelineTests(unittest.TestCase):
         cls.lib.test_surround_detector_hysteresis.restype = ctypes.c_int
         cls.lib.test_normalize_and_downmix_and_fold.restype = ctypes.c_int
         cls.lib.test_channel_meter.restype = ctypes.c_int
+        cls.lib.test_stage01_masks_beds_and_spatial_silence_fallback.restype = ctypes.c_int
 
     @classmethod
     def tearDownClass(cls):
@@ -260,8 +339,43 @@ class AudioPipelineTests(unittest.TestCase):
             "restartRetryCount < 3",
             "spatialBypassed",
             "ShimAudioPrepareSessionForGuestLaunch",
+            "shim_spatial_silence_guard_step",
         ):
             self.assertIn(needle, src)
+
+    def test_stage01_masks_beds_and_spatial_silence_fallback(self):
+        rc = self.lib.test_stage01_masks_beds_and_spatial_silence_fallback()
+        self.assertEqual(rc, 0, f"Stage 01 masks/beds/silence-fallback failed with rc={rc}")
+
+    def test_surround_audio_probe_compiles_and_runs_dry(self):
+        probe_c = os.path.join(HERE, "surround_audio_probe.c")
+        probe_bin = os.path.join(self.tmp, "surround_audio_probe")
+        r = subprocess.run(
+            [
+                "clang", "-Wall", "-Wextra", "-Werror", "-O2",
+                probe_c,
+                "-framework", "AudioToolbox",
+                "-framework", "CoreFoundation",
+                "-o", probe_bin,
+            ],
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(r.returncode, 0, msg=f"surround_audio_probe compile failed:\n{r.stderr}")
+
+        r_help = subprocess.run([probe_bin, "--help"], capture_output=True, text=True)
+        self.assertEqual(r_help.returncode, 0)
+        self.assertIn("--channels 6|8", r_help.stdout)
+
+        r6 = subprocess.run([probe_bin, "--channels", "6", "--seconds", "10", "--dry-run"], capture_output=True, text=True)
+        self.assertEqual(r6.returncode, 0, msg=r6.stderr)
+        self.assertIn("expected_mask=0x3F", r6.stdout)
+        self.assertIn("dry_run_ok", r6.stdout)
+
+        r8 = subprocess.run([probe_bin, "--channels", "8", "--seconds", "10", "--dry-run"], capture_output=True, text=True)
+        self.assertEqual(r8.returncode, 0, msg=r8.stderr)
+        self.assertIn("expected_mask=0xFF", r8.stdout)
+        self.assertIn("dry_run_ok", r8.stdout)
 
 
 if __name__ == "__main__":

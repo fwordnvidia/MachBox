@@ -3,9 +3,14 @@
 // without a real US ANSI mapping here, all letter/digit SDL_Keycodes become SDLK_UNKNOWN.
 #import <CoreFoundation/CoreFoundation.h>
 #include <TargetConditionals.h>
+#include <mach/mach.h>
+#include <mach-o/dyld.h>
+#include <mach-o/loader.h>
+#include <mach-o/nlist.h>
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
+#include <string.h>
 #include <sys/sysctl.h>
 
 #define EXPORT __attribute__((visibility("default")))
@@ -167,4 +172,135 @@ EXPORT int16_t Gestalt(uint32_t selector, int32_t *response) {
             *response = 0;
             return -5551;
     }
+}
+
+static void ShimCoreServicesRebindSection(const struct section_64 *sect,
+                                          intptr_t slide,
+                                          const struct nlist_64 *symtab,
+                                          uint32_t nsyms,
+                                          const char *strtab,
+                                          uint32_t strsize,
+                                          const uint32_t *indirectSymtab,
+                                          uint32_t nindirectsyms,
+                                          const char *imageName,
+                                          BOOL isConstSeg) {
+    size_t count = (size_t)(sect->size / sizeof(void *));
+    if (sect->reserved1 >= nindirectsyms) return;
+    if (count > (size_t)(nindirectsyms - sect->reserved1)) {
+        count = (size_t)(nindirectsyms - sect->reserved1);
+    }
+    uint32_t *indirectIndices = (uint32_t *)(indirectSymtab + sect->reserved1);
+    void **bindings = (void **)((uintptr_t)sect->addr + (uintptr_t)slide);
+    for (size_t i = 0; i < count; i++) {
+        uint32_t symIdx = indirectIndices[i];
+        if (symIdx == INDIRECT_SYMBOL_ABS || symIdx == INDIRECT_SYMBOL_LOCAL ||
+            symIdx == (INDIRECT_SYMBOL_LOCAL | INDIRECT_SYMBOL_ABS) ||
+            symIdx >= nsyms) {
+            continue;
+        }
+        uint32_t strOff = symtab[symIdx].n_un.n_strx;
+        if (strOff >= strsize) continue;
+        const char *symName = strtab + strOff;
+        void *replacement = NULL;
+        if (strcmp(symName, "_Gestalt") == 0) {
+            replacement = (void *)&Gestalt;
+        } else if (strcmp(symName, "_UCKeyTranslate") == 0) {
+            replacement = (void *)&UCKeyTranslate;
+        } else if (strcmp(symName, "_LSOpenCFURLRef") == 0) {
+            replacement = (void *)&LSOpenCFURLRef;
+        }
+        if (!replacement || bindings[i] == replacement) continue;
+        if (isConstSeg) {
+            vm_address_t page = (vm_address_t)((uintptr_t)&bindings[i] & ~(uintptr_t)0xfff);
+            if (vm_protect(mach_task_self(), page, 0x1000, FALSE,
+                           VM_PROT_READ | VM_PROT_WRITE | VM_PROT_COPY) != KERN_SUCCESS) {
+                continue;
+            }
+        }
+        bindings[i] = replacement;
+        fprintf(stderr, "[SHIM CoreServices] rebound %s in %s\n",
+                symName, imageName ? imageName : "?");
+    }
+}
+
+static void ShimCoreServicesOnImageAdded(const struct mach_header *mh, intptr_t slide) {
+    if (!mh || mh->magic != MH_MAGIC_64) return;
+    /* Never touch dyld shared cache images; only rebind guest binaries inside /Games/. */
+    if ((mh->flags & 0x80000000u) != 0) return;
+    const struct mach_header_64 *mh64 = (const struct mach_header_64 *)mh;
+    const char *imageName = NULL;
+    uint32_t imgCount = _dyld_image_count();
+    for (uint32_t i = 0; i < imgCount; i++) {
+        if (_dyld_get_image_header(i) == mh) {
+            imageName = _dyld_get_image_name(i);
+            break;
+        }
+    }
+    if (!imageName ||
+        strncmp(imageName, "/System/", 8) == 0 ||
+        strncmp(imageName, "/usr/", 5) == 0 ||
+        strstr(imageName, "RuntimeRoot/") != NULL ||
+        strstr(imageName, ".simruntime/") != NULL ||
+        strstr(imageName, "/usr/lib/") != NULL ||
+        strstr(imageName, "libShim_") != NULL ||
+        strstr(imageName, "libGameShim_") != NULL ||
+        (strstr(imageName, "/Games/") == NULL && strstr(imageName, "/packed_games/") == NULL)) {
+        return;
+    }
+
+    const struct segment_command_64 *linkeditSeg = NULL;
+    const struct symtab_command *symtabCmd = NULL;
+    const struct dysymtab_command *dysymtabCmd = NULL;
+    uintptr_t cur = (uintptr_t)mh64 + sizeof(struct mach_header_64);
+    for (uint32_t i = 0; i < mh64->ncmds; i++) {
+        const struct load_command *lc = (const struct load_command *)cur;
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+            if (strcmp(seg->segname, SEG_LINKEDIT) == 0) linkeditSeg = seg;
+        } else if (lc->cmd == LC_SYMTAB) {
+            symtabCmd = (const struct symtab_command *)lc;
+        } else if (lc->cmd == LC_DYSYMTAB) {
+            dysymtabCmd = (const struct dysymtab_command *)lc;
+        }
+        cur += lc->cmdsize;
+    }
+    if (!linkeditSeg || !symtabCmd || !dysymtabCmd || !dysymtabCmd->nindirectsyms) return;
+
+    uintptr_t linkeditBase = (uintptr_t)slide + linkeditSeg->vmaddr - linkeditSeg->fileoff;
+    const struct nlist_64 *symtab = (const struct nlist_64 *)(linkeditBase + symtabCmd->symoff);
+    const char *strtab = (const char *)(linkeditBase + symtabCmd->stroff);
+    const uint32_t *indirectSymtab = (const uint32_t *)(linkeditBase + dysymtabCmd->indirectsymoff);
+
+    cur = (uintptr_t)mh64 + sizeof(struct mach_header_64);
+    for (uint32_t i = 0; i < mh64->ncmds; i++) {
+        const struct load_command *lc = (const struct load_command *)cur;
+        if (lc->cmd == LC_SEGMENT_64) {
+            const struct segment_command_64 *seg = (const struct segment_command_64 *)lc;
+            BOOL isData = (strcmp(seg->segname, SEG_DATA) == 0);
+            BOOL isConst = (strcmp(seg->segname, "__DATA_CONST") == 0 ||
+                            strcmp(seg->segname, "__AUTH_CONST") == 0);
+            if (isData || isConst) {
+                const struct section_64 *sects =
+                    (const struct section_64 *)((uintptr_t)seg + sizeof(struct segment_command_64));
+                for (uint32_t s = 0; s < seg->nsects; s++) {
+                    uint32_t stype = sects[s].flags & SECTION_TYPE;
+                    if (stype == S_LAZY_SYMBOL_POINTERS ||
+                        stype == S_NON_LAZY_SYMBOL_POINTERS ||
+                        stype == S_LAZY_DYLIB_SYMBOL_POINTERS) {
+                        ShimCoreServicesRebindSection(&sects[s], slide,
+                                                      symtab, symtabCmd->nsyms,
+                                                      strtab, symtabCmd->strsize,
+                                                      indirectSymtab, dysymtabCmd->nindirectsyms,
+                                                      imageName, isConst);
+                    }
+                }
+            }
+        }
+        cur += lc->cmdsize;
+    }
+}
+
+__attribute__((constructor))
+static void ShimCoreServicesInit(void) {
+    _dyld_register_func_for_add_image(ShimCoreServicesOnImageAdded);
 }

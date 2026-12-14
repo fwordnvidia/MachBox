@@ -18,7 +18,7 @@ typedef CVReturn (*ShimCVDisplayLinkOutputCallback)(void *displayLink,
 
 static NSInteger gCVHz = 60;
 static NSHashTable *gCVLinks;
-static BOOL gCVBackgrounded = NO;
+static atomic_int gCVBackgrounded = 0;
 static NSLock *gCVLock;
 static dispatch_queue_t gCVQueue;
 static const void *const kCVQueueSpecificKey = &kCVQueueSpecificKey;
@@ -37,11 +37,17 @@ __attribute__((constructor)) static void MeasureCVHz(void) {
     gCVQueue = dispatch_queue_create("com.machbox.cvdisplaylink", attr);
     dispatch_queue_set_specific(gCVQueue, kCVQueueSpecificKey, (void *)1, NULL);
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
-    [nc addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:NSOperationQueue.mainQueue
+    [nc addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:nil
                 usingBlock:^(__unused NSNotification *n) { ShimCVUpdatePausedState(YES); }];
-    [nc addObserverForName:UIApplicationWillEnterForegroundNotification object:nil queue:NSOperationQueue.mainQueue
+    [nc addObserverForName:UIApplicationWillEnterForegroundNotification object:nil queue:nil
                 usingBlock:^(__unused NSNotification *n) { ShimCVUpdatePausedState(NO); }];
-    [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue
+    [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil
+                usingBlock:^(__unused NSNotification *n) { ShimCVUpdatePausedState(NO); }];
+    [nc addObserverForName:UISceneDidEnterBackgroundNotification object:nil queue:nil
+                usingBlock:^(__unused NSNotification *n) { ShimCVUpdatePausedState(YES); }];
+    [nc addObserverForName:UISceneWillEnterForegroundNotification object:nil queue:nil
+                usingBlock:^(__unused NSNotification *n) { ShimCVUpdatePausedState(NO); }];
+    [nc addObserverForName:UISceneDidActivateNotification object:nil queue:nil
                 usingBlock:^(__unused NSNotification *n) { ShimCVUpdatePausedState(NO); }];
 }
 
@@ -53,14 +59,13 @@ __attribute__((constructor)) static void MeasureCVHz(void) {
     dispatch_source_t timer;
     BOOL running;
     uint64_t frameCount;
+    uint64_t bgTickCount;
     atomic_int apiRefCount;
 }
 @end
 
 static void ShimCVUpdatePausedState(BOOL paused) {
-    [gCVLock lock];
-    gCVBackgrounded = paused;
-    [gCVLock unlock];
+    atomic_store_explicit(&gCVBackgrounded, paused ? 1 : 0, memory_order_release);
 }
 
 @implementation ShimCVDisplayLink
@@ -75,10 +80,14 @@ static void ShimCVUpdatePausedState(BOOL paused) {
 }
 
 - (void)fireTick {
-    [gCVLock lock];
-    BOOL bg = gCVBackgrounded;
-    [gCVLock unlock];
-    if (bg) return;
+    // Keep a low-rate (~4 Hz) VSync heartbeat while backgrounded so macOS guests
+    // with runInBackground=true (e.g. Unity GfxDevice::WaitForVSync on main-thread
+    // NSTimer) never deadlock the main runloop waiting on m_VSyncSemaphore. All GPU
+    // drawables and MTLCommandBuffer commits remain strictly dropped by BackgroundGate.
+    if (atomic_load_explicit(&gCVBackgrounded, memory_order_acquire) != 0) {
+        uint64_t div = (uint64_t)MAX(gCVHz / 4, 4);
+        if ((++bgTickCount % div) != 0) return;
+    }
 
     pthread_mutex_lock(&lock);
     ShimCVDisplayLinkOutputCallback cb = callback;

@@ -18,6 +18,8 @@ extern BOOL ShimBgGateIsBlocked(void);
 extern double ShimEnhancerRenderScale(void);
 extern void ShimBgGateEnter(const char *reason);
 extern void ShimBgGateLeave(const char *reason);
+extern void ShimBgGateSetAppKitManaged(BOOL managed);
+extern void ShimNS2BootIfEnabled(void);
 extern void ShimRefreshScreenSnapshotNow(void);
 extern void ShimRegisterExternalAccessoryOnVC(UIViewController *vc);
 extern void ShimSetActiveGameScreen(UIScreen *screen);
@@ -1574,6 +1576,61 @@ static void ShimWireGCMouseFallback(GCMouse *mouse) {
     }
 }
 
+static BOOL gShimGuestIsActive = YES;
+static BOOL gShimGuestIsBackgrounded = NO;
+
+static void ShimDeliverGuestWillResignActive(void) {
+    if (!gShimGuestIsActive) return;
+    gShimGuestIsActive = NO;
+    ShimPostApp(@"NSApplicationWillResignActiveNotification", @selector(applicationWillResignActive:));
+    ShimPostApp(@"NSApplicationDidResignActiveNotification", @selector(applicationDidResignActive:));
+    ShimWorkspaceActivation(NO);
+    ShimNotifyAllWindows(@"DidResignKey");
+    ShimNotifyAllWindows(@"DidResignMain");
+}
+
+static void ShimDeliverGuestDidEnterBackground(const char *reason) {
+    if (gShimGuestIsBackgrounded) {
+        ShimBgGateEnter(reason);
+        return;
+    }
+    if (gShimGuestIsActive) {
+        ShimDeliverGuestWillResignActive();
+    }
+    gShimGuestIsBackgrounded = YES;
+    for (NSWindow *w in [gWindows copy]) w.miniaturized = YES;
+    ShimNotifyAllWindows(@"DidMiniaturize");
+    ShimPostApp(@"NSApplicationWillHideNotification", @selector(applicationWillHide:));
+    ShimPostApp(@"NSApplicationDidHideNotification", @selector(applicationDidHide:));
+    ShimCallAppDelegate(@"UIApplicationDidEnterBackgroundNotification", @selector(applicationDidEnterBackground:));
+    ShimBgGateEnter(reason);
+}
+
+static void ShimDeliverGuestWillEnterForeground(const char *reason) {
+    ShimBgGateLeave(reason);
+    if (!gShimGuestIsBackgrounded) return;
+    gShimGuestIsBackgrounded = NO;
+    ShimPostApp(@"NSApplicationWillUnhideNotification", @selector(applicationWillUnhide:));
+    ShimPostApp(@"NSApplicationDidUnhideNotification", @selector(applicationDidUnhide:));
+    ShimCallAppDelegate(@"UIApplicationWillEnterForegroundNotification", @selector(applicationWillEnterForeground:));
+    for (NSWindow *w in [gWindows copy]) w.miniaturized = NO;
+    ShimNotifyAllWindows(@"DidDeminiaturize");
+}
+
+static void ShimDeliverGuestDidBecomeActive(const char *reason) {
+    ShimBgGateLeave(reason);
+    if (gShimGuestIsBackgrounded) {
+        ShimDeliverGuestWillEnterForeground(reason);
+    }
+    if (gShimGuestIsActive) return;
+    gShimGuestIsActive = YES;
+    ShimPostApp(@"NSApplicationWillBecomeActiveNotification", @selector(applicationWillBecomeActive:));
+    ShimPostApp(@"NSApplicationDidBecomeActiveNotification", @selector(applicationDidBecomeActive:));
+    ShimWorkspaceActivation(YES);
+    ShimNotifyAllWindows(@"DidBecomeMain");
+    ShimNotifyAllWindows(@"DidBecomeKey");
+}
+
 __attribute__((visibility("default")))
 void ShimAttachGameHostWindow(UIWindow *window, const char *guestImagePath) {
     ShimSetGuestImagePath(guestImagePath);
@@ -1587,11 +1644,13 @@ void ShimAttachGameHostWindow(UIWindow *window, const char *guestImagePath) {
         ShimRegisterExternalAccessoryOnVC(gRootVC);
     }
     ShimRefreshScreenSnapshotNow();
+    ShimNS2BootIfEnabled();
     for (NSWindow *w in gWindows) ShimAttach(w);
     gUIKitStarted = YES;
 
     static dispatch_once_t once;
     dispatch_once(&once, ^{
+        ShimBgGateSetAppKitManaged(YES);
         for (GCMouse *m in GCMouse.mice) ShimWireGCMouseFallback(m);
         NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
         [nc addObserverForName:GCMouseDidConnectNotification object:nil queue:NSOperationQueue.mainQueue
@@ -1600,38 +1659,19 @@ void ShimAttachGameHostWindow(UIWindow *window, const char *guestImagePath) {
         }];
         [nc addObserverForName:UIApplicationWillResignActiveNotification object:nil queue:NSOperationQueue.mainQueue
                     usingBlock:^(__unused NSNotification *n) {
-            ShimPostApp(@"NSApplicationWillResignActiveNotification", @selector(applicationWillResignActive:));
-            ShimPostApp(@"NSApplicationDidResignActiveNotification", @selector(applicationDidResignActive:));
-            ShimWorkspaceActivation(NO);
-            ShimNotifyAllWindows(@"DidResignKey");
-            ShimNotifyAllWindows(@"DidResignMain");
+            ShimDeliverGuestWillResignActive();
         }];
         [nc addObserverForName:UIApplicationDidEnterBackgroundNotification object:nil queue:NSOperationQueue.mainQueue
                     usingBlock:^(__unused NSNotification *n) {
-            for (NSWindow *w in [gWindows copy]) w.miniaturized = YES;
-            ShimNotifyAllWindows(@"DidMiniaturize");
-            ShimPostApp(@"NSApplicationWillHideNotification", @selector(applicationWillHide:));
-            ShimPostApp(@"NSApplicationDidHideNotification", @selector(applicationDidHide:));
-            ShimCallAppDelegate(@"UIApplicationDidEnterBackgroundNotification", @selector(applicationDidEnterBackground:));
-            ShimBgGateEnter("appkit-didEnterBackground");
+            ShimDeliverGuestDidEnterBackground("appkit-didEnterBackground");
         }];
         [nc addObserverForName:UIApplicationWillEnterForegroundNotification object:nil queue:NSOperationQueue.mainQueue
                     usingBlock:^(__unused NSNotification *n) {
-            ShimBgGateLeave("appkit-willEnterForeground");
-            ShimPostApp(@"NSApplicationWillUnhideNotification", @selector(applicationWillUnhide:));
-            ShimPostApp(@"NSApplicationDidUnhideNotification", @selector(applicationDidUnhide:));
-            ShimCallAppDelegate(@"UIApplicationWillEnterForegroundNotification", @selector(applicationWillEnterForeground:));
-            for (NSWindow *w in [gWindows copy]) w.miniaturized = NO;
-            ShimNotifyAllWindows(@"DidDeminiaturize");
+            ShimDeliverGuestWillEnterForeground("appkit-willEnterForeground");
         }];
         [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue
                     usingBlock:^(__unused NSNotification *n) {
-            ShimBgGateLeave("appkit-didBecomeActive");
-            ShimPostApp(@"NSApplicationWillBecomeActiveNotification", @selector(applicationWillBecomeActive:));
-            ShimPostApp(@"NSApplicationDidBecomeActiveNotification", @selector(applicationDidBecomeActive:));
-            ShimWorkspaceActivation(YES);
-            ShimNotifyAllWindows(@"DidBecomeMain");
-            ShimNotifyAllWindows(@"DidBecomeKey");
+            ShimDeliverGuestDidBecomeActive("appkit-didBecomeActive");
         }];
         [nc addObserverForName:UIApplicationWillTerminateNotification object:nil queue:NSOperationQueue.mainQueue
                     usingBlock:^(__unused NSNotification *n) {
@@ -1657,6 +1697,8 @@ void ShimTriggerColdBootLaunchSequence(void) {
     self.window.rootViewController = gRootVC;
     [self.window makeKeyAndVisible];
     ShimRegisterExternalAccessoryOnVC(gRootVC);
+    ShimBgGateSetAppKitManaged(YES);
+    ShimNS2BootIfEnabled();
     for (NSWindow *w in gWindows) ShimAttach(w);
 
     static BOOL launched;
@@ -1669,38 +1711,19 @@ void ShimTriggerColdBootLaunchSequence(void) {
 
 - (void)sceneWillResignActive:(UIScene *)scene {
     NSLog(@"SHIM scene sceneWillResignActive (app state %ld)", (long)UIApplication.sharedApplication.applicationState);
-    ShimPostApp(@"NSApplicationWillResignActiveNotification", @selector(applicationWillResignActive:));
-    ShimPostApp(@"NSApplicationDidResignActiveNotification", @selector(applicationDidResignActive:));
-    ShimWorkspaceActivation(NO);
-    ShimNotifyAllWindows(@"DidResignKey");
-    ShimNotifyAllWindows(@"DidResignMain");
+    ShimDeliverGuestWillResignActive();
 }
 - (void)sceneDidEnterBackground:(UIScene *)scene {
     NSLog(@"SHIM scene sceneDidEnterBackground (app state %ld)", (long)UIApplication.sharedApplication.applicationState);
-    for (NSWindow *w in [gWindows copy]) w.miniaturized = YES;
-    ShimNotifyAllWindows(@"DidMiniaturize");
-    ShimPostApp(@"NSApplicationWillHideNotification", @selector(applicationWillHide:));
-    ShimPostApp(@"NSApplicationDidHideNotification", @selector(applicationDidHide:));
-    ShimCallAppDelegate(@"UIApplicationDidEnterBackgroundNotification", @selector(applicationDidEnterBackground:));
-    ShimBgGateEnter("scene-didEnterBackground");
+    ShimDeliverGuestDidEnterBackground("scene-didEnterBackground");
 }
 - (void)sceneWillEnterForeground:(UIScene *)scene {
     NSLog(@"SHIM scene sceneWillEnterForeground (app state %ld)", (long)UIApplication.sharedApplication.applicationState);
-    ShimBgGateLeave("scene-willEnterForeground");
-    ShimPostApp(@"NSApplicationWillUnhideNotification", @selector(applicationWillUnhide:));
-    ShimPostApp(@"NSApplicationDidUnhideNotification", @selector(applicationDidUnhide:));
-    ShimCallAppDelegate(@"UIApplicationWillEnterForegroundNotification", @selector(applicationWillEnterForeground:));
-    for (NSWindow *w in [gWindows copy]) w.miniaturized = NO;
-    ShimNotifyAllWindows(@"DidDeminiaturize");
+    ShimDeliverGuestWillEnterForeground("scene-willEnterForeground");
 }
 - (void)sceneDidBecomeActive:(UIScene *)scene {
     NSLog(@"SHIM scene sceneDidBecomeActive (app state %ld)", (long)UIApplication.sharedApplication.applicationState);
-    ShimBgGateLeave("scene-didBecomeActive");
-    ShimPostApp(@"NSApplicationWillBecomeActiveNotification", @selector(applicationWillBecomeActive:));
-    ShimPostApp(@"NSApplicationDidBecomeActiveNotification", @selector(applicationDidBecomeActive:));
-    ShimWorkspaceActivation(YES);
-    ShimNotifyAllWindows(@"DidBecomeMain");
-    ShimNotifyAllWindows(@"DidBecomeKey");
+    ShimDeliverGuestDidBecomeActive("scene-didBecomeActive");
 }
 
 - (void)finishMacLaunch {

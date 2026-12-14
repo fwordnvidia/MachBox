@@ -483,6 +483,7 @@ enum { kSparkCapacity = 36 };
 // MARK: Non-Intrusive Top-Center FPS Boost Toast
 
 @interface ShimFpsAdviceToastView : UIView
+@property (nonatomic, weak) UIView *containerView;
 @property (nonatomic, strong) UILabel *titleLabel;
 @property (nonatomic, strong) UIButton *primaryBtn;
 @property (nonatomic, strong) UIButton *secondaryBtn;
@@ -507,6 +508,7 @@ enum { kSparkCapacity = 36 };
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
         self.translatesAutoresizingMaskIntoConstraints = NO;
+        self.userInteractionEnabled = YES;
         self.backgroundColor = [UIColor colorWithRed:0.06 green:0.09 blue:0.12 alpha:0.90];
         self.layer.cornerRadius = 18.0;
         self.layer.borderWidth = 1.0;
@@ -581,7 +583,7 @@ enum { kSparkCapacity = 36 };
     btn.configuration = cfg;
 }
 
-- (void)attachToContainer:(UIView *)container {
+- (void)mountIntoContainerIfNeeded:(UIView *)container {
     if (!container) return;
     if (self.superview != container) {
         [self removeFromSuperview];
@@ -594,6 +596,14 @@ enum { kSparkCapacity = 36 };
         ]];
     } else {
         [container bringSubviewToFront:self];
+    }
+}
+
+- (void)attachToContainer:(UIView *)container {
+    if (!container) return;
+    self.containerView = container;
+    if (!self.hidden) {
+        [self mountIntoContainerIfNeeded:container];
     }
     if (!self.pollTimer) {
         __weak typeof(self) weakSelf = self;
@@ -616,6 +626,9 @@ enum { kSparkCapacity = 36 };
 }
 
 - (void)presentWithPrimaryCap:(int)pri secondaryCap:(int)sec hint:(NSString *)hint {
+    if (self.containerView) {
+        [self mountIntoContainerIfNeeded:self.containerView];
+    }
     self.primaryCap = pri;
     self.secondaryCap = sec;
     self.primaryBtn.hidden = NO;
@@ -648,7 +661,7 @@ enum { kSparkCapacity = 36 };
     } completion:nil];
 
     __weak typeof(self) weakSelf = self;
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(10.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if (weakSelf && weakSelf.showToken == tok && !weakSelf.hidden) {
             [weakSelf hideAnimated];
         }
@@ -682,11 +695,15 @@ enum { kSparkCapacity = 36 };
 
 - (void)hideAnimated {
     if (self.hidden) return;
+    NSUInteger tok = self.showToken;
     [UIView animateWithDuration:0.18 delay:0.0 options:UIViewAnimationOptionBeginFromCurrentState animations:^{
         self.alpha = 0.0;
     } completion:^(__unused BOOL finished) {
-        self.hidden = YES;
-        self.transform = CGAffineTransformIdentity;
+        if (self.showToken == tok) {
+            self.hidden = YES;
+            self.transform = CGAffineTransformIdentity;
+            [self removeFromSuperview];
+        }
     }];
 }
 

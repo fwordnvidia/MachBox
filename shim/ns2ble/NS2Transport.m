@@ -128,9 +128,11 @@ static BOOL bonded_here(NSUUID *identifier) {
 }
 static void remember_bonded(NSUUID *identifier) {
     if (!identifier) return;
-    NSMutableDictionary *bonded = [[controllerDefaults() dictionaryForKey:bondedKey] mutableCopy] ?: [NSMutableDictionary new];
+    NSUserDefaults *defaults = controllerDefaults();
+    NSMutableDictionary *bonded = [[defaults dictionaryForKey:bondedKey] mutableCopy] ?: [NSMutableDictionary new];
     bonded[identifier.UUIDString] = bond_host_text();
-    [controllerDefaults() setObject:bonded forKey:bondedKey];
+    [defaults setObject:bonded forKey:bondedKey];
+    [defaults synchronize];
 }
 
 // 调用线程只更新固定 mailbox；CB 对象始终局限于串行队列，不逐请求创建 block。
@@ -1191,6 +1193,7 @@ static NS2Bridge *bridge;
     }
     [defaults setObject:primary->device.identifier.UUIDString forKey:lastReadyPeripheralKey];
     [defaults setInteger:primary->kind forKey:lastReadyKindKey];
+    [defaults synchronize];
 }
 // 只复用曾完成握手的真实系统标识；其他同团队游戏可能刚释放前台，先接管系统仍持有的同一外设，不凭共同服务 UUID 选其他设备。
 - (CBPeripheral *)knownPeripheral:(NSUUID *)identifier {
@@ -1236,7 +1239,7 @@ static NS2Bridge *bridge;
     if (any && [self wantsAnotherDevice]) {
         LOG("NS2 Joy-Con 2：直连记住的一只，同时扫描另一侧 %u 秒", (unsigned)NS2_SCAN_SECONDS);
     }
-    return NO;
+    return any;
 }
 - (void)beginSession {
     if (self != bridge || !initialConnectionRequested || links[0] || links[1] || central.state != CBManagerStatePoweredOn) return;
@@ -1550,7 +1553,7 @@ static NS2Bridge *bridge;
     NS2Link *link = [[NS2Link alloc] initWithSlot:slot kind:found central:central];
     links[slot] = link;
     if (bondEnabled && wake == NS2_WAKE_PAIRING) [link wantBond];
-    link->waitsForWake = wake == NS2_WAKE_UNKNOWN && bonded_here(peripheral.identifier);
+    link->waitsForWake = (wake == NS2_WAKE_UNKNOWN);
     [link attach:peripheral name:name RSSI:rssi];
     [self scheduleTimer];
     [self report:NS2_STATUS_CONNECTING message:NS2Localized(@"Connecting to Switch 2 Pro") from:link];

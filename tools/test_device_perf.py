@@ -68,9 +68,50 @@ int main(void) {
     assert(shim_evaluate_runtime_fps_upgrade(&air, 120.0, 60, 0, 60.0, 0.0, 16.7, 160.0, 0, 0, &pri, &sec) == 1);
     assert(pri == 80 && sec == 120);
 
-    // 80 -> 120 promotion when GPU <= 5.5ms
+    // 80 -> 120 promotion when GPU <= 5.5ms (low demand <= 35)
     assert(shim_evaluate_runtime_fps_upgrade(&air, 120.0, 80, 0, 79.8, 4.8, 12.6, 180.0, 0, 0, &pri, &sec) == 1);
     assert(pri == 120 && sec == 0);
+
+    // 5. Stage 01 DVFS-adjusted GPU limit & iPhone18,4 / iPad16,5 thermal & demand boundaries
+    ShimDevicePerfProfile m4_13 = shim_lookup_device_perf("iPad16,5", 120.0);
+    assert(strcmp(m4_13.socName, "Apple M4") == 0 && m4_13.sustainedFactor >= 0.99);
+
+    // iPhone18,4 (sustainedFactor=0.80 <= 0.85) scales 9.6ms * 1.12 -> capped at 12.5 * 0.82 = 10.25ms
+    double airLim80 = shim_compute_dvfs_adjusted_gpu_limit(&air, 9.6, 16.8, 12.5);
+    assert(airLim80 > 10.24 && airLim80 <= 10.25 + 1e-6);
+    // iPad16,5 (sustainedFactor=1.00 > 0.85) keeps unscaled 9.6ms limit
+    double m4Lim80 = shim_compute_dvfs_adjusted_gpu_limit(&m4_13, 9.6, 16.8, 12.5);
+    assert(m4Lim80 > 9.59 && m4Lim80 < 9.61);
+
+    // Under DVFS downclocked GPU reading (10.1ms > 9.6ms, <= 10.25ms), iPhone18,4 still qualifies for 80 FPS
+    assert(shim_evaluate_runtime_fps_upgrade(&air, 120.0, 60, 20, 59.5, 10.1, 16.9, 210.0, 0, 0, &pri, &sec) == 1);
+    assert(pri == 80 && sec == 0);
+    // Same 10.1ms on desktop-sustained iPad16,5 (> 9.6ms) is true GPU load, not thin-chassis DVFS idle slack
+    assert(shim_evaluate_runtime_fps_upgrade(&m4_13, 120.0, 60, 20, 59.5, 10.1, 16.9, 210.0, 0, 0, &pri, &sec) == 0);
+
+    // Demand boundaries (steamDemandScore = 20 / 45 / 70) on thin-chassis iPhone18,4 vs iPad16,5
+    assert(shim_evaluate_runtime_fps_upgrade(&air, 120.0, 60, 20, 60.0, 4.5, 16.8, 170.0, 0, 0, &pri, &sec) == 1);
+    assert(pri == 80 && sec == 120);
+    // steamDemandScore = 45 (> 35) and 70 (> 35) on iPhone18,4 must suppress 120 secondary cap (recommend 80 only)
+    assert(shim_evaluate_runtime_fps_upgrade(&air, 120.0, 60, 45, 60.0, 4.5, 16.8, 170.0, 0, 0, &pri, &sec) == 1);
+    assert(pri == 80 && sec == 0);
+    assert(shim_evaluate_runtime_fps_upgrade(&air, 120.0, 60, 70, 60.0, 4.5, 16.8, 170.0, 0, 0, &pri, &sec) == 1);
+    assert(pri == 80 && sec == 0);
+    // Also suppress 80 -> 120 promotion on iPhone18,4 when steamDemandScore > 35
+    assert(shim_evaluate_runtime_fps_upgrade(&air, 120.0, 80, 45, 79.9, 4.5, 12.6, 170.0, 0, 0, &pri, &sec) == 0);
+    // iPad16,5 (sustainedFactor=1.00) recommends 120 primary at demand=45, and 80 primary + 120 secondary at demand=70
+    assert(shim_evaluate_runtime_fps_upgrade(&m4_13, 120.0, 60, 45, 60.0, 4.5, 16.8, 170.0, 0, 0, &pri, &sec) == 1);
+    assert(pri == 120 && sec == 80);
+    assert(shim_evaluate_runtime_fps_upgrade(&m4_13, 120.0, 60, 70, 60.0, 4.5, 16.8, 170.0, 0, 0, &pri, &sec) == 1);
+    assert(pri == 80 && sec == 120);
+
+    // Thermal state = 1 (Fair) / 2 (Serious) & FPS shortfall downgrade/suppression predicate
+    assert(shim_evaluate_runtime_fps_upgrade(&air, 120.0, 60, 20, 60.0, 4.5, 16.8, 170.0, 1, 0, &pri, &sec) == 0);
+    assert(shim_evaluate_runtime_fps_upgrade(&m4_13, 120.0, 60, 20, 60.0, 4.5, 16.8, 170.0, 2, 0, &pri, &sec) == 0);
+    assert(shim_should_downgrade_or_suppress_boost(79.5, 80, 12.6, 0) == 0);
+    assert(shim_should_downgrade_or_suppress_boost(75.0, 80, 13.4, 1) == 0); // Fair thermal + within 8 FPS margin
+    assert(shim_should_downgrade_or_suppress_boost(79.5, 80, 12.6, 2) == 1); // thermalState >= 2 triggers downgrade
+    assert(shim_should_downgrade_or_suppress_boost(71.5, 80, 14.5, 1) == 1); // renderFps < targetCap - 8 triggers downgrade
     return 0;
 }
 """

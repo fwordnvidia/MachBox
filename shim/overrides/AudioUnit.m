@@ -818,15 +818,11 @@ static OSStatus ShimRemoteIORenderCallback(void *inRefCon,
         BOOL useDirectFallback = NO;
         if (realRender && realRender(ctx->spatialMixerMulti, &flags, inTimeStamp, 0, nFrames, stABL) == noErr) {
             float outPeak = ShimPeakStereoPlanes(ctx->stereoOutPlanes, nFrames);
-            if (inputMaxAbs > 1e-4f && outPeak <= 1e-6f) {
-                ctx->spatialSilentStreak++;
-                if (ctx->spatialSilentStreak >= 10u) {
-                    ctx->spatialBypassed = YES;
-                    useDirectFallback = YES;
-                    NSLog(@"SHIM AUDIO spatial mixer silent on active signal; falling back to direct stereo");
-                }
-            } else if (outPeak > 1e-6f) {
-                ctx->spatialSilentStreak = 0u;
+            uint8_t bypassedFlag = ctx->spatialBypassed ? 1u : 0u;
+            if (shim_spatial_silence_guard_step(&ctx->spatialSilentStreak, &bypassedFlag, inputMaxAbs, outPeak)) {
+                ctx->spatialBypassed = YES;
+                useDirectFallback = YES;
+                NSLog(@"SHIM AUDIO spatial mixer silent on active signal; falling back to direct stereo");
             }
             if (!useDirectFallback) {
                 ShimCopyPlanesToABL(ctx->stereoOutPlanes, 2u, nFrames, ioData);
@@ -852,15 +848,11 @@ static OSStatus ShimRemoteIORenderCallback(void *inRefCon,
         BOOL useDirectFallback = NO;
         if (realRender && realRender(ctx->spatialMixerStereo, &flags, inTimeStamp, 0, nFrames, stABL) == noErr) {
             float outPeak = ShimPeakStereoPlanes(ctx->stereoOutPlanes, nFrames);
-            if (inputMaxAbs > 1e-4f && outPeak <= 1e-6f) {
-                ctx->spatialSilentStreak++;
-                if (ctx->spatialSilentStreak >= 10u) {
-                    ctx->spatialBypassed = YES;
-                    useDirectFallback = YES;
-                    NSLog(@"SHIM AUDIO spatial mixer silent on active signal; falling back to direct stereo");
-                }
-            } else if (outPeak > 1e-6f) {
-                ctx->spatialSilentStreak = 0u;
+            uint8_t bypassedFlag = ctx->spatialBypassed ? 1u : 0u;
+            if (shim_spatial_silence_guard_step(&ctx->spatialSilentStreak, &bypassedFlag, inputMaxAbs, outPeak)) {
+                ctx->spatialBypassed = YES;
+                useDirectFallback = YES;
+                NSLog(@"SHIM AUDIO spatial mixer silent on active signal; falling back to direct stereo");
             }
             if (!useDirectFallback) {
                 ShimCopyPlanesToABL(ctx->stereoOutPlanes, 2u, nFrames, ioData);

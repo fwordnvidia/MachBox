@@ -163,6 +163,35 @@ __attribute__((unused)) static double ShimTsRingFPS(const ShimTsRing *r, double 
     return (span > 0.05) ? ((double)(n - 1) / span) : 0.0;
 }
 
+__attribute__((unused)) static double ShimTsRingJitterMs(const ShimTsRing *r, double now, double windowSec) {
+    if (!r || r->count < 3) return 0.0;
+    double cutoff = now - windowSec;
+    double prev = 0.0, sum = 0.0;
+    int n = 0, dn = 0;
+    double deltas[kShimTsRingCap];
+    for (int i = 0; i < r->count; i++) {
+        int idx = (r->head - r->count + i + kShimTsRingCap) % kShimTsRingCap;
+        double t = r->ts[idx];
+        if (t >= cutoff) {
+            if (n > 0 && t > prev) {
+                double dMs = (t - prev) * 1000.0;
+                deltas[dn++] = dMs;
+                sum += dMs;
+            }
+            prev = t;
+            n++;
+        }
+    }
+    if (dn < 2) return 0.0;
+    double mean = sum / (double)dn;
+    double sqSum = 0.0;
+    for (int i = 0; i < dn; i++) {
+        double diff = deltas[i] - mean;
+        sqSum += diff * diff;
+    }
+    return sqrt(sqSum / (double)dn);
+}
+
 // MARK: Shared Pure Auto HDR Math & Device Profile Helpers (unit-tested on host)
 
 enum {
@@ -611,6 +640,7 @@ static const char *const kEnhancerMSLSource =
 "    if (gid.x >= ow || gid.y >= oh) return;\n"
 "    float2 uv = (float2(gid) + 0.5f) / float2(ow, oh);\n"
 "    float3 rgb = float3(inTex.sample(kLinClamp, uv).rgb);\n"
+"    rgb = select(float3(0.0f), rgb, isfinite(rgb));\n"
 "    if (u.debandMode != 0u && u.engaged != 0u) {\n"
 "        float3 percep = (u.inputIsLinear != 0u) ? enh_linear_to_srgb(rgb) : clamp(rgb, 0.0f, 1.0f);\n"
 "        percep = enh_deband_perceptual(inTex, uv, gid, percep, u.debandMode, u.inputIsLinear);\n"
@@ -651,12 +681,17 @@ static const char *const kEnhancerMSLSource =
 "        return;\n"
 "    }\n"
 "    float3 rgb = float3(inTex.sample(kLinClamp, uv).rgb);\n"
+"    rgb = select(float3(0.0f), rgb, isfinite(rgb));\n"
 "    if (inTex.get_width() != ow || inTex.get_height() != oh) {\n"
 "        float2 px = 1.0f / float2(inTex.get_width(), inTex.get_height());\n"
 "        float3 n = float3(inTex.sample(kLinClamp, clamp(uv + float2(0.0f, -px.y), 0.0f, 1.0f)).rgb);\n"
 "        float3 s = float3(inTex.sample(kLinClamp, clamp(uv + float2(0.0f,  px.y), 0.0f, 1.0f)).rgb);\n"
 "        float3 e = float3(inTex.sample(kLinClamp, clamp(uv + float2( px.x, 0.0f), 0.0f, 1.0f)).rgb);\n"
 "        float3 w = float3(inTex.sample(kLinClamp, clamp(uv + float2(-px.x, 0.0f), 0.0f, 1.0f)).rgb);\n"
+"        n = select(float3(0.0f), n, isfinite(n));\n"
+"        s = select(float3(0.0f), s, isfinite(s));\n"
+"        e = select(float3(0.0f), e, isfinite(e));\n"
+"        w = select(float3(0.0f), w, isfinite(w));\n"
 "        float3 blur = (n + s + e + w) * 0.25f;\n"
 "        rgb = max(rgb + (rgb - blur) * 0.22f, float3(0.0f));\n"
 "    }\n"
@@ -690,6 +725,9 @@ static const char *const kEnhancerMSLSource =
 "    int2 p = int2(gid);\n"
 "    half4 c4 = inTex.read(uint2(clamp(p, int2(0), int2(maxX, maxY))));\n"
 "    float3 c = float3(c4.rgb);\n"
+"    c = select(float3(0.0f), c, isfinite(c));\n"
+"    float ca = isfinite(float(c4.a)) ? float(c4.a) : 1.0f;\n"
+"    c4 = half4(half3(c), half(ca));\n"
 "    if (u.sharpness <= 1e-4f) {\n"
 "        outTex.write(c4, gid);\n"
 "        return;\n"
@@ -698,6 +736,10 @@ static const char *const kEnhancerMSLSource =
 "    float3 s   = float3(inTex.read(uint2(clamp(p + int2( 0,  1), int2(0), int2(maxX, maxY)))).rgb);\n"
 "    float3 e   = float3(inTex.read(uint2(clamp(p + int2( 1,  0), int2(0), int2(maxX, maxY)))).rgb);\n"
 "    float3 wpx = float3(inTex.read(uint2(clamp(p + int2(-1,  0), int2(0), int2(maxX, maxY)))).rgb);\n"
+"    n   = select(c, n,   isfinite(n));\n"
+"    s   = select(c, s,   isfinite(s));\n"
+"    e   = select(c, e,   isfinite(e));\n"
+"    wpx = select(c, wpx, isfinite(wpx));\n"
 "    const float3 lumaW = float3(0.2126f, 0.7152f, 0.0722f);\n"
 "    float cL = dot(c, lumaW), nL = dot(n, lumaW), sL = dot(s, lumaW), eL = dot(e, lumaW), wL = dot(wpx, lumaW);\n"
 "    float minL = min(min(nL, sL), min(eL, min(wL, cL)));\n"
@@ -987,6 +1029,8 @@ static IMP gOrigGetPixelFormat = NULL;
 static IMP gOrigSetWantsEDR = NULL;
 static IMP gOrigGetWantsEDR = NULL;
 static IMP gOrigSetColorspace = NULL;
+static IMP gOrigSetFramebufferOnly = NULL;
+static IMP gOrigGetFramebufferOnly = NULL;
 
 typedef struct {
     BOOL initialized;
@@ -1423,8 +1467,11 @@ static const void *kCapCountedKey = &kCapCountedKey;
             self.displayLink = [CADisplayLink displayLinkWithTarget:self selector:@selector(tick:)];
             [self.displayLink addToRunLoop:NSRunLoop.mainRunLoop forMode:NSRunLoopCommonModes];
         }
-        float hz = (self.targetHz >= 100.0f) ? 120.0f : ((self.targetHz >= 70.0f) ? 80.0f : 60.0f);
-        self.displayLink.preferredFrameRateRange = CAFrameRateRangeMake(hz, hz, hz);
+        float hz = (self.targetHz >= 100.0f) ? 120.0f
+                 : ((self.targetHz >= 70.0f) ? 80.0f
+                 : ((self.targetHz <= 35.0f && self.targetHz > 0.0f) ? 30.0f : 60.0f));
+        float minHz = (hz >= 60.0f) ? 60.0f : hz;
+        self.displayLink.preferredFrameRateRange = CAFrameRateRangeMake(minHz, hz, hz);
         self.displayLink.paused = NO;
     } else if (self.displayLink) {
         self.displayLink.paused = YES;
@@ -1439,7 +1486,8 @@ static void ShimUpdateProMotionAnchor(void) {
     float hz = 120.0f;
     if (fg == ShimFrameGenOff) {
         if (cap == 80) hz = 80.0f;
-        else if (cap == 60 || cap == 30) hz = 60.0f;
+        else if (cap == 60) hz = 60.0f;
+        else if (cap == 30) hz = 30.0f;
     }
     dispatch_async(dispatch_get_main_queue(), ^{
         ShimProMotionAnchor *a = [ShimProMotionAnchor shared];
@@ -1901,6 +1949,9 @@ static BOOL ShimEnsureEnhancerPipelines(id<MTLDevice> dev) {
     BOOL guestWantsEDRSet;
     CGColorSpaceRef guestColorspace;
     BOOL guestColorspaceSet;
+    BOOL guestFramebufferOnly;
+    BOOL guestFramebufferOnlySet;
+    BOOL proxyFramebufferOnlyApplied;
     BOOL hdrAppliedToLayer;
 }
 @end
@@ -2498,10 +2549,11 @@ static void ShimLogEnhanceTelemetryIfDue(void) {
     unsigned of = atomic_exchange(&gOutputFrames, 0);
     unsigned mf = atomic_exchange(&gMidFrames, 0);
     unsigned mfMir = atomic_exchange(&gMirrorFrames, 0);
-    double hwFps = 0.0, p95Ms = 0.0;
+    double hwFps = 0.0, p95Ms = 0.0, jitterMs = 0.0;
     double mediaNow = CACurrentMediaTime();
     pthread_mutex_lock(&gRingMu);
     hwFps = ShimTsRingFPS(&gHwPresentRing, mediaNow, 2.0, NULL, &p95Ms);
+    jitterMs = ShimTsRingJitterMs(&gHwPresentRing, mediaNow, 2.0);
     pthread_mutex_unlock(&gRingMu);
 
     int uMode = atomic_load_explicit(&gUpscaleMode, memory_order_acquire);
@@ -2547,7 +2599,8 @@ static void ShimLogEnhanceTelemetryIfDue(void) {
     pthread_mutex_lock(&gPerfAdvMu);
     double gpuMsNow = gGpuMsEma;
     pthread_mutex_unlock(&gPerfAdvMu);
-    NSLog(@"SHIM ENHANCE upscale=%s(%lux%lu->%lux%lu scaler=%s rcas=%s temporal=%s) cap=%d fg=%s hdr=%s(%s profile=%s eff=%.2fx curEDR=%.2f potEDR=%.2f ext=%d mode=%s extEDR=%.2f/%.2f) mirror=%d(%uf extEff=%.2fx) render_fps=%.1f out_fps=%.1f hw_fps=%.1f p95=%.1fms gpu=%.1fms mid=%u",
+    int thermalNow = (int)NSProcessInfo.processInfo.thermalState;
+    NSLog(@"SHIM ENHANCE upscale=%s(%lux%lu->%lux%lu scaler=%s rcas=%s temporal=%s) cap=%d fg=%s hdr=%s(%s profile=%s eff=%.2fx curEDR=%.2f potEDR=%.2f ext=%d mode=%s extEDR=%.2f/%.2f) mirror=%d(%uf extEff=%.2fx) render_fps=%.1f out_fps=%.1f hw_fps=%.1f p95=%.1fms gpu=%.1fms mid=%u fps_cap=%d p95_ms=%.2f jitter_ms=%.2f thermal=%d",
           uBuf, (unsigned long)gLastInW, (unsigned long)gLastInH,
           (unsigned long)gLastOutW, (unsigned long)gLastOutH,
           sName, ShimSharpnessModeName(sharpMode), tState,
@@ -2555,7 +2608,21 @@ static void ShimLogEnhanceTelemetryIfDue(void) {
           effH, snap.activeCurrentEDR, snap.activePotentialEDR, snap.activeIsExternal ? 1 : 0,
           dName, snap.extCurrentEDR, snap.extPotentialEDR,
           mirReady ? 1 : 0, mfMir, extEffH,
-          rf / elapsed, of / elapsed, hwFps, p95Ms, gpuMsNow, mf);
+          rf / elapsed, of / elapsed, hwFps, p95Ms, gpuMsNow, mf,
+          cMode, p95Ms, jitterMs, thermalNow);
+}
+
+__attribute__((visibility("default")))
+void ShimEnhancerGetTelemetrySnapshot(int *outFpsCap, double *outP95Ms, double *outJitterMs) {
+    if (outFpsCap) *outFpsCap = atomic_load_explicit(&gFrameCap, memory_order_acquire);
+    double p95 = 0.0, jit = 0.0;
+    double mediaNow = CACurrentMediaTime();
+    pthread_mutex_lock(&gRingMu);
+    (void)ShimTsRingFPS(&gHwPresentRing, mediaNow, 2.0, NULL, &p95);
+    jit = ShimTsRingJitterMs(&gHwPresentRing, mediaNow, 2.0);
+    pthread_mutex_unlock(&gRingMu);
+    if (outP95Ms) *outP95Ms = p95;
+    if (outJitterMs) *outJitterMs = jit;
 }
 
 // MARK: Per-Game Performance Profile & Non-Intrusive FPS Boost Advisor
@@ -3090,8 +3157,9 @@ static void ShimRunPresentJob(ShimPendingPresent *pending, uint64_t waitVal) {
     st->lastPresentTime = now;
 
     BOOL computeOk = (gPSO_LumaDown4 && gPSO_FlowEst && gPSO_FlowSmooth && gPSO_SynthMid);
-    // Load-shed intermediate frame only when >= 2 jobs are queued; never drop a real frame.
-    BOOL queueBusy = atomic_load_explicit(&gPendingPresentJobs, memory_order_relaxed) >= 2;
+    // Load-shed intermediate frame only when >= 3 jobs are queued (all proxy slots saturated);
+    // >= 2 caused steady 30 FPS + 2x FG VSync backpressure to drop every second mid-frame (locking to 45 FPS).
+    BOOL queueBusy = atomic_load_explicit(&gPendingPresentJobs, memory_order_relaxed) >= 3;
     BOOL probing = (cap == 0 && fgMode == ShimFrameGenAuto2x && st->probeRemaining > 0);
     double ceilingFpsNow = 0.0;
     double renderFpsNow = 0.0;
@@ -3319,6 +3387,11 @@ static void ShimRunPresentJob(ShimPendingPresent *pending, uint64_t waitVal) {
 
         ShimForwardHandlers(proxy, d1);
         ShimAttachPresentTelemetry(d1);
+        if (ShimBgGateIsBlocked()) {
+            [proxy markConsumed];
+            pthread_mutex_unlock(&st->mu);
+            return;
+        }
         ShimCBHook *hk1 = ShimHookForCB(cb1);
         if (hk1 && hk1->presentMinDur && outMinDur > 0.0) {
             ((void (*)(id, SEL, id, CFTimeInterval))hk1->presentMinDur)(cb1, @selector(presentDrawable:afterMinimumDuration:), d1, outMinDur);
@@ -3333,14 +3406,14 @@ static void ShimRunPresentJob(ShimPendingPresent *pending, uint64_t waitVal) {
 
         // Sequentially acquire d2 on the SAME serial queue and present real frame on the same GPU queue.
         id<MTLTexture> realSrcView = st->currColorView ?: st->currColor;
-        id<CAMetalDrawable> d2 = ((id (*)(id, SEL))gOrigNextDrawable)(layer, @selector(nextDrawable));
+        id<CAMetalDrawable> d2 = ShimBgGateIsBlocked() ? nil : ((id (*)(id, SEL))gOrigNextDrawable)(layer, @selector(nextDrawable));
         BOOL d2FmtOk = d2 && d2.texture &&
                        (d2.texture.pixelFormat == realSrcView.pixelFormat || gPSO_AutoHDR != nil);
         if (d2FmtOk && !ShimBgGateIsBlocked() &&
             d2.texture.width == realSrcView.width &&
             d2.texture.height == realSrcView.height) {
             id<MTLCommandBuffer> cb2 = [pq commandBuffer];
-            if (cb2) {
+            if (cb2 && !ShimBgGateIsBlocked()) {
                 ShimEncodeOutputToDrawable(cb2, realSrcView, d2.texture, &hdrParams);
                 ShimMirrorStageTicket mirTicket = ShimEncodeExternalMirrorStage(dev, cb2, realSrcView, guestNativeHDR);
                 ShimAttachPresentTelemetry(d2);
@@ -3352,9 +3425,11 @@ static void ShimRunPresentJob(ShimPendingPresent *pending, uint64_t waitVal) {
                 } else {
                     [cb2 presentDrawable:d2];
                 }
-                if (hk2 && hk2->commit) ((void (*)(id, SEL))hk2->commit)(cb2, @selector(commit));
-                else [cb2 commit];
-                ShimDispatchExternalMirrorTicket(mirTicket);
+                if (!ShimBgGateIsBlocked()) {
+                    if (hk2 && hk2->commit) ((void (*)(id, SEL))hk2->commit)(cb2, @selector(commit));
+                    else [cb2 commit];
+                    ShimDispatchExternalMirrorTicket(mirTicket);
+                }
 
                 double tOut = CACurrentMediaTime();
                 ShimRecordOutSampleAt(tOut);
@@ -3374,6 +3449,11 @@ static void ShimRunPresentJob(ShimPendingPresent *pending, uint64_t waitVal) {
         if (wantMid && queueBusy && !ShimBgGateIsBlocked()) {
             atomic_fetch_add_explicit(&gDroppedMidFrames, 1ULL, memory_order_relaxed);
         }
+        if (ShimBgGateIsBlocked()) {
+            [proxy markConsumed];
+            pthread_mutex_unlock(&st->mu);
+            return;
+        }
         id<MTLTexture> srcTex = needCurrColor ? (st->currColorView ?: st->currColor) : inTex;
         id<MTLTexture> realTex = srcTex ?: inTex;
         ShimEncodeOutputToDrawable(cb1, realTex, d1.texture, &hdrParams);
@@ -3381,8 +3461,12 @@ static void ShimRunPresentJob(ShimPendingPresent *pending, uint64_t waitVal) {
         ShimForwardHandlers(proxy, d1);
         ShimAttachPresentTelemetry(d1);
         ShimCBHook *hk1 = ShimHookForCB(cb1);
-        if (outMinDur > 0.0 && hk1 && hk1->presentMinDur) {
-            ((void (*)(id, SEL, id, CFTimeInterval))hk1->presentMinDur)(cb1, @selector(presentDrawable:afterMinimumDuration:), d1, outMinDur);
+        double effMinDur = outMinDur;
+        if (pending.kind == ShimPresentAfterMinDuration && pending.value > effMinDur) {
+            effMinDur = pending.value;
+        }
+        if (effMinDur > 0.0 && hk1 && hk1->presentMinDur) {
+            ((void (*)(id, SEL, id, CFTimeInterval))hk1->presentMinDur)(cb1, @selector(presentDrawable:afterMinimumDuration:), d1, effMinDur);
         } else {
             ShimCallOriginalPresent(cb1, d1, pending.kind, pending.value);
         }
@@ -3393,9 +3477,13 @@ static void ShimRunPresentJob(ShimPendingPresent *pending, uint64_t waitVal) {
             }
             [proxy markConsumed];
         }];
-        if (hk1 && hk1->commit) ((void (*)(id, SEL))hk1->commit)(cb1, @selector(commit));
-        else [cb1 commit];
-        ShimDispatchExternalMirrorTicket(mirTicket);
+        if (!ShimBgGateIsBlocked()) {
+            if (hk1 && hk1->commit) ((void (*)(id, SEL))hk1->commit)(cb1, @selector(commit));
+            else [cb1 commit];
+            ShimDispatchExternalMirrorTicket(mirTicket);
+        } else {
+            [proxy markConsumed];
+        }
 
         ShimRecordOutSampleAt(CACurrentMediaTime());
         atomic_fetch_add(&gOutputFrames, 1);
@@ -3508,10 +3596,89 @@ static void ShimEnhancerSetColorspace(CAMetalLayer *self, SEL _cmd, CGColorSpace
     }
 }
 
+static void ShimEnhancerSetFramebufferOnly(CAMetalLayer *self, SEL _cmd, BOOL fbOnly) {
+    if (ShimIsExternalMirrorLayer(self)) {
+        if (gOrigSetFramebufferOnly) ((void (*)(id, SEL, BOOL))gOrigSetFramebufferOnly)(self, _cmd, fbOnly);
+        return;
+    }
+    ShimLayerState *st = ShimStateForLayer(self);
+    BOOL overridden = NO;
+    if (st) {
+        pthread_mutex_lock(&st->mu);
+        st->guestFramebufferOnly = fbOnly;
+        st->guestFramebufferOnlySet = YES;
+        overridden = (st->proxyFramebufferOnlyApplied || st->hdrAppliedToLayer);
+        pthread_mutex_unlock(&st->mu);
+    }
+    if (!overridden && gOrigSetFramebufferOnly) {
+        ((void (*)(id, SEL, BOOL))gOrigSetFramebufferOnly)(self, _cmd, fbOnly);
+    }
+}
+
+static BOOL ShimEnhancerGetFramebufferOnly(CAMetalLayer *self, SEL _cmd) {
+    if (ShimIsExternalMirrorLayer(self)) {
+        return gOrigGetFramebufferOnly ? ((BOOL (*)(id, SEL))gOrigGetFramebufferOnly)(self, _cmd) : YES;
+    }
+    ShimLayerState *st = objc_getAssociatedObject(self, kLayerStateKey);
+    if (st) {
+        pthread_mutex_lock(&st->mu);
+        BOOL has = st->guestFramebufferOnlySet;
+        BOOL gfb = st->guestFramebufferOnly;
+        pthread_mutex_unlock(&st->mu);
+        if (has) return gfb;
+    }
+    return gOrigGetFramebufferOnly ? ((BOOL (*)(id, SEL))gOrigGetFramebufferOnly)(self, _cmd) : YES;
+}
+
+static void ShimApplyProxyFramebufferOnly(CAMetalLayer *layer, ShimLayerState *st, BOOL proxyActive) {
+    if (!layer || !st) return;
+    pthread_mutex_lock(&st->mu);
+    if (!st->guestFramebufferOnlySet && gOrigGetFramebufferOnly) {
+        st->guestFramebufferOnly = ((BOOL (*)(id, SEL))gOrigGetFramebufferOnly)(layer, @selector(framebufferOnly));
+        st->guestFramebufferOnlySet = YES;
+    }
+    BOOL wasProxy = st->proxyFramebufferOnlyApplied;
+    BOOL hdrActive = st->hdrAppliedToLayer;
+    BOOL restoreFb = st->guestFramebufferOnlySet ? st->guestFramebufferOnly : YES;
+    st->proxyFramebufferOnlyApplied = proxyActive;
+    pthread_mutex_unlock(&st->mu);
+
+    if (proxyActive) {
+        if (gOrigGetFramebufferOnly && gOrigSetFramebufferOnly &&
+            ((BOOL (*)(id, SEL))gOrigGetFramebufferOnly)(layer, @selector(framebufferOnly))) {
+            ((void (*)(id, SEL, BOOL))gOrigSetFramebufferOnly)(layer, @selector(setFramebufferOnly:), NO);
+        }
+    } else if (wasProxy && !hdrActive) {
+        if (gOrigGetFramebufferOnly && gOrigSetFramebufferOnly &&
+            ((BOOL (*)(id, SEL))gOrigGetFramebufferOnly)(layer, @selector(framebufferOnly)) != restoreFb) {
+            ((void (*)(id, SEL, BOOL))gOrigSetFramebufferOnly)(layer, @selector(setFramebufferOnly:), restoreFb);
+        }
+    }
+}
+
 static void ShimApplyLayerAutoHDRConfig(CAMetalLayer *layer, ShimLayerState *st, BOOL enableEDR) {
     if (!layer || !st) return;
     pthread_mutex_lock(&st->mu);
     BOOL currentlyApplied = st->hdrAppliedToLayer;
+    if (currentlyApplied == enableEDR) {
+        if (!enableEDR) {
+            pthread_mutex_unlock(&st->mu);
+            return;
+        }
+        MTLPixelFormat curRealFmt = gOrigGetPixelFormat
+            ? ((MTLPixelFormat (*)(id, SEL))gOrigGetPixelFormat)(layer, @selector(pixelFormat))
+            : MTLPixelFormatInvalid;
+        BOOL curRealEDR = gOrigGetWantsEDR
+            ? ((BOOL (*)(id, SEL))gOrigGetWantsEDR)(layer, @selector(wantsExtendedDynamicRangeContent))
+            : NO;
+        BOOL curRealFbOnly = gOrigGetFramebufferOnly
+            ? ((BOOL (*)(id, SEL))gOrigGetFramebufferOnly)(layer, @selector(framebufferOnly))
+            : NO;
+        if (ShimIsHDRDrawableFormat(curRealFmt) && curRealEDR && !curRealFbOnly) {
+            pthread_mutex_unlock(&st->mu);
+            return;
+        }
+    }
     if (!currentlyApplied && enableEDR) {
         if (!st->guestPixelFormatSet && gOrigGetPixelFormat) {
             st->guestPixelFormat = ((MTLPixelFormat (*)(id, SEL))gOrigGetPixelFormat)(layer, @selector(pixelFormat));
@@ -3526,10 +3693,15 @@ static void ShimApplyLayerAutoHDRConfig(CAMetalLayer *layer, ShimLayerState *st,
             st->guestColorspace = curCS ? CGColorSpaceRetain(curCS) : NULL;
             st->guestColorspaceSet = YES;
         }
+        if (!st->guestFramebufferOnlySet && gOrigGetFramebufferOnly) {
+            st->guestFramebufferOnly = ((BOOL (*)(id, SEL))gOrigGetFramebufferOnly)(layer, @selector(framebufferOnly));
+            st->guestFramebufferOnlySet = YES;
+        }
     }
     MTLPixelFormat restoreFmt = st->guestPixelFormatSet ? st->guestPixelFormat : MTLPixelFormatBGRA8Unorm;
     BOOL restoreEDR = st->guestWantsEDRSet ? st->guestWantsEDR : NO;
     CGColorSpaceRef restoreCS = st->guestColorspaceSet ? st->guestColorspace : NULL;
+    BOOL restoreFb = (!st->proxyFramebufferOnlyApplied && st->guestFramebufferOnlySet) ? st->guestFramebufferOnly : NO;
     st->hdrAppliedToLayer = enableEDR;
     pthread_mutex_unlock(&st->mu);
 
@@ -3569,7 +3741,10 @@ static void ShimApplyLayerAutoHDRConfig(CAMetalLayer *layer, ShimLayerState *st,
         if (targetCS && gOrigSetColorspace && layer.colorspace != targetCS) {
             ((void (*)(id, SEL, CGColorSpaceRef))gOrigSetColorspace)(layer, @selector(setColorspace:), targetCS);
         }
-        if (layer.framebufferOnly) layer.framebufferOnly = NO;
+        if (gOrigGetFramebufferOnly && gOrigSetFramebufferOnly &&
+            ((BOOL (*)(id, SEL))gOrigGetFramebufferOnly)(layer, @selector(framebufferOnly))) {
+            ((void (*)(id, SEL, BOOL))gOrigSetFramebufferOnly)(layer, @selector(setFramebufferOnly:), NO);
+        }
         [CATransaction commit];
 
         if (!currentlyApplied) {
@@ -3597,6 +3772,10 @@ static void ShimApplyLayerAutoHDRConfig(CAMetalLayer *layer, ShimLayerState *st,
         if (gOrigSetPixelFormat) ((void (*)(id, SEL, MTLPixelFormat))gOrigSetPixelFormat)(layer, @selector(setPixelFormat:), restoreFmt);
         if (gOrigSetWantsEDR) ((void (*)(id, SEL, BOOL))gOrigSetWantsEDR)(layer, @selector(setWantsExtendedDynamicRangeContent:), restoreEDR);
         if (gOrigSetColorspace) ((void (*)(id, SEL, CGColorSpaceRef))gOrigSetColorspace)(layer, @selector(setColorspace:), restoreCS);
+        if (gOrigGetFramebufferOnly && gOrigSetFramebufferOnly &&
+            ((BOOL (*)(id, SEL))gOrigGetFramebufferOnly)(layer, @selector(framebufferOnly)) != restoreFb) {
+            ((void (*)(id, SEL, BOOL))gOrigSetFramebufferOnly)(layer, @selector(setFramebufferOnly:), restoreFb);
+        }
         [CATransaction commit];
     }
 }
@@ -3621,7 +3800,7 @@ static void ShimEnhancerSetDrawableSize(CAMetalLayer *self, SEL _cmd, CGSize siz
         ((void (*)(id, SEL, CGSize))gOrigSetDrawableSize)(self, _cmd, size);
         return;
     }
-    self.framebufferOnly = NO;
+    ShimApplyProxyFramebufferOnly(self, st, YES);
     CGSize native = ShimNativeSizeForLayer(self, size);
     ((void (*)(id, SEL, CGSize))gOrigSetDrawableSize)(self, _cmd, native);
 }
@@ -3687,6 +3866,7 @@ static id ShimEnhancerNextDrawable(CAMetalLayer *self, SEL _cmd) {
                           !ShimIsGuestTemporalPassthroughActive();
 
     if (!upOrFg && !wantNativeRCAS && !hdrParams.engaged && !wantPrimaryEDR && !ShimIsExternalMirrorOutputReady()) {
+        ShimApplyProxyFramebufferOnly(self, st, NO);
         ShimApplyLayerAutoHDRConfig(self, st, NO);
         atomic_store_explicit(&gLastAutoHDRState, hdrState, memory_order_relaxed);
         atomic_store_explicit(&gLastPanelProfile, hdrProfile, memory_order_relaxed);
@@ -3725,8 +3905,8 @@ static id ShimEnhancerNextDrawable(CAMetalLayer *self, SEL _cmd) {
         self.developerHUDProperties = @{@"mode": @"default"};
     }
 
+    ShimApplyProxyFramebufferOnly(self, st, YES);
     ShimApplyLayerAutoHDRConfig(self, st, (hdrParams.engaged || wantPrimaryEDR) && !guestNativeHDR);
-    self.framebufferOnly = NO;
     if (self.maximumDrawableCount < 3) self.maximumDrawableCount = 3;
 
     CGSize gameSize;
@@ -3934,6 +4114,11 @@ static void ShimEnhancerCommit(id self, SEL _cmd) {
         ShimPendingPresent *pending = objc_getAssociatedObject(self, kPendingPresentKey);
         if (pending) {
             objc_setAssociatedObject(self, kPendingPresentKey, nil, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+            if (ShimBgGateIsBlocked()) {
+                [pending.proxy markConsumed];
+                if (hk && hk->commit) ((void (*)(id, SEL))hk->commit)(self, _cmd);
+                return;
+            }
             uint64_t waitVal = 0;
             id<MTLCommandBuffer> mcb = (id<MTLCommandBuffer>)self;
             id<MTLDevice> dev = mcb.device;
@@ -3949,7 +4134,7 @@ static void ShimEnhancerCommit(id self, SEL _cmd) {
             pending.submitTime = CACurrentMediaTime();
             ShimEnqueuePresent(pending, waitVal);
             return;
-        } else if (ShimEnhancerIsActive() && atomic_load_explicit(&gActiveProxyCount, memory_order_relaxed) > 0) {
+        } else if (!ShimBgGateIsBlocked() && ShimEnhancerIsActive() && atomic_load_explicit(&gActiveProxyCount, memory_order_relaxed) > 0) {
             id<MTLCommandBuffer> mcb = (id<MTLCommandBuffer>)self;
             id<MTLDevice> dev = mcb.device;
             if (dev) {
@@ -3991,6 +4176,7 @@ static void ShimGuestTemporalEncode(id self, SEL _cmd, id<MTLCommandBuffer> cb) 
     }
 }
 
+static id ShimNewTemporalScalerWithDevice(id self, SEL _cmd, id<MTLDevice> dev) NS_RETURNS_RETAINED;
 static id ShimNewTemporalScalerWithDevice(id self, SEL _cmd, id<MTLDevice> dev) {
     id scaler = gOrigNewTemporalScaler
         ? ((id (*)(id, SEL, id))gOrigNewTemporalScaler)(self, _cmd, dev)
@@ -4053,6 +4239,8 @@ __attribute__((constructor)) static void ShimMetalEnhancerInit(void) {
     gOrigSetWantsEDR = SwapEnh(CAMetalLayer.class, @selector(setWantsExtendedDynamicRangeContent:), (IMP)ShimEnhancerSetWantsEDR);
     gOrigGetWantsEDR = method_getImplementation(class_getInstanceMethod(CAMetalLayer.class, @selector(wantsExtendedDynamicRangeContent)));
     gOrigSetColorspace = SwapEnh(CAMetalLayer.class, @selector(setColorspace:), (IMP)ShimEnhancerSetColorspace);
+    gOrigSetFramebufferOnly = SwapEnh(CAMetalLayer.class, @selector(setFramebufferOnly:), (IMP)ShimEnhancerSetFramebufferOnly);
+    gOrigGetFramebufferOnly = SwapEnh(CAMetalLayer.class, @selector(framebufferOnly), (IMP)ShimEnhancerGetFramebufferOnly);
 
 #if !TARGET_OS_SIMULATOR
     Class tsDescCls = NSClassFromString(@"MTLFXTemporalScalerDescriptor");

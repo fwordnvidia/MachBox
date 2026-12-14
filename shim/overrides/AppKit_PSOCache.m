@@ -627,11 +627,44 @@ static IMP gOrigRenderAsync1, gOrigRenderAsyncOpt;
 static id<MTLRenderPipelineState> ShimNewRenderPSO1(id self, SEL _cmd,
                                                     MTLRenderPipelineDescriptor *desc,
                                                     NSError **error) NS_RETURNS_RETAINED;
+static void ShimSanitizeRenderPSODesc(id<MTLDevice> dev, MTLRenderPipelineDescriptor *desc) {
+    if (!desc) return;
+    if ((NSUInteger)desc.depthAttachmentPixelFormat == 255) {
+        desc.depthAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+    }
+    if ((NSUInteger)desc.stencilAttachmentPixelFormat == 255) {
+        desc.stencilAttachmentPixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+    }
+    NSUInteger rsc = desc.rasterSampleCount;
+    if (rsc > 1 && dev && ![dev supportsTextureSampleCount:rsc]) {
+        NSUInteger clamped = [dev supportsTextureSampleCount:4] ? 4 : ([dev supportsTextureSampleCount:2] ? 2 : 1);
+        desc.rasterSampleCount = clamped;
+    }
+}
+
+static void ShimLogRenderPSOFailureIfNeeded(MTLRenderPipelineDescriptor *desc, NSError *err) {
+    if (!desc) return;
+    static int failLogged = 0;
+    if (failLogged < 8) {
+        failLogged++;
+        NSLog(@"SHIM PSO render pipeline FAILED (label=%@ rsc=%lu depth=%lu stencil=%lu err=%@)",
+              desc.label ?: @"", (unsigned long)desc.rasterSampleCount,
+              (unsigned long)desc.depthAttachmentPixelFormat,
+              (unsigned long)desc.stencilAttachmentPixelFormat,
+              err ?: @"unknown");
+    }
+}
+
 static id<MTLRenderPipelineState> ShimNewRenderPSO1(id self, SEL _cmd,
                                                     MTLRenderPipelineDescriptor *desc,
                                                     NSError **error) {
+    ShimSanitizeRenderPSODesc((id<MTLDevice>)self, desc);
     if (tInPSOHook || !ShimPSOCacheEnabled() || !desc) {
-        return ((ShimPSO_Render1_IMP)gOrigRender1)(self, _cmd, desc, error);
+        NSError *localErr = nil;
+        id<MTLRenderPipelineState> p = ((ShimPSO_Render1_IMP)gOrigRender1)(self, _cmd, desc, &localErr);
+        if (!p) ShimLogRenderPSOFailureIfNeeded(desc, localErr);
+        if (error) *error = localErr;
+        return p;
     }
     ShimPSOEnsureInit();
     NSArray<id<MTLBinaryArchive>> *readArchs = nil;
@@ -639,23 +672,27 @@ static id<MTLRenderPipelineState> ShimNewRenderPSO1(id self, SEL _cmd,
     ShimPSOSnapshotArchives(&readArchs, &archivedKeys);
 
     id<MTLRenderPipelineState> pso = nil;
+    NSError *localErr = nil;
     MTLRenderPipelineDescriptor *attached = readArchs.count ? ShimCopyDescWithArchives(desc, readArchs) : nil;
     tInPSOHook = YES;
     if (attached) {
         NSError *archErr = nil;
         pso = ((ShimPSO_Render1_IMP)gOrigRender1)(self, _cmd, attached, &archErr);
         if (!pso) {
-            pso = ((ShimPSO_Render1_IMP)gOrigRender1)(self, _cmd, desc, error);
+            pso = ((ShimPSO_Render1_IMP)gOrigRender1)(self, _cmd, desc, &localErr);
             attached = nil;
         }
     } else {
-        pso = ((ShimPSO_Render1_IMP)gOrigRender1)(self, _cmd, desc, error);
+        pso = ((ShimPSO_Render1_IMP)gOrigRender1)(self, _cmd, desc, &localErr);
     }
     tInPSOHook = NO;
 
     if (pso) {
         ShimPSORecordOutcome(desc, ShimHashRenderDesc(desc), NO, attached != nil, archivedKeys);
+    } else {
+        ShimLogRenderPSOFailureIfNeeded(desc, localErr);
     }
+    if (error) *error = localErr;
     return pso;
 }
 
@@ -669,8 +706,13 @@ static id<MTLRenderPipelineState> ShimNewRenderPSOOpt(id self, SEL _cmd,
                                                       MTLPipelineOption options,
                                                       MTLAutoreleasedRenderPipelineReflection *reflection,
                                                       NSError **error) {
+    ShimSanitizeRenderPSODesc((id<MTLDevice>)self, desc);
     if (tInPSOHook || !ShimPSOCacheEnabled() || !desc) {
-        return ((ShimPSO_RenderOpt_IMP)gOrigRenderOpt)(self, _cmd, desc, options, reflection, error);
+        NSError *localErr = nil;
+        id<MTLRenderPipelineState> p = ((ShimPSO_RenderOpt_IMP)gOrigRenderOpt)(self, _cmd, desc, options, reflection, &localErr);
+        if (!p) ShimLogRenderPSOFailureIfNeeded(desc, localErr);
+        if (error) *error = localErr;
+        return p;
     }
     ShimPSOEnsureInit();
     NSArray<id<MTLBinaryArchive>> *readArchs = nil;
@@ -678,23 +720,27 @@ static id<MTLRenderPipelineState> ShimNewRenderPSOOpt(id self, SEL _cmd,
     ShimPSOSnapshotArchives(&readArchs, &archivedKeys);
 
     id<MTLRenderPipelineState> pso = nil;
+    NSError *localErr = nil;
     MTLRenderPipelineDescriptor *attached = readArchs.count ? ShimCopyDescWithArchives(desc, readArchs) : nil;
     tInPSOHook = YES;
     if (attached) {
         NSError *archErr = nil;
         pso = ((ShimPSO_RenderOpt_IMP)gOrigRenderOpt)(self, _cmd, attached, options, reflection, &archErr);
         if (!pso) {
-            pso = ((ShimPSO_RenderOpt_IMP)gOrigRenderOpt)(self, _cmd, desc, options, reflection, error);
+            pso = ((ShimPSO_RenderOpt_IMP)gOrigRenderOpt)(self, _cmd, desc, options, reflection, &localErr);
             attached = nil;
         }
     } else {
-        pso = ((ShimPSO_RenderOpt_IMP)gOrigRenderOpt)(self, _cmd, desc, options, reflection, error);
+        pso = ((ShimPSO_RenderOpt_IMP)gOrigRenderOpt)(self, _cmd, desc, options, reflection, &localErr);
     }
     tInPSOHook = NO;
 
     if (pso) {
         ShimPSORecordOutcome(desc, ShimHashRenderDesc(desc), NO, attached != nil, archivedKeys);
+    } else {
+        ShimLogRenderPSOFailureIfNeeded(desc, localErr);
     }
+    if (error) *error = localErr;
     return pso;
 }
 
@@ -824,6 +870,7 @@ static id<MTLComputePipelineState> ShimNewComputePSOFnOpt(id self, SEL _cmd,
 static void ShimNewRenderPSOAsync1(id self, SEL _cmd,
                                    MTLRenderPipelineDescriptor *desc,
                                    MTLNewRenderPipelineStateCompletionHandler handler) {
+    ShimSanitizeRenderPSODesc((id<MTLDevice>)self, desc);
     if (tInPSOHook || !ShimPSOCacheEnabled() || !desc || !handler) {
         ((ShimPSO_RenderAsync1_IMP)gOrigRenderAsync1)(self, _cmd, desc, handler);
         return;
@@ -860,6 +907,7 @@ static void ShimNewRenderPSOAsyncOpt(id self, SEL _cmd,
                                      MTLRenderPipelineDescriptor *desc,
                                      MTLPipelineOption options,
                                      MTLNewRenderPipelineStateWithReflectionCompletionHandler handler) {
+    ShimSanitizeRenderPSODesc((id<MTLDevice>)self, desc);
     if (tInPSOHook || !ShimPSOCacheEnabled() || !desc || !handler) {
         ((ShimPSO_RenderAsyncOpt_IMP)gOrigRenderAsyncOpt)(self, _cmd, desc, options, handler);
         return;

@@ -404,6 +404,155 @@ static NSUInteger ShimFixOptions(NSUInteger options, const char *where) {
     return (options & ~MTLResourceStorageModeMask) | MTLResourceStorageModeShared;
 }
 static IMP gBufLen, gBufBytes, gBufNoCopy, gTexSetMode, gTexSetOpts, gHeapSetMode, gHeapSetOpts;
+static IMP gTexSetSampleCount, gTexSetPixelFmt, gRPDSetSampleCount, gRPDSetRasterSampleCount;
+static IMP gSupportsSampleCount;
+
+static inline BOOL ShimRealSupportsSampleCount(id<MTLDevice> dev, NSUInteger sc) {
+    if (!dev) return NO;
+    if (gSupportsSampleCount) {
+        return ((BOOL (*)(id, SEL, NSUInteger))gSupportsSampleCount)(dev, @selector(supportsTextureSampleCount:), sc);
+    }
+    return [dev supportsTextureSampleCount:sc];
+}
+
+static NSUInteger ShimMaxDeviceSampleCount(id<MTLDevice> dev) {
+    static NSUInteger cachedMax = 0;
+    if (cachedMax > 0) return cachedMax;
+    id<MTLDevice> d = dev ?: MTLCreateSystemDefaultDevice();
+    NSUInteger best = 1;
+    if (d) {
+        const NSUInteger candidates[] = {8, 4, 2, 1};
+        for (size_t i = 0; i < sizeof(candidates) / sizeof(candidates[0]); i++) {
+            if (ShimRealSupportsSampleCount(d, candidates[i])) {
+                best = candidates[i];
+                break;
+            }
+        }
+        cachedMax = best;
+    }
+    return best;
+}
+
+static BOOL ShimSupportsTextureSampleCount(id self, SEL _cmd, NSUInteger sc) {
+    (void)_cmd;
+    if (ShimRealSupportsSampleCount((id<MTLDevice>)self, sc)) return YES;
+    // macOS games (e.g. Unity QualitySettings.antiAliasing = 8) query supportsTextureSampleCount:8
+    // to populate format MSAA capability tables (including R8_UInt stencil). Advertise 8x when the
+    // iOS GPU supports 4x; descriptor/PSO hooks transparently clamp sampleCount 8 -> 4.
+    if (sc == 8 && ShimMaxDeviceSampleCount((id<MTLDevice>)self) >= 4) {
+        return YES;
+    }
+    return NO;
+}
+
+static inline NSUInteger ShimClampSampleCount(id<MTLDevice> dev, NSUInteger sc, const char *where) {
+    if (sc <= 1) return sc;
+    NSUInteger maxSC = ShimMaxDeviceSampleCount(dev);
+    if (sc > maxSC) {
+        static int logged = 0;
+        if (logged < 6) {
+            logged++;
+            NSLog(@"SHIM Metal clamped MSAA sampleCount %lu -> %lu (%s)",
+                  (unsigned long)sc, (unsigned long)maxSC, where);
+        }
+        return maxSC;
+    }
+    if (dev && !ShimRealSupportsSampleCount(dev, sc)) {
+        return (maxSC >= 2) ? MIN(sc, maxSC) : 1;
+    }
+    return sc;
+}
+
+static inline BOOL ShimIsDepthOrStencilFormat(MTLPixelFormat fmt) {
+    NSUInteger f = (NSUInteger)fmt;
+    return f == 250 || f == 252 || f == 253 || f == 255 || f == 260 || f == 261;
+}
+
+static void ShimTexSetSampleCountHook(id self, SEL _cmd, NSUInteger sc) {
+    sc = ShimClampSampleCount(nil, sc, "MTLTextureDescriptor.setSampleCount");
+    if (gTexSetSampleCount) ((void (*)(id, SEL, NSUInteger))gTexSetSampleCount)(self, _cmd, sc);
+    if (sc > 1) {
+        MTLTextureDescriptor *td = (MTLTextureDescriptor *)self;
+        if (td.storageMode != MTLStorageModePrivate && gTexSetMode) {
+            ((void (*)(id, SEL, NSUInteger))gTexSetMode)(self, @selector(setStorageMode:), MTLStorageModePrivate);
+        }
+    }
+}
+static void ShimTexSetPixelFormatHook(id self, SEL _cmd, MTLPixelFormat fmt) {
+    if ((NSUInteger)fmt == 255) fmt = MTLPixelFormatDepth32Float_Stencil8;
+    if (gTexSetPixelFmt) ((void (*)(id, SEL, MTLPixelFormat))gTexSetPixelFmt)(self, _cmd, fmt);
+    if (ShimIsDepthOrStencilFormat(fmt)) {
+        MTLTextureDescriptor *td = (MTLTextureDescriptor *)self;
+        NSUInteger sm = (NSUInteger)td.storageMode;
+#if TARGET_OS_SIMULATOR
+        if (sm != MTLStorageModePrivate && gTexSetMode) {
+            ((void (*)(id, SEL, NSUInteger))gTexSetMode)(self, @selector(setStorageMode:), MTLStorageModePrivate);
+        }
+#else
+        if ((sm == 1 || sm == MTLStorageModeShared) && gTexSetMode) {
+            ((void (*)(id, SEL, NSUInteger))gTexSetMode)(self, @selector(setStorageMode:), MTLStorageModePrivate);
+        }
+#endif
+    }
+}
+static void ShimRPDSetSampleCountHook(id self, SEL _cmd, NSUInteger sc) {
+    sc = ShimClampSampleCount(nil, sc, "MTLRenderPipelineDescriptor.setSampleCount");
+    if (gRPDSetSampleCount) ((void (*)(id, SEL, NSUInteger))gRPDSetSampleCount)(self, _cmd, sc);
+}
+static void ShimRPDSetRasterSampleCountHook(id self, SEL _cmd, NSUInteger sc) {
+    sc = ShimClampSampleCount(nil, sc, "MTLRenderPipelineDescriptor.setRasterSampleCount");
+    if (gRPDSetRasterSampleCount) ((void (*)(id, SEL, NSUInteger))gRPDSetRasterSampleCount)(self, _cmd, sc);
+}
+
+static MTLTextureDescriptor *ShimSanitizeTextureDescCopy(id<MTLDevice> dev,
+                                                         MTLTextureDescriptor *desc,
+                                                         const char *where) NS_RETURNS_RETAINED;
+static MTLTextureDescriptor *ShimSanitizeTextureDescCopy(id<MTLDevice> dev,
+                                                         MTLTextureDescriptor *desc,
+                                                         const char *where) {
+    if (!desc) return nil;
+    MTLTextureDescriptor *out = [desc copy];
+    if ((NSUInteger)out.pixelFormat == 255) { // MTLPixelFormatDepth24Unorm_Stencil8 (macOS-only)
+        out.pixelFormat = MTLPixelFormatDepth32Float_Stencil8;
+    }
+    if (out.sampleCount > 1) {
+        NSUInteger clamped = ShimClampSampleCount(dev, out.sampleCount, where);
+        if (clamped != out.sampleCount) out.sampleCount = clamped;
+    }
+    if (out.sampleCount > 1 && out.textureType == MTLTextureType2D) {
+        out.textureType = MTLTextureType2DMultisample;
+    } else if (out.sampleCount <= 1 && out.textureType == MTLTextureType2DMultisample) {
+        out.sampleCount = 2;
+    }
+    BOOL isMSAA = (out.sampleCount > 1 ||
+                   out.textureType == MTLTextureType2DMultisample ||
+                   (NSUInteger)out.textureType == 8);
+    if (isMSAA && out.mipmapLevelCount > 1) {
+        out.mipmapLevelCount = 1;
+    }
+    BOOL isDepthStencil = ShimIsDepthOrStencilFormat(out.pixelFormat);
+    NSUInteger sm = (NSUInteger)out.storageMode;
+#if TARGET_OS_SIMULATOR
+    if (isMSAA || isDepthStencil || sm == MTLStorageModeMemoryless) {
+        out.storageMode = MTLStorageModePrivate;
+    } else if (sm == 1) {
+        ShimFixOptions(kManagedOption, where);
+        out.storageMode = MTLStorageModeShared;
+    }
+#else
+    if (isMSAA || isDepthStencil) {
+        if (sm == 1 || sm == MTLStorageModeShared ||
+            (sm == MTLStorageModeMemoryless && (isMSAA || (out.usage & MTLTextureUsageShaderRead) != 0))) {
+            out.storageMode = MTLStorageModePrivate;
+        }
+    } else if (sm == 1) {
+        ShimFixOptions(kManagedOption, where);
+        out.storageMode = MTLStorageModeShared;
+    }
+#endif
+    return out;
+}
+
 #if TARGET_OS_SIMULATOR
 static atomic_uint_fast64_t gSimDevBufCount, gSimDevBufBytes;
 #endif
@@ -425,11 +574,29 @@ static void *ShimBufNoCopy(id self, SEL _cmd, void *p, NSUInteger len, NSUIntege
     return ((void *(*)(id, SEL, void *, NSUInteger, NSUInteger, id))gBufNoCopy)(self, _cmd, p, len, ShimFixOptions(opts, "newBufferWithBytesNoCopy"), dealloc);
 }
 static void ShimTexSetMode(id self, SEL _cmd, NSUInteger mode) {
-    if (mode == 1) { ShimFixOptions(kManagedOption, "texture storageMode"); mode = MTLStorageModeShared; }
+    if (mode == 1) {
+        MTLTextureDescriptor *td = (MTLTextureDescriptor *)self;
+        BOOL mustBePrivate = (td.sampleCount > 1 ||
+                              td.textureType == MTLTextureType2DMultisample ||
+                              (NSUInteger)td.textureType == 8 ||
+                              ShimIsDepthOrStencilFormat(td.pixelFormat));
+        ShimFixOptions(kManagedOption, "texture storageMode");
+        mode = mustBePrivate ? MTLStorageModePrivate : MTLStorageModeShared;
+    }
     if (gTexSetMode) ((void (*)(id, SEL, NSUInteger))gTexSetMode)(self, _cmd, mode);
 }
 static void ShimTexSetOpts(id self, SEL _cmd, NSUInteger opts) {
-    if (gTexSetOpts) ((void (*)(id, SEL, NSUInteger))gTexSetOpts)(self, _cmd, ShimFixOptions(opts, "texture resourceOptions"));
+    if ((opts & MTLResourceStorageModeMask) == kManagedOption) {
+        MTLTextureDescriptor *td = (MTLTextureDescriptor *)self;
+        BOOL mustBePrivate = (td.sampleCount > 1 ||
+                              td.textureType == MTLTextureType2DMultisample ||
+                              (NSUInteger)td.textureType == 8 ||
+                              ShimIsDepthOrStencilFormat(td.pixelFormat));
+        ShimFixOptions(kManagedOption, "texture resourceOptions");
+        opts = (opts & ~MTLResourceStorageModeMask) |
+               (mustBePrivate ? MTLResourceStorageModePrivate : MTLResourceStorageModeShared);
+    }
+    if (gTexSetOpts) ((void (*)(id, SEL, NSUInteger))gTexSetOpts)(self, _cmd, opts);
 }
 static void ShimHeapSetMode(id self, SEL _cmd, NSUInteger mode) {
     if (mode == 1) { ShimFixOptions(kManagedOption, "heap storageMode"); mode = MTLStorageModeShared; }
@@ -439,13 +606,71 @@ static void ShimHeapSetOpts(id self, SEL _cmd, NSUInteger opts) {
     if (gHeapSetOpts) ((void (*)(id, SEL, NSUInteger))gHeapSetOpts)(self, _cmd, ShimFixOptions(opts, "heap resourceOptions"));
 }
 #if !TARGET_OS_SIMULATOR
-static IMP gDevNewTexDesc, gDevNewHeapDesc;
+static IMP gDevNewTexDesc, gDevNewHeapDesc, gDevHeapTexSizeAlign, gDevRealHeapNewTex, gDevRealHeapNewTexOff;
 static void *ShimDevNewTexWithDesc(id self, SEL _cmd, MTLTextureDescriptor *desc) {
-    if (desc && (NSUInteger)desc.storageMode == 1) {
-        ShimFixOptions(kManagedOption, "newTextureWithDescriptor");
-        desc.storageMode = MTLStorageModeShared;
+    void *tex = NULL;
+    @autoreleasepool {
+        MTLTextureDescriptor *useDesc = ShimSanitizeTextureDescCopy((id<MTLDevice>)self, desc, "newTextureWithDescriptor");
+        tex = ((void *(*)(id, SEL, id))gDevNewTexDesc)(self, _cmd, useDesc);
+        if (!tex && useDesc) {
+            static int nilLogged = 0;
+            if (nilLogged < 8) {
+                nilLogged++;
+                NSLog(@"SHIM Metal newTextureWithDescriptor returned nil (type=%lu fmt=%lu %lux%lu sc=%lu mode=%lu usage=0x%lx)",
+                      (unsigned long)useDesc.textureType, (unsigned long)useDesc.pixelFormat,
+                      (unsigned long)useDesc.width, (unsigned long)useDesc.height,
+                      (unsigned long)useDesc.sampleCount, (unsigned long)useDesc.storageMode,
+                      (unsigned long)useDesc.usage);
+            }
+        }
+        useDesc = nil;
     }
-    return ((void *(*)(id, SEL, id))gDevNewTexDesc)(self, _cmd, desc);
+    return tex;
+}
+static MTLSizeAndAlign ShimDevHeapTexSizeAlign(id self, SEL _cmd, MTLTextureDescriptor *desc) {
+    MTLSizeAndAlign sa = {0, 0};
+    @autoreleasepool {
+        MTLTextureDescriptor *useDesc = ShimSanitizeTextureDescCopy((id<MTLDevice>)self, desc, "heapTextureSizeAndAlign");
+        sa = ((MTLSizeAndAlign (*)(id, SEL, id))gDevHeapTexSizeAlign)(self, _cmd, useDesc);
+        useDesc = nil;
+    }
+    return sa;
+}
+static id ShimDevRealHeapNewTex(id self, SEL _cmd, MTLTextureDescriptor *desc) NS_RETURNS_RETAINED;
+static id ShimDevRealHeapNewTex(id self, SEL _cmd, MTLTextureDescriptor *desc) {
+    id tex = nil;
+    @autoreleasepool {
+        id<MTLHeap> heap = (id<MTLHeap>)self;
+        MTLTextureDescriptor *useDesc = ShimSanitizeTextureDescCopy(heap.device, desc, "MTLHeap.newTexture");
+        if (useDesc && useDesc.storageMode != heap.storageMode) {
+            tex = [heap.device newTextureWithDescriptor:useDesc];
+        } else {
+            tex = ((id (*)(id, SEL, id))gDevRealHeapNewTex)(self, _cmd, useDesc);
+            if (!tex && useDesc) {
+                tex = [heap.device newTextureWithDescriptor:useDesc];
+            }
+        }
+        useDesc = nil;
+    }
+    return tex;
+}
+static id ShimDevRealHeapNewTexOff(id self, SEL _cmd, MTLTextureDescriptor *desc, NSUInteger off) NS_RETURNS_RETAINED;
+static id ShimDevRealHeapNewTexOff(id self, SEL _cmd, MTLTextureDescriptor *desc, NSUInteger off) {
+    id tex = nil;
+    @autoreleasepool {
+        id<MTLHeap> heap = (id<MTLHeap>)self;
+        MTLTextureDescriptor *useDesc = ShimSanitizeTextureDescCopy(heap.device, desc, "MTLHeap.newTextureOffset");
+        if (useDesc && useDesc.storageMode != heap.storageMode) {
+            tex = [heap.device newTextureWithDescriptor:useDesc];
+        } else {
+            tex = ((id (*)(id, SEL, id, NSUInteger))gDevRealHeapNewTexOff)(self, _cmd, useDesc, off);
+            if (!tex && useDesc) {
+                tex = [heap.device newTextureWithDescriptor:useDesc];
+            }
+        }
+        useDesc = nil;
+    }
+    return tex;
 }
 static void *ShimDevNewHeapWithDesc(id self, SEL _cmd, MTLHeapDescriptor *desc) {
     if (desc && (NSUInteger)desc.storageMode == 1) {
@@ -545,7 +770,7 @@ static MTLTextureDescriptor *ShimSimRewriteBCDesc(MTLTextureDescriptor *desc, MT
     }
     if (outOrig) *outOrig = MTLPixelFormatInvalid;
     if (outShift) *outShift = 0;
-    return desc;
+    return desc ? [desc copy] : nil;
 }
 
 static atomic_uint_fast64_t gSimBCBlitCount, gSimBCBlitBytes;
@@ -617,10 +842,12 @@ static id ShimSimNewTexWithDesc(id self, SEL _cmd, MTLTextureDescriptor *desc) {
     @autoreleasepool {
         MTLPixelFormat orig = MTLPixelFormatInvalid;
         int shift = 0;
-        MTLTextureDescriptor *useDesc = ShimSimRewriteBCDesc(desc, &orig, &shift);
+        MTLTextureDescriptor *bcDesc = ShimSimRewriteBCDesc(desc, &orig, &shift);
+        MTLTextureDescriptor *useDesc = ShimSanitizeTextureDescCopy((id<MTLDevice>)self, bcDesc, "Sim.newTextureWithDescriptor");
         tex = ((id (*)(id, SEL, id))gSimNewTexDesc)(self, _cmd, useDesc);
         ShimSimTagBCInfo(tex, orig, shift);
         ShimSimRecordTex(tex, useDesc, orig);
+        bcDesc = nil;
         useDesc = nil;
     }
     return tex;
@@ -629,8 +856,10 @@ static id ShimSimNewTexWithDesc(id self, SEL _cmd, MTLTextureDescriptor *desc) {
 static MTLSizeAndAlign ShimSimHeapTexSizeAlign(id self, SEL _cmd, MTLTextureDescriptor *desc) {
     MTLSizeAndAlign sa = {0, 0};
     @autoreleasepool {
-        MTLTextureDescriptor *useDesc = ShimSimRewriteBCDesc(desc, NULL, NULL);
+        MTLTextureDescriptor *bcDesc = ShimSimRewriteBCDesc(desc, NULL, NULL);
+        MTLTextureDescriptor *useDesc = ShimSanitizeTextureDescCopy((id<MTLDevice>)self, bcDesc, "Sim.heapTextureSizeAndAlign");
         sa = ((MTLSizeAndAlign (*)(id, SEL, id))gSimHeapTexSizeAlign)(self, _cmd, useDesc);
+        bcDesc = nil;
         useDesc = nil;
     }
     return sa;
@@ -640,16 +869,23 @@ static id ShimSimRealHeapNewTex(id self, SEL _cmd, MTLTextureDescriptor *desc) N
 static id ShimSimRealHeapNewTex(id self, SEL _cmd, MTLTextureDescriptor *desc) {
     id tex = nil;
     @autoreleasepool {
+        id<MTLHeap> heap = (id<MTLHeap>)self;
         MTLPixelFormat orig = MTLPixelFormatInvalid;
         int shift = 0;
-        MTLTextureDescriptor *useDesc = ShimSimRewriteBCDesc(desc, &orig, &shift);
-        tex = ((id (*)(id, SEL, id))gSimRealHeapNewTex)(self, _cmd, useDesc);
-        if (!tex && ShimSimIsBCFormat(orig)) {
-            tex = [[(id<MTLHeap>)self device] newTextureWithDescriptor:desc];
+        MTLTextureDescriptor *bcDesc = ShimSimRewriteBCDesc(desc, &orig, &shift);
+        MTLTextureDescriptor *useDesc = ShimSanitizeTextureDescCopy(heap.device, bcDesc, "Sim.MTLHeap.newTexture");
+        if (useDesc && useDesc.storageMode != heap.storageMode) {
+            tex = [heap.device newTextureWithDescriptor:desc];
         } else {
-            ShimSimRecordTex(tex, useDesc, orig);
+            tex = ((id (*)(id, SEL, id))gSimRealHeapNewTex)(self, _cmd, useDesc);
+            if (!tex && (ShimSimIsBCFormat(orig) || useDesc != nil)) {
+                tex = [heap.device newTextureWithDescriptor:desc];
+            } else {
+                ShimSimRecordTex(tex, useDesc, orig);
+            }
         }
         ShimSimTagBCInfo(tex, orig, shift);
+        bcDesc = nil;
         useDesc = nil;
     }
     return tex;
@@ -659,16 +895,23 @@ static id ShimSimRealHeapNewTexOff(id self, SEL _cmd, MTLTextureDescriptor *desc
 static id ShimSimRealHeapNewTexOff(id self, SEL _cmd, MTLTextureDescriptor *desc, NSUInteger off) {
     id tex = nil;
     @autoreleasepool {
+        id<MTLHeap> heap = (id<MTLHeap>)self;
         MTLPixelFormat orig = MTLPixelFormatInvalid;
         int shift = 0;
-        MTLTextureDescriptor *useDesc = ShimSimRewriteBCDesc(desc, &orig, &shift);
-        tex = ((id (*)(id, SEL, id, NSUInteger))gSimRealHeapNewTexOff)(self, _cmd, useDesc, off);
-        if (!tex && ShimSimIsBCFormat(orig)) {
-            tex = [[(id<MTLHeap>)self device] newTextureWithDescriptor:desc];
+        MTLTextureDescriptor *bcDesc = ShimSimRewriteBCDesc(desc, &orig, &shift);
+        MTLTextureDescriptor *useDesc = ShimSanitizeTextureDescCopy(heap.device, bcDesc, "Sim.MTLHeap.newTextureOffset");
+        if (useDesc && useDesc.storageMode != heap.storageMode) {
+            tex = [heap.device newTextureWithDescriptor:desc];
         } else {
-            ShimSimRecordTex(tex, useDesc, orig);
+            tex = ((id (*)(id, SEL, id, NSUInteger))gSimRealHeapNewTexOff)(self, _cmd, useDesc, off);
+            if (!tex && (ShimSimIsBCFormat(orig) || useDesc != nil)) {
+                tex = [heap.device newTextureWithDescriptor:desc];
+            } else {
+                ShimSimRecordTex(tex, useDesc, orig);
+            }
         }
         ShimSimTagBCInfo(tex, orig, shift);
+        bcDesc = nil;
         useDesc = nil;
     }
     return tex;
@@ -1152,6 +1395,8 @@ __attribute__((constructor)) static void ShimAbsorbInit(void) {
     if (nf) gNewFunction = method_setImplementation(nf, (IMP)ShimNewFunctionWithName);
     gIsApple7GPU = [device supportsFamily:MTLGPUFamilyApple7];
     gSupportsFamily = method_setImplementation(class_getInstanceMethod(dc, @selector(supportsFamily:)), (IMP)ShimSupportsFamily);
+    Method scMethod = class_getInstanceMethod(dc, @selector(supportsTextureSampleCount:));
+    if (scMethod) gSupportsSampleCount = method_setImplementation(scMethod, (IMP)ShimSupportsTextureSampleCount);
     Method fsMethod = class_getInstanceMethod(dc, @selector(supportsFeatureSet:));
     if (fsMethod) gSupportsFeatureSet = method_setImplementation(fsMethod, (IMP)ShimSupportsFeatureSet);
     gLibFile = method_setImplementation(class_getInstanceMethod(dc, @selector(newLibraryWithFile:error:)), (IMP)ShimLibFile);
@@ -1176,6 +1421,12 @@ __attribute__((constructor)) static void ShimAbsorbInit(void) {
     Class hdCls = probeHD ? object_getClass(probeHD) : MTLHeapDescriptor.class;
     gTexSetMode = Swap(tdCls, @selector(setStorageMode:), (IMP)ShimTexSetMode);
     gTexSetOpts = Swap(tdCls, @selector(setResourceOptions:), (IMP)ShimTexSetOpts);
+    gTexSetSampleCount = Swap(tdCls, @selector(setSampleCount:), (IMP)ShimTexSetSampleCountHook);
+    gTexSetPixelFmt = Swap(tdCls, @selector(setPixelFormat:), (IMP)ShimTexSetPixelFormatHook);
+    MTLRenderPipelineDescriptor *probeRPD = [MTLRenderPipelineDescriptor new];
+    Class rpdCls = probeRPD ? object_getClass(probeRPD) : MTLRenderPipelineDescriptor.class;
+    gRPDSetSampleCount = Swap(rpdCls, @selector(setSampleCount:), (IMP)ShimRPDSetSampleCountHook);
+    gRPDSetRasterSampleCount = Swap(rpdCls, @selector(setRasterSampleCount:), (IMP)ShimRPDSetRasterSampleCountHook);
     gHeapSetMode = Swap(hdCls, @selector(setStorageMode:), (IMP)ShimHeapSetMode);
     gHeapSetOpts = Swap(hdCls, @selector(setResourceOptions:), (IMP)ShimHeapSetOpts);
 #if TARGET_OS_SIMULATOR
@@ -1246,6 +1497,15 @@ __attribute__((constructor)) static void ShimAbsorbInit(void) {
 #else
     gDevNewTexDesc = Swap(dc, @selector(newTextureWithDescriptor:), (IMP)ShimDevNewTexWithDesc);
     gDevNewHeapDesc = Swap(dc, @selector(newHeapWithDescriptor:), (IMP)ShimDevNewHeapWithDesc);
+    gDevHeapTexSizeAlign = Swap(dc, @selector(heapTextureSizeAndAlignWithDescriptor:), (IMP)ShimDevHeapTexSizeAlign);
+    probeHD.size = 65536;
+    probeHD.storageMode = MTLStorageModePrivate;
+    id<MTLHeap> devProbeHeap = ((id (*)(id, SEL, id))gDevNewHeapDesc)(device, @selector(newHeapWithDescriptor:), probeHD);
+    if (devProbeHeap) {
+        Class heapCls = object_getClass(devProbeHeap);
+        gDevRealHeapNewTex = Swap(heapCls, @selector(newTextureWithDescriptor:), (IMP)ShimDevRealHeapNewTex);
+        gDevRealHeapNewTexOff = Swap(heapCls, @selector(newTextureWithDescriptor:offset:), (IMP)ShimDevRealHeapNewTexOff);
+    }
 #endif
     id<MTLBuffer> tmpBuf = [device newBufferWithLength:16 options:MTLResourceStorageModeShared];
     if (tmpBuf) {

@@ -393,9 +393,34 @@ static void OnNS2Status(ns2_status status, const char *message, void *context) {
     });
 }
 
+static NSString *ShimNS2SeededBondHostFromDisk(void) {
+    NSArray<NSString *> *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES);
+    if (!docs.count) return nil;
+    NSString *seedPath = [docs.firstObject stringByAppendingPathComponent:@".mc_ns2_bond_host"];
+    NSString *raw = [NSString stringWithContentsOfFile:seedPath encoding:NSUTF8StringEncoding error:nil];
+    NSString *trimmed = [raw stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!trimmed.length) return nil;
+    uint8_t le[6] = {0};
+    if (!ns2_parse_bt_address(trimmed.UTF8String, le)) return nil;
+    return [NSString stringWithFormat:@"%02x:%02x:%02x:%02x:%02x:%02x",
+            le[5], le[4], le[3], le[2], le[1], le[0]];
+}
+
+static NSString *ShimNS2ResolveSavedOrSeededBondHost(void) {
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    NSString *saved = [[ud stringForKey:kNS2BondHostKey] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (saved.length) return saved;
+    NSString *seeded = ShimNS2SeededBondHostFromDisk();
+    if (seeded.length) {
+        [ud setObject:seeded forKey:kNS2BondHostKey];
+        [ud synchronize];
+        return seeded;
+    }
+    return @"";
+}
+
 static void ShimNS2ApplySavedBondHost(void) {
-    NSString *saved = [NSUserDefaults.standardUserDefaults stringForKey:kNS2BondHostKey];
-    NSString *trimmed = [saved stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSString *trimmed = ShimNS2ResolveSavedOrSeededBondHost();
     uint8_t le[6] = {0};
     if (trimmed.length && ns2_parse_bt_address(trimmed.UTF8String, le)) {
         ns2_set_bond_host(le);
@@ -527,7 +552,7 @@ EXPORT BOOL ShimNS2IsEnabled(void) {
 }
 
 EXPORT NSString *ShimNS2BondHostAddress(void) {
-    NSString *raw = [NSUserDefaults.standardUserDefaults stringForKey:kNS2BondHostKey];
+    NSString *raw = ShimNS2ResolveSavedOrSeededBondHost();
     return raw.length ? raw : @"";
 }
 
