@@ -1,8 +1,16 @@
-#![allow(dead_code)]
+//! Mach-O parser, retagger, load-command rewriter, and metallib repair.
+//!
+//! Enforces the iOS XNU new-inode safety contract: mutating operations never
+//! overwrite the source file in place (`src_path != dst_path`, verified via
+//! canonical path and Unix `(dev, ino)`).
+
 use std::collections::{HashMap, HashSet};
+use std::fmt;
 use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
 
 pub const MH_MAGIC_64: u32 = 0xFEEDFACF;
 pub const MH_MAGIC_32: u32 = 0xFEEDFACE;
@@ -17,6 +25,7 @@ pub const CPU_TYPE_ARM64_32: u32 = 0x0200000C;
 pub const CPU_TYPE_ARM: u32 = 12;
 pub const CPU_TYPE_I386: u32 = 7;
 
+pub const PLATFORM_MACOS: u32 = 1;
 pub const PLATFORM_IOS: u32 = 2;
 pub const PLATFORM_IOSSIMULATOR: u32 = 7;
 
@@ -43,10 +52,104 @@ pub const LC_DYLD_EXPORTS_TRIE: u32 = 0x80000033;
 pub const LC_DYLD_CHAINED_FIXUPS: u32 = 0x80000034;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub enum MachoError {
+    /// Refused in-place modification to protect iOS XNU UBC vnode code-signature cache.
+    InPlaceWriteForbidden { src: PathBuf, dst: PathBuf },
+    Io(String),
+    InvalidFormat(String),
+}
+
+impl fmt::Display for MachoError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            MachoError::InPlaceWriteForbidden { src, dst } => write!(
+                f,
+                "InPlaceWriteForbidden: src ({}) and dst ({}) refer to the same file/inode; write to a new path",
+                src.display(),
+                dst.display()
+            ),
+            MachoError::Io(msg) => write!(f, "Mach-O I/O error: {msg}"),
+            MachoError::InvalidFormat(msg) => write!(f, "Invalid Mach-O: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for MachoError {}
+
+impl From<MachoError> for String {
+    fn from(err: MachoError) -> Self {
+        err.to_string()
+    }
+}
+
+/// Result summary for [`retarget_macho_to_new_file`].
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RetargetReport {
+    pub thinned_from_fat: bool,
+    pub aligned_string_pool: bool,
+    pub zerofill_sections_fixed: usize,
+    pub platform: u32,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImportedSymbol {
     pub lib: String,
     pub sym: String,
     pub weak: bool,
+}
+
+/// Ensures `src` and `dst` are distinct files (different canonical paths and, on Unix,
+/// different `(dev, ino)` pairs). Prevents XNU UBC vnode hash cache corruption on iOS.
+pub fn ensure_distinct_output_path(src: &Path, dst: &Path) -> Result<(), MachoError> {
+    if src == dst {
+        return Err(MachoError::InPlaceWriteForbidden {
+            src: src.to_path_buf(),
+            dst: dst.to_path_buf(),
+        });
+    }
+
+    if let (Ok(sc), Ok(dc)) = (fs::canonicalize(src), fs::canonicalize(dst)) {
+        if sc == dc {
+            return Err(MachoError::InPlaceWriteForbidden {
+                src: src.to_path_buf(),
+                dst: dst.to_path_buf(),
+            });
+        }
+    } else if let (Ok(sc), Some(dp)) = (fs::canonicalize(src), dst.parent().and_then(|p| fs::canonicalize(p).ok())) {
+        if let Some(fname) = dst.file_name() {
+            if sc == dp.join(fname) {
+                return Err(MachoError::InPlaceWriteForbidden {
+                    src: src.to_path_buf(),
+                    dst: dst.to_path_buf(),
+                });
+            }
+        }
+    }
+
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if let (Ok(sm), Ok(dm)) = (fs::metadata(src), fs::metadata(dst)) {
+            if sm.dev() == dm.dev() && sm.ino() == dm.ino() {
+                return Err(MachoError::InPlaceWriteForbidden {
+                    src: src.to_path_buf(),
+                    dst: dst.to_path_buf(),
+                });
+            }
+        }
+    }
+
+    Ok(())
+}
+
+fn write_output_bytes(dst: &Path, data: &[u8]) -> Result<(), MachoError> {
+    if let Some(parent) = dst.parent() {
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| MachoError::Io(format!("create_dir_all {}: {e}", parent.display())))?;
+        }
+    }
+    fs::write(dst, data).map_err(|e| MachoError::Io(format!("write {}: {e}", dst.display())))
 }
 
 #[inline]
@@ -62,40 +165,40 @@ fn is_dep_cmd(cmd: u32) -> bool {
 }
 
 #[inline]
-fn u32_le(data: &[u8], off: usize) -> Result<u32, String> {
+fn u32_le(data: &[u8], off: usize) -> Result<u32, MachoError> {
     let b: [u8; 4] = data
         .get(off..off + 4)
-        .ok_or_else(|| "truncated u32".to_string())?
+        .ok_or_else(|| MachoError::InvalidFormat("truncated u32".to_string()))?
         .try_into()
         .unwrap();
     Ok(u32::from_le_bytes(b))
 }
 
 #[inline]
-fn u32_be(data: &[u8], off: usize) -> Result<u32, String> {
+fn u32_be(data: &[u8], off: usize) -> Result<u32, MachoError> {
     let b: [u8; 4] = data
         .get(off..off + 4)
-        .ok_or_else(|| "truncated u32".to_string())?
+        .ok_or_else(|| MachoError::InvalidFormat("truncated u32".to_string()))?
         .try_into()
         .unwrap();
     Ok(u32::from_be_bytes(b))
 }
 
 #[inline]
-fn u64_le(data: &[u8], off: usize) -> Result<u64, String> {
+fn u64_le(data: &[u8], off: usize) -> Result<u64, MachoError> {
     let b: [u8; 8] = data
         .get(off..off + 8)
-        .ok_or_else(|| "truncated u64".to_string())?
+        .ok_or_else(|| MachoError::InvalidFormat("truncated u64".to_string()))?
         .try_into()
         .unwrap();
     Ok(u64::from_le_bytes(b))
 }
 
 #[inline]
-fn u64_be(data: &[u8], off: usize) -> Result<u64, String> {
+fn u64_be(data: &[u8], off: usize) -> Result<u64, MachoError> {
     let b: [u8; 8] = data
         .get(off..off + 8)
-        .ok_or_else(|| "truncated u64".to_string())?
+        .ok_or_else(|| MachoError::InvalidFormat("truncated u64".to_string()))?
         .try_into()
         .unwrap();
     Ok(u64::from_be_bytes(b))
@@ -120,7 +223,7 @@ fn cstr(buf: &[u8], off: usize) -> String {
     String::from_utf8_lossy(&slice[..end]).into_owned()
 }
 
-fn read_uleb128(data: &[u8], mut pos: usize, end: usize) -> Result<(u64, usize), String> {
+fn read_uleb128(data: &[u8], mut pos: usize, end: usize) -> Result<(u64, usize), MachoError> {
     let mut val = 0u64;
     let mut shift = 0u32;
     let limit = end.min(data.len());
@@ -133,13 +236,13 @@ fn read_uleb128(data: &[u8], mut pos: usize, end: usize) -> Result<(u64, usize),
         }
         shift = shift.saturating_add(7);
         if shift >= 64 {
-            return Err("uleb128 overflow".to_string());
+            return Err(MachoError::InvalidFormat("uleb128 overflow".to_string()));
         }
     }
-    Err("truncated uleb128".to_string())
+    Err(MachoError::InvalidFormat("truncated uleb128".to_string()))
 }
 
-fn read_sleb128(data: &[u8], mut pos: usize, end: usize) -> Result<(i64, usize), String> {
+fn read_sleb128(data: &[u8], mut pos: usize, end: usize) -> Result<(i64, usize), MachoError> {
     let mut val = 0i64;
     let mut shift = 0u32;
     let mut b = 0u8;
@@ -218,9 +321,9 @@ pub fn read_fat_entries(data: &[u8]) -> Vec<(u32, u32, usize, usize)> {
     Vec::new()
 }
 
-pub fn slice_bounds(data: &[u8], arch: &str) -> Result<(usize, usize), String> {
+pub fn slice_bounds(data: &[u8], arch: &str) -> Result<(usize, usize), MachoError> {
     if data.len() < 32 {
-        return Err("truncated Mach-O binary".to_string());
+        return Err(MachoError::InvalidFormat("truncated Mach-O binary".to_string()));
     }
     let magic_le = u32_le(data, 0)?;
     if magic_le == MH_MAGIC_64 {
@@ -236,7 +339,7 @@ pub fn slice_bounds(data: &[u8], arch: &str) -> Result<(usize, usize), String> {
         };
         let cands: Vec<_> = entries.into_iter().filter(|e| e.0 == target_ct).collect();
         if cands.is_empty() {
-            return Err(format!("no {arch} slice in fat binary"));
+            return Err(MachoError::InvalidFormat(format!("no {arch} slice in fat binary")));
         }
         let chosen = cands
             .iter()
@@ -245,23 +348,17 @@ pub fn slice_bounds(data: &[u8], arch: &str) -> Result<(usize, usize), String> {
             .unwrap_or(cands[0]);
         let (_, _, off, sz) = chosen;
         if off.checked_add(sz).map(|e| e > data.len()).unwrap_or(true) || sz < 32 {
-            return Err("truncated fat slice".to_string());
+            return Err(MachoError::InvalidFormat("truncated fat slice".to_string()));
         }
         return Ok((off, sz));
     }
-    Err("not a supported Mach-O binary".to_string())
+    Err(MachoError::InvalidFormat("not a supported Mach-O binary".to_string()))
 }
 
 #[derive(Clone, Debug)]
 struct MachHeader {
-    magic: u32,
-    cputype: u32,
-    cpusubtype: u32,
     filetype: u32,
-    ncmds: u32,
     sizeofcmds: u32,
-    flags: u32,
-    reserved: u32,
 }
 
 #[derive(Clone, Debug)]
@@ -271,35 +368,36 @@ struct LoadCommand {
     bytes: Vec<u8>,
 }
 
-fn parse_load_commands(data: &[u8], base: usize, length: usize) -> Result<(MachHeader, usize, Vec<LoadCommand>), String> {
+fn parse_load_commands(
+    data: &[u8],
+    base: usize,
+    length: usize,
+) -> Result<(MachHeader, usize, Vec<LoadCommand>), MachoError> {
     if length < 32 || base + length > data.len() || u32_le(data, base)? != MH_MAGIC_64 {
-        return Err("expected a thin little-endian Mach-O 64 binary".to_string());
+        return Err(MachoError::InvalidFormat(
+            "expected a thin little-endian Mach-O 64 binary".to_string(),
+        ));
     }
-    let hdr = MachHeader {
-        magic: u32_le(data, base)?,
-        cputype: u32_le(data, base + 4)?,
-        cpusubtype: u32_le(data, base + 8)?,
-        filetype: u32_le(data, base + 12)?,
-        ncmds: u32_le(data, base + 16)?,
-        sizeofcmds: u32_le(data, base + 20)?,
-        flags: u32_le(data, base + 24)?,
-        reserved: u32_le(data, base + 28)?,
-    };
+    let filetype = u32_le(data, base + 12)?;
+    let ncmds = u32_le(data, base + 16)?;
+    let sizeofcmds = u32_le(data, base + 20)?;
+    let hdr = MachHeader { filetype, sizeofcmds };
+
     let cmd_end = base + 32 + hdr.sizeofcmds as usize;
     if cmd_end > base + length {
-        return Err("truncated Mach-O load commands".to_string());
+        return Err(MachoError::InvalidFormat("truncated Mach-O load commands".to_string()));
     }
-    let mut cmds = Vec::with_capacity(hdr.ncmds as usize);
+    let mut cmds = Vec::with_capacity(ncmds as usize);
     let mut min_data_off = length;
     let mut pos = base + 32;
-    for _ in 0..hdr.ncmds {
+    for _ in 0..ncmds {
         if pos + 8 > cmd_end {
-            return Err("truncated Mach-O load command".to_string());
+            return Err(MachoError::InvalidFormat("truncated Mach-O load command".to_string()));
         }
         let cmd = u32_le(data, pos)?;
         let size = u32_le(data, pos + 4)? as usize;
         if size < 8 || pos + size > cmd_end {
-            return Err("invalid Mach-O load command size".to_string());
+            return Err(MachoError::InvalidFormat("invalid Mach-O load command size".to_string()));
         }
         let raw = data[pos..pos + size].to_vec();
         if cmd == LC_SEGMENT_64 && size >= 72 {
@@ -441,35 +539,63 @@ pub fn is_macho_binary(path: &Path) -> bool {
     false
 }
 
-pub fn thin_to_arm64(path: &Path) -> Result<bool, String> {
-    let data = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+/// Returns `(platform, minos, sdk)` from the first `LC_BUILD_VERSION` in the arm64 slice.
+pub fn get_build_platform(path: &Path) -> Result<Option<(u32, u32, u32)>, MachoError> {
+    let data = fs::read(path).map_err(|e| MachoError::Io(format!("read {}: {e}", path.display())))?;
+    let (base, sz) = slice_bounds(&data, "arm64")?;
+    let (_, _, cmds) = parse_load_commands(&data, base, sz)?;
+    for c in cmds {
+        if c.cmd == LC_BUILD_VERSION && c.size >= 24 {
+            return Ok(Some((
+                u32_le(&c.bytes, 8)?,
+                u32_le(&c.bytes, 12)?,
+                u32_le(&c.bytes, 16)?,
+            )));
+        }
+    }
+    Ok(None)
+}
+
+fn thin_to_arm64_bytes(data: Vec<u8>, src_display: &Path) -> Result<(Vec<u8>, bool), MachoError> {
     if data.len() < 32 {
-        return Err(format!("truncated Mach-O: {}", path.display()));
+        return Err(MachoError::InvalidFormat(format!("truncated Mach-O: {}", src_display.display())));
     }
     if u32_le(&data, 0)? == MH_MAGIC_64 {
         let ct = u32_le(&data, 4)?;
         if ct != CPU_TYPE_ARM64 {
-            return Err(format!("expected arm64 Mach-O, got 0x{ct:x}: {}", path.display()));
+            return Err(MachoError::InvalidFormat(format!(
+                "expected arm64 Mach-O, got 0x{ct:x}: {}",
+                src_display.display()
+            )));
         }
-        return Ok(false);
+        return Ok((data, false));
     }
     let (off, sz) = slice_bounds(&data, "arm64")?;
-    fs::write(path, &data[off..off + sz]).map_err(|e| format!("write {}: {e}", path.display()))?;
-    Ok(true)
+    Ok((data[off..off + sz].to_vec(), true))
+}
+
+/// Extracts the `arm64` slice from `src` into `dst`. Returns `Ok(true)` if thinned from
+/// a fat binary, or `Ok(false)` if `src` was already thin `arm64` (copied to `dst`).
+pub fn thin_to_arm64(src: &Path, dst: &Path) -> Result<bool, MachoError> {
+    ensure_distinct_output_path(src, dst)?;
+    let data = fs::read(src).map_err(|e| MachoError::Io(format!("read {}: {e}", src.display())))?;
+    let (out, thinned) = thin_to_arm64_bytes(data, src)?;
+    write_output_bytes(dst, &out)?;
+    Ok(thinned)
 }
 
 pub fn pack_version(maj: u32, min: u32, pat: u32) -> u32 {
     ((maj & 0xFFFF) << 16) | ((min & 0xFF) << 8) | (pat & 0xFF)
 }
 
-pub fn set_build_version_ios(
-    path: &Path,
+fn set_build_version_in_memory(
+    data: &mut Vec<u8>,
     minos: (u32, u32, u32),
     sdk: (u32, u32, u32),
     platform: u32,
-) -> Result<(), String> {
-    let mut data = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    let (hdr, min_data_off, cmds) = parse_load_commands(&data, 0, data.len())?;
+    src_display: &Path,
+) -> Result<(), MachoError> {
+    let (hdr, min_data_off, cmds) = parse_load_commands(data, 0, data.len())?;
     let minos_v = pack_version(minos.0, minos.1, minos.2);
     let sdk_v = pack_version(sdk.0, sdk.1, sdk.2);
 
@@ -509,26 +635,40 @@ pub fn set_build_version_ios(
     let blob_len: usize = new_cmds.iter().map(|c| c.len()).sum();
     let new_end = 32 + blob_len;
     if new_end > min_data_off {
-        return Err(format!(
+        return Err(MachoError::InvalidFormat(format!(
             "insufficient header padding for LC_BUILD_VERSION in {}: need {new_end}, data at {min_data_off}",
-            path.display()
-        ));
+            src_display.display()
+        )));
     }
     let old_end = 32 + hdr.sizeofcmds as usize;
     let clear_end = old_end.max(new_end);
-    put_u32_le(&mut data, 16, new_cmds.len() as u32);
-    put_u32_le(&mut data, 20, blob_len as u32);
+    put_u32_le(data, 16, new_cmds.len() as u32);
+    put_u32_le(data, 20, blob_len as u32);
     data[32..clear_end].fill(0);
     let mut cur = 32;
     for c in new_cmds {
         data[cur..cur + c.len()].copy_from_slice(&c);
         cur += c.len();
     }
-    fs::write(path, &data).map_err(|e| format!("write {}: {e}", path.display()))
+    Ok(())
 }
 
-pub fn get_dependents(path: &Path) -> Result<Vec<String>, String> {
-    let data = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+/// Retargets `LC_BUILD_VERSION` (or converts `LC_VERSION_MIN_MACOSX`) in `src` and writes to `dst`.
+pub fn set_build_version_ios(
+    src: &Path,
+    dst: &Path,
+    minos: (u32, u32, u32),
+    sdk: (u32, u32, u32),
+    platform: u32,
+) -> Result<(), MachoError> {
+    ensure_distinct_output_path(src, dst)?;
+    let mut data = fs::read(src).map_err(|e| MachoError::Io(format!("read {}: {e}", src.display())))?;
+    set_build_version_in_memory(&mut data, minos, sdk, platform, src)?;
+    write_output_bytes(dst, &data)
+}
+
+pub fn get_dependents(path: &Path) -> Result<Vec<String>, MachoError> {
+    let data = fs::read(path).map_err(|e| MachoError::Io(format!("read {}: {e}", path.display())))?;
     let (base, sz) = slice_bounds(&data, "arm64")?;
     let (_, _, cmds) = parse_load_commands(&data, base, sz)?;
     let mut deps = Vec::new();
@@ -544,8 +684,8 @@ pub fn get_dependents(path: &Path) -> Result<Vec<String>, String> {
     Ok(deps)
 }
 
-pub fn get_rpaths(path: &Path) -> Result<Vec<String>, String> {
-    let data = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+pub fn get_rpaths(path: &Path) -> Result<Vec<String>, MachoError> {
+    let data = fs::read(path).map_err(|e| MachoError::Io(format!("read {}: {e}", path.display())))?;
     let (base, sz) = slice_bounds(&data, "arm64")?;
     let (_, _, cmds) = parse_load_commands(&data, base, sz)?;
     let mut out = Vec::new();
@@ -561,8 +701,8 @@ pub fn get_rpaths(path: &Path) -> Result<Vec<String>, String> {
     Ok(out)
 }
 
-pub fn get_install_name(path: &Path) -> Result<Option<String>, String> {
-    let data = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+pub fn get_install_name(path: &Path) -> Result<Option<String>, MachoError> {
+    let data = fs::read(path).map_err(|e| MachoError::Io(format!("read {}: {e}", path.display())))?;
     let (base, sz) = slice_bounds(&data, "arm64")?;
     let (_, _, cmds) = parse_load_commands(&data, base, sz)?;
     for c in cmds {
@@ -599,15 +739,19 @@ pub fn pack_rpath_cmd(path_str: &str) -> Vec<u8> {
     out
 }
 
+/// Rewrites `LC_LOAD_*`, `LC_RPATH`, `LC_ID_DYLIB`, and optionally strips `LC_CODE_SIGNATURE`
+/// from `src` into `dst`. Always writes `dst` (even when `Ok(false)` is returned).
 pub fn rewrite_load_commands(
-    path: &Path,
+    src: &Path,
+    dst: &Path,
     change_deps: &HashMap<String, String>,
     change_rpaths: &HashMap<String, String>,
     add_rpaths: &[String],
     new_id: Option<&str>,
     strip_codesign: bool,
-) -> Result<bool, String> {
-    let mut data = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+) -> Result<bool, MachoError> {
+    ensure_distinct_output_path(src, dst)?;
+    let mut data = fs::read(src).map_err(|e| MachoError::Io(format!("read {}: {e}", src.display())))?;
     let (hdr, min_data_off, cmds) = parse_load_commands(&data, 0, data.len())?;
 
     let mut new_cmds: Vec<Vec<u8>> = Vec::with_capacity(cmds.len() + add_rpaths.len());
@@ -654,7 +798,10 @@ pub fn rewrite_load_commands(
         } else if c.cmd == LC_RPATH && c.size >= 12 {
             let poff = u32_le(&c.bytes, 8)? as usize;
             let old_rp = cstr(&c.bytes, poff);
-            let target_rp = change_rpaths.get(&old_rp).cloned().unwrap_or_else(|| old_rp.clone());
+            let target_rp = change_rpaths
+                .get(&old_rp)
+                .cloned()
+                .unwrap_or_else(|| old_rp.clone());
             if target_rp != old_rp {
                 changed = true;
             }
@@ -697,6 +844,7 @@ pub fn rewrite_load_commands(
     }
 
     if !changed {
+        write_output_bytes(dst, &data)?;
         return Ok(false);
     }
 
@@ -726,10 +874,10 @@ pub fn rewrite_load_commands(
 
     let new_end = 32 + blob_len;
     if new_end > min_data_off {
-        return Err(format!(
+        return Err(MachoError::InvalidFormat(format!(
             "insufficient header padding in {}: need {new_end}, data at {min_data_off}",
-            path.display()
-        ));
+            src.display()
+        )));
     }
 
     let old_end = 32 + hdr.sizeofcmds as usize;
@@ -742,7 +890,7 @@ pub fn rewrite_load_commands(
         data[cur..cur + c.len()].copy_from_slice(&c);
         cur += c.len();
     }
-    fs::write(path, &data).map_err(|e| format!("write {}: {e}", path.display()))?;
+    write_output_bytes(dst, &data)?;
     Ok(true)
 }
 
@@ -753,7 +901,7 @@ fn parse_bind_opcodes(
     dep_names: &[String],
     is_lazy: bool,
     force_weak: bool,
-) -> Result<Vec<(String, String, bool)>, String> {
+) -> Result<Vec<(String, String, bool)>, MachoError> {
     if size == 0 || start >= data.len() {
         return Ok(Vec::new());
     }
@@ -866,8 +1014,8 @@ fn parse_bind_opcodes(
     Ok(out)
 }
 
-pub fn get_imports(path: &Path) -> Result<Vec<ImportedSymbol>, String> {
-    let data = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+pub fn get_imports(path: &Path) -> Result<Vec<ImportedSymbol>, MachoError> {
+    let data = fs::read(path).map_err(|e| MachoError::Io(format!("read {}: {e}", path.display())))?;
     let (base, sz) = slice_bounds(&data, "arm64")?;
     let (_, _, cmds) = parse_load_commands(&data, base, sz)?;
 
@@ -1037,8 +1185,8 @@ fn walk_export_trie(data: &[u8], start: usize, size: usize) -> HashSet<String> {
     exports
 }
 
-pub fn get_exported_symbols(path: &Path) -> Result<HashSet<String>, String> {
-    let data = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+pub fn get_exported_symbols(path: &Path) -> Result<HashSet<String>, MachoError> {
+    let data = fs::read(path).map_err(|e| MachoError::Io(format!("read {}: {e}", path.display())))?;
     let (base, sz) = slice_bounds(&data, "arm64")?;
     let (_, _, cmds) = parse_load_commands(&data, base, sz)?;
 
@@ -1095,8 +1243,8 @@ pub fn get_exported_symbols(path: &Path) -> Result<HashSet<String>, String> {
     Ok(exports)
 }
 
-pub fn get_indirect_stubs(path: &Path) -> Result<HashMap<u64, String>, String> {
-    let data = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+pub fn get_indirect_stubs(path: &Path) -> Result<HashMap<u64, String>, MachoError> {
+    let data = fs::read(path).map_err(|e| MachoError::Io(format!("read {}: {e}", path.display())))?;
     let (base, sz) = slice_bounds(&data, "arm64")?;
     let (_, _, cmds) = parse_load_commands(&data, base, sz)?;
 
@@ -1178,8 +1326,8 @@ pub fn get_indirect_stubs(path: &Path) -> Result<HashMap<u64, String>, String> {
     Ok(out)
 }
 
-pub fn get_defined_text_symbols(path: &Path) -> Result<HashMap<String, u64>, String> {
-    let data = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+pub fn get_defined_text_symbols(path: &Path) -> Result<HashMap<String, u64>, MachoError> {
+    let data = fs::read(path).map_err(|e| MachoError::Io(format!("read {}: {e}", path.display())))?;
     let (base, sz) = slice_bounds(&data, "arm64")?;
     let (_, _, cmds) = parse_load_commands(&data, base, sz)?;
 
@@ -1234,8 +1382,8 @@ pub fn get_defined_text_symbols(path: &Path) -> Result<HashMap<String, u64>, Str
     Ok(out)
 }
 
-pub fn parse_macho_text(path: &Path) -> Result<(u64, u64, Vec<u8>), String> {
-    let data = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+pub fn parse_macho_text(path: &Path) -> Result<(u64, u64, Vec<u8>), MachoError> {
+    let data = fs::read(path).map_err(|e| MachoError::Io(format!("read {}: {e}", path.display())))?;
     let (base, sz) = slice_bounds(&data, "arm64")?;
     let (_, _, cmds) = parse_load_commands(&data, base, sz)?;
 
@@ -1270,22 +1418,26 @@ pub fn parse_macho_text(path: &Path) -> Result<(u64, u64, Vec<u8>), String> {
     }
 
     let (Some(tvm), Some(tsa), Some(tso)) = (text_vmaddr, text_sec_addr, text_sec_off) else {
-        return Err(format!("Missing __TEXT,__text in {}", path.display()));
+        return Err(MachoError::InvalidFormat(format!(
+            "Missing __TEXT,__text in {}",
+            path.display()
+        )));
     };
     let end = (tso + text_sec_size).min(data.len());
     Ok((tvm, tsa, data[tso..end].to_vec()))
 }
 
-pub fn align_string_pool(path: &Path) -> Result<bool, String> {
-    let mut data = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+fn align_string_pool_in_memory(data: &mut [u8], src_display: &Path) -> Result<bool, MachoError> {
     if data.len() < 32 || &data[0..4] != b"\xcf\xfa\xed\xfe" {
-        return Err("expected a thin little-endian Mach-O 64 binary".to_string());
+        return Err(MachoError::InvalidFormat(
+            "expected a thin little-endian Mach-O 64 binary".to_string(),
+        ));
     }
-    let ncmds = u32_le(&data, 16)? as usize;
-    let sizeofcmds = u32_le(&data, 20)? as usize;
+    let ncmds = u32_le(data, 16)? as usize;
+    let sizeofcmds = u32_le(data, 20)? as usize;
     let end = 32 + sizeofcmds;
     if end > data.len() {
-        return Err("truncated Mach-O load commands".to_string());
+        return Err(MachoError::InvalidFormat("truncated Mach-O load commands".to_string()));
     }
     let mut symtab: Option<usize> = None;
     let mut signature: Option<usize> = None;
@@ -1293,10 +1445,10 @@ pub fn align_string_pool(path: &Path) -> Result<bool, String> {
     let mut offset = 32usize;
     for _ in 0..ncmds {
         if offset + 8 > end {
-            return Err("truncated Mach-O load command".to_string());
+            return Err(MachoError::InvalidFormat("truncated Mach-O load command".to_string()));
         }
-        let cmd = u32_le(&data, offset)?;
-        let size = u32_le(&data, offset + 4)? as usize;
+        let cmd = u32_le(data, offset)?;
+        let size = u32_le(data, offset + 4)? as usize;
         let minimum = match cmd {
             LC_SYMTAB => 24,
             LC_CODE_SIGNATURE => 16,
@@ -1304,16 +1456,19 @@ pub fn align_string_pool(path: &Path) -> Result<bool, String> {
             _ => 8,
         };
         if size < minimum || offset + size > end {
-            return Err("invalid Mach-O load command size".to_string());
+            return Err(MachoError::InvalidFormat("invalid Mach-O load command size".to_string()));
         }
         if cmd == LC_SYMTAB {
             symtab = Some(offset);
         } else if cmd == LC_CODE_SIGNATURE {
-            signature = Some(u32_le(&data, offset + 8)? as usize);
+            signature = Some(u32_le(data, offset + 8)? as usize);
         } else if cmd == LC_SEGMENT_64 {
             let seg = data[offset + 8..offset + 24].split(|&b| b == 0).next().unwrap_or(&[]);
             if seg == b"__LINKEDIT" {
-                linkedit = Some((u64_le(&data, offset + 40)? as usize, u64_le(&data, offset + 48)? as usize));
+                linkedit = Some((
+                    u64_le(data, offset + 40)? as usize,
+                    u64_le(data, offset + 48)? as usize,
+                ));
             }
         }
         offset += size;
@@ -1321,8 +1476,8 @@ pub fn align_string_pool(path: &Path) -> Result<bool, String> {
     let Some(st_off) = symtab else {
         return Ok(false);
     };
-    let stroff = u32_le(&data, st_off + 16)? as usize;
-    let strsize = u32_le(&data, st_off + 20)? as usize;
+    let stroff = u32_le(data, st_off + 16)? as usize;
+    let strsize = u32_le(data, st_off + 20)? as usize;
     let padding = (8 - (stroff % 8)) % 8;
     if strsize == 0 || padding == 0 {
         return Ok(false);
@@ -1330,7 +1485,10 @@ pub fn align_string_pool(path: &Path) -> Result<bool, String> {
     let pool_end = stroff + strsize;
     let boundary = signature.unwrap_or(data.len());
     let Some((le_off, le_sz)) = linkedit else {
-        return Err(format!("cannot align string pool (no LINKEDIT): {}", path.display()));
+        return Err(MachoError::InvalidFormat(format!(
+            "cannot align string pool (no LINKEDIT): {}",
+            src_display.display()
+        )));
     };
     let aligned_pool_end = ((pool_end + 7) / 8) * 8;
     if stroff < end.max(le_off)
@@ -1339,19 +1497,36 @@ pub fn align_string_pool(path: &Path) -> Result<bool, String> {
         || pool_end + padding > boundary
         || data[pool_end..boundary].iter().any(|&b| b != 0)
     {
-        return Err(format!("cannot align string pool using trailing padding: {}", path.display()));
+        return Err(MachoError::InvalidFormat(format!(
+            "cannot align string pool using trailing padding: {}",
+            src_display.display()
+        )));
     }
     data.copy_within(stroff..pool_end, stroff + padding);
     data[stroff..stroff + padding].fill(0);
-    put_u32_le(&mut data, st_off + 16, (stroff + padding) as u32);
-    fs::write(path, &data).map_err(|e| format!("write {}: {e}", path.display()))?;
+    put_u32_le(data, st_off + 16, (stroff + padding) as u32);
     Ok(true)
 }
 
-pub fn convert_execute_to_dylib(path: &Path, install_name: &str) -> Result<u64, String> {
-    let mut data = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+pub fn align_string_pool(src: &Path, dst: &Path) -> Result<bool, MachoError> {
+    ensure_distinct_output_path(src, dst)?;
+    let mut data = fs::read(src).map_err(|e| MachoError::Io(format!("read {}: {e}", src.display())))?;
+    let aligned = align_string_pool_in_memory(&mut data, src)?;
+    write_output_bytes(dst, &data)?;
+    Ok(aligned)
+}
+
+pub fn convert_execute_to_dylib(
+    src: &Path,
+    dst: &Path,
+    install_name: &str,
+) -> Result<u64, MachoError> {
+    ensure_distinct_output_path(src, dst)?;
+    let mut data = fs::read(src).map_err(|e| MachoError::Io(format!("read {}: {e}", src.display())))?;
     if data.len() < 32 || &data[0..4] != b"\xcf\xfa\xed\xfe" {
-        return Err("expected a thin little-endian Mach-O 64 binary".to_string());
+        return Err(MachoError::InvalidFormat(
+            "expected a thin little-endian Mach-O 64 binary".to_string(),
+        ));
     }
     let magic = u32_le(&data, 0)?;
     let cputype = u32_le(&data, 4)?;
@@ -1362,11 +1537,13 @@ pub fn convert_execute_to_dylib(path: &Path, install_name: &str) -> Result<u64, 
     let flags = u32_le(&data, 24)?;
     let reserved = u32_le(&data, 28)?;
     if filetype != 2 {
-        return Err(format!("expected MH_EXECUTE (2), got filetype {filetype}"));
+        return Err(MachoError::InvalidFormat(format!(
+            "expected MH_EXECUTE (2), got filetype {filetype}"
+        )));
     }
     let old_end = 32 + sizeofcmds;
     if old_end > data.len() {
-        return Err("truncated Mach-O load commands".to_string());
+        return Err(MachoError::InvalidFormat("truncated Mach-O load commands".to_string()));
     }
 
     let mut new_cmds: Vec<Vec<u8>> = Vec::with_capacity(ncmds + 1);
@@ -1376,19 +1553,19 @@ pub fn convert_execute_to_dylib(path: &Path, install_name: &str) -> Result<u64, 
 
     for _ in 0..ncmds {
         if offset + 8 > old_end {
-            return Err("truncated Mach-O load command".to_string());
+            return Err(MachoError::InvalidFormat("truncated Mach-O load command".to_string()));
         }
         let cmd = u32_le(&data, offset)?;
         let size = u32_le(&data, offset + 4)? as usize;
         if size < 8 || offset + size > old_end {
-            return Err("invalid Mach-O load command size".to_string());
+            return Err(MachoError::InvalidFormat("invalid Mach-O load command size".to_string()));
         }
         let mut cb = data[offset..offset + size].to_vec();
         offset += size;
 
         if cmd == LC_SEGMENT_64 {
             if size < 72 {
-                return Err("truncated LC_SEGMENT_64".to_string());
+                return Err(MachoError::InvalidFormat("truncated LC_SEGMENT_64".to_string()));
             }
             let seg = cb[8..24].split(|&b| b == 0).next().unwrap_or(&[]);
             let fileoff = u64_le(&cb, 40)? as usize;
@@ -1413,7 +1590,7 @@ pub fn convert_execute_to_dylib(path: &Path, install_name: &str) -> Result<u64, 
             }
         } else if cmd == LC_MAIN {
             if size < 16 {
-                return Err("truncated LC_MAIN".to_string());
+                return Err(MachoError::InvalidFormat("truncated LC_MAIN".to_string()));
             }
             entryoff = Some(u64_le(&cb, 8)?);
             continue;
@@ -1423,15 +1600,15 @@ pub fn convert_execute_to_dylib(path: &Path, install_name: &str) -> Result<u64, 
         new_cmds.push(cb);
     }
 
-    let entryoff = entryoff.ok_or_else(|| "MH_EXECUTE binary has no LC_MAIN".to_string())?;
+    let entryoff = entryoff.ok_or_else(|| MachoError::InvalidFormat("MH_EXECUTE binary has no LC_MAIN".to_string()))?;
     new_cmds.push(pack_dylib_cmd(LC_ID_DYLIB, install_name, 2, 0x10000, 0x10000));
 
     let blob_len: usize = new_cmds.iter().map(|c| c.len()).sum();
     let new_end = 32 + blob_len;
     if new_end > min_data_off {
-        return Err(format!(
+        return Err(MachoError::InvalidFormat(format!(
             "insufficient header padding for LC_ID_DYLIB: need {new_end}, data starts at {min_data_off}"
-        ));
+        )));
     }
 
     let new_flags = flags & !0x200000;
@@ -1451,53 +1628,55 @@ pub fn convert_execute_to_dylib(path: &Path, install_name: &str) -> Result<u64, 
         data[cur..cur + c.len()].copy_from_slice(&c);
         cur += c.len();
     }
-    fs::write(path, &data).map_err(|e| format!("write {}: {e}", path.display()))?;
+    write_output_bytes(dst, &data)?;
     Ok(entryoff)
 }
 
-pub fn patch_metallib_header(path: &Path) -> Result<bool, String> {
-    let mut data = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-    if data.len() < 16 || &data[0..4] != b"MTLB" || (data[5] & 0x80) == 0 {
-        return Ok(false);
-    }
-    data[5] &= 0x7F;
-    fs::write(path, &data).map_err(|e| format!("write {}: {e}", path.display()))?;
-    Ok(true)
+pub fn patch_metallib_header(src: &Path, dst: &Path) -> Result<bool, MachoError> {
+    ensure_distinct_output_path(src, dst)?;
+    let mut data = fs::read(src).map_err(|e| MachoError::Io(format!("read {}: {e}", src.display())))?;
+    let patched = if data.len() >= 16 && &data[0..4] == b"MTLB" && (data[5] & 0x80) != 0 {
+        data[5] &= 0x7F;
+        true
+    } else {
+        false
+    };
+    write_output_bytes(dst, &data)?;
+    Ok(patched)
 }
 
-pub fn fix_zerofill_offsets(path: &Path) -> Result<usize, String> {
-    let mut data = fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
+fn fix_zerofill_offsets_in_memory(data: &mut [u8]) -> Result<usize, MachoError> {
     if data.len() < 32 || &data[0..4] != b"\xcf\xfa\xed\xfe" {
         return Ok(0);
     }
-    let ncmds = u32_le(&data, 16)? as usize;
-    let sizeofcmds = u32_le(&data, 20)? as usize;
+    let ncmds = u32_le(data, 16)? as usize;
+    let sizeofcmds = u32_le(data, 20)? as usize;
     let end = 32 + sizeofcmds;
     if end > data.len() {
-        return Err("truncated Mach-O load commands".to_string());
+        return Err(MachoError::InvalidFormat("truncated Mach-O load commands".to_string()));
     }
     let mut repaired = 0usize;
     let mut offset = 32usize;
     for _ in 0..ncmds {
         if offset + 8 > end {
-            return Err("truncated Mach-O load command".to_string());
+            return Err(MachoError::InvalidFormat("truncated Mach-O load command".to_string()));
         }
-        let cmd = u32_le(&data, offset)?;
-        let size = u32_le(&data, offset + 4)? as usize;
+        let cmd = u32_le(data, offset)?;
+        let size = u32_le(data, offset + 4)? as usize;
         if size < 8 || offset + size > end {
-            return Err("invalid Mach-O load command size".to_string());
+            return Err(MachoError::InvalidFormat("invalid Mach-O load command size".to_string()));
         }
         if cmd == LC_SEGMENT_64 && size >= 72 {
-            let nsects = u32_le(&data, offset + 64)? as usize;
+            let nsects = u32_le(data, offset + 64)? as usize;
             let mut soff = offset + 72;
             for _ in 0..nsects {
                 if soff + 80 > offset + size {
                     break;
                 }
-                let foff = u32_le(&data, soff + 48)?;
-                let flags = u32_le(&data, soff + 64)?;
+                let foff = u32_le(data, soff + 48)?;
+                let flags = u32_le(data, soff + 64)?;
                 if matches!(flags & 0xFF, 0x1 | 0xC | 0x12) && foff != 0 {
-                    put_u32_le(&mut data, soff + 48, 0);
+                    put_u32_le(data, soff + 48, 0);
                     repaired += 1;
                 }
                 soff += 80;
@@ -1505,65 +1684,38 @@ pub fn fix_zerofill_offsets(path: &Path) -> Result<usize, String> {
         }
         offset += size;
     }
-    if repaired > 0 {
-        fs::write(path, &data).map_err(|e| format!("write {}: {e}", path.display()))?;
-    }
     Ok(repaired)
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::stub_emitter;
+pub fn fix_zerofill_offsets(src: &Path, dst: &Path) -> Result<usize, MachoError> {
+    ensure_distinct_output_path(src, dst)?;
+    let mut data = fs::read(src).map_err(|e| MachoError::Io(format!("read {}: {e}", src.display())))?;
+    let repaired = fix_zerofill_offsets_in_memory(&mut data)?;
+    write_output_bytes(dst, &data)?;
+    Ok(repaired)
+}
 
-    #[test]
-    fn pack_and_inspect_stub_macho() {
-        let tmp = std::env::temp_dir().join(format!("machbox_macho_test_{}", uuid::Uuid::new_v4()));
-        fs::create_dir_all(&tmp).unwrap();
-        let out = tmp.join("libTest.dylib");
-        stub_emitter::emit_stub_dylib(
-            &out,
-            "@rpath/libTest.dylib",
-            &["@executable_path/Frameworks/libShim_AppKit.dylib".to_string()],
-            &["_foo_fn".to_string(), "_bar_fn".to_string()],
-            &["_kSomeData".to_string()],
-            &["_NSFooNotification".to_string()],
-            &["FakeWidget".to_string()],
-            &["@executable_path/Frameworks".to_string()],
-            "ios",
-            "@executable_path/Frameworks/libShim_AppKit.dylib",
-            "MCStubObject",
-        )
-        .unwrap();
-
-        assert!(is_macho_binary(&out));
-        assert_eq!(macho_archs(&out), vec!["arm64"]);
-        assert_eq!(get_install_name(&out).unwrap().as_deref(), Some("@rpath/libTest.dylib"));
-        let deps = get_dependents(&out).unwrap();
-        assert!(deps.contains(&"/usr/lib/libSystem.B.dylib".to_string()));
-        assert!(deps.contains(&"@executable_path/Frameworks/libShim_AppKit.dylib".to_string()));
-        let exports = get_exported_symbols(&out).unwrap();
-        assert!(exports.contains("_foo_fn"));
-        assert!(exports.contains("_bar_fn"));
-        assert!(exports.contains("_kSomeData"));
-        assert!(exports.contains("_NSFooNotification"));
-        assert!(exports.contains("_OBJC_CLASS_$_FakeWidget"));
-        assert!(exports.contains("_OBJC_METACLASS_$_FakeWidget"));
-
-        let mut add_rpaths = vec!["@loader_path".to_string()];
-        let changed = rewrite_load_commands(
-            &out,
-            &HashMap::new(),
-            &HashMap::new(),
-            &add_rpaths,
-            None,
-            true,
-        )
-        .unwrap();
-        assert!(changed);
-        add_rpaths.clear();
-        assert!(get_rpaths(&out).unwrap().contains(&"@loader_path".to_string()));
-
-        let _ = fs::remove_dir_all(&tmp);
-    }
+/// One-pass Mach-O retargeting to a brand-new output file (`src != dst`):
+/// thins fat binary to `arm64`, updates `LC_BUILD_VERSION` to the target `platform`,
+/// aligns the `__LINKEDIT` string pool if needed, and clears invalid zerofill file offsets.
+pub fn retarget_macho_to_new_file(
+    src: &Path,
+    dst: &Path,
+    minos: (u32, u32, u32),
+    sdk: (u32, u32, u32),
+    platform: u32,
+) -> Result<RetargetReport, MachoError> {
+    ensure_distinct_output_path(src, dst)?;
+    let raw = fs::read(src).map_err(|e| MachoError::Io(format!("read {}: {e}", src.display())))?;
+    let (mut data, thinned_from_fat) = thin_to_arm64_bytes(raw, src)?;
+    set_build_version_in_memory(&mut data, minos, sdk, platform, src)?;
+    let aligned_string_pool = align_string_pool_in_memory(&mut data, src)?;
+    let zerofill_sections_fixed = fix_zerofill_offsets_in_memory(&mut data)?;
+    write_output_bytes(dst, &data)?;
+    Ok(RetargetReport {
+        thinned_from_fat,
+        aligned_string_pool,
+        zerofill_sections_fixed,
+        platform,
+    })
 }

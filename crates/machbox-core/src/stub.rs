@@ -1,3 +1,5 @@
+//! Minimal ARM64 Mach-O stub dylib emitter with new-inode safety guard.
+
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs;
 use std::path::Path;
@@ -5,8 +7,8 @@ use std::path::Path;
 use uuid::Uuid;
 
 use crate::macho::{
-    pack_dylib_cmd, pack_rpath_cmd, pack_version, CPU_TYPE_ARM64, LC_BUILD_VERSION, LC_DYSYMTAB,
-    LC_DYLD_INFO_ONLY, LC_ID_DYLIB, LC_LOAD_DYLIB, LC_REEXPORT_DYLIB, LC_SEGMENT_64, LC_SYMTAB,
+    pack_dylib_cmd, pack_rpath_cmd, pack_version, MachoError, CPU_TYPE_ARM64, LC_BUILD_VERSION,
+    LC_DYSYMTAB, LC_DYLD_INFO_ONLY, LC_ID_DYLIB, LC_LOAD_DYLIB, LC_REEXPORT_DYLIB, LC_SYMTAB,
     LC_UUID, MH_MAGIC_64,
 };
 
@@ -16,6 +18,7 @@ const MH_NOUNDEFS: u32 = 0x1;
 const MH_DYLDLINK: u32 = 0x4;
 const MH_TWOLEVEL: u32 = 0x80;
 const MH_NO_REEXPORTED_DYLIBS: u32 = 0x100000;
+const LC_SEGMENT_64: u32 = 0x19;
 
 #[inline]
 fn align(v: usize, a: usize) -> usize {
@@ -267,6 +270,9 @@ fn encode_export_trie(exports: &BTreeMap<String, u64>) -> Vec<u8> {
     blob
 }
 
+/// Emits a thin `arm64` stub `.dylib` at `out_path`.
+/// Refuses to overwrite an existing file (`MachoError::InPlaceWriteForbidden`) to preserve
+/// iOS XNU UBC vnode code-signature cache integrity.
 pub fn emit_stub_dylib(
     out_path: &Path,
     install_name: &str,
@@ -279,9 +285,18 @@ pub fn emit_stub_dylib(
     platform: &str,
     objc_super_lib: &str,
     objc_super_class: &str,
-) -> Result<(), String> {
+) -> Result<(), MachoError> {
+    if out_path.exists() {
+        return Err(MachoError::InPlaceWriteForbidden {
+            src: out_path.to_path_buf(),
+            dst: out_path.to_path_buf(),
+        });
+    }
     if let Some(parent) = out_path.parent() {
-        fs::create_dir_all(parent).map_err(|e| format!("create_dir_all {}: {e}", parent.display()))?;
+        if !parent.as_os_str().is_empty() {
+            fs::create_dir_all(parent)
+                .map_err(|e| MachoError::Io(format!("create_dir_all {}: {e}", parent.display())))?;
+        }
     }
 
     let funcs: Vec<String> = functions
@@ -834,11 +849,11 @@ pub fn emit_stub_dylib(
 
     let lc_blob: Vec<u8> = lc_list.iter().flat_map(|v| v.iter().copied()).collect();
     if 32 + lc_blob.len() > text_off {
-        return Err(format!(
+        return Err(MachoError::InvalidFormat(format!(
             "load commands overflowed header padding: {} > {}",
             32 + lc_blob.len(),
             text_off
-        ));
+        )));
     }
 
     let mut flags = MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL;
@@ -879,5 +894,6 @@ pub fn emit_stub_dylib(
     let lf = linkedit_fileoff as usize;
     out_buf[lf..lf + linkedit_filesize].copy_from_slice(&le_buf);
 
-    fs::write(out_path, &out_buf).map_err(|e| format!("write {}: {e}", out_path.display()))
+    fs::write(out_path, &out_buf)
+        .map_err(|e| MachoError::Io(format!("write {}: {e}", out_path.display())))
 }

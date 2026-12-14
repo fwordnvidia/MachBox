@@ -21,11 +21,33 @@ import macho  # noqa: E402
 SDK = gap.get_sdk_path()
 
 
-def run(*cmd):
-    r = subprocess.run(cmd, capture_output=True, text=True)
+def run(*cmd, cwd=None, env=None):
+    r = subprocess.run(cmd, capture_output=True, text=True, cwd=cwd, env=env)
     if r.returncode:
         sys.exit(f"FAILED: {' '.join(cmd[:8])}...\n{r.stderr[-3000:]}")
     return r.stdout
+
+
+def ensure_machbox_core_lib(simulator: bool) -> str:
+    """Build (or reuse) the Rust machbox-core static library for iOS device/simulator."""
+    rust_target = "aarch64-apple-ios-sim" if simulator else "aarch64-apple-ios"
+    env = os.environ.copy()
+    env.setdefault("IPHONEOS_DEPLOYMENT_TARGET", "17.0")
+    run(
+        "cargo",
+        "build",
+        "-p",
+        "machbox-core",
+        "--target",
+        rust_target,
+        "--release",
+        cwd=ROOT,
+        env=env,
+    )
+    lib_path = os.path.join(ROOT, "target", rust_target, "release", "libmachbox_core.a")
+    if not os.path.isfile(lib_path):
+        sys.exit(f"FAILED: expected static library at {lib_path}")
+    return lib_path
 
 
 def overrides(name):
@@ -165,11 +187,14 @@ def main():
         "-o", cxx_alloc_o,
     )
 
+    machbox_core_lib = ensure_machbox_core_lib(a.simulator)
+
     exe_path = os.path.join(out, "MacContainer")
     run(
         "xcrun", "-sdk", sdk_name, "clang", "-fobjc-arc", "-target", target_triple,
         "-O2", "-Wall", "-Werror",
         "-I", CONTAINER_DIR,
+        "-I", os.path.join(CONTAINER_DIR, "include"),
         os.path.join(CONTAINER_DIR, "main.m"),
         os.path.join(CONTAINER_DIR, "cloud_saves.m"),
         os.path.join(CONTAINER_DIR, "lan_import.m"),
@@ -178,6 +203,7 @@ def main():
         os.path.join(CONTAINER_DIR, "ui_components.m"),
         os.path.join(CONTAINER_DIR, "selfsign.c"),
         cxx_alloc_o,
+        machbox_core_lib,
         "-Wl,-export_dynamic",
         "-Wl,-rpath,@executable_path/Frameworks",
         os.path.join(fw_dir, "libShim_AppKit.dylib"),
@@ -185,6 +211,8 @@ def main():
         os.path.join(fw_dir, "libShim_libSystem.dylib"),
         "-lc++",
         "-lz",
+        "-lSystem",
+        "-lresolv",
         "-framework", "Foundation", "-framework", "UIKit", "-framework", "CoreGraphics", "-framework", "Security",
         "-framework", "UniformTypeIdentifiers", "-framework", "QuartzCore",
         "-framework", "Metal", *([] if a.simulator else ["-framework", "MetalFX"]), "-framework", "GameController",

@@ -16,3 +16,4 @@ env.local.sh
 *.log
 desktop/src-tauri/target/
 desktop/src-tauri/gen/
+/target/

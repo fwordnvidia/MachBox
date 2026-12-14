@@ -1,4 +1,10 @@
-"""Pure-Python Mach-O parser, rewriter, thin/retag/inspect helpers, and metallib repair."""
+"""[FROZEN IN v0.4.0] Pure-Python Mach-O parser, rewriter, thin/retag/inspect helpers, and metallib repair.
+
+NOTE: Starting in MachBox v0.4.0, `crates/machbox-core` (`crates/machbox-core/src/macho.rs`)
+is the single production source of truth for both desktop and iOS. This Python module is frozen
+for historical regression tests and offline tooling only; new features and rules must go into
+`crates/machbox-core`.
+"""
 import os
 import struct
 from pathlib import Path

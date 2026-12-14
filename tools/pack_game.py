@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Pack a macOS arm64 .app into a portable MacContainer game package (zero-Xcode pure Python)."""
+"""[FROZEN IN v0.4.0] Pack a macOS arm64 .app into a portable MacContainer game package (zero-Xcode pure Python).
+
+NOTE: Starting in MachBox v0.4.0, `crates/machbox-core` (`crates/machbox-core/src/repack.rs`)
+is the single production source of truth for both desktop and iOS. This Python script is frozen
+for CI smoke checks and historical regression tests only; new rules must go into `crates/machbox-core`.
+"""
 import argparse
 import concurrent.futures
 import json

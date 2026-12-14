@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""Multi-layer game engine, architecture, graphics API, and anti-cheat inspector (Phase 0).
+"""[FROZEN IN v0.4.0] Multi-layer game engine, architecture, graphics API, and anti-cheat inspector (Phase 0).
+
+NOTE: Starting in MachBox v0.4.0, `crates/machbox-core` (`crates/machbox-core/src/inspector.rs`)
+is the single production source of truth for L0-L5 classification and engine detection across
+desktop and iOS. This Python script is frozen for historical regression tests only; new engine
+rules must be implemented in `crates/machbox-core`.
 
 Supports:
 1. Instant offline lookup via bundled tools/compat_index.json.xz.

@@ -20,6 +20,11 @@ jobs:
       - name: Run unit test suite
         run: python3 -m unittest discover -s tools -p 'test_*.py' -v
 
+      - name: Install iOS Rust target & build libmachbox_core.a
+        run: |
+          rustup target add aarch64-apple-ios
+          IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo build -p machbox-core --target aarch64-apple-ios --release
+
       - name: Build unsigned iPad & iPhone IPAs (-Wall -Werror)
         run: |
           mkdir -p build/ci
@@ -72,5 +77,7 @@ jobs:
       - name: Check Python syntax on desktop tools
         run: python3 -m py_compile companion/maccontainer_companion.py tools/store_fetcher.py tools/auto_resign.py tools/updater.py || python -m py_compile companion/maccontainer_companion.py tools/store_fetcher.py tools/auto_resign.py tools/updater.py
 
-      - name: Check & test Tauri 2.0 Rust desktop shell
-        run: cargo test --manifest-path desktop/src-tauri/Cargo.toml
+      - name: Check & test Cargo workspace (machbox-core + Tauri desktop shell)
+        run: |
+          cargo check -p machbox-core
+          cargo test --workspace

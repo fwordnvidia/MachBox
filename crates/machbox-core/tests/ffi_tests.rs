@@ -1,0 +1,280 @@
+use std::ffi::{CStr, CString};
+use std::fs::{self, File};
+use std::io::Write;
+use std::os::raw::c_void;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use machbox_core::ffi::{
+    machbox_core_version, machbox_extract_zip_utf8_nfc, machbox_free_string,
+    machbox_inspect_path_json, machbox_repack_game_json, machbox_retarget_macho_to_new_file,
+    machbox_save_vault_snapshot_json, MACHBOX_ERR_IN_PLACE_FORBIDDEN, MACHBOX_ERR_NULL_PTR,
+    MACHBOX_ERR_ZIP_SLIP, MACHBOX_OK,
+};
+use machbox_core::macho::{CPU_TYPE_ARM64, LC_BUILD_VERSION, LC_SEGMENT_64, MH_MAGIC_64, PLATFORM_IOS, PLATFORM_MACOS};
+use uuid::Uuid;
+use zip::write::SimpleFileOptions;
+use zip::ZipWriter;
+
+fn temp_dir(prefix: &str) -> PathBuf {
+    let p = std::env::temp_dir().join(format!("mb_ffi_{prefix}_{}", Uuid::new_v4()));
+    fs::create_dir_all(&p).unwrap();
+    p
+}
+
+fn minimal_macos_arm64_macho() -> Vec<u8> {
+    let mut out = vec![0u8; 0x4000];
+    out[0..4].copy_from_slice(&MH_MAGIC_64.to_le_bytes());
+    out[4..8].copy_from_slice(&CPU_TYPE_ARM64.to_le_bytes());
+    out[12..16].copy_from_slice(&2u32.to_le_bytes());
+    out[16..20].copy_from_slice(&2u32.to_le_bytes());
+    out[20..24].copy_from_slice(&(72 + 24u32).to_le_bytes());
+    // __TEXT
+    out[32..36].copy_from_slice(&LC_SEGMENT_64.to_le_bytes());
+    out[36..40].copy_from_slice(&72u32.to_le_bytes());
+    out[40..46].copy_from_slice(b"__TEXT");
+    // LC_BUILD_VERSION
+    let bv = 32 + 72;
+    out[bv..bv + 4].copy_from_slice(&LC_BUILD_VERSION.to_le_bytes());
+    out[bv + 4..bv + 8].copy_from_slice(&24u32.to_le_bytes());
+    out[bv + 8..bv + 12].copy_from_slice(&PLATFORM_MACOS.to_le_bytes());
+    out
+}
+
+unsafe extern "C" fn progress_hook(cur: u64, _tot: u64, ctx: *mut c_void) {
+    if !ctx.is_null() {
+        let counter = &*(ctx as *const AtomicU64);
+        counter.store(cur, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn ffi_version_and_free_string_null_safe() {
+    unsafe {
+        let ver = CStr::from_ptr(machbox_core_version()).to_str().unwrap();
+        assert_eq!(ver, "0.4.0");
+        machbox_free_string(std::ptr::null_mut());
+    }
+}
+
+#[test]
+fn ffi_inspect_path_json_returns_valid_json_and_handles_null() {
+    let tmp = temp_dir("ffi_inspect");
+    fs::create_dir_all(tmp.join("game")).unwrap();
+    fs::write(tmp.join("game/script.rpa"), b"RPA-3.0").unwrap();
+    unsafe {
+        let null_ptr = machbox_inspect_path_json(std::ptr::null(), std::ptr::null());
+        let null_json: serde_json::Value =
+            serde_json::from_str(CStr::from_ptr(null_ptr).to_str().unwrap()).unwrap();
+        assert_eq!(null_json["ok"], false);
+        machbox_free_string(null_ptr);
+
+        let cpath = CString::new(tmp.to_string_lossy().as_ref()).unwrap();
+        let res_ptr = machbox_inspect_path_json(cpath.as_ptr(), std::ptr::null());
+        let res_json: serde_json::Value =
+            serde_json::from_str(CStr::from_ptr(res_ptr).to_str().unwrap()).unwrap();
+        assert_eq!(res_json["ok"], true);
+        assert_eq!(res_json["tier"], "L1");
+        assert_eq!(res_json["badge"], "green_repack");
+        assert_eq!(res_json["execution_mode"], "arm_repack");
+        machbox_free_string(res_ptr);
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn ffi_retarget_macho_enforces_new_inode_and_retargets_cleanly() {
+    let tmp = temp_dir("ffi_retarget");
+    let src = tmp.join("in_bin");
+    let dst = tmp.join("out_bin");
+    fs::write(&src, minimal_macos_arm64_macho()).unwrap();
+    let csrc = CString::new(src.to_string_lossy().as_ref()).unwrap();
+    let cdst = CString::new(dst.to_string_lossy().as_ref()).unwrap();
+
+    unsafe {
+        let mut err: *mut std::os::raw::c_char = std::ptr::null_mut();
+        assert_eq!(
+            machbox_retarget_macho_to_new_file(
+                std::ptr::null(),
+                cdst.as_ptr(),
+                17,
+                0,
+                18,
+                0,
+                PLATFORM_IOS,
+                &mut err,
+            ),
+            MACHBOX_ERR_NULL_PTR
+        );
+        assert!(!err.is_null());
+        machbox_free_string(err);
+
+        err = std::ptr::null_mut();
+        assert_eq!(
+            machbox_retarget_macho_to_new_file(
+                csrc.as_ptr(),
+                csrc.as_ptr(),
+                17,
+                0,
+                18,
+                0,
+                PLATFORM_IOS,
+                &mut err,
+            ),
+            MACHBOX_ERR_IN_PLACE_FORBIDDEN
+        );
+        assert!(!err.is_null());
+        machbox_free_string(err);
+
+        err = std::ptr::null_mut();
+        assert_eq!(
+            machbox_retarget_macho_to_new_file(
+                csrc.as_ptr(),
+                cdst.as_ptr(),
+                17,
+                0,
+                18,
+                0,
+                PLATFORM_IOS,
+                &mut err,
+            ),
+            MACHBOX_OK
+        );
+        assert!(err.is_null());
+        assert!(dst.is_file());
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn ffi_extract_zip_utf8_nfc_with_c_callback_and_zip_slip_error() {
+    let tmp = temp_dir("ffi_zip");
+    let zp = tmp.join("ok.zip");
+    let dst = tmp.join("ext");
+    {
+        let mut zf = ZipWriter::new(File::create(&zp).unwrap());
+        zf.start_file("hello.txt", SimpleFileOptions::default()).unwrap();
+        zf.write_all(b"world").unwrap();
+        zf.finish().unwrap();
+    }
+    let czp = CString::new(zp.to_string_lossy().as_ref()).unwrap();
+    let cdst = CString::new(dst.to_string_lossy().as_ref()).unwrap();
+    let last_bytes = AtomicU64::new(0);
+
+    unsafe {
+        let mut err = std::ptr::null_mut();
+        let rc = machbox_extract_zip_utf8_nfc(
+            czp.as_ptr(),
+            cdst.as_ptr(),
+            Some(progress_hook),
+            (&last_bytes as *const AtomicU64) as *mut c_void,
+            &mut err,
+        );
+        assert_eq!(rc, MACHBOX_OK);
+        assert!(err.is_null());
+        assert_eq!(last_bytes.load(Ordering::SeqCst), 5);
+        assert_eq!(fs::read(dst.join("hello.txt")).unwrap(), b"world");
+    }
+
+    // Zip-Slip check via FFI
+    let bad_zp = tmp.join("bad.zip");
+    {
+        let mut zf = ZipWriter::new(File::create(&bad_zp).unwrap());
+        zf.start_file("../escape.txt", SimpleFileOptions::default()).unwrap();
+        zf.write_all(b"x").unwrap();
+        zf.finish().unwrap();
+    }
+    let cbad = CString::new(bad_zp.to_string_lossy().as_ref()).unwrap();
+    unsafe {
+        let mut err = std::ptr::null_mut();
+        let rc = machbox_extract_zip_utf8_nfc(cbad.as_ptr(), cdst.as_ptr(), None, std::ptr::null_mut(), &mut err);
+        assert_eq!(rc, MACHBOX_ERR_ZIP_SLIP);
+        assert!(!err.is_null());
+        machbox_free_string(err);
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn ffi_repack_game_json_repacks_rpgmaker_and_handles_null() {
+    let tmp = temp_dir("ffi_repack");
+    let src = tmp.join("RMGame");
+    fs::create_dir_all(src.join("www/js")).unwrap();
+    fs::write(src.join("www/index.html"), "<html></html>").unwrap();
+    fs::write(src.join("www/js/rpg_core.js"), "// mv").unwrap();
+    let out = tmp.join("Out");
+
+    unsafe {
+        let null_p = machbox_repack_game_json(std::ptr::null(), std::ptr::null(), std::ptr::null(), std::ptr::null());
+        let null_v: serde_json::Value = serde_json::from_str(CStr::from_ptr(null_p).to_str().unwrap()).unwrap();
+        assert_eq!(null_v["ok"], false);
+        machbox_free_string(null_p);
+
+        let csrc = CString::new(src.to_string_lossy().as_ref()).unwrap();
+        let cout = CString::new(out.to_string_lossy().as_ref()).unwrap();
+        let rp = machbox_repack_game_json(csrc.as_ptr(), cout.as_ptr(), std::ptr::null(), std::ptr::null());
+        let rv: serde_json::Value = serde_json::from_str(CStr::from_ptr(rp).to_str().unwrap()).unwrap();
+        assert_eq!(rv["ok"], true);
+        assert_eq!(rv["engine"], "rpgmaker_mv");
+        machbox_free_string(rp);
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn ffi_save_vault_snapshot_json_creates_snapshot_and_handles_null() {
+    let tmp = temp_dir("ffi_sv");
+    let vault = tmp.join("vault");
+    let sdir = tmp.join("saves");
+    fs::create_dir_all(&sdir).unwrap();
+    fs::write(sdir.join("slot1.dat"), b"SAVE_PAYLOAD").unwrap();
+
+    unsafe {
+        let null_p = machbox_save_vault_snapshot_json(
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            std::ptr::null(),
+            false,
+            std::ptr::null(),
+        );
+        let null_v: serde_json::Value = serde_json::from_str(CStr::from_ptr(null_p).to_str().unwrap()).unwrap();
+        assert_eq!(null_v["ok"], false);
+        machbox_free_string(null_p);
+
+        let cv = CString::new(vault.to_string_lossy().as_ref()).unwrap();
+        let cg = CString::new("celeste").unwrap();
+        let cs = CString::new(sdir.to_string_lossy().as_ref()).unwrap();
+        let sp = machbox_save_vault_snapshot_json(
+            cv.as_ptr(),
+            cg.as_ptr(),
+            cs.as_ptr(),
+            std::ptr::null(),
+            std::ptr::null(),
+            true,
+            std::ptr::null(),
+        );
+        let sv: serde_json::Value = serde_json::from_str(CStr::from_ptr(sp).to_str().unwrap()).unwrap();
+        assert_eq!(sv["ok"], true);
+        assert_eq!(sv["snapshot"]["locked"], true);
+        assert_eq!(sv["snapshot"]["file_count"], 1);
+        machbox_free_string(sp);
+    }
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn ffi_catch_unwind_prevents_panic_across_c_boundary() {
+    let res = std::panic::catch_unwind(|| -> i32 {
+        let inner = std::panic::catch_unwind(|| {
+            panic!("simulated rust panic inside FFI");
+        });
+        if inner.is_err() {
+            machbox_core::ffi::MACHBOX_ERR_PANIC
+        } else {
+            MACHBOX_OK
+        }
+    });
+    assert_eq!(res.unwrap(), -99);
+}

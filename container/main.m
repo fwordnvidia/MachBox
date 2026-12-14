@@ -14,12 +14,16 @@
 #import <zlib.h>
 
 #include "selfsign.h"
+#include "machbox_core.h"
 #import "cloud_saves.h"
 #import "lan_import.h"
 #import "gamepad_nav.h"
 #import "game_artwork.h"
 #import "ui_components.h"
 #import "mc_i18n.h"
+
+#define SURROUND_AUDIO_PROBE_EMBEDDED 1
+#include "../tools/surround_audio_probe.c"
 
 extern void ShimLibSystemConfigureGame(const char *macRoot, const char *exeName,
                                        NSDictionary<NSString *, NSString *> *redirects,
@@ -1572,6 +1576,47 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [self openSaveVaultForSelectedGame];
         });
+    }
+
+    static BOOL probeRan;
+    const char *probeChEnv = getenv("MC_SURROUND_PROBE_CHANNELS");
+    if (probeChEnv && probeChEnv[0] && !probeRan) {
+        probeRan = YES;
+        uint32_t probeCh = (uint32_t)strtoul(probeChEnv, NULL, 10);
+        const char *probeSecEnv = getenv("MC_SURROUND_PROBE_SECONDS");
+        double probeSec = (probeSecEnv && probeSecEnv[0]) ? fmax(1.0, strtod(probeSecEnv, NULL)) : 7.0;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSString *auPath = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Frameworks/libShim_AudioUnit.dylib"];
+            void *auHandle = dlopen(auPath.UTF8String, RTLD_NOW | RTLD_LOCAL);
+            void (*prepFn)(void) = auHandle ? (void (*)(void))dlsym(auHandle, "ShimAudioPrepareSessionForGuestLaunch") : NULL;
+            if (prepFn) {
+                prepFn();
+            } else if (&ShimAudioPrepareSessionForGuestLaunch != NULL) {
+                ShimAudioPrepareSessionForGuestLaunch();
+            }
+            int rc = surround_audio_probe_run_with_handle(auHandle, probeCh, probeSec);
+            NSLog(@"SHIM SURROUND_PROBE completed channels=%u seconds=%.1f rc=%d", probeCh, probeSec, rc);
+        });
+    }
+
+    const char *perGameCapEnv = getenv("MC_SET_PER_GAME_CAP");
+    if (perGameCapEnv && perGameCapEnv[0]) {
+        NSString *spec = @(perGameCapEnv);
+        NSRange colon = [spec rangeOfString:@":"];
+        if (colon.location != NSNotFound && colon.location > 0) {
+            NSString *gid = [spec substringToIndex:colon.location];
+            NSString *capVal = [spec substringFromIndex:colon.location + 1];
+            NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+            NSMutableDictionary *map = [[ud dictionaryForKey:@"MCPerGameFrameCaps"] mutableCopy] ?: [NSMutableDictionary new];
+            if ([capVal isEqualToString:@"clear"] || [capVal isEqualToString:@"auto"]) {
+                [map removeObjectForKey:gid];
+            } else if (capVal.length > 0) {
+                map[gid] = capVal;
+            }
+            [ud setObject:map forKey:@"MCPerGameFrameCaps"];
+            [ud synchronize];
+            NSLog(@"MC per-game cap updated game=%@ cap=%@", gid, capVal);
+        }
     }
 
     static BOOL autoRan;
@@ -3215,6 +3260,7 @@ configurationForConnectingSceneSession:(UISceneSession *)connectingSceneSession
 
 int main(int argc, char *argv[]) {
     @autoreleasepool {
+        NSLog(@"MC machbox-core v%s ready", machbox_core_version());
         MCSaveDetectUncleanPreviousSessionOnBoot();
         NSString *pendingPath = MCPendingLaunchPath();
         if ([NSFileManager.defaultManager fileExistsAtPath:pendingPath]) {

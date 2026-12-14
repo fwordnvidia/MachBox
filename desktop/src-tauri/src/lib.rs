@@ -11,16 +11,12 @@ use tauri::{AppHandle, Emitter, Manager, RunEvent, State, WindowEvent};
 mod device;
 mod engine_inspector;
 mod engine_repack;
-mod gap;
 mod jobs;
-mod macho;
 mod pack_game;
 mod paths;
 mod resign;
 mod save_vault;
-mod scan_reservations;
 mod store_fetcher;
-mod stub_emitter;
 mod updater;
 
 use engine_inspector::CompatIndex;

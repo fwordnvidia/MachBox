@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Phase 1 L1 Zero-JIT Engine Repacker for MachBox.
+"""[FROZEN IN v0.4.0] Phase 1 L1 Zero-JIT Engine Repacker for MachBox.
+
+NOTE: Starting in MachBox v0.4.0, `crates/machbox-core` (`crates/machbox-core/src/repack.rs`)
+is the single production source of truth across desktop and iOS. This Python script is frozen
+for historical regression tests only; new repackers and rules must go into `crates/machbox-core`.
 
 Converts cross-platform Windows / Intel-Mac script-engine games (Love2D, Godot,
 RPG Maker MV/MZ, Ren'Py) into clean native arm64 macOS .app bundles ready for

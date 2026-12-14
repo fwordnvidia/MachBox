@@ -1,5 +1,10 @@
 #!/usr/bin/env python3
-"""MachBox Cross-Platform Safe Save Vault, Time Machine Backup, 1-Click Rollback & Sync."""
+"""[FROZEN IN v0.4.0] MachBox Cross-Platform Safe Save Vault, Time Machine Backup, 1-Click Rollback & Sync.
+
+NOTE: Starting in MachBox v0.4.0, `crates/machbox-core` (`crates/machbox-core/src/save_vault.rs`)
+is the single production source of truth for Save Vault safety checks, snapshot integrity, and
+rollback logic. This Python module is frozen for historical regression tests only.
+"""
 import base64
 import hashlib
 import http.client

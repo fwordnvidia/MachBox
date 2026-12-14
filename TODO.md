@@ -27,14 +27,14 @@
   - 针对《Banana Hell》关闭 MSAA 后仍偶发的 `PLAY` 后方黑块与启动单次 `MTLCommandBufferErrorDomain Code=2`，排查对应 GLES3 Shader/Blend 状态在 `AppleMetalGLRenderer` 上的表现差异。
 - [ ] **旧版固定管线 OpenGL 1.x/2.1 与 LÖVE 0.10 游戏逐步兼容适配**
   - 为桌面 OpenGL 1.x/2.1 及 LÖVE 0.10 固定管线游戏（如《Kingdom Rush》）逐步补充固定管线转译 / 运行时适配，不直接将其标记为永久不支持。
-- [ ] **自动升档推荐（60 → 80 / 120 FPS）真机调优与交互闭环**
-  - 针对轻薄机型（如 iPhone Air）在高负载场景下 GPU DVFS 降频导致的帧耗时上升，微调升档余量判断阈值；
-  - 完成局内顶部轻提示胶囊的真机点击切档、单游戏持久化与自动消失手感验证。
-- [ ] **80 FPS ProMotion 锁帧档位长局稳态实测**
-  - 校验 80 Hz LTPO（`12.5 ms`）档位在长时间游玩下的帧时间均匀度与温控表现。
-- [ ] **真 5.1 / 7.1 多声道游戏校验 & AirPods 续航对照**
-  - 使用原生输出 5.1 / 7.1 环绕音轨的 macOS 游戏测试 `active_mask=0x3F / 0xFF → spatial_bed_5_1 / 7_1`；
-  - 对比关闭 iOS「游戏模式」前后 AirPods 的续航差异。
+- [x] **自动升档推荐（60 → 80 / 120 FPS）真机调优与交互闭环**
+  - 已在 `DevicePerfProfile.h` 新增 `shim_compute_dvfs_adjusted_gpu_limit`（轻薄机型 1.12× DVFS 弹性放宽，封顶 `targetBudgetMs * 0.82`）与 `shim_should_downgrade_or_suppress_boost`，对 `sustainedFactor < 0.85 && steamDemandScore > 35` 压制 120 FPS 次级升档并优先推荐 80 FPS；
+  - 已完善顶部轻提示胶囊（`>=36pt`、`safeAreaInsets.top + 8pt`、8.0s 自动淡出移除、`MCPerGameFrameCaps` 单游戏持久化）与 `SHIM STATS` / `SHIM ENHANCE` 的 `fps_cap/p95_ms/jitter_ms/thermal` 遥测，并于 iPhone Air 真机触发 `60 -> 80 FPS` 升档提示。
+- [x] **80 FPS ProMotion 锁帧档位与多档位帧生成/MSAA/后台真机修复验证**
+  - iPhone Air 真机实测《Disco Elysium》`80 FPS`（`12.50 ms`、`4x MSAA`、`metalfx+rcas + NHDR`）、`30 FPS`（`33.35 ms`、`jitter_ms=0.00`）及 `30 FPS + FrameGen 2×`（修复 `queueBusy` 隔帧丢弃与 `afterMinimumDuration` 覆盖导致锁死 45 FPS 的问题，实测稳定 `60.0 FPS` 输出、`mid=150/150`、`jitter_ms=0.00`）；
+  - 修复 iOS MSAA `sampleCount` 上限钳制（`8x -> 4x`）与 `Private` 存储模式守卫（消除开启抗锯齿紫屏，`failed=0`），修复后台门控跨线程死锁（非阻塞丢帧 + 异步回调放行），修复 Joy-Con 2 `connectRememberedPeripherals` 返回值与 `.mc_ns2_bond_host` 自动种子迁移，并虚拟化 `CAMetalLayer.framebufferOnly` 消除《Hades II》运行中黑屏闪烁。
+- [x] **真 5.1 / 7.1 多声道空间音频探针校验 & Stage 01 真机回归报告**
+  - 新增 `tools/surround_audio_probe.c` 与 `tools/device_stage01_regression.py`，在 iPhone Air + AirPods Pro 真机完成 `active_mask=0x3F -> spatial_bed_5_1` 与 `active_mask=0xFF -> spatial_bed_7_1` 实测并生成 `build/stage01_regression_report.md`（未触发的物理锁屏/实体唤醒诚实标记为 `PENDING_PHYSICAL_ACTION` / `SKIPPED_HARDWARE_NOT_CONNECTED`）。
 
 ## 抢先体验中 (Beta Channel)
 - [ ] **Save Vault 存档保险箱与一键回滚**（6 层安全校验 + WebDAV / LAN / iCloud Drive + 桌面端管理界面）的真机跨设备同步回归测试。

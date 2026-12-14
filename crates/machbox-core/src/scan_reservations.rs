@@ -1,3 +1,5 @@
+//! ARM64 `__text` instruction scanner for large `mmap` reservation sites.
+
 use std::collections::HashSet;
 use std::path::Path;
 
@@ -266,7 +268,11 @@ fn match_reserve_helper(
     })
 }
 
-pub fn scan_macho_reservations(path: &Path, min_size_gib: u64, divisor: u64) -> Result<Vec<ReservationSite>, String> {
+pub fn scan_macho_reservations(
+    path: &Path,
+    min_size_gib: u64,
+    divisor: u64,
+) -> Result<Vec<ReservationSite>, String> {
     let mut targets = HashSet::new();
     for (addr, sym) in macho::get_indirect_stubs(path)? {
         if sym == "_mmap" {

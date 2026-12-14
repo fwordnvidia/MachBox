@@ -1,3 +1,5 @@
+//! iOS SDK symbol index and base shim export lookup.
+
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::BufReader;
@@ -14,7 +16,8 @@ pub struct IosSdkIndex {
 
 impl IosSdkIndex {
     pub fn load_xz(path: &Path) -> Result<Self, String> {
-        let f = File::open(path).map_err(|e| format!("Failed to open iOS SDK index {}: {e}", path.display()))?;
+        let f = File::open(path)
+            .map_err(|e| format!("Failed to open iOS SDK index {}: {e}", path.display()))?;
         let mut reader = BufReader::new(f);
         let mut out = Vec::new();
         lzma_rs::xz_decompress(&mut reader, &mut out)
@@ -46,8 +49,14 @@ impl IosSdkIndex {
                     cur_name = Some(lib);
                 }
             } else if let Some(ref cur) = cur_name {
-                idx.direct.entry(cur.clone()).or_default().insert(line.to_string());
-                idx.owners.entry(line.to_string()).or_default().insert(cur.clone());
+                idx.direct
+                    .entry(cur.clone())
+                    .or_default()
+                    .insert(line.to_string());
+                idx.owners
+                    .entry(line.to_string())
+                    .or_default()
+                    .insert(cur.clone());
             }
         }
 
@@ -99,10 +108,10 @@ impl IosSdkIndex {
         let mut best: Option<String> = None;
         for cand in cands {
             let t = self.tree(&cand);
-            if !owners.is_disjoint(&t) {
-                if best.as_ref().map(|b| cand.len() < b.len()).unwrap_or(true) {
-                    best = Some(cand);
-                }
+            if !owners.is_disjoint(&t)
+                && best.as_ref().map(|b| cand.len() < b.len()).unwrap_or(true)
+            {
+                best = Some(cand);
             }
         }
         best
@@ -110,7 +119,10 @@ impl IosSdkIndex {
 }
 
 fn is_public_sdk_install_name(n: &str) -> bool {
-    if n.contains(".framework/") && !n.contains("/PrivateFrameworks/") && !n.contains("/SubFrameworks/") {
+    if n.contains(".framework/")
+        && !n.contains("/PrivateFrameworks/")
+        && !n.contains("/SubFrameworks/")
+    {
         return true;
     }
     if let Some(rest) = n.strip_prefix("/usr/lib/") {
