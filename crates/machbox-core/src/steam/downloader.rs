@@ -1,0 +1,532 @@
+//! Streaming CDN Depot Downloader with bounded memory (`<= 32 MB`),
+//! cross-platform `pwrite` in-place assembly, UTF-8 NFC + Zip-Slip path sanitization,
+//! atomic resume state (`.machbox_dl_state.json`), and instant cooperative cancellation.
+
+use std::collections::{HashMap, HashSet};
+use std::fs::{self, File, OpenOptions};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+use tokio::sync::Semaphore;
+use tokio::task::JoinSet;
+use unicode_normalization::UnicodeNormalization;
+
+use super::cm::{CdnServer, CdnTransport};
+use super::crypto::decrypt_decompress_and_verify_chunk;
+use super::manifest::DepotManifest;
+use super::SteamError;
+
+pub const DEFAULT_MAX_CONCURRENCY: usize = 8;
+pub const MAX_INFLIGHT_MEMORY_BYTES: usize = 32 * 1024 * 1024;
+pub const DEFAULT_MAX_CDN_RETRIES: usize = 3;
+pub const RESUME_STATE_FILE: &str = ".machbox_dl_state.json";
+pub const INSTALL_RECEIPT_FILE: &str = "install_receipt.json";
+
+/// Tuning configuration for streaming depot downloads.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DownloadConfig {
+    pub max_concurrency: usize,
+    pub max_inflight_bytes: usize,
+    pub max_cdn_retries: usize,
+    pub base_backoff_ms: u64,
+}
+
+impl Default for DownloadConfig {
+    fn default() -> Self {
+        Self {
+            max_concurrency: DEFAULT_MAX_CONCURRENCY,
+            max_inflight_bytes: MAX_INFLIGHT_MEMORY_BYTES,
+            max_cdn_retries: DEFAULT_MAX_CDN_RETRIES,
+            base_backoff_ms: 200,
+        }
+    }
+}
+
+/// Atomic resume state persisted to `.machbox_dl_state.json`.
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+pub struct DownloadResumeState {
+    pub depot_id: u32,
+    pub manifest_id: u64,
+    pub total_chunks: usize,
+    pub total_bytes: u64,
+    pub completed_chunks: HashSet<String>,
+}
+
+/// Completion receipt written to `install_receipt.json` after all chunks verify & flush.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct InstallReceipt {
+    pub app_id: u32,
+    pub depot_id: u32,
+    pub manifest_id: u64,
+    pub files_written: usize,
+    pub chunks_downloaded: usize,
+    pub chunks_skipped_resume: usize,
+    pub bytes_written: u64,
+    pub completed_at_unix: u64,
+}
+
+/// Normalizes a manifest path to UTF-8 NFC and rejects any Zip-Slip / traversal / absolute components.
+pub fn sanitize_manifest_path(dest_root: &Path, raw_rel: &str) -> Result<PathBuf, SteamError> {
+    if raw_rel.contains('\0') {
+        return Err(SteamError::ZipSlip("NUL byte in manifest path".to_string()));
+    }
+    let normalized = raw_rel.replace('\\', "/");
+    if normalized.starts_with('/') || normalized.starts_with('\\') {
+        return Err(SteamError::ZipSlip(format!(
+            "absolute manifest path rejected: {raw_rel}"
+        )));
+    }
+    // Reject Windows drive prefix like `C:...`
+    if normalized.len() >= 2 && normalized.as_bytes()[0].is_ascii_alphabetic() && normalized.as_bytes()[1] == b':' {
+        return Err(SteamError::ZipSlip(format!(
+            "drive-prefixed path rejected: {raw_rel}"
+        )));
+    }
+
+    let rel_path = Path::new(&normalized);
+    let mut out = dest_root.to_path_buf();
+    let mut has_component = false;
+    for comp in rel_path.components() {
+        match comp {
+            Component::Normal(seg) => {
+                let s = seg
+                    .to_str()
+                    .ok_or_else(|| SteamError::InvalidInput("non-UTF8 manifest segment".to_string()))?;
+                if s.is_empty() {
+                    continue;
+                }
+                let nfc: String = s.nfc().collect();
+                if nfc == "." || nfc == ".." {
+                    return Err(SteamError::ZipSlip(format!(
+                        "traversal segment rejected: {raw_rel}"
+                    )));
+                }
+                out.push(&nfc);
+                has_component = true;
+            }
+            Component::CurDir => {}
+            Component::ParentDir | Component::RootDir | Component::Prefix(_) => {
+                return Err(SteamError::ZipSlip(format!(
+                    "path traversal rejected: {raw_rel}"
+                )));
+            }
+        }
+    }
+
+    if !has_component {
+        return Err(SteamError::ZipSlip(format!(
+            "empty normalized manifest path: {raw_rel}"
+        )));
+    }
+    Ok(out)
+}
+
+/// Writes `data` directly at `offset` in `file` without changing its seek cursor or staging temp files.
+pub fn write_all_at_offset(file: &File, offset: u64, data: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::FileExt;
+        file.write_all_at(data, offset)
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileExt;
+        let mut written = 0usize;
+        while written < data.len() {
+            let n = file.seek_write(&data[written..], offset + written as u64)?;
+            if n == 0 {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::WriteZero,
+                    "seek_write wrote 0 bytes",
+                ));
+            }
+            written += n;
+        }
+        Ok(())
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        compile_error!("pwrite requires unix or windows FileExt");
+    }
+}
+
+fn atomic_write_json<T: Serialize>(path: &Path, val: &T) -> Result<(), SteamError> {
+    if let Some(parent) = path.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp = path.with_extension("json.tmp");
+    let json = serde_json::to_vec_pretty(val)
+        .map_err(|e| SteamError::Io(format!("serialize {}: {e}", path.display())))?;
+    {
+        let mut f = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&tmp)?;
+        std::io::Write::write_all(&mut f, &json)?;
+        f.sync_all()?;
+    }
+    fs::rename(&tmp, path)?;
+    Ok(())
+}
+
+struct ChunkWorkItem {
+    chunk_key: String,
+    file_index: usize,
+    offset: u64,
+    sha_hex: String,
+    crc_adler32: u32,
+    cb_original: u32,
+    cb_compressed: u32,
+}
+
+/// Streams, decrypts, verifies, and `pwrite`-assembles a complete `DepotManifest` directly into `output_dir`.
+pub async fn download_depot_manifest<F>(
+    app_id: u32,
+    manifest: &DepotManifest,
+    depot_key: &[u8; 32],
+    servers: &[CdnServer],
+    cdn: Arc<dyn CdnTransport>,
+    output_dir: &Path,
+    cancel: Arc<AtomicBool>,
+    config: DownloadConfig,
+    on_progress: F,
+) -> Result<InstallReceipt, SteamError>
+where
+    F: Fn(u64, u64) + Send + Sync + 'static,
+{
+    if servers.is_empty() {
+        return Err(SteamError::Network(
+            "cannot download depot with 0 CDN servers".to_string(),
+        ));
+    }
+    if cancel.load(Ordering::SeqCst) {
+        return Err(SteamError::Cancelled);
+    }
+
+    fs::create_dir_all(output_dir)?;
+
+    let concurrency = config.max_concurrency.clamp(1, 16);
+    let max_mem = config.max_inflight_bytes.max(2 * 1024 * 1024);
+    let state_path = output_dir.join(RESUME_STATE_FILE);
+
+    // Load resume bitmap if depot/manifest matches
+    let mut resume_state = if state_path.exists() {
+        fs::read(&state_path)
+            .ok()
+            .and_then(|b| serde_json::from_slice::<DownloadResumeState>(&b).ok())
+            .filter(|s| s.depot_id == manifest.depot_id && s.manifest_id == manifest.manifest_id)
+            .unwrap_or_else(|| DownloadResumeState {
+                depot_id: manifest.depot_id,
+                manifest_id: manifest.manifest_id,
+                ..Default::default()
+            })
+    } else {
+        DownloadResumeState {
+            depot_id: manifest.depot_id,
+            manifest_id: manifest.manifest_id,
+            ..Default::default()
+        }
+    };
+
+    // Sanitize all paths FIRST (fails fast on Zip-Slip before creating anything)
+    let mut target_paths = Vec::with_capacity(manifest.files.len());
+    for mf in &manifest.files {
+        let p = sanitize_manifest_path(output_dir, &mf.filename)?;
+        target_paths.push(p);
+    }
+
+    // Create directories and pre-open target files with exact final length
+    let mut open_files: Vec<Option<Arc<File>>> = Vec::with_capacity(manifest.files.len());
+    let mut work_items: Vec<ChunkWorkItem> = Vec::new();
+    let mut total_bytes: u64 = 0;
+
+    for (file_idx, mf) in manifest.files.iter().enumerate() {
+        let dst = &target_paths[file_idx];
+        if mf.is_directory {
+            fs::create_dir_all(dst)?;
+            open_files.push(None);
+            continue;
+        }
+        if let Some(parent) = dst.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        if mf.is_symlink {
+            #[cfg(unix)]
+            {
+                let _ = fs::remove_file(dst);
+                let _ = std::os::unix::fs::symlink(&mf.linktarget, dst);
+            }
+            open_files.push(None);
+            continue;
+        }
+
+        let file = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .open(dst)?;
+        file.set_len(mf.size)?;
+        let shared_file = Arc::new(file);
+        open_files.push(Some(shared_file));
+
+        for (c_idx, chunk) in mf.chunks.iter().enumerate() {
+            total_bytes = total_bytes.saturating_add(chunk.cb_original as u64);
+            work_items.push(ChunkWorkItem {
+                chunk_key: format!("{file_idx}:{c_idx}:{}", chunk.sha_hex),
+                file_index: file_idx,
+                offset: chunk.offset,
+                sha_hex: chunk.sha_hex.clone(),
+                crc_adler32: chunk.crc_adler32,
+                cb_original: chunk.cb_original,
+                cb_compressed: chunk.cb_compressed,
+            });
+        }
+    }
+
+    resume_state.total_chunks = work_items.len();
+    resume_state.total_bytes = total_bytes;
+
+    // Account for chunks already completed in previous interrupted run
+    let mut pending_items = Vec::new();
+    let mut already_done_bytes: u64 = 0;
+    let mut skipped_count: usize = 0;
+    for item in work_items {
+        if resume_state.completed_chunks.contains(&item.chunk_key) {
+            already_done_bytes = already_done_bytes.saturating_add(item.cb_original as u64);
+            skipped_count += 1;
+        } else {
+            pending_items.push(item);
+        }
+    }
+
+    let downloaded_counter = Arc::new(AtomicU64::new(already_done_bytes));
+    let on_progress = Arc::new(on_progress);
+    on_progress(already_done_bytes, total_bytes);
+
+    let shared_state = Arc::new(Mutex::new(resume_state));
+    let worker_sem = Arc::new(Semaphore::new(concurrency));
+    let mem_sem = Arc::new(Semaphore::new(max_mem));
+    let server_list = Arc::new(servers.to_vec());
+    let depot_id = manifest.depot_id;
+    let key = *depot_key;
+    let max_retries = config.max_cdn_retries.max(1);
+
+    let mut join_set: JoinSet<Result<String, SteamError>> = JoinSet::new();
+    let mut newly_downloaded: usize = 0;
+
+    for (seq, item) in pending_items.into_iter().enumerate() {
+        if cancel.load(Ordering::SeqCst) {
+            break;
+        }
+        let file = open_files[item.file_index]
+            .as_ref()
+            .expect("non-directory chunk must have open file handle")
+            .clone();
+
+        // Acquire worker slot & bounded memory budget (clamped to <= max_mem)
+        let worker_permit = worker_sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| SteamError::Cancelled)?;
+        let est_mem = ((item.cb_compressed as usize)
+            .saturating_add(item.cb_original as usize))
+        .clamp(1, max_mem);
+        let mem_permit = mem_sem
+            .clone()
+            .acquire_many_owned(est_mem as u32)
+            .await
+            .map_err(|_| SteamError::Cancelled)?;
+
+        let cdn = cdn.clone();
+        let servers = server_list.clone();
+        let cancel = cancel.clone();
+        let shared_state = shared_state.clone();
+        let downloaded_counter = downloaded_counter.clone();
+        let on_progress = on_progress.clone();
+        let state_path_clone = state_path.clone();
+        let base_backoff_ms = config.base_backoff_ms;
+
+        join_set.spawn(async move {
+            let _wp = worker_permit;
+            let _mp = mem_permit;
+
+            let mut last_err = SteamError::Network("chunk retries exhausted".to_string());
+            let mut plain_chunk: Option<Vec<u8>> = None;
+
+            for attempt in 0..max_retries {
+                if cancel.load(Ordering::SeqCst) {
+                    return Err(SteamError::Cancelled);
+                }
+                let srv = &servers[(seq + attempt) % servers.len()];
+                match cdn
+                    .fetch_chunk(srv, depot_id, &item.sha_hex, &cancel)
+                    .await
+                {
+                    Ok(enc) => {
+                        match decrypt_decompress_and_verify_chunk(
+                            &enc,
+                            &key,
+                            item.cb_original,
+                            item.crc_adler32,
+                        ) {
+                            Ok(plain) => {
+                                plain_chunk = Some(plain);
+                                break;
+                            }
+                            Err(e) => last_err = e,
+                        }
+                    }
+                    Err(SteamError::Cancelled) => return Err(SteamError::Cancelled),
+                    Err(e) => last_err = e,
+                }
+
+                if attempt + 1 < max_retries && base_backoff_ms > 0 {
+                    let wait = base_backoff_ms.saturating_mul(1u64 << attempt.min(5));
+                    tokio::time::sleep(Duration::from_millis(wait)).await;
+                }
+            }
+
+            let data = plain_chunk.ok_or(last_err)?;
+            let offset = item.offset;
+            let file_clone = file.clone();
+            tokio::task::spawn_blocking(move || write_all_at_offset(&file_clone, offset, &data))
+                .await
+                .map_err(|e| SteamError::Io(format!("pwrite join error: {e}")))??;
+
+            // Record completed chunk in bitmap & flush periodically
+            let should_flush = {
+                let mut guard = shared_state
+                    .lock()
+                    .map_err(|_| SteamError::Io("state lock poisoned".to_string()))?;
+                guard.completed_chunks.insert(item.chunk_key.clone());
+                guard.completed_chunks.len() % 16 == 0
+            };
+            if should_flush {
+                if let Ok(guard) = shared_state.lock() {
+                    let _ = atomic_write_json(&state_path_clone, &*guard);
+                }
+            }
+
+            let done = downloaded_counter
+                .fetch_add(item.cb_original as u64, Ordering::SeqCst)
+                .saturating_add(item.cb_original as u64);
+            on_progress(done.min(total_bytes), total_bytes);
+            Ok(item.chunk_key)
+        });
+    }
+
+    let mut first_error: Option<SteamError> = None;
+    while let Some(res) = join_set.join_next().await {
+        match res {
+            Ok(Ok(_)) => {
+                newly_downloaded += 1;
+            }
+            Ok(Err(e)) => {
+                if first_error.is_none() {
+                    first_error = Some(e);
+                }
+                join_set.abort_all();
+                break;
+            }
+            Err(join_err) => {
+                if !join_err.is_cancelled() && first_error.is_none() {
+                    first_error = Some(SteamError::Io(format!("worker panicked: {join_err}")));
+                }
+            }
+        }
+    }
+
+    // Flush open files to disk regardless of outcome
+    for f in open_files.iter().flatten() {
+        let _ = f.sync_all();
+    }
+
+    if cancel.load(Ordering::SeqCst) {
+        if let Ok(guard) = shared_state.lock() {
+            atomic_write_json(&state_path, &*guard)?;
+        }
+        return Err(SteamError::Cancelled);
+    }
+
+    if let Some(err) = first_error {
+        if let Ok(guard) = shared_state.lock() {
+            let _ = atomic_write_json(&state_path, &*guard);
+        }
+        return Err(err);
+    }
+
+    // Apply executable mode bits on Unix targets
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        for (idx, mf) in manifest.files.iter().enumerate() {
+            if !mf.is_directory
+                && !mf.is_symlink
+                && (mf.is_executable || mf.filename.contains(".app/Contents/MacOS/"))
+            {
+                if let Ok(meta) = fs::metadata(&target_paths[idx]) {
+                    let mut perms = meta.permissions();
+                    perms.set_mode(perms.mode() | 0o755);
+                    let _ = fs::set_permissions(&target_paths[idx], perms);
+                }
+            }
+        }
+    }
+
+    // Clean up resume state and emit install_receipt.json
+    let _ = fs::remove_file(&state_path);
+    let _ = fs::remove_file(state_path.with_extension("json.tmp"));
+
+    let completed_at_unix = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let files_written = manifest
+        .files
+        .iter()
+        .filter(|f| !f.is_directory && !f.is_symlink)
+        .count();
+    let receipt = InstallReceipt {
+        app_id,
+        depot_id: manifest.depot_id,
+        manifest_id: manifest.manifest_id,
+        files_written,
+        chunks_downloaded: newly_downloaded,
+        chunks_skipped_resume: skipped_count,
+        bytes_written: total_bytes,
+        completed_at_unix,
+    };
+    atomic_write_json(&output_dir.join(INSTALL_RECEIPT_FILE), &receipt)?;
+
+    Ok(receipt)
+}
+
+/// Convenience summary of currently cached resume state in `output_dir`.
+pub fn load_resume_state(output_dir: &Path) -> Option<DownloadResumeState> {
+    let p = output_dir.join(RESUME_STATE_FILE);
+    fs::read(p)
+        .ok()
+        .and_then(|b| serde_json::from_slice::<DownloadResumeState>(&b).ok())
+}
+
+/// Checks if a given `open_files` map has leftover `.chunk`/`.zip` files (used in verification).
+pub fn list_leftover_temp_files(root: &Path) -> HashMap<String, u64> {
+    let mut found = HashMap::new();
+    for entry in walkdir::WalkDir::new(root).into_iter().flatten() {
+        if entry.file_type().is_file() {
+            let name = entry.file_name().to_string_lossy();
+            if name.ends_with(".chunk") || name.ends_with(".tmp") {
+                found.insert(
+                    entry.path().to_string_lossy().into_owned(),
+                    entry.metadata().map(|m| m.len()).unwrap_or(0),
+                );
+            }
+        }
+    }
+    found
+}

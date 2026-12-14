@@ -12,6 +12,7 @@ pub mod macho;
 pub mod repack;
 pub mod save_vault;
 pub mod scan_reservations;
+pub mod steam;
 pub mod stub;
 pub mod vdf;
 

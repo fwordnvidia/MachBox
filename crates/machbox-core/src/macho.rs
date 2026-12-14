@@ -321,6 +321,32 @@ pub fn read_fat_entries(data: &[u8]) -> Vec<(u32, u32, usize, usize)> {
     Vec::new()
 }
 
+/// Inspects architecture slices from raw Mach-O header bytes (even a partial first chunk).
+///
+/// Supports Fat Universal (`FAT_MAGIC` / `FAT_MAGIC_64`) as well as Thin 32/64-bit
+/// Mach-O headers (`MH_MAGIC_64` / `MH_MAGIC_32`), returning architecture names such as
+/// `"arm64"`, `"arm64e"`, `"x86_64"`, or `"i386"`.
+pub fn inspect_macho_arches_from_bytes(data: &[u8]) -> Vec<String> {
+    if data.len() < 12 {
+        return Vec::new();
+    }
+    let fat_entries = read_fat_entries(data);
+    if !fat_entries.is_empty() {
+        return fat_entries
+            .into_iter()
+            .map(|(ct, cs, _, _)| cpu_name(ct, cs))
+            .collect();
+    }
+    if let Ok(magic_le) = u32_le(data, 0) {
+        if magic_le == MH_MAGIC_64 || magic_le == MH_MAGIC_32 {
+            let ct = u32_le(data, 4).unwrap_or(0);
+            let cs = u32_le(data, 8).unwrap_or(0);
+            return vec![cpu_name(ct, cs)];
+        }
+    }
+    Vec::new()
+}
+
 pub fn slice_bounds(data: &[u8], arch: &str) -> Result<(usize, usize), MachoError> {
     if data.len() < 32 {
         return Err(MachoError::InvalidFormat("truncated Mach-O binary".to_string()));

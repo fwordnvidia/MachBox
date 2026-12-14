@@ -8,11 +8,20 @@ use std::os::raw::{c_char, c_void};
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
 
+use std::sync::Arc;
+
+use serde::Deserialize;
+
 use crate::archive::{self, ArchiveError};
 use crate::inspector::{self, CompatIndex};
 use crate::macho::{self, MachoError};
 use crate::repack::{self, LocalRunnerPaths};
 use crate::save_vault;
+use crate::steam;
+use crate::steam::auth::{self, CredentialsLoginRequest, HttpAuthApiTransport, SteamSession};
+use crate::steam::cm::{HttpCdnTransport, LiveSteamCmBackend, SteamBackend};
+use crate::steam::downloader::{download_depot_manifest, DownloadConfig};
+use crate::steam::planner;
 
 pub const MACHBOX_OK: i32 = 0;
 pub const MACHBOX_ERR_NULL_PTR: i32 = -1;
@@ -20,10 +29,17 @@ pub const MACHBOX_ERR_INVALID_UTF8: i32 = -2;
 pub const MACHBOX_ERR_IN_PLACE_FORBIDDEN: i32 = -3;
 pub const MACHBOX_ERR_ZIP_SLIP: i32 = -4;
 pub const MACHBOX_ERR_OPERATION_FAILED: i32 = -5;
+pub const MACHBOX_ERR_CANCELLED: i32 = -6;
+pub const MACHBOX_ERR_AUTH_REQUIRED: i32 = -7;
+pub const MACHBOX_ERR_NETWORK: i32 = -8;
 pub const MACHBOX_ERR_PANIC: i32 = -99;
 
 pub type MachboxProgressCallback =
     Option<unsafe extern "C" fn(current: u64, total: u64, ctx: *mut c_void)>;
+
+pub type MachboxSteamProgressCallback = Option<
+    unsafe extern "C" fn(task_id: u64, downloaded_bytes: u64, total_bytes: u64, ctx: *mut c_void),
+>;
 
 static VERSION_CSTR: &[u8] = concat!(env!("CARGO_PKG_VERSION"), "\0").as_bytes();
 
@@ -319,3 +335,225 @@ pub unsafe extern "C" fn machbox_save_vault_snapshot_json(
         }))
     })
 }
+
+#[derive(Clone, Copy)]
+struct SendProgressCtx(*mut c_void);
+unsafe impl Send for SendProgressCtx {}
+unsafe impl Sync for SendProgressCtx {}
+
+#[derive(Deserialize)]
+struct SteamDownloadRequest {
+    session: SteamSession,
+    app_id: u32,
+    depot_id: u32,
+    manifest_id: u64,
+    output_dir: String,
+    #[serde(default)]
+    max_concurrency: Option<usize>,
+    #[serde(default)]
+    depot_from_app: Option<u32>,
+}
+
+/// Initiates a Steam QR code authentication session and returns JSON (`{ ok, client_id, request_id, challenge_url, interval_secs }`).
+/// Ownership: Heap-allocated C string — caller MUST free with `machbox_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn machbox_steam_qr_start_json() -> *mut c_char {
+    ffi_guard_json(|| {
+        let rt = steam::shared_runtime().map_err(|e| e.to_string())?;
+        let transport = HttpAuthApiTransport::new().map_err(|e| e.to_string())?;
+        let challenge = rt
+            .block_on(auth::start_qr_login(&transport))
+            .map_err(|e| e.to_string())?;
+        let mut val = serde_json::to_value(&challenge).map_err(|e| e.to_string())?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("ok".to_string(), serde_json::Value::Bool(true));
+        }
+        Ok(val)
+    })
+}
+
+/// Polls an active Steam QR / guard authentication session and returns JSON (`{ ok, status, new_challenge_url, session }`).
+/// Ownership: Heap-allocated C string — caller MUST free with `machbox_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn machbox_steam_qr_poll_json(
+    client_id: u64,
+    request_id_b64: *const c_char,
+) -> *mut c_char {
+    ffi_guard_json(|| {
+        let req_id = read_required_str(request_id_b64, "request_id_b64").map_err(|(_, m)| m)?;
+        let rt = steam::shared_runtime().map_err(|e| e.to_string())?;
+        let transport = HttpAuthApiTransport::new().map_err(|e| e.to_string())?;
+        let poll = rt
+            .block_on(auth::poll_qr_login(&transport, client_id, &req_id))
+            .map_err(|e| e.to_string())?;
+        let mut val = serde_json::to_value(&poll).map_err(|e| e.to_string())?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("ok".to_string(), serde_json::Value::Bool(true));
+        }
+        Ok(val)
+    })
+}
+
+/// Logs in with Steam credentials + optional Steam Guard code (`request_json` matches `CredentialsLoginRequest`).
+/// Ownership: Heap-allocated C string — caller MUST free with `machbox_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn machbox_steam_login_credentials_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    ffi_guard_json(|| {
+        let raw = read_required_str(request_json, "request_json").map_err(|(_, m)| m)?;
+        let req: CredentialsLoginRequest =
+            serde_json::from_str(&raw).map_err(|e| format!("invalid credentials request JSON: {e}"))?;
+        let rt = steam::shared_runtime().map_err(|e| e.to_string())?;
+        let transport = HttpAuthApiTransport::new().map_err(|e| e.to_string())?;
+        let res = rt
+            .block_on(auth::login_with_credentials(&transport, &req))
+            .map_err(|e| e.to_string())?;
+        let mut val = serde_json::to_value(&res).map_err(|e| e.to_string())?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("ok".to_string(), serde_json::Value::Bool(true));
+        }
+        Ok(val)
+    })
+}
+
+/// Restores a Steam session from a persisted JWT `refresh_token` and mints a fresh `access_token`.
+/// Ownership: Heap-allocated C string — caller MUST free with `machbox_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn machbox_steam_restore_session_json(
+    refresh_token: *const c_char,
+) -> *mut c_char {
+    ffi_guard_json(|| {
+        let tok = read_required_str(refresh_token, "refresh_token").map_err(|(_, m)| m)?;
+        let rt = steam::shared_runtime().map_err(|e| e.to_string())?;
+        let transport = HttpAuthApiTransport::new().map_err(|e| e.to_string())?;
+        let sess = rt
+            .block_on(auth::restore_session_from_refresh_token(
+                &transport, &tok, None,
+            ))
+            .map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "session": sess,
+        }))
+    })
+}
+
+/// Evaluates PICS appinfo + depot manifests + single-chunk ARM64 probe to produce `InstallPlan` JSON.
+/// Ownership: Heap-allocated C string — caller MUST free with `machbox_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn machbox_steam_plan_install_json(
+    app_id: u32,
+    session_json: *const c_char,
+) -> *mut c_char {
+    ffi_guard_json(|| {
+        let sess_str = read_required_str(session_json, "session_json").map_err(|(_, m)| m)?;
+        let session: SteamSession =
+            serde_json::from_str(&sess_str).map_err(|e| format!("invalid session_json: {e}"))?;
+        let rt = steam::shared_runtime().map_err(|e| e.to_string())?;
+        let backend = LiveSteamCmBackend::new(session).map_err(|e| e.to_string())?;
+        let cdn = HttpCdnTransport::new().map_err(|e| e.to_string())?;
+        let guard = steam::TaskRegistrationGuard::new(0);
+        let plan = rt
+            .block_on(planner::plan_install(
+                app_id,
+                &backend,
+                &cdn,
+                guard.cancel_flag(),
+            ))
+            .map_err(|e| e.to_string())?;
+        let mut val = serde_json::to_value(&plan).map_err(|e| e.to_string())?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("ok".to_string(), serde_json::Value::Bool(true));
+        }
+        Ok(val)
+    })
+}
+
+/// Streams, decrypts, verifies, and `pwrite`-assembles a Steam depot directly into `output_dir`.
+/// Returns `0` (`MACHBOX_OK`) on completion, `MACHBOX_ERR_CANCELLED (-6)` on cancel, or another negative `MACHBOX_ERR_*`.
+/// Ownership: If `out_json` is non-NULL, `*out_json` receives a heap-allocated receipt JSON string on success (caller MUST free with `machbox_free_string`); if `err_out` is non-NULL, `*err_out` receives a heap-allocated error string on failure (caller MUST free with `machbox_free_string`).
+#[no_mangle]
+pub unsafe extern "C" fn machbox_steam_download_depot_json(
+    task_id: u64,
+    request_json: *const c_char,
+    on_progress: MachboxSteamProgressCallback,
+    progress_ctx: *mut c_void,
+    out_json: *mut *mut c_char,
+    err_out: *mut *mut c_char,
+) -> i32 {
+    if !out_json.is_null() {
+        *out_json = std::ptr::null_mut();
+    }
+    let ctx_wrap = SendProgressCtx(progress_ctx);
+    ffi_guard_i32(err_out, || {
+        let raw = read_required_str(request_json, "request_json")?;
+        let req: SteamDownloadRequest = serde_json::from_str(&raw)
+            .map_err(|e| (MACHBOX_ERR_OPERATION_FAILED, format!("invalid request_json: {e}")))?;
+        let rt = steam::shared_runtime().map_err(|e| (e.ffi_code(), e.to_string()))?;
+        let backend = LiveSteamCmBackend::new(req.session)
+            .map_err(|e| (e.ffi_code(), e.to_string()))?;
+        let cdn = Arc::new(HttpCdnTransport::new().map_err(|e| (e.ffi_code(), e.to_string()))?);
+        let task_guard = steam::TaskRegistrationGuard::new(task_id);
+        let active_id = task_guard.task_id();
+        let cancel_flag = task_guard.cancel_flag().clone();
+        let key_app_id = req.depot_from_app.unwrap_or(req.app_id);
+
+        let receipt = rt
+            .block_on(async move {
+                let depot_key = backend.fetch_depot_key(key_app_id, req.depot_id).await?;
+                let manifest = backend
+                    .fetch_depot_manifest(key_app_id, req.depot_id, req.manifest_id, Some(&depot_key))
+                    .await?;
+                let servers = backend.fetch_cdn_servers().await?;
+                let cfg = DownloadConfig {
+                    max_concurrency: req
+                        .max_concurrency
+                        .unwrap_or(steam::downloader::DEFAULT_MAX_CONCURRENCY),
+                    ..Default::default()
+                };
+                download_depot_manifest(
+                    req.app_id,
+                    &manifest,
+                    &depot_key,
+                    &servers,
+                    cdn,
+                    Path::new(&req.output_dir),
+                    cancel_flag,
+                    cfg,
+                    move |done, total| {
+                        if let Some(cb) = on_progress {
+                            let c = ctx_wrap;
+                            unsafe {
+                                cb(active_id, done, total, c.0);
+                            }
+                        }
+                    },
+                )
+                .await
+            })
+            .map_err(|e| (e.ffi_code(), e.to_string()))?;
+
+        if !out_json.is_null() {
+            let payload = serde_json::json!({
+                "ok": true,
+                "task_id": active_id,
+                "receipt": receipt,
+            });
+            *out_json = alloc_c_string(&payload.to_string());
+        }
+        Ok(())
+    })
+}
+
+/// Thread-safely signals cancellation for an active Steam download/task by `task_id`.
+/// Returns `0` (`MACHBOX_OK`) if the task was active and signalled, or `MACHBOX_ERR_OPERATION_FAILED (-5)` otherwise.
+#[no_mangle]
+pub unsafe extern "C" fn machbox_steam_cancel_task(task_id: u64) -> i32 {
+    match catch_unwind(AssertUnwindSafe(|| steam::cancel_task(task_id))) {
+        Ok(true) => MACHBOX_OK,
+        Ok(false) => MACHBOX_ERR_OPERATION_FAILED,
+        Err(_) => MACHBOX_ERR_PANIC,
+    }
+}
+

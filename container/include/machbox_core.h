@@ -19,9 +19,20 @@
 
 #define MACHBOX_ERR_OPERATION_FAILED -5
 
+#define MACHBOX_ERR_CANCELLED -6
+
+#define MACHBOX_ERR_AUTH_REQUIRED -7
+
+#define MACHBOX_ERR_NETWORK -8
+
 #define MACHBOX_ERR_PANIC -99
 
 typedef void (*MachboxProgressCallback)(uint64_t current, uint64_t total, void *ctx);
+
+typedef void (*MachboxSteamProgressCallback)(uint64_t task_id,
+                                             uint64_t downloaded_bytes,
+                                             uint64_t total_bytes,
+                                             void *ctx);
 
 #ifdef __cplusplus
 extern "C" {
@@ -92,6 +103,56 @@ char *machbox_save_vault_snapshot_json(const char *vault_root,
                                        const char *source_device,
                                        bool lock_snapshot,
                                        const char *note);
+
+/**
+ * Initiates a Steam QR code authentication session and returns JSON (`{ ok, client_id, request_id, challenge_url, interval_secs }`).
+ * Ownership: Heap-allocated C string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_steam_qr_start_json(void);
+
+/**
+ * Polls an active Steam QR / guard authentication session and returns JSON (`{ ok, status, new_challenge_url, session }`).
+ * Ownership: Heap-allocated C string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_steam_qr_poll_json(uint64_t client_id,
+                                 const char *request_id_b64);
+
+/**
+ * Logs in with Steam credentials + optional Steam Guard code (`request_json` matches `CredentialsLoginRequest`).
+ * Ownership: Heap-allocated C string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_steam_login_credentials_json(const char *request_json);
+
+/**
+ * Restores a Steam session from a persisted JWT `refresh_token` and mints a fresh `access_token`.
+ * Ownership: Heap-allocated C string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_steam_restore_session_json(const char *refresh_token);
+
+/**
+ * Evaluates PICS appinfo + depot manifests + single-chunk ARM64 probe to produce `InstallPlan` JSON.
+ * Ownership: Heap-allocated C string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_steam_plan_install_json(uint32_t app_id,
+                                      const char *session_json);
+
+/**
+ * Streams, decrypts, verifies, and `pwrite`-assembles a Steam depot directly into `output_dir`.
+ * Returns `0` (`MACHBOX_OK`) on completion, `MACHBOX_ERR_CANCELLED (-6)` on cancel, or another negative `MACHBOX_ERR_*`.
+ * Ownership: If `out_json` is non-NULL, `*out_json` receives a heap-allocated receipt JSON string on success (caller MUST free with `machbox_free_string`); if `err_out` is non-NULL, `*err_out` receives a heap-allocated error string on failure (caller MUST free with `machbox_free_string`).
+ */
+int32_t machbox_steam_download_depot_json(uint64_t task_id,
+                                          const char *request_json,
+                                          MachboxSteamProgressCallback on_progress,
+                                          void *progress_ctx,
+                                          char **out_json,
+                                          char **err_out);
+
+/**
+ * Thread-safely signals cancellation for an active Steam download/task by `task_id`.
+ * Returns `0` (`MACHBOX_OK`) if the task was active and signalled, or `MACHBOX_ERR_OPERATION_FAILED (-5)` otherwise.
+ */
+int32_t machbox_steam_cancel_task(uint64_t task_id);
 
 #ifdef __cplusplus
 }  // extern "C"

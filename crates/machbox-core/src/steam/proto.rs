@@ -1,0 +1,952 @@
+//! Minimal pure-Rust Protobuf wire codec and Valve CM/Auth/Manifest message types.
+
+use std::io::Read;
+
+use flate2::read::GzDecoder;
+
+use super::SteamError;
+
+const WIRE_VARINT: u32 = 0;
+const WIRE_FIXED64: u32 = 1;
+const WIRE_LEN: u32 = 2;
+const WIRE_FIXED32: u32 = 5;
+
+/// Minimal protobuf binary writer.
+#[derive(Default, Clone)]
+pub struct ProtoWriter {
+    buf: Vec<u8>,
+}
+
+impl ProtoWriter {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn into_bytes(self) -> Vec<u8> {
+        self.buf
+    }
+
+    pub fn write_varint_raw(&mut self, mut v: u64) {
+        loop {
+            let mut b = (v & 0x7F) as u8;
+            v >>= 7;
+            if v != 0 {
+                b |= 0x80;
+            }
+            self.buf.push(b);
+            if v == 0 {
+                break;
+            }
+        }
+    }
+
+    fn write_tag(&mut self, field: u32, wire: u32) {
+        self.write_varint_raw(((field as u64) << 3) | (wire as u64));
+    }
+
+    pub fn write_uint32(&mut self, field: u32, v: u32) {
+        if v != 0 {
+            self.write_tag(field, WIRE_VARINT);
+            self.write_varint_raw(v as u64);
+        }
+    }
+
+    pub fn write_uint32_always(&mut self, field: u32, v: u32) {
+        self.write_tag(field, WIRE_VARINT);
+        self.write_varint_raw(v as u64);
+    }
+
+    pub fn write_int32(&mut self, field: u32, v: i32) {
+        if v != 0 {
+            self.write_tag(field, WIRE_VARINT);
+            self.write_varint_raw(v as i64 as u64);
+        }
+    }
+
+    pub fn write_uint64(&mut self, field: u32, v: u64) {
+        if v != 0 {
+            self.write_tag(field, WIRE_VARINT);
+            self.write_varint_raw(v);
+        }
+    }
+
+    pub fn write_bool(&mut self, field: u32, v: bool) {
+        if v {
+            self.write_tag(field, WIRE_VARINT);
+            self.write_varint_raw(1);
+        }
+    }
+
+    pub fn write_fixed32(&mut self, field: u32, v: u32) {
+        if v != 0 {
+            self.write_tag(field, WIRE_FIXED32);
+            self.buf.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    pub fn write_fixed64(&mut self, field: u32, v: u64) {
+        if v != 0 {
+            self.write_tag(field, WIRE_FIXED64);
+            self.buf.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    pub fn write_float(&mut self, field: u32, v: f32) {
+        if v != 0.0 {
+            self.write_tag(field, WIRE_FIXED32);
+            self.buf.extend_from_slice(&v.to_le_bytes());
+        }
+    }
+
+    pub fn write_bytes(&mut self, field: u32, data: &[u8]) {
+        if !data.is_empty() {
+            self.write_tag(field, WIRE_LEN);
+            self.write_varint_raw(data.len() as u64);
+            self.buf.extend_from_slice(data);
+        }
+    }
+
+    pub fn write_bytes_always(&mut self, field: u32, data: &[u8]) {
+        self.write_tag(field, WIRE_LEN);
+        self.write_varint_raw(data.len() as u64);
+        self.buf.extend_from_slice(data);
+    }
+
+    pub fn write_string(&mut self, field: u32, s: &str) {
+        if !s.is_empty() {
+            self.write_bytes(field, s.as_bytes());
+        }
+    }
+
+    pub fn write_message(&mut self, field: u32, sub: &[u8]) {
+        self.write_tag(field, WIRE_LEN);
+        self.write_varint_raw(sub.len() as u64);
+        self.buf.extend_from_slice(sub);
+    }
+}
+
+/// Decoded wire value for a single protobuf field.
+pub enum WireField<'a> {
+    Varint(u64),
+    Fixed64(u64),
+    Fixed32(u32),
+    Bytes(&'a [u8]),
+}
+
+impl<'a> WireField<'a> {
+    pub fn as_u64(&self) -> Option<u64> {
+        match *self {
+            WireField::Varint(v) | WireField::Fixed64(v) => Some(v),
+            WireField::Fixed32(v) => Some(v as u64),
+            WireField::Bytes(_) => None,
+        }
+    }
+
+    pub fn as_u32(&self) -> Option<u32> {
+        self.as_u64().map(|v| v as u32)
+    }
+
+    pub fn as_i32(&self) -> Option<i32> {
+        self.as_u64().map(|v| v as i64 as i32)
+    }
+
+    pub fn as_f32(&self) -> Option<f32> {
+        match *self {
+            WireField::Fixed32(v) => Some(f32::from_bits(v)),
+            _ => None,
+        }
+    }
+
+    pub fn as_bytes(&self) -> Option<&'a [u8]> {
+        match *self {
+            WireField::Bytes(b) => Some(b),
+            _ => None,
+        }
+    }
+
+    pub fn as_str(&self) -> Option<String> {
+        self.as_bytes()
+            .map(|b| String::from_utf8_lossy(b).into_owned())
+    }
+}
+
+/// Minimal zero-copy protobuf binary reader.
+pub struct ProtoReader<'a> {
+    data: &'a [u8],
+    pos: usize,
+}
+
+impl<'a> ProtoReader<'a> {
+    pub fn new(data: &'a [u8]) -> Self {
+        Self { data, pos: 0 }
+    }
+
+    fn read_varint(&mut self) -> Result<u64, SteamError> {
+        let mut out = 0u64;
+        let mut shift = 0u32;
+        while self.pos < self.data.len() {
+            let b = self.data[self.pos];
+            self.pos += 1;
+            out |= ((b & 0x7F) as u64) << shift;
+            if (b & 0x80) == 0 {
+                return Ok(out);
+            }
+            shift += 7;
+            if shift >= 64 {
+                return Err(SteamError::Protocol("protobuf varint overflow".to_string()));
+            }
+        }
+        Err(SteamError::Protocol("truncated protobuf varint".to_string()))
+    }
+
+    pub fn next_field(&mut self) -> Result<Option<(u32, WireField<'a>)>, SteamError> {
+        if self.pos >= self.data.len() {
+            return Ok(None);
+        }
+        let tag = self.read_varint()?;
+        let field_num = (tag >> 3) as u32;
+        let wire_type = (tag & 0x07) as u32;
+        if field_num == 0 {
+            return Err(SteamError::Protocol("protobuf field number 0".to_string()));
+        }
+        let val = match wire_type {
+            WIRE_VARINT => WireField::Varint(self.read_varint()?),
+            WIRE_FIXED64 => {
+                if self.pos + 8 > self.data.len() {
+                    return Err(SteamError::Protocol("truncated fixed64".to_string()));
+                }
+                let v = u64::from_le_bytes(self.data[self.pos..self.pos + 8].try_into().unwrap());
+                self.pos += 8;
+                WireField::Fixed64(v)
+            }
+            WIRE_LEN => {
+                let len = self.read_varint()? as usize;
+                if self.pos.saturating_add(len) > self.data.len() {
+                    return Err(SteamError::Protocol("truncated length-delimited field".to_string()));
+                }
+                let slice = &self.data[self.pos..self.pos + len];
+                self.pos += len;
+                WireField::Bytes(slice)
+            }
+            WIRE_FIXED32 => {
+                if self.pos + 4 > self.data.len() {
+                    return Err(SteamError::Protocol("truncated fixed32".to_string()));
+                }
+                let v = u32::from_le_bytes(self.data[self.pos..self.pos + 4].try_into().unwrap());
+                self.pos += 4;
+                WireField::Fixed32(v)
+            }
+            // Start/End group (legacy proto2 wire types 3/4) are not expected here.
+            other => {
+                return Err(SteamError::Protocol(format!(
+                    "unsupported protobuf wire type {other}"
+                )));
+            }
+        };
+        Ok(Some((field_num, val)))
+    }
+}
+
+// ---------- Steam EMsg constants ----------
+pub const PROTO_MASK: u32 = 0x8000_0000;
+pub const EMSG_MULTI: u32 = 1;
+pub const EMSG_CLIENT_HEARTBEAT: u32 = 703;
+pub const EMSG_CLIENT_LOGON_RESPONSE: u32 = 751;
+pub const EMSG_CLIENT_LOGON: u32 = 5514;
+pub const EMSG_CLIENT_PICS_ACCESS_TOKEN_REQ: u32 = 8901;
+pub const EMSG_CLIENT_PICS_ACCESS_TOKEN_RESP: u32 = 8902;
+pub const EMSG_CLIENT_PICS_PRODUCT_INFO_REQ: u32 = 8903;
+pub const EMSG_CLIENT_PICS_PRODUCT_INFO_RESP: u32 = 8904;
+pub const EMSG_CLIENT_GET_DEPOT_KEY: u32 = 5516;
+pub const EMSG_CLIENT_GET_DEPOT_KEY_RESP: u32 = 5517;
+pub const EMSG_SERVICE_METHOD_CALL_FROM_CLIENT: u32 = 151;
+pub const EMSG_SERVICE_METHOD_RESPONSE: u32 = 147;
+
+#[derive(Clone, Debug, Default)]
+pub struct CMsgProtoBufHeader {
+    pub steamid: u64,
+    pub client_sessionid: i32,
+    pub jobid_source: u64,
+    pub jobid_target: u64,
+    pub target_job_name: String,
+    pub eresult: i32,
+    pub error_message: String,
+}
+
+impl CMsgProtoBufHeader {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = ProtoWriter::new();
+        w.write_fixed64(1, self.steamid);
+        w.write_int32(2, self.client_sessionid);
+        w.write_fixed64(10, self.jobid_source);
+        w.write_fixed64(11, self.jobid_target);
+        w.write_string(12, &self.target_job_name);
+        w.write_int32(13, self.eresult);
+        w.write_string(14, &self.error_message);
+        w.into_bytes()
+    }
+
+    pub fn decode(data: &[u8]) -> Result<Self, SteamError> {
+        let mut h = Self::default();
+        let mut r = ProtoReader::new(data);
+        while let Some((num, val)) = r.next_field()? {
+            match num {
+                1 => h.steamid = val.as_u64().unwrap_or(0),
+                2 => h.client_sessionid = val.as_i32().unwrap_or(0),
+                10 => h.jobid_source = val.as_u64().unwrap_or(0),
+                11 => h.jobid_target = val.as_u64().unwrap_or(0),
+                12 => h.target_job_name = val.as_str().unwrap_or_default(),
+                13 => h.eresult = val.as_i32().unwrap_or(0),
+                14 => h.error_message = val.as_str().unwrap_or_default(),
+                _ => {}
+            }
+        }
+        Ok(h)
+    }
+}
+
+/// Framed CM protobuf packet: `[u32 raw_emsg | 0x80000000][u32 header_len][header][body]`.
+#[derive(Clone, Debug)]
+pub struct ProtoPacket {
+    pub emsg: u32,
+    pub header: CMsgProtoBufHeader,
+    pub body: Vec<u8>,
+}
+
+impl ProtoPacket {
+    pub fn encode(&self) -> Vec<u8> {
+        let hdr = self.header.encode();
+        let mut out = Vec::with_capacity(8 + hdr.len() + self.body.len());
+        out.extend_from_slice(&(self.emsg | PROTO_MASK).to_le_bytes());
+        out.extend_from_slice(&(hdr.len() as u32).to_le_bytes());
+        out.extend_from_slice(&hdr);
+        out.extend_from_slice(&self.body);
+        out
+    }
+
+    pub fn decode(raw: &[u8]) -> Result<Self, SteamError> {
+        if raw.len() < 8 {
+            return Err(SteamError::Protocol("CM packet shorter than 8 bytes".to_string()));
+        }
+        let raw_emsg = u32::from_le_bytes(raw[0..4].try_into().unwrap());
+        let is_proto = (raw_emsg & PROTO_MASK) != 0;
+        let emsg = raw_emsg & !PROTO_MASK;
+        if is_proto {
+            let hdr_len = u32::from_le_bytes(raw[4..8].try_into().unwrap()) as usize;
+            if 8usize.saturating_add(hdr_len) > raw.len() {
+                return Err(SteamError::Protocol("truncated CM proto header".to_string()));
+            }
+            let header = CMsgProtoBufHeader::decode(&raw[8..8 + hdr_len])?;
+            let body = raw[8 + hdr_len..].to_vec();
+            Ok(Self { emsg, header, body })
+        } else {
+            // Legacy non-proto packet (e.g. heartbeat/logon): preserve body after minimal 8B
+            Ok(Self {
+                emsg,
+                header: CMsgProtoBufHeader::default(),
+                body: raw[4..].to_vec(),
+            })
+        }
+    }
+}
+
+/// Unpacks a `CMsgMulti` payload into individual CM packet byte slices.
+pub fn unpack_cmsg_multi(body: &[u8]) -> Result<Vec<Vec<u8>>, SteamError> {
+    let mut size_unzipped: u32 = 0;
+    let mut payload: &[u8] = &[];
+    let mut r = ProtoReader::new(body);
+    while let Some((num, val)) = r.next_field()? {
+        match num {
+            1 => size_unzipped = val.as_u32().unwrap_or(0),
+            2 => payload = val.as_bytes().unwrap_or(&[]),
+            _ => {}
+        }
+    }
+    let decoded_vec: Vec<u8>;
+    let stream: &[u8] = if size_unzipped > 0 {
+        let mut gz = GzDecoder::new(payload);
+        let mut tmp = Vec::with_capacity(size_unzipped as usize);
+        gz.read_to_end(&mut tmp)
+            .map_err(|e| SteamError::Protocol(format!("CMsgMulti gzip error: {e}")))?;
+        decoded_vec = tmp;
+        &decoded_vec
+    } else {
+        payload
+    };
+
+    let mut out = Vec::new();
+    let mut pos = 0usize;
+    while pos + 4 <= stream.len() {
+        let sz = u32::from_le_bytes(stream[pos..pos + 4].try_into().unwrap()) as usize;
+        pos += 4;
+        if pos.saturating_add(sz) > stream.len() {
+            return Err(SteamError::Protocol("truncated subpacket in CMsgMulti".to_string()));
+        }
+        out.push(stream[pos..pos + sz].to_vec());
+        pos += sz;
+    }
+    Ok(out)
+}
+
+// ---------- Authentication Protobuf Messages ----------
+
+#[derive(Clone, Debug, Default)]
+pub struct AllowedConfirmation {
+    pub confirmation_type: u32,
+    pub associated_message: String,
+}
+
+impl AllowedConfirmation {
+    pub fn decode(data: &[u8]) -> Result<Self, SteamError> {
+        let mut out = Self::default();
+        let mut r = ProtoReader::new(data);
+        while let Some((num, val)) = r.next_field()? {
+            match num {
+                1 => out.confirmation_type = val.as_u32().unwrap_or(0),
+                2 => out.associated_message = val.as_str().unwrap_or_default(),
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = ProtoWriter::new();
+        w.write_uint32(1, self.confirmation_type);
+        w.write_string(2, &self.associated_message);
+        w.into_bytes()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct BeginAuthViaQrResponse {
+    pub client_id: u64,
+    pub challenge_url: String,
+    pub request_id: Vec<u8>,
+    pub interval: f32,
+    pub allowed_confirmations: Vec<AllowedConfirmation>,
+}
+
+impl BeginAuthViaQrResponse {
+    pub fn decode(data: &[u8]) -> Result<Self, SteamError> {
+        let mut out = Self::default();
+        let mut r = ProtoReader::new(data);
+        while let Some((num, val)) = r.next_field()? {
+            match num {
+                1 => out.client_id = val.as_u64().unwrap_or(0),
+                2 => out.challenge_url = val.as_str().unwrap_or_default(),
+                3 => out.request_id = val.as_bytes().unwrap_or(&[]).to_vec(),
+                4 => out.interval = val.as_f32().unwrap_or(5.0),
+                5 => {
+                    if let Some(sub) = val.as_bytes() {
+                        out.allowed_confirmations.push(AllowedConfirmation::decode(sub)?);
+                    }
+                }
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = ProtoWriter::new();
+        w.write_uint64(1, self.client_id);
+        w.write_string(2, &self.challenge_url);
+        w.write_bytes(3, &self.request_id);
+        w.write_float(4, self.interval);
+        for c in &self.allowed_confirmations {
+            w.write_message(5, &c.encode());
+        }
+        w.into_bytes()
+    }
+}
+
+#[derive(Clone, Default)]
+pub struct PollAuthStatusResponse {
+    pub new_client_id: u64,
+    pub new_challenge_url: String,
+    pub refresh_token: String,
+    pub access_token: String,
+    pub had_remote_interaction: bool,
+    pub account_name: String,
+}
+
+impl PollAuthStatusResponse {
+    pub fn decode(data: &[u8]) -> Result<Self, SteamError> {
+        let mut out = Self::default();
+        let mut r = ProtoReader::new(data);
+        while let Some((num, val)) = r.next_field()? {
+            match num {
+                1 => out.new_client_id = val.as_u64().unwrap_or(0),
+                2 => out.new_challenge_url = val.as_str().unwrap_or_default(),
+                3 => out.refresh_token = val.as_str().unwrap_or_default(),
+                4 => out.access_token = val.as_str().unwrap_or_default(),
+                5 => out.had_remote_interaction = val.as_u64().unwrap_or(0) != 0,
+                6 => out.account_name = val.as_str().unwrap_or_default(),
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = ProtoWriter::new();
+        w.write_uint64(1, self.new_client_id);
+        w.write_string(2, &self.new_challenge_url);
+        w.write_string(3, &self.refresh_token);
+        w.write_string(4, &self.access_token);
+        w.write_bool(5, self.had_remote_interaction);
+        w.write_string(6, &self.account_name);
+        w.into_bytes()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct PasswordRsaPublicKey {
+    pub publickey_mod: String,
+    pub publickey_exp: String,
+    pub timestamp: u64,
+}
+
+impl PasswordRsaPublicKey {
+    pub fn decode(data: &[u8]) -> Result<Self, SteamError> {
+        let mut out = Self::default();
+        let mut r = ProtoReader::new(data);
+        while let Some((num, val)) = r.next_field()? {
+            match num {
+                1 => out.publickey_mod = val.as_str().unwrap_or_default(),
+                2 => out.publickey_exp = val.as_str().unwrap_or_default(),
+                3 => out.timestamp = val.as_u64().unwrap_or(0),
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = ProtoWriter::new();
+        w.write_string(1, &self.publickey_mod);
+        w.write_string(2, &self.publickey_exp);
+        w.write_uint64(3, self.timestamp);
+        w.into_bytes()
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct BeginAuthViaCredentialsResponse {
+    pub client_id: u64,
+    pub request_id: Vec<u8>,
+    pub interval: f32,
+    pub allowed_confirmations: Vec<AllowedConfirmation>,
+    pub steamid: u64,
+}
+
+impl BeginAuthViaCredentialsResponse {
+    pub fn decode(data: &[u8]) -> Result<Self, SteamError> {
+        let mut out = Self::default();
+        let mut r = ProtoReader::new(data);
+        while let Some((num, val)) = r.next_field()? {
+            match num {
+                1 => out.client_id = val.as_u64().unwrap_or(0),
+                2 => out.request_id = val.as_bytes().unwrap_or(&[]).to_vec(),
+                3 => out.interval = val.as_f32().unwrap_or(5.0),
+                4 => {
+                    if let Some(sub) = val.as_bytes() {
+                        out.allowed_confirmations.push(AllowedConfirmation::decode(sub)?);
+                    }
+                }
+                5 => out.steamid = val.as_u64().unwrap_or(0),
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = ProtoWriter::new();
+        w.write_uint64(1, self.client_id);
+        w.write_bytes(2, &self.request_id);
+        w.write_float(3, self.interval);
+        for c in &self.allowed_confirmations {
+            w.write_message(4, &c.encode());
+        }
+        w.write_uint64(5, self.steamid);
+        w.into_bytes()
+    }
+}
+
+pub fn encode_begin_auth_qr_req(device_name: &str) -> Vec<u8> {
+    let mut w = ProtoWriter::new();
+    w.write_string(1, device_name);
+    w.write_uint32_always(2, 1); // EAuthTokenPlatformType::k_EAuthTokenPlatformType_SteamClient
+    w.into_bytes()
+}
+
+pub fn encode_poll_auth_req(client_id: u64, request_id: &[u8]) -> Vec<u8> {
+    let mut w = ProtoWriter::new();
+    w.write_uint64(1, client_id);
+    w.write_bytes(2, request_id);
+    w.into_bytes()
+}
+
+pub fn encode_get_rsa_key_req(account_name: &str) -> Vec<u8> {
+    let mut w = ProtoWriter::new();
+    w.write_string(1, account_name);
+    w.into_bytes()
+}
+
+pub fn encode_begin_auth_credentials_req(
+    device_name: &str,
+    account_name: &str,
+    encrypted_password_b64: &str,
+    encryption_timestamp: u64,
+) -> Vec<u8> {
+    let mut w = ProtoWriter::new();
+    w.write_string(1, device_name);
+    w.write_string(2, account_name);
+    w.write_string(3, encrypted_password_b64);
+    w.write_uint64(4, encryption_timestamp);
+    w.write_bool(5, true); // remember_login
+    w.write_uint32_always(6, 1); // SteamClient
+    w.write_uint32_always(7, 1); // Persistent
+    w.write_string(8, "Client");
+    w.into_bytes()
+}
+
+pub fn encode_update_steam_guard_code_req(
+    client_id: u64,
+    steamid: u64,
+    code: &str,
+    code_type: u32,
+) -> Vec<u8> {
+    let mut w = ProtoWriter::new();
+    w.write_uint64(1, client_id);
+    w.write_fixed64(2, steamid);
+    w.write_string(3, code);
+    w.write_uint32_always(4, code_type);
+    w.into_bytes()
+}
+
+pub fn encode_generate_access_token_req(refresh_token: &str, steamid: u64) -> Vec<u8> {
+    let mut w = ProtoWriter::new();
+    w.write_string(1, refresh_token);
+    w.write_fixed64(2, steamid);
+    w.write_uint32(3, 0);
+    w.into_bytes()
+}
+
+pub fn decode_generate_access_token_resp(data: &[u8]) -> Result<(String, String), SteamError> {
+    let mut access_token = String::new();
+    let mut refresh_token = String::new();
+    let mut r = ProtoReader::new(data);
+    while let Some((num, val)) = r.next_field()? {
+        match num {
+            1 => access_token = val.as_str().unwrap_or_default(),
+            2 => refresh_token = val.as_str().unwrap_or_default(),
+            _ => {}
+        }
+    }
+    Ok((access_token, refresh_token))
+}
+
+// ---------- CM Logon / PICS / Depot Key Messages ----------
+
+pub fn encode_client_logon(account_name: &str, access_token: &str) -> Vec<u8> {
+    let mut w = ProtoWriter::new();
+    w.write_uint32(1, 65580); // protocol_version
+    w.write_uint32(4, 1771); // client_package_version
+    w.write_uint32(7, 16); // EOSType MacOS/Desktop compatible
+    w.write_string(9, "english");
+    w.write_uint32(12, 2);
+    w.write_string(50, account_name);
+    w.write_string(108, access_token);
+    w.into_bytes()
+}
+
+pub fn decode_client_logon_resp(data: &[u8]) -> Result<(i32, i32, u64), SteamError> {
+    let mut eresult = 0;
+    let mut heartbeat = 30;
+    let mut steamid = 0u64;
+    let mut r = ProtoReader::new(data);
+    while let Some((num, val)) = r.next_field()? {
+        match num {
+            1 => eresult = val.as_i32().unwrap_or(0),
+            2 => heartbeat = val.as_i32().unwrap_or(30),
+            20 => steamid = val.as_u64().unwrap_or(0),
+            _ => {}
+        }
+    }
+    Ok((eresult, heartbeat, steamid))
+}
+
+pub fn encode_pics_access_token_req(app_id: u32) -> Vec<u8> {
+    let mut w = ProtoWriter::new();
+    w.write_uint32(2, app_id);
+    w.into_bytes()
+}
+
+pub fn decode_pics_access_token_resp(data: &[u8]) -> Result<Option<u64>, SteamError> {
+    let mut r = ProtoReader::new(data);
+    while let Some((num, val)) = r.next_field()? {
+        if num == 3 {
+            if let Some(sub) = val.as_bytes() {
+                let mut sr = ProtoReader::new(sub);
+                let mut token = None;
+                while let Some((sn, sv)) = sr.next_field()? {
+                    if sn == 2 {
+                        token = sv.as_u64();
+                    }
+                }
+                if token.is_some() {
+                    return Ok(token);
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub fn encode_pics_product_info_req(app_id: u32, access_token: Option<u64>) -> Vec<u8> {
+    let mut app_msg = ProtoWriter::new();
+    app_msg.write_uint32(1, app_id);
+    if let Some(tok) = access_token {
+        app_msg.write_uint64(2, tok);
+    }
+    app_msg.write_bool(3, true);
+    let mut w = ProtoWriter::new();
+    w.write_message(2, &app_msg.into_bytes());
+    w.write_bool(4, true); // single_response
+    w.into_bytes()
+}
+
+pub fn decode_pics_product_info_vdf(data: &[u8]) -> Result<Option<String>, SteamError> {
+    let mut r = ProtoReader::new(data);
+    while let Some((num, val)) = r.next_field()? {
+        if num == 1 {
+            if let Some(sub) = val.as_bytes() {
+                let mut sr = ProtoReader::new(sub);
+                while let Some((sn, sv)) = sr.next_field()? {
+                    if sn == 6 {
+                        if let Some(buf) = sv.as_bytes() {
+                            return Ok(Some(String::from_utf8_lossy(buf).into_owned()));
+                        }
+                    }
+                }
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub fn encode_get_depot_key_req(app_id: u32, depot_id: u32) -> Vec<u8> {
+    let mut w = ProtoWriter::new();
+    w.write_uint32(1, depot_id);
+    w.write_uint32(2, app_id);
+    w.into_bytes()
+}
+
+pub fn decode_get_depot_key_resp(data: &[u8]) -> Result<(i32, [u8; 32]), SteamError> {
+    let mut eresult = 0;
+    let mut key = [0u8; 32];
+    let mut has_key = false;
+    let mut r = ProtoReader::new(data);
+    while let Some((num, val)) = r.next_field()? {
+        match num {
+            1 => eresult = val.as_i32().unwrap_or(0),
+            3 => {
+                if let Some(b) = val.as_bytes() {
+                    if b.len() == 32 {
+                        key.copy_from_slice(b);
+                        has_key = true;
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    if eresult != 1 || !has_key {
+        return Err(SteamError::Protocol(format!(
+            "depot key request failed (eresult={eresult})"
+        )));
+    }
+    Ok((eresult, key))
+}
+
+// ---------- Depot Manifest Protobuf Messages ----------
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RawChunkData {
+    pub sha: [u8; 20],
+    pub crc: u32,
+    pub offset: u64,
+    pub cb_original: u32,
+    pub cb_compressed: u32,
+}
+
+impl RawChunkData {
+    pub fn sha_hex(&self) -> String {
+        hex::encode(self.sha)
+    }
+
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = ProtoWriter::new();
+        w.write_bytes(1, &self.sha);
+        w.write_fixed32(2, self.crc);
+        w.write_uint64(3, self.offset);
+        w.write_uint32_always(4, self.cb_original);
+        w.write_uint32_always(5, self.cb_compressed);
+        w.into_bytes()
+    }
+
+    pub fn decode(data: &[u8]) -> Result<Self, SteamError> {
+        let mut out = Self::default();
+        let mut r = ProtoReader::new(data);
+        while let Some((num, val)) = r.next_field()? {
+            match num {
+                1 => {
+                    if let Some(b) = val.as_bytes() {
+                        if b.len() != 20 {
+                            return Err(SteamError::Protocol(format!(
+                                "invalid chunk sha length: {}",
+                                b.len()
+                            )));
+                        }
+                        out.sha.copy_from_slice(b);
+                    }
+                }
+                2 => out.crc = val.as_u32().unwrap_or(0),
+                3 => out.offset = val.as_u64().unwrap_or(0),
+                4 => out.cb_original = val.as_u32().unwrap_or(0),
+                5 => out.cb_compressed = val.as_u32().unwrap_or(0),
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct RawFileMapping {
+    pub filename: String,
+    pub size: u64,
+    pub flags: u32,
+    pub sha_filename: Vec<u8>,
+    pub sha_content: Vec<u8>,
+    pub chunks: Vec<RawChunkData>,
+    pub linktarget: String,
+}
+
+impl RawFileMapping {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = ProtoWriter::new();
+        w.write_string(1, &self.filename);
+        w.write_uint64(2, self.size);
+        w.write_uint32(3, self.flags);
+        w.write_bytes(4, &self.sha_filename);
+        w.write_bytes(5, &self.sha_content);
+        for c in &self.chunks {
+            w.write_message(6, &c.encode());
+        }
+        w.write_string(7, &self.linktarget);
+        w.into_bytes()
+    }
+
+    pub fn decode(data: &[u8]) -> Result<Self, SteamError> {
+        let mut out = Self::default();
+        let mut r = ProtoReader::new(data);
+        while let Some((num, val)) = r.next_field()? {
+            match num {
+                1 => out.filename = val.as_str().unwrap_or_default(),
+                2 => out.size = val.as_u64().unwrap_or(0),
+                3 => out.flags = val.as_u32().unwrap_or(0),
+                4 => out.sha_filename = val.as_bytes().unwrap_or(&[]).to_vec(),
+                5 => out.sha_content = val.as_bytes().unwrap_or(&[]).to_vec(),
+                6 => {
+                    if let Some(sub) = val.as_bytes() {
+                        out.chunks.push(RawChunkData::decode(sub)?);
+                    }
+                }
+                7 => out.linktarget = val.as_str().unwrap_or_default(),
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ContentManifestPayloadProto {
+    pub mappings: Vec<RawFileMapping>,
+}
+
+impl ContentManifestPayloadProto {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = ProtoWriter::new();
+        for m in &self.mappings {
+            w.write_message(1, &m.encode());
+        }
+        w.into_bytes()
+    }
+
+    pub fn decode(data: &[u8]) -> Result<Self, SteamError> {
+        let mut out = Self::default();
+        let mut r = ProtoReader::new(data);
+        while let Some((num, val)) = r.next_field()? {
+            if num == 1 {
+                if let Some(sub) = val.as_bytes() {
+                    out.mappings.push(RawFileMapping::decode(sub)?);
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct ContentManifestMetadataProto {
+    pub depot_id: u32,
+    pub gid_manifest: u64,
+    pub creation_time: u32,
+    pub filenames_encrypted: bool,
+    pub cb_disk_original: u64,
+    pub cb_disk_compressed: u64,
+    pub unique_chunks: u32,
+    pub crc_encrypted: u32,
+    pub crc_clear: u32,
+}
+
+impl ContentManifestMetadataProto {
+    pub fn encode(&self) -> Vec<u8> {
+        let mut w = ProtoWriter::new();
+        w.write_uint32(1, self.depot_id);
+        w.write_uint64(2, self.gid_manifest);
+        w.write_uint32(3, self.creation_time);
+        w.write_bool(4, self.filenames_encrypted);
+        w.write_uint64(5, self.cb_disk_original);
+        w.write_uint64(6, self.cb_disk_compressed);
+        w.write_uint32(7, self.unique_chunks);
+        w.write_uint32(8, self.crc_encrypted);
+        w.write_uint32(9, self.crc_clear);
+        w.into_bytes()
+    }
+
+    pub fn decode(data: &[u8]) -> Result<Self, SteamError> {
+        let mut out = Self::default();
+        let mut r = ProtoReader::new(data);
+        while let Some((num, val)) = r.next_field()? {
+            match num {
+                1 => out.depot_id = val.as_u32().unwrap_or(0),
+                2 => out.gid_manifest = val.as_u64().unwrap_or(0),
+                3 => out.creation_time = val.as_u32().unwrap_or(0),
+                4 => out.filenames_encrypted = val.as_u64().unwrap_or(0) != 0,
+                5 => out.cb_disk_original = val.as_u64().unwrap_or(0),
+                6 => out.cb_disk_compressed = val.as_u64().unwrap_or(0),
+                7 => out.unique_chunks = val.as_u32().unwrap_or(0),
+                8 => out.crc_encrypted = val.as_u32().unwrap_or(0),
+                9 => out.crc_clear = val.as_u32().unwrap_or(0),
+                _ => {}
+            }
+        }
+        Ok(out)
+    }
+}

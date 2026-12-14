@@ -1,0 +1,1655 @@
+//! 100% offline, deterministic unit tests for `machbox_core::steam` and Steam C FFI.
+
+use std::collections::HashMap;
+use std::ffi::{CStr, CString};
+use std::fs;
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use rsa::traits::PublicKeyParts;
+use rsa::{Pkcs1v15Encrypt, RsaPrivateKey};
+use sha2::{Digest, Sha256};
+
+use machbox_core::ffi::{
+    machbox_free_string, machbox_steam_cancel_task, machbox_steam_download_depot_json,
+    machbox_steam_login_credentials_json, machbox_steam_plan_install_json,
+    machbox_steam_qr_poll_json, machbox_steam_restore_session_json, MACHBOX_ERR_NULL_PTR,
+    MACHBOX_ERR_OPERATION_FAILED, MACHBOX_OK,
+};
+use machbox_core::inspector::ExecutionMode;
+use machbox_core::macho::{
+    CPU_TYPE_ARM64, CPU_TYPE_X86_64, FAT_MAGIC, MH_MAGIC_64,
+};
+use machbox_core::steam::auth::{
+    login_with_credentials, poll_qr_login, restore_session_from_refresh_token, start_qr_login,
+    AuthApiTransport, BoxFuture as AuthBoxFuture, CredentialsLoginRequest, SteamSession,
+};
+use machbox_core::steam::cm::{BoxFuture as CmBoxFuture, CdnServer, CdnTransport, SteamBackend};
+use machbox_core::steam::crypto::{
+    compress_pkzip, compress_vsza_raw_zstd, compress_vzip, decrypt_decompress_and_verify_chunk,
+    steam_adler32, symmetric_decrypt_depot_chunk, symmetric_encrypt_depot_chunk,
+};
+use machbox_core::steam::downloader::{
+    download_depot_manifest, list_leftover_temp_files, load_resume_state, DownloadConfig,
+    INSTALL_RECEIPT_FILE, RESUME_STATE_FILE,
+};
+use machbox_core::steam::manifest::{
+    parse_depot_manifest, parse_pics_appinfo_vdf, serialize_depot_manifest, DepotManifest,
+    ManifestChunk, ManifestFile, PicsAppInfo,
+};
+use machbox_core::steam::planner::plan_install;
+use machbox_core::steam::proto::{
+    AllowedConfirmation, BeginAuthViaCredentialsResponse, BeginAuthViaQrResponse,
+    PasswordRsaPublicKey, PollAuthStatusResponse, ProtoReader,
+};
+use machbox_core::steam::{
+    cancel_task, register_task, shared_runtime, SteamError, TaskRegistrationGuard,
+};
+
+struct TempDir {
+    path: PathBuf,
+}
+
+impl TempDir {
+    fn new(prefix: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap_or_default()
+            .as_nanos();
+        let path = std::env::temp_dir().join(format!(
+            "machbox_steam_test_{prefix}_{}_{}",
+            std::process::id(),
+            nanos
+        ));
+        let _ = fs::remove_dir_all(&path);
+        fs::create_dir_all(&path).unwrap();
+        Self { path }
+    }
+}
+
+impl Drop for TempDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+
+fn test_depot_key() -> [u8; 32] {
+    [
+        0x10, 0x21, 0x32, 0x43, 0x54, 0x65, 0x76, 0x87, 0x98, 0xA9, 0xBA, 0xCB, 0xDC, 0xED,
+        0xFE, 0x0F, 0x11, 0x22, 0x33, 0x44, 0x55, 0x66, 0x77, 0x88, 0x99, 0xAA, 0xBB, 0xCC,
+        0xDD, 0xEE, 0xFF, 0x00,
+    ]
+}
+
+fn sha1_fake_for_chunk(label: &[u8]) -> String {
+    let digest = Sha256::digest(label);
+    hex::encode(&digest[0..20])
+}
+
+fn build_thin_macho_header(cputype: u32) -> Vec<u8> {
+    let mut b = vec![0u8; 64];
+    b[0..4].copy_from_slice(&MH_MAGIC_64.to_le_bytes());
+    b[4..8].copy_from_slice(&cputype.to_le_bytes());
+    b[8..12].copy_from_slice(&0u32.to_le_bytes());
+    b[12..16].copy_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
+    b
+}
+
+fn build_fat_macho_header(cputypes: &[u32]) -> Vec<u8> {
+    let mut b = Vec::new();
+    b.extend_from_slice(&FAT_MAGIC.to_be_bytes());
+    b.extend_from_slice(&(cputypes.len() as u32).to_be_bytes());
+    let mut off = 4096u32;
+    for &ct in cputypes {
+        b.extend_from_slice(&ct.to_be_bytes());
+        b.extend_from_slice(&0u32.to_be_bytes());
+        b.extend_from_slice(&off.to_be_bytes());
+        b.extend_from_slice(&4096u32.to_be_bytes());
+        b.extend_from_slice(&12u32.to_be_bytes());
+        off += 4096;
+    }
+    b.resize(64, 0);
+    b
+}
+
+fn encode_encrypted_vzip_chunk(
+    plain: &[u8],
+    key: &[u8; 32],
+    iv_seed: u8,
+) -> (Vec<u8>, ManifestChunk) {
+    let comp = compress_vzip(plain).unwrap();
+    let iv = [iv_seed; 16];
+    let enc = symmetric_encrypt_depot_chunk(&comp, key, &iv).unwrap();
+    let sha_hex = sha1_fake_for_chunk(&enc);
+    let crc_adler32 = steam_adler32(plain);
+    let chunk = ManifestChunk {
+        sha_hex,
+        crc_adler32,
+        offset: 0,
+        cb_original: plain.len() as u32,
+        cb_compressed: comp.len() as u32,
+    };
+    (enc, chunk)
+}
+
+// ---------- 1. Crypto & Decompression Tests ----------
+
+#[test]
+fn crypto_aes_ecb_cbc_roundtrip_and_bad_key_rejected() {
+    let key = test_depot_key();
+    let iv = [0x42u8; 16];
+    let msg = b"Hello Steam Depot Encryption Pipeline!";
+    let enc = symmetric_encrypt_depot_chunk(msg, &key, &iv).unwrap();
+    let dec = symmetric_decrypt_depot_chunk(&enc, &key).unwrap();
+    assert_eq!(dec, msg);
+
+    let mut wrong_key = key;
+    wrong_key[0] ^= 0xFF;
+    let wrong_res = symmetric_decrypt_depot_chunk(&enc, &wrong_key);
+    assert!(wrong_res.is_err() || wrong_res.unwrap() != msg);
+}
+
+#[test]
+fn crypto_vzip_lzma_roundtrip_and_adler_check() {
+    let key = test_depot_key();
+    let payload: Vec<u8> = (0..16384u32).map(|i| ((i * 31) & 0xFF) as u8).collect();
+    let (enc, chunk) = encode_encrypted_vzip_chunk(&payload, &key, 0x11);
+
+    let out = decrypt_decompress_and_verify_chunk(
+        &enc,
+        &key,
+        chunk.cb_original,
+        chunk.crc_adler32,
+    )
+    .unwrap();
+    assert_eq!(out, payload);
+
+    // Wrong Adler-32 must fail
+    let err = decrypt_decompress_and_verify_chunk(
+        &enc,
+        &key,
+        chunk.cb_original,
+        chunk.crc_adler32 ^ 1,
+    )
+    .unwrap_err();
+    assert!(matches!(err, SteamError::Crypto(_)));
+}
+
+#[test]
+fn crypto_vsza_zstd_ruzstd_roundtrip_and_crc_check() {
+    let key = test_depot_key();
+    let payload = b"MachBox pure-Rust VSZa Zstd payload verified by ruzstd!".repeat(120);
+    let vsza = compress_vsza_raw_zstd(&payload).unwrap();
+    let enc = symmetric_encrypt_depot_chunk(&vsza, &key, &[0x22; 16]).unwrap();
+
+    let out = decrypt_decompress_and_verify_chunk(
+        &enc,
+        &key,
+        payload.len() as u32,
+        steam_adler32(&payload),
+    )
+    .unwrap();
+    assert_eq!(out, payload);
+}
+
+#[test]
+fn crypto_pkzip_roundtrip_and_size_mismatch_rejected() {
+    let key = test_depot_key();
+    let payload = b"PKZip Depot Chunk Verification Data 1234567890".to_vec();
+    let zip_bytes = compress_pkzip(&payload).unwrap();
+    let enc = symmetric_encrypt_depot_chunk(&zip_bytes, &key, &[0x33; 16]).unwrap();
+
+    let out = decrypt_decompress_and_verify_chunk(
+        &enc,
+        &key,
+        payload.len() as u32,
+        steam_adler32(&payload),
+    )
+    .unwrap();
+    assert_eq!(out, payload);
+
+    let err = decrypt_decompress_and_verify_chunk(
+        &enc,
+        &key,
+        (payload.len() + 1) as u32,
+        steam_adler32(&payload),
+    )
+    .unwrap_err();
+    assert!(matches!(err, SteamError::Crypto(_)));
+}
+
+// ---------- 2. Manifest Serialization & VDF Parsing Tests ----------
+
+#[test]
+fn manifest_serialize_and_parse_with_encrypted_filenames() {
+    let key = test_depot_key();
+    let orig = DepotManifest {
+        depot_id: 413151,
+        manifest_id: 9988776655443322,
+        creation_time: 1_700_000_000,
+        total_original_bytes: 2048,
+        total_compressed_bytes: 512,
+        files: vec![ManifestFile {
+            filename: "Stardew Valley.app/Contents/MacOS/StardewValley".to_string(),
+            size: 2048,
+            flags: 0x100,
+            is_directory: false,
+            is_executable: true,
+            is_symlink: false,
+            linktarget: String::new(),
+            chunks: vec![ManifestChunk {
+                sha_hex: sha1_fake_for_chunk(b"chunk0"),
+                crc_adler32: 0x12345678,
+                offset: 0,
+                cb_original: 2048,
+                cb_compressed: 512,
+            }],
+        }],
+    };
+    let bin = serialize_depot_manifest(&orig, Some(&key), &[0x77; 16]).unwrap();
+    assert!(parse_depot_manifest(&bin, None).is_err());
+
+    let parsed = parse_depot_manifest(&bin, Some(&key)).unwrap();
+    assert_eq!(parsed.depot_id, orig.depot_id);
+    assert_eq!(parsed.manifest_id, orig.manifest_id);
+    assert_eq!(parsed.files[0].filename, orig.files[0].filename);
+    assert!(parsed.files[0].is_executable);
+    assert_eq!(parsed.files[0].chunks[0].crc_adler32, 0x12345678);
+}
+
+#[test]
+fn manifest_pics_vdf_parses_macos_windows_depots_and_launches() {
+    let vdf = r#"
+    "appinfo" {
+        "common" { "name" "Celeste" }
+        "config" {
+            "launch" {
+                "0" {
+                    "executable" "Celeste.exe"
+                    "config" { "oslist" "windows" }
+                }
+                "1" {
+                    "executable" "Celeste.app/Contents/MacOS/Celeste"
+                    "config" { "oslist" "macos" }
+                }
+            }
+        }
+        "depots" {
+            "504231" {
+                "config" { "oslist" "windows" "osarch" "64" }
+                "manifests" { "public" { "gid" "111111" "size" "1200000000" } }
+            }
+            "504232" {
+                "config" { "oslist" "macos" }
+                "manifests" { "public" { "gid" "222222" "size" "1300000000" } }
+            }
+        }
+    }
+    "#;
+    let pics = parse_pics_appinfo_vdf(504230, vdf);
+    assert_eq!(pics.name, "Celeste");
+    assert_eq!(pics.launches.len(), 2);
+    assert_eq!(pics.depots.len(), 2);
+    assert_eq!(pics.depots[0].depot_id, 504231);
+    assert_eq!(pics.depots[0].oslist, vec!["windows"]);
+    assert_eq!(pics.depots[1].depot_id, 504232);
+    assert_eq!(pics.depots[1].public_manifest_id, Some(222222));
+}
+
+// ---------- 3. Streaming Downloader Mock Infrastructure ----------
+
+type ChunkBehaviorFn =
+    dyn Fn(&CdnServer, &str, usize) -> Result<(Vec<u8>, u64), SteamError> + Send + Sync;
+
+struct MockCdn {
+    chunks: HashMap<(u32, String), Vec<u8>>,
+    fetch_counts: Mutex<HashMap<String, usize>>,
+    total_fetches: AtomicUsize,
+    delays_ms: HashMap<String, u64>,
+    cancel_after_fetches: Option<(usize, u64)>,
+    custom_behavior: Option<Box<ChunkBehaviorFn>>,
+}
+
+impl MockCdn {
+    fn new() -> Self {
+        Self {
+            chunks: HashMap::new(),
+            fetch_counts: Mutex::new(HashMap::new()),
+            total_fetches: AtomicUsize::new(0),
+            delays_ms: HashMap::new(),
+            cancel_after_fetches: None,
+            custom_behavior: None,
+        }
+    }
+
+    fn count_for(&self, sha: &str) -> usize {
+        self.fetch_counts
+            .lock()
+            .unwrap()
+            .get(sha)
+            .copied()
+            .unwrap_or(0)
+    }
+}
+
+impl CdnTransport for MockCdn {
+    fn fetch_chunk<'a>(
+        &'a self,
+        server: &'a CdnServer,
+        depot_id: u32,
+        chunk_sha_hex: &'a str,
+        cancel: &'a AtomicBool,
+    ) -> CmBoxFuture<'a, Result<Vec<u8>, SteamError>> {
+        Box::pin(async move {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(SteamError::Cancelled);
+            }
+            let n = self.total_fetches.fetch_add(1, Ordering::SeqCst) + 1;
+            let per_chunk_n = {
+                let mut guard = self.fetch_counts.lock().unwrap();
+                let entry = guard.entry(chunk_sha_hex.to_string()).or_insert(0);
+                *entry += 1;
+                *entry
+            };
+
+            if let Some(delay) = self.delays_ms.get(chunk_sha_hex) {
+                tokio::time::sleep(Duration::from_millis(*delay)).await;
+            }
+            if let Some((threshold, task_id)) = self.cancel_after_fetches {
+                if n >= threshold {
+                    cancel_task(task_id);
+                }
+            }
+            if cancel.load(Ordering::SeqCst) {
+                return Err(SteamError::Cancelled);
+            }
+            if let Some(cb) = &self.custom_behavior {
+                let (bytes, delay_ms) = cb(server, chunk_sha_hex, per_chunk_n)?;
+                if delay_ms > 0 {
+                    tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                }
+                return Ok(bytes);
+            }
+            self.chunks
+                .get(&(depot_id, chunk_sha_hex.to_string()))
+                .cloned()
+                .ok_or_else(|| {
+                    SteamError::Network(format!("chunk {chunk_sha_hex} missing in mock CDN"))
+                })
+        })
+    }
+}
+
+fn build_multi_chunk_manifest(
+    depot_id: u32,
+    manifest_id: u64,
+    key: &[u8; 32],
+    file1_name: &str,
+    file1_data: &[u8],
+    chunk_size: usize,
+) -> (DepotManifest, HashMap<(u32, String), Vec<u8>>) {
+    let mut chunks = Vec::new();
+    let mut cdn_map = HashMap::new();
+    let mut off = 0usize;
+    let mut idx = 0u8;
+    while off < file1_data.len() {
+        let end = (off + chunk_size).min(file1_data.len());
+        let slice = &file1_data[off..end];
+        let (enc, mut c) = encode_encrypted_vzip_chunk(slice, key, idx.wrapping_add(1));
+        c.offset = off as u64;
+        cdn_map.insert((depot_id, c.sha_hex.clone()), enc);
+        chunks.push(c);
+        off = end;
+        idx += 1;
+    }
+
+    let manifest = DepotManifest {
+        depot_id,
+        manifest_id,
+        creation_time: 1_700_000_000,
+        total_original_bytes: file1_data.len() as u64,
+        total_compressed_bytes: 0,
+        files: vec![ManifestFile {
+            filename: file1_name.to_string(),
+            size: file1_data.len() as u64,
+            flags: 0x100,
+            is_directory: false,
+            is_executable: true,
+            is_symlink: false,
+            linktarget: String::new(),
+            chunks,
+        }],
+    };
+    (manifest, cdn_map)
+}
+
+#[test]
+fn download_concurrent_out_of_order_pwrite_matches_sha256_zero_leftovers() {
+    let td = TempDir::new("pwrite_ooo");
+    let key = test_depot_key();
+    let raw: Vec<u8> = (0..12_288u32)
+        .map(|i| ((i * 17 + i / 7) & 0xFF) as u8)
+        .collect();
+    let expected_sha = Sha256::digest(&raw);
+
+    let (manifest, cdn_map) =
+        build_multi_chunk_manifest(5001, 777, &key, "bin/GameBinary", &raw, 2048);
+    assert_eq!(manifest.files[0].chunks.len(), 6);
+
+    let mut mock_cdn = MockCdn::new();
+    // Stagger earlier chunks longer than later chunks to force out-of-order completion!
+    for (i, c) in manifest.files[0].chunks.iter().enumerate() {
+        let delay = ((5 - i) * 12) as u64;
+        mock_cdn.delays_ms.insert(c.sha_hex.clone(), delay);
+    }
+    mock_cdn.chunks = cdn_map;
+    let cdn = Arc::new(mock_cdn);
+    let servers = vec![CdnServer {
+        host: "mock1.cdn.local".to_string(),
+        https_supported: true,
+        priority: 0,
+    }];
+
+    let progress_calls = Arc::new(AtomicUsize::new(0));
+    let progress_clone = progress_calls.clone();
+    let rt = shared_runtime().unwrap();
+    let guard = TaskRegistrationGuard::new(0);
+
+    let receipt = rt
+        .block_on(download_depot_manifest(
+            12345,
+            &manifest,
+            &key,
+            &servers,
+            cdn,
+            &td.path,
+            guard.cancel_flag().clone(),
+            DownloadConfig {
+                max_concurrency: 4,
+                base_backoff_ms: 1,
+                ..Default::default()
+            },
+            move |_done, _tot| {
+                progress_clone.fetch_add(1, Ordering::Relaxed);
+            },
+        ))
+        .unwrap();
+
+    assert_eq!(receipt.chunks_downloaded, 6);
+    assert_eq!(receipt.bytes_written, raw.len() as u64);
+    assert!(td.path.join(INSTALL_RECEIPT_FILE).exists());
+    assert!(!td.path.join(RESUME_STATE_FILE).exists());
+    assert!(list_leftover_temp_files(&td.path).is_empty());
+    assert!(progress_calls.load(Ordering::Relaxed) >= 2);
+
+    let disk_bytes = fs::read(td.path.join("bin/GameBinary")).unwrap();
+    assert_eq!(Sha256::digest(&disk_bytes), expected_sha);
+}
+
+#[test]
+fn download_midflight_cancel_at_50pct_then_zero_duplicate_resume() {
+    let td = TempDir::new("cancel_resume");
+    let key = test_depot_key();
+    let raw: Vec<u8> = (0..12_288u32)
+        .map(|i| ((i * 29 + 3) & 0xFF) as u8)
+        .collect();
+    let expected_sha = Sha256::digest(&raw);
+
+    let (manifest, cdn_map) =
+        build_multi_chunk_manifest(5002, 888, &key, "data/asset.bin", &raw, 2048);
+    assert_eq!(manifest.files[0].chunks.len(), 6);
+
+    let task_id = 424242u64;
+    let mut mock_cdn = MockCdn::new();
+    mock_cdn.chunks = cdn_map;
+    // Sequential concurrency=1 so first 3 chunks succeed cleanly and fetch #4 cancels!
+    mock_cdn.cancel_after_fetches = Some((4, task_id));
+    let cdn = Arc::new(mock_cdn);
+    let servers = vec![CdnServer {
+        host: "mock1.cdn.local".to_string(),
+        https_supported: true,
+        priority: 0,
+    }];
+
+    let rt = shared_runtime().unwrap();
+    let guard1 = TaskRegistrationGuard::new(task_id);
+    let err = rt
+        .block_on(download_depot_manifest(
+            999,
+            &manifest,
+            &key,
+            &servers,
+            cdn.clone(),
+            &td.path,
+            guard1.cancel_flag().clone(),
+            DownloadConfig {
+                max_concurrency: 1,
+                base_backoff_ms: 1,
+                ..Default::default()
+            },
+            |_, _| {},
+        ))
+        .unwrap_err();
+    assert_eq!(err, SteamError::Cancelled);
+    drop(guard1);
+
+    let resume_state = load_resume_state(&td.path).expect("resume state file must exist");
+    assert_eq!(resume_state.completed_chunks.len(), 3);
+    let first_phase_counts: HashMap<String, usize> =
+        cdn.fetch_counts.lock().unwrap().clone();
+    assert_eq!(first_phase_counts.values().filter(|&&v| v == 1).count(), 4);
+
+    // Clear cancellation trigger & remove fetch #4 fail effect, resume download
+    let mut resume_cdn = MockCdn::new();
+    resume_cdn.chunks = cdn.chunks.clone();
+    let resume_cdn = Arc::new(resume_cdn);
+
+    let guard2 = TaskRegistrationGuard::new(0);
+    let receipt = rt
+        .block_on(download_depot_manifest(
+            999,
+            &manifest,
+            &key,
+            &servers,
+            resume_cdn.clone(),
+            &td.path,
+            guard2.cancel_flag().clone(),
+            DownloadConfig {
+                max_concurrency: 4,
+                base_backoff_ms: 1,
+                ..Default::default()
+            },
+            |_, _| {},
+        ))
+        .unwrap();
+
+    assert_eq!(receipt.chunks_skipped_resume, 3);
+    assert_eq!(receipt.chunks_downloaded, 3);
+    // Completed chunks from phase 1 were NEVER re-fetched during resume!
+    for key_str in &resume_state.completed_chunks {
+        let sha = key_str.split(':').nth(2).unwrap();
+        assert_eq!(resume_cdn.count_for(sha), 0, "chunk {sha} was re-fetched!");
+    }
+
+    let final_bytes = fs::read(td.path.join("data/asset.bin")).unwrap();
+    assert_eq!(Sha256::digest(&final_bytes), expected_sha);
+}
+
+#[test]
+fn download_adler32_corruption_triggers_fallback_cdn_retry_success() {
+    let td = TempDir::new("cdn_failover");
+    let key = test_depot_key();
+    let raw = b"Important verified asset payload bytes for retry test!".repeat(25);
+    let expected_sha = Sha256::digest(&raw);
+    let (manifest, cdn_map) =
+        build_multi_chunk_manifest(5003, 101, &key, "game/ok.dat", &raw, 4096);
+
+    let mut mock_cdn = MockCdn::new();
+    let cdn_map_clone = cdn_map.clone();
+    mock_cdn.custom_behavior = Some(Box::new(move |srv, sha, _attempt| {
+        let mut bytes = cdn_map_clone.get(&(5003, sha.to_string())).unwrap().clone();
+        if srv.host == "bad-cdn.local" {
+            // Corrupt ciphertext so AES/Adler fails cleanly on bad CDN
+            let last = bytes.len() - 1;
+            bytes[last] ^= 0xFF;
+        }
+        Ok((bytes, 0))
+    }));
+    let cdn = Arc::new(mock_cdn);
+    let servers = vec![
+        CdnServer {
+            host: "bad-cdn.local".to_string(),
+            https_supported: true,
+            priority: 0,
+        },
+        CdnServer {
+            host: "good-cdn.local".to_string(),
+            https_supported: true,
+            priority: 1,
+        },
+    ];
+
+    let rt = shared_runtime().unwrap();
+    let guard = TaskRegistrationGuard::new(0);
+    let receipt = rt
+        .block_on(download_depot_manifest(
+            111,
+            &manifest,
+            &key,
+            &servers,
+            cdn,
+            &td.path,
+            guard.cancel_flag().clone(),
+            DownloadConfig {
+                max_concurrency: 2,
+                max_cdn_retries: 3,
+                base_backoff_ms: 1,
+                ..Default::default()
+            },
+            |_, _| {},
+        ))
+        .unwrap();
+
+    assert_eq!(receipt.bytes_written, raw.len() as u64);
+    assert_eq!(
+        Sha256::digest(&fs::read(td.path.join("game/ok.dat")).unwrap()),
+        expected_sha
+    );
+}
+
+#[test]
+fn download_exhausted_cdn_retries_returns_error() {
+    let td = TempDir::new("cdn_exhaust");
+    let key = test_depot_key();
+    let raw = vec![0xABu8; 1024];
+    let (manifest, _) = build_multi_chunk_manifest(5004, 102, &key, "broken.dat", &raw, 1024);
+
+    let cdn = Arc::new(MockCdn::new()); // empty -> every fetch returns Network error
+    let servers = vec![CdnServer {
+        host: "down.local".to_string(),
+        https_supported: true,
+        priority: 0,
+    }];
+
+    let rt = shared_runtime().unwrap();
+    let guard = TaskRegistrationGuard::new(0);
+    let err = rt
+        .block_on(download_depot_manifest(
+            112,
+            &manifest,
+            &key,
+            &servers,
+            cdn.clone(),
+            &td.path,
+            guard.cancel_flag().clone(),
+            DownloadConfig {
+                max_concurrency: 1,
+                max_cdn_retries: 3,
+                base_backoff_ms: 1,
+                ..Default::default()
+            },
+            |_, _| {},
+        ))
+        .unwrap_err();
+    assert!(matches!(err, SteamError::Network(_)));
+    assert_eq!(cdn.total_fetches.load(Ordering::SeqCst), 3);
+}
+
+#[test]
+fn download_zip_slip_rejected_and_utf8_nfc_normalized() {
+    let key = test_depot_key();
+    let servers = vec![CdnServer {
+        host: "cdn.local".to_string(),
+        https_supported: true,
+        priority: 0,
+    }];
+    let rt = shared_runtime().unwrap();
+
+    for evil_path in ["../escape.bin", "/etc/passwd", r"C:\Windows\evil.dll"] {
+        let td = TempDir::new("zipslip");
+        let (manifest, cdn_map) =
+            build_multi_chunk_manifest(5005, 1, &key, evil_path, b"evil", 1024);
+        let mut cdn = MockCdn::new();
+        cdn.chunks = cdn_map;
+        let guard = TaskRegistrationGuard::new(0);
+        let err = rt
+            .block_on(download_depot_manifest(
+                1,
+                &manifest,
+                &key,
+                &servers,
+                Arc::new(cdn),
+                &td.path,
+                guard.cancel_flag().clone(),
+                DownloadConfig::default(),
+                |_, _| {},
+            ))
+            .unwrap_err();
+        assert!(matches!(err, SteamError::ZipSlip(_)), "failed to reject {evil_path}");
+    }
+
+    // NFD Japanese decomposed "テ\u{3099}" ("デ") must normalize to NFC "ゲーム_データ.dat"
+    let td_nfc = TempDir::new("nfc");
+    let nfd_name = "ゲーム_テ\u{3099}ータ.dat";
+    let (manifest, cdn_map) =
+        build_multi_chunk_manifest(5006, 2, &key, nfd_name, b"nfc ok", 1024);
+    let mut cdn = MockCdn::new();
+    cdn.chunks = cdn_map;
+    let guard = TaskRegistrationGuard::new(0);
+    rt.block_on(download_depot_manifest(
+        2,
+        &manifest,
+        &key,
+        &servers,
+        Arc::new(cdn),
+        &td_nfc.path,
+        guard.cancel_flag().clone(),
+        DownloadConfig::default(),
+        |_, _| {},
+    ))
+    .unwrap();
+
+    let expected_nfc = td_nfc.path.join("ゲーム_データ.dat");
+    assert!(expected_nfc.exists(), "NFC normalized file missing");
+    assert_eq!(fs::read(expected_nfc).unwrap(), b"nfc ok");
+}
+
+// ---------- 4. First-Chunk Anti-Spoofing Planner Decision Tree ----------
+
+struct MockBackend {
+    app_info: PicsAppInfo,
+    keys: HashMap<u32, [u8; 32]>,
+    manifests: HashMap<u32, DepotManifest>,
+    servers: Vec<CdnServer>,
+}
+
+impl SteamBackend for MockBackend {
+    fn fetch_pics_appinfo<'a>(&'a self, _app_id: u32) -> CmBoxFuture<'a, Result<PicsAppInfo, SteamError>> {
+        Box::pin(async move { Ok(self.app_info.clone()) })
+    }
+
+    fn fetch_depot_key<'a>(
+        &'a self,
+        _app_id: u32,
+        depot_id: u32,
+    ) -> CmBoxFuture<'a, Result<[u8; 32], SteamError>> {
+        Box::pin(async move {
+            self.keys
+                .get(&depot_id)
+                .copied()
+                .ok_or_else(|| SteamError::Protocol(format!("missing mock key {depot_id}")))
+        })
+    }
+
+    fn fetch_depot_manifest<'a>(
+        &'a self,
+        _app_id: u32,
+        depot_id: u32,
+        _manifest_id: u64,
+        _depot_key: Option<&'a [u8; 32]>,
+    ) -> CmBoxFuture<'a, Result<DepotManifest, SteamError>> {
+        Box::pin(async move {
+            self.manifests
+                .get(&depot_id)
+                .cloned()
+                .ok_or_else(|| SteamError::Protocol(format!("missing mock manifest {depot_id}")))
+        })
+    }
+
+    fn fetch_cdn_servers<'a>(&'a self) -> CmBoxFuture<'a, Result<Vec<CdnServer>, SteamError>> {
+        Box::pin(async move { Ok(self.servers.clone()) })
+    }
+}
+
+fn empty_file(name: &str, size: u64) -> ManifestFile {
+    ManifestFile {
+        filename: name.to_string(),
+        size,
+        flags: 0,
+        is_directory: false,
+        is_executable: false,
+        is_symlink: false,
+        linktarget: String::new(),
+        chunks: Vec::new(),
+    }
+}
+
+#[test]
+fn planner_spoofed_mac_x86_64_plus_fna_downgrades_to_l2_with_fmod_aux() {
+    let key = test_depot_key();
+    let vdf = r#"
+    "appinfo" {
+        "common" { "name" "Celeste" }
+        "depots" {
+            "504231" {
+                "config" { "oslist" "windows" }
+                "manifests" { "public" { "gid" "101" "size" "900000" } }
+            }
+            "504232" {
+                "config" { "oslist" "macos" }
+                "manifests" { "public" { "gid" "102" "size" "950000" } }
+            }
+        }
+    }"#;
+    let app_info = parse_pics_appinfo_vdf(504230, vdf);
+
+    // Spoofed Mac binary is x86_64 ONLY, plus Mac depot contains libfmod.dylib
+    let x86_macho = build_thin_macho_header(CPU_TYPE_X86_64);
+    let (enc_mac, mac_c0) = encode_encrypted_vzip_chunk(&x86_macho, &key, 1);
+    let mac_manifest = DepotManifest {
+        depot_id: 504232,
+        manifest_id: 102,
+        creation_time: 1,
+        total_original_bytes: 950_000,
+        total_compressed_bytes: 400_000,
+        files: vec![
+            ManifestFile {
+                filename: "Celeste.app/Contents/MacOS/Celeste".to_string(),
+                size: x86_macho.len() as u64,
+                flags: 0x100,
+                is_directory: false,
+                is_executable: true,
+                is_symlink: false,
+                linktarget: String::new(),
+                chunks: vec![mac_c0.clone()],
+            },
+            empty_file("Celeste.app/Contents/MacOS/libfmod.dylib", 512_000),
+        ],
+    };
+
+    let win_manifest = DepotManifest {
+        depot_id: 504231,
+        manifest_id: 101,
+        creation_time: 1,
+        total_original_bytes: 900_000,
+        total_compressed_bytes: 380_000,
+        files: vec![
+            empty_file("Celeste.exe", 500_000),
+            empty_file("FNA.dll", 250_000),
+            empty_file("fmod.dll", 150_000),
+        ],
+    };
+
+    let mut keys = HashMap::new();
+    keys.insert(504231, key);
+    keys.insert(504232, key);
+    let mut manifests = HashMap::new();
+    manifests.insert(504231, win_manifest);
+    manifests.insert(504232, mac_manifest);
+
+    let backend = MockBackend {
+        app_info,
+        keys,
+        manifests,
+        servers: vec![CdnServer {
+            host: "cdn.local".to_string(),
+            https_supported: true,
+            priority: 0,
+        }],
+    };
+    let mut cdn = MockCdn::new();
+    cdn.chunks.insert((504232, mac_c0.sha_hex), enc_mac);
+
+    let plan = shared_runtime()
+        .unwrap()
+        .block_on(plan_install(504230, &backend, &cdn, &AtomicBool::new(false)))
+        .unwrap();
+
+    assert_eq!(plan.tier, "L2");
+    assert_eq!(plan.badge, "blue_repack");
+    assert_eq!(plan.execution_mode, ExecutionMode::ArmRepack);
+    assert!(!plan.requires_p12_resign);
+    assert!(!plan.requires_jit);
+    assert_eq!(plan.selected_depot_id, Some(504231));
+    assert_eq!(plan.mac_arm64_verified, Some(false));
+    assert!(plan.fmod_dependency);
+    assert_eq!(plan.auxiliary_extractions.len(), 1);
+    assert!(plan.auxiliary_extractions[0].filename.ends_with("libfmod.dylib"));
+}
+
+#[test]
+fn planner_real_fat_universal_mac_arm64_selects_l0_with_single_chunk_probe() {
+    let key = test_depot_key();
+    let vdf = r#"
+    "appinfo" {
+        "common" { "name" "UniversalARMGame" }
+        "depots" {
+            "6001" {
+                "config" { "oslist" "macos" }
+                "manifests" { "public" { "gid" "901" "size" "2000000" } }
+            }
+        }
+    }"#;
+    let fat_hdr = build_fat_macho_header(&[CPU_TYPE_X86_64, CPU_TYPE_ARM64]);
+    let (enc_c0, c0) = encode_encrypted_vzip_chunk(&fat_hdr, &key, 1);
+    let (enc_c1, mut c1) = encode_encrypted_vzip_chunk(b"second chunk never probed", &key, 2);
+    c1.offset = 1_048_576;
+
+    let mac_manifest = DepotManifest {
+        depot_id: 6001,
+        manifest_id: 901,
+        creation_time: 1,
+        total_original_bytes: 2_000_000,
+        total_compressed_bytes: 1_000_000,
+        files: vec![ManifestFile {
+            filename: "Uni.app/Contents/MacOS/Uni".to_string(),
+            size: 2_000_000,
+            flags: 0x100,
+            is_directory: false,
+            is_executable: true,
+            is_symlink: false,
+            linktarget: String::new(),
+            chunks: vec![c0.clone(), c1.clone()],
+        }],
+    };
+
+    let mut keys = HashMap::new();
+    keys.insert(6001, key);
+    let mut manifests = HashMap::new();
+    manifests.insert(6001, mac_manifest);
+    let backend = MockBackend {
+        app_info: parse_pics_appinfo_vdf(6000, vdf),
+        keys,
+        manifests,
+        servers: vec![CdnServer {
+            host: "cdn.local".to_string(),
+            https_supported: true,
+            priority: 0,
+        }],
+    };
+    let mut cdn = MockCdn::new();
+    cdn.chunks.insert((6001, c0.sha_hex.clone()), enc_c0);
+    cdn.chunks.insert((6001, c1.sha_hex.clone()), enc_c1);
+
+    let plan = shared_runtime()
+        .unwrap()
+        .block_on(plan_install(6000, &backend, &cdn, &AtomicBool::new(false)))
+        .unwrap();
+
+    assert_eq!(plan.tier, "L0");
+    assert_eq!(plan.badge, "green_native");
+    assert_eq!(plan.execution_mode, ExecutionMode::ArmNative);
+    assert!(plan.requires_p12_resign);
+    assert!(!plan.requires_jit);
+    assert_eq!(plan.mac_arm64_verified, Some(true));
+    assert_eq!(cdn.total_fetches.load(Ordering::SeqCst), 1);
+    assert_eq!(cdn.count_for(&c1.sha_hex), 0);
+}
+
+#[test]
+fn planner_real_thin_arm64_mac_selects_l0() {
+    let key = test_depot_key();
+    let vdf = r#"
+    "appinfo" {
+        "common" { "name" "ThinArmGame" }
+        "depots" {
+            "6101" {
+                "config" { "oslist" "macos" }
+                "manifests" { "public" { "gid" "902" "size" "500000" } }
+            }
+        }
+    }"#;
+    let arm_hdr = build_thin_macho_header(CPU_TYPE_ARM64);
+    let (enc_c0, c0) = encode_encrypted_vzip_chunk(&arm_hdr, &key, 5);
+    let mac_manifest = DepotManifest {
+        depot_id: 6101,
+        manifest_id: 902,
+        creation_time: 1,
+        total_original_bytes: 500_000,
+        total_compressed_bytes: 250_000,
+        files: vec![ManifestFile {
+            filename: "Arm.app/Contents/MacOS/Arm".to_string(),
+            size: 500_000,
+            flags: 0x100,
+            is_directory: false,
+            is_executable: true,
+            is_symlink: false,
+            linktarget: String::new(),
+            chunks: vec![c0.clone()],
+        }],
+    };
+    let mut keys = HashMap::new();
+    keys.insert(6101, key);
+    let mut manifests = HashMap::new();
+    manifests.insert(6101, mac_manifest);
+    let backend = MockBackend {
+        app_info: parse_pics_appinfo_vdf(6100, vdf),
+        keys,
+        manifests,
+        servers: vec![CdnServer {
+            host: "cdn.local".to_string(),
+            https_supported: true,
+            priority: 0,
+        }],
+    };
+    let mut cdn = MockCdn::new();
+    cdn.chunks.insert((6101, c0.sha_hex), enc_c0);
+
+    let plan = shared_runtime()
+        .unwrap()
+        .block_on(plan_install(6100, &backend, &cdn, &AtomicBool::new(false)))
+        .unwrap();
+    assert_eq!(plan.tier, "L0");
+    assert_eq!(plan.execution_mode, ExecutionMode::ArmNative);
+}
+
+#[test]
+fn planner_l1_cross_platform_engines_select_arm_repack() {
+    let key = test_depot_key();
+    let cases = [
+        ("godot", "game.pck"),
+        ("love2d", "balatro.love"),
+        ("rpgmaker", "www/package.json"),
+        ("renpy", "game/archive.rpa"),
+    ];
+
+    for (expected_engine, marker) in cases {
+        let vdf = r#"
+        "appinfo" {
+            "common" { "name" "L1Game" }
+            "depots" {
+                "7001" {
+                    "config" { "oslist" "windows" }
+                    "manifests" { "public" { "gid" "1" "size" "1000" } }
+                }
+            }
+        }"#;
+        let win_manifest = DepotManifest {
+            depot_id: 7001,
+            manifest_id: 1,
+            creation_time: 1,
+            total_original_bytes: 1000,
+            total_compressed_bytes: 500,
+            files: vec![empty_file(marker, 1000)],
+        };
+        let mut keys = HashMap::new();
+        keys.insert(7001, key);
+        let mut manifests = HashMap::new();
+        manifests.insert(7001, win_manifest);
+        let backend = MockBackend {
+            app_info: parse_pics_appinfo_vdf(7000, vdf),
+            keys,
+            manifests,
+            servers: Vec::new(),
+        };
+        let cdn = MockCdn::new();
+        let plan = shared_runtime()
+            .unwrap()
+            .block_on(plan_install(7000, &backend, &cdn, &AtomicBool::new(false)))
+            .unwrap();
+        assert_eq!(plan.tier, "L1");
+        assert_eq!(plan.badge, "green_repack");
+        assert_eq!(plan.execution_mode, ExecutionMode::ArmRepack);
+        assert_eq!(plan.engine, expected_engine);
+        assert!(!plan.requires_p12_resign);
+        assert!(!plan.requires_jit);
+    }
+}
+
+#[test]
+fn planner_gamemaker_vm_vs_yyc_first_chunk_probe() {
+    let key = test_depot_key();
+    let vdf = r#"
+    "appinfo" {
+        "common" { "name" "GMGame" }
+        "depots" {
+            "7101" {
+                "config" { "oslist" "windows" }
+                "manifests" { "public" { "gid" "1" "size" "50000" } }
+            }
+        }
+    }"#;
+
+    // Case A: VM (FORM + GEN8 + CODE)
+    let mut vm_bytes = Vec::new();
+    vm_bytes.extend_from_slice(b"FORM\x00\x01\x00\x00GEN8\x10\x00\x00\x00CODE\x20\x00\x00\x00");
+    let (enc_vm, c_vm) = encode_encrypted_vzip_chunk(&vm_bytes, &key, 7);
+
+    let win_manifest = DepotManifest {
+        depot_id: 7101,
+        manifest_id: 1,
+        creation_time: 1,
+        total_original_bytes: 50_000,
+        total_compressed_bytes: 25_000,
+        files: vec![ManifestFile {
+            filename: "data.win".to_string(),
+            size: 50_000,
+            flags: 0,
+            is_directory: false,
+            is_executable: false,
+            is_symlink: false,
+            linktarget: String::new(),
+            chunks: vec![c_vm.clone()],
+        }],
+    };
+    let mut keys = HashMap::new();
+    keys.insert(7101, key);
+    let mut manifests = HashMap::new();
+    manifests.insert(7101, win_manifest.clone());
+    let backend = MockBackend {
+        app_info: parse_pics_appinfo_vdf(7100, vdf),
+        keys: keys.clone(),
+        manifests: manifests.clone(),
+        servers: vec![CdnServer {
+            host: "cdn.local".to_string(),
+            https_supported: true,
+            priority: 0,
+        }],
+    };
+    let mut cdn = MockCdn::new();
+    cdn.chunks.insert((7101, c_vm.sha_hex.clone()), enc_vm);
+
+    let plan_vm = shared_runtime()
+        .unwrap()
+        .block_on(plan_install(7100, &backend, &cdn, &AtomicBool::new(false)))
+        .unwrap();
+    assert_eq!(plan_vm.tier, "L2");
+    assert_eq!(plan_vm.engine, "gamemaker_vm");
+    assert_eq!(plan_vm.execution_mode, ExecutionMode::ArmRepack);
+
+    // Case B: YYC (FORM + GEN8 + YYC\0) -> Madeira L4 fallback
+    let yyc_bytes = b"FORM\x00\x01\x00\x00GEN8\x10\x00\x00\x00YYC\0".to_vec();
+    let (enc_yyc, c_yyc) = encode_encrypted_vzip_chunk(&yyc_bytes, &key, 8);
+    let mut win_yyc = win_manifest;
+    win_yyc.files[0].chunks = vec![c_yyc.clone()];
+    let mut manifests_yyc = HashMap::new();
+    manifests_yyc.insert(7101, win_yyc);
+    let backend_yyc = MockBackend {
+        app_info: parse_pics_appinfo_vdf(7100, vdf),
+        keys,
+        manifests: manifests_yyc,
+        servers: vec![CdnServer {
+            host: "cdn.local".to_string(),
+            https_supported: true,
+            priority: 0,
+        }],
+    };
+    let mut cdn_yyc = MockCdn::new();
+    cdn_yyc.chunks.insert((7101, c_yyc.sha_hex), enc_yyc);
+
+    let plan_yyc = shared_runtime()
+        .unwrap()
+        .block_on(plan_install(
+            7100,
+            &backend_yyc,
+            &cdn_yyc,
+            &AtomicBool::new(false),
+        ))
+        .unwrap();
+    assert_eq!(plan_yyc.tier, "L4");
+    assert_eq!(plan_yyc.engine, "gamemaker_yyc");
+    assert_eq!(plan_yyc.execution_mode, ExecutionMode::X86Madeira);
+    assert!(plan_yyc.requires_jit);
+}
+
+#[test]
+fn planner_pure_windows_pe_falls_back_to_l4_madeira() {
+    let key = test_depot_key();
+    let vdf = r#"
+    "appinfo" {
+        "common" { "name" "WinPEGame" }
+        "depots" {
+            "8001" {
+                "config" { "oslist" "windows" "osarch" "64" }
+                "manifests" { "public" { "gid" "1" "size" "15000000" } }
+            }
+        }
+    }"#;
+    let win_manifest = DepotManifest {
+        depot_id: 8001,
+        manifest_id: 1,
+        creation_time: 1,
+        total_original_bytes: 15_000_000,
+        total_compressed_bytes: 7_000_000,
+        files: vec![
+            empty_file("Game.exe", 10_000_000),
+            empty_file("steam_api64.dll", 5_000_000),
+        ],
+    };
+    let mut keys = HashMap::new();
+    keys.insert(8001, key);
+    let mut manifests = HashMap::new();
+    manifests.insert(8001, win_manifest);
+    let backend = MockBackend {
+        app_info: parse_pics_appinfo_vdf(8000, vdf),
+        keys,
+        manifests,
+        servers: Vec::new(),
+    };
+    let plan = shared_runtime()
+        .unwrap()
+        .block_on(plan_install(
+            8000,
+            &backend,
+            &MockCdn::new(),
+            &AtomicBool::new(false),
+        ))
+        .unwrap();
+    assert_eq!(plan.tier, "L4");
+    assert_eq!(plan.badge, "red_madeira");
+    assert_eq!(plan.execution_mode, ExecutionMode::X86Madeira);
+    assert!(!plan.requires_p12_resign);
+    assert!(plan.requires_jit);
+}
+
+#[test]
+fn planner_intel_only_mac_exclusive_selects_l3_jit() {
+    let key = test_depot_key();
+    let vdf = r#"
+    "appinfo" {
+        "common" { "name" "IntelOnlyMac" }
+        "depots" {
+            "8101" {
+                "config" { "oslist" "macos" }
+                "manifests" { "public" { "gid" "1" "size" "2000000" } }
+            }
+        }
+    }"#;
+    let x86_hdr = build_thin_macho_header(CPU_TYPE_X86_64);
+    let (enc, c0) = encode_encrypted_vzip_chunk(&x86_hdr, &key, 9);
+    let mac_manifest = DepotManifest {
+        depot_id: 8101,
+        manifest_id: 1,
+        creation_time: 1,
+        total_original_bytes: 2_000_000,
+        total_compressed_bytes: 900_000,
+        files: vec![ManifestFile {
+            filename: "OldMac.app/Contents/MacOS/OldMac".to_string(),
+            size: 2_000_000,
+            flags: 0x100,
+            is_directory: false,
+            is_executable: true,
+            is_symlink: false,
+            linktarget: String::new(),
+            chunks: vec![c0.clone()],
+        }],
+    };
+    let mut keys = HashMap::new();
+    keys.insert(8101, key);
+    let mut manifests = HashMap::new();
+    manifests.insert(8101, mac_manifest);
+    let backend = MockBackend {
+        app_info: parse_pics_appinfo_vdf(8100, vdf),
+        keys,
+        manifests,
+        servers: vec![CdnServer {
+            host: "cdn.local".to_string(),
+            https_supported: true,
+            priority: 0,
+        }],
+    };
+    let mut cdn = MockCdn::new();
+    cdn.chunks.insert((8101, c0.sha_hex), enc);
+
+    let plan = shared_runtime()
+        .unwrap()
+        .block_on(plan_install(8100, &backend, &cdn, &AtomicBool::new(false)))
+        .unwrap();
+    assert_eq!(plan.tier, "L3");
+    assert_eq!(plan.badge, "yellow_jit");
+    assert!(plan.requires_p12_resign);
+    assert!(plan.requires_jit);
+    assert_eq!(plan.mac_arm64_verified, Some(false));
+}
+
+#[test]
+fn planner_l5_anticheat_preblock_zero_chunk_fetches() {
+    let key = test_depot_key();
+    for marker in [
+        "EasyAntiCheat/EasyAntiCheat_EOS.exe",
+        "BattlEye/BEService_x64.exe",
+        "Riot/vgk.sys",
+    ] {
+        let vdf = r#"
+        "appinfo" {
+            "common" { "name" "BlockedGame" }
+            "depots" {
+                "9001" {
+                    "config" { "oslist" "windows" }
+                    "manifests" { "public" { "gid" "1" "size" "5000000" } }
+                }
+            }
+        }"#;
+        let win_manifest = DepotManifest {
+            depot_id: 9001,
+            manifest_id: 1,
+            creation_time: 1,
+            total_original_bytes: 5_000_000,
+            total_compressed_bytes: 2_500_000,
+            files: vec![empty_file("Game.exe", 4_000_000), empty_file(marker, 500_000)],
+        };
+        let mut keys = HashMap::new();
+        keys.insert(9001, key);
+        let mut manifests = HashMap::new();
+        manifests.insert(9001, win_manifest);
+        let backend = MockBackend {
+            app_info: parse_pics_appinfo_vdf(9000, vdf),
+            keys,
+            manifests,
+            servers: Vec::new(),
+        };
+        let cdn = MockCdn::new();
+        let plan = shared_runtime()
+            .unwrap()
+            .block_on(plan_install(9000, &backend, &cdn, &AtomicBool::new(false)))
+            .unwrap();
+        assert_eq!(plan.tier, "L5");
+        assert_eq!(plan.badge, "gray_blocked");
+        assert_eq!(plan.execution_mode, ExecutionMode::Blocked);
+        assert!(plan.block_reason.is_some());
+        assert_eq!(cdn.total_fetches.load(Ordering::SeqCst), 0);
+    }
+}
+
+// ---------- 5. Auth & Secret Redaction Tests ----------
+
+struct MockAuthTransport {
+    handler: Box<dyn Fn(&str, &[u8]) -> Result<Vec<u8>, SteamError> + Send + Sync>,
+}
+
+impl AuthApiTransport for MockAuthTransport {
+    fn call_service<'a>(
+        &'a self,
+        interface_method: &'a str,
+        _use_post: bool,
+        input_protobuf: &'a [u8],
+    ) -> AuthBoxFuture<'a, Result<Vec<u8>, SteamError>> {
+        Box::pin(async move { (self.handler)(interface_method, input_protobuf) })
+    }
+}
+
+fn make_test_jwt(steam_id: u64, exp: u64) -> String {
+    let hdr = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA"}"#);
+    let pay = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(
+        format!(r#"{{"sub":"{steam_id}","exp":{exp}}}"#).as_bytes(),
+    );
+    let sig = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(b"sig");
+    format!("{hdr}.{pay}.{sig}")
+}
+
+#[test]
+fn auth_qr_start_and_poll_transitions() {
+    let poll_calls = Arc::new(AtomicUsize::new(0));
+    let pc = poll_calls.clone();
+    let jwt = make_test_jwt(76561198012345678, 4_102_444_800);
+
+    let transport = MockAuthTransport {
+        handler: Box::new(move |method, _body| match method {
+            "IAuthenticationService/BeginAuthSessionViaQR/v1" => {
+                Ok(BeginAuthViaQrResponse {
+                    client_id: 987654,
+                    challenge_url: "https://s.team/q/1/987654".to_string(),
+                    request_id: b"req-qr-01".to_vec(),
+                    interval: 3.0,
+                    allowed_confirmations: vec![],
+                }
+                .encode())
+            }
+            "IAuthenticationService/PollAuthSessionStatus/v1" => {
+                let n = pc.fetch_add(1, Ordering::SeqCst);
+                if n == 0 {
+                    Ok(PollAuthStatusResponse {
+                        new_client_id: 0,
+                        new_challenge_url: String::new(),
+                        refresh_token: String::new(),
+                        access_token: String::new(),
+                        had_remote_interaction: false,
+                        account_name: String::new(),
+                    }
+                    .encode())
+                } else {
+                    Ok(PollAuthStatusResponse {
+                        new_client_id: 987654,
+                        new_challenge_url: String::new(),
+                        refresh_token: jwt.clone(),
+                        access_token: "acc-token-qr-ok".to_string(),
+                        had_remote_interaction: true,
+                        account_name: "kurosaki_qr".to_string(),
+                    }
+                    .encode())
+                }
+            }
+            other => Err(SteamError::Protocol(format!("unexpected method {other}"))),
+        }),
+    };
+
+    let rt = shared_runtime().unwrap();
+    let ch = rt.block_on(start_qr_login(&transport)).unwrap();
+    assert_eq!(ch.client_id, 987654);
+    assert!(ch.challenge_url.starts_with("https://s.team/"));
+
+    let p1 = rt
+        .block_on(poll_qr_login(&transport, ch.client_id, &ch.request_id))
+        .unwrap();
+    assert_eq!(p1.status, "pending");
+    assert!(p1.session.is_none());
+
+    let p2 = rt
+        .block_on(poll_qr_login(&transport, ch.client_id, &ch.request_id))
+        .unwrap();
+    assert_eq!(p2.status, "authenticated");
+    let sess = p2.session.unwrap();
+    assert_eq!(sess.steam_id, 76561198012345678);
+    assert_eq!(sess.account_name, "kurosaki_qr");
+}
+
+#[test]
+fn auth_credentials_rsa_encrypt_and_steam_guard_two_step() {
+    let mut rng = rand::rngs::OsRng;
+    let priv_key = RsaPrivateKey::new(&mut rng, 1024).unwrap();
+    let pub_key = priv_key.to_public_key();
+    let mod_hex = hex::encode(pub_key.n().to_bytes_be());
+    let exp_hex = hex::encode(pub_key.e().to_bytes_be());
+
+    let code_submitted = Arc::new(AtomicBool::new(false));
+    let cs = code_submitted.clone();
+    let captured_pass = Arc::new(Mutex::new(String::new()));
+    let cp = captured_pass.clone();
+    let jwt = make_test_jwt(76561198099999999, 4_102_444_800);
+
+    let transport = MockAuthTransport {
+        handler: Box::new(move |method, body| match method {
+            "IAuthenticationService/GetPasswordRSAPublicKey/v1" => Ok(PasswordRsaPublicKey {
+                publickey_mod: mod_hex.clone(),
+                publickey_exp: exp_hex.clone(),
+                timestamp: 12345678,
+            }
+            .encode()),
+            "IAuthenticationService/BeginAuthSessionViaCredentials/v1" => {
+                let mut r = ProtoReader::new(body);
+                let mut enc_b64 = String::new();
+                while let Some((num, val)) = r.next_field()? {
+                    if num == 3 {
+                        enc_b64 = val.as_str().unwrap_or_default();
+                    }
+                }
+                let enc_bytes = base64::engine::general_purpose::STANDARD
+                    .decode(enc_b64)
+                    .unwrap();
+                let dec = priv_key.decrypt(Pkcs1v15Encrypt, &enc_bytes).unwrap();
+                *cp.lock().unwrap() = String::from_utf8(dec).unwrap();
+
+                Ok(BeginAuthViaCredentialsResponse {
+                    client_id: 5555,
+                    request_id: b"cred-req-5555".to_vec(),
+                    interval: 5.0,
+                    allowed_confirmations: vec![AllowedConfirmation {
+                        confirmation_type: 3,
+                        associated_message: String::new(),
+                    }],
+                    steamid: 76561198099999999,
+                }
+                .encode())
+            }
+            "IAuthenticationService/UpdateAuthSessionWithSteamGuardCode/v1" => {
+                cs.store(true, Ordering::SeqCst);
+                Ok(Vec::new())
+            }
+            "IAuthenticationService/PollAuthSessionStatus/v1" => {
+                if cs.load(Ordering::SeqCst) {
+                    Ok(PollAuthStatusResponse {
+                        new_client_id: 5555,
+                        new_challenge_url: String::new(),
+                        refresh_token: jwt.clone(),
+                        access_token: "acc-totp-ok".to_string(),
+                        had_remote_interaction: true,
+                        account_name: "alice".to_string(),
+                    }
+                    .encode())
+                } else {
+                    Ok(PollAuthStatusResponse::default().encode())
+                }
+            }
+            other => Err(SteamError::Protocol(format!("unexpected method {other}"))),
+        }),
+    };
+
+    let rt = shared_runtime().unwrap();
+    let step1 = rt
+        .block_on(login_with_credentials(
+            &transport,
+            &CredentialsLoginRequest {
+                account_name: "alice".to_string(),
+                password: "SuperSecretPassword!".to_string(),
+                ..Default::default()
+            },
+        ))
+        .unwrap();
+
+    assert_eq!(step1.status, "guard_required");
+    assert_eq!(step1.guard_type.as_deref(), Some("totp"));
+    assert_eq!(*captured_pass.lock().unwrap(), "SuperSecretPassword!");
+
+    let step2 = rt
+        .block_on(login_with_credentials(
+            &transport,
+            &CredentialsLoginRequest {
+                account_name: "alice".to_string(),
+                password: String::new(),
+                guard_code: Some("X9K2M".to_string()),
+                guard_type: Some("totp".to_string()),
+                client_id: step1.client_id,
+                request_id: step1.request_id,
+                steam_id: step1.steam_id,
+            },
+        ))
+        .unwrap();
+
+    assert_eq!(step2.status, "authenticated");
+    assert_eq!(step2.session.unwrap().steam_id, 76561198099999999);
+}
+
+#[test]
+fn auth_restore_session_from_jwt_refresh_token_and_expired_rejected() {
+    let valid_jwt = make_test_jwt(76561198011112222, 4_102_444_800);
+    let expired_jwt = make_test_jwt(76561198011112222, 1_500_000_000);
+
+    let transport = MockAuthTransport {
+        handler: Box::new(|method, _body| {
+            assert_eq!(method, "IAuthenticationService/GenerateAccessTokenForApp/v1");
+            let mut w = machbox_core::steam::proto::ProtoWriter::new();
+            w.write_string(1, "minted-access-token");
+            Ok(w.into_bytes())
+        }),
+    };
+
+    let rt = shared_runtime().unwrap();
+    let sess = rt
+        .block_on(restore_session_from_refresh_token(
+            &transport,
+            &valid_jwt,
+            Some("bob"),
+        ))
+        .unwrap();
+    assert_eq!(sess.steam_id, 76561198011112222);
+    assert_eq!(sess.access_token, "minted-access-token");
+    assert_eq!(sess.account_name, "bob");
+
+    let exp_err = rt
+        .block_on(restore_session_from_refresh_token(&transport, &expired_jwt, None))
+        .unwrap_err();
+    assert!(matches!(exp_err, SteamError::AuthRequired(_)));
+}
+
+#[test]
+fn auth_secret_redaction_never_leaks_credentials_in_debug() {
+    let sess = SteamSession {
+        steam_id: 76561198000000001,
+        account_name: "public_user".to_string(),
+        refresh_token: "TOP_SECRET_REFRESH_TOKEN_ABC".to_string(),
+        access_token: "TOP_SECRET_ACCESS_TOKEN_XYZ".to_string(),
+        client_id: 1,
+    };
+    let req = CredentialsLoginRequest {
+        account_name: "public_user".to_string(),
+        password: "TOP_SECRET_PASSWORD_999".to_string(),
+        guard_code: Some("12345".to_string()),
+        ..Default::default()
+    };
+
+    let s_dbg = format!("{sess:?}");
+    let r_dbg = format!("{req:?}");
+    assert!(!s_dbg.contains("TOP_SECRET_REFRESH_TOKEN_ABC"));
+    assert!(!s_dbg.contains("TOP_SECRET_ACCESS_TOKEN_XYZ"));
+    assert!(s_dbg.contains("[REDACTED]"));
+    assert!(!r_dbg.contains("TOP_SECRET_PASSWORD_999"));
+    assert!(!r_dbg.contains("12345"));
+    assert!(r_dbg.contains("[REDACTED]"));
+}
+
+// ---------- 6. FFI & Concurrency Boundary Tests ----------
+
+#[test]
+fn ffi_steam_null_ptrs_and_invalid_json_safe() {
+    unsafe {
+        let p1 = machbox_steam_qr_poll_json(0, std::ptr::null());
+        let s1 = CStr::from_ptr(p1).to_str().unwrap().to_string();
+        machbox_free_string(p1);
+        assert!(s1.contains("\"ok\":false"));
+
+        let p2 = machbox_steam_login_credentials_json(std::ptr::null());
+        let s2 = CStr::from_ptr(p2).to_str().unwrap().to_string();
+        machbox_free_string(p2);
+        assert!(s2.contains("\"ok\":false"));
+
+        let bad_json = CString::new("{not valid json").unwrap();
+        let p3 = machbox_steam_plan_install_json(100, bad_json.as_ptr());
+        let s3 = CStr::from_ptr(p3).to_str().unwrap().to_string();
+        machbox_free_string(p3);
+        assert!(s3.contains("\"ok\":false"));
+
+        let p4 = machbox_steam_restore_session_json(std::ptr::null());
+        let s4 = CStr::from_ptr(p4).to_str().unwrap().to_string();
+        machbox_free_string(p4);
+        assert!(s4.contains("\"ok\":false"));
+
+        let mut err_ptr: *mut std::os::raw::c_char = std::ptr::null_mut();
+        let mut out_ptr: *mut std::os::raw::c_char = std::ptr::null_mut();
+        let rc = machbox_steam_download_depot_json(
+            900,
+            std::ptr::null(),
+            None,
+            std::ptr::null_mut(),
+            &mut out_ptr,
+            &mut err_ptr,
+        );
+        assert_eq!(rc, MACHBOX_ERR_NULL_PTR);
+        assert!(out_ptr.is_null());
+        assert!(!err_ptr.is_null());
+        machbox_free_string(err_ptr);
+    }
+}
+
+#[test]
+fn ffi_steam_cancel_task_active_and_unknown_threadsafe() {
+    let (id, flag) = register_task(0);
+    assert!(!flag.load(Ordering::SeqCst));
+
+    let handle = std::thread::spawn(move || unsafe { machbox_steam_cancel_task(id) });
+    assert_eq!(handle.join().unwrap(), MACHBOX_OK);
+    assert!(flag.load(Ordering::SeqCst));
+
+    let unknown_rc = unsafe { machbox_steam_cancel_task(999_999_888_777) };
+    assert_eq!(unknown_rc, MACHBOX_ERR_OPERATION_FAILED);
+}
+
+#[test]
+fn shared_runtime_concurrent_access_and_task_guard_cleanup() {
+    let rt1 = shared_runtime().unwrap() as *const tokio::runtime::Runtime as usize;
+    let rt2 = shared_runtime().unwrap() as *const tokio::runtime::Runtime as usize;
+    assert_eq!(rt1, rt2);
+
+    let tid;
+    {
+        let guard = TaskRegistrationGuard::new(0);
+        tid = guard.task_id();
+        assert_eq!(unsafe { machbox_steam_cancel_task(tid) }, MACHBOX_OK);
+    }
+    assert_eq!(
+        unsafe { machbox_steam_cancel_task(tid) },
+        MACHBOX_ERR_OPERATION_FAILED
+    );
+}

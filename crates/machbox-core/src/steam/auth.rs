@@ -1,0 +1,562 @@
+//! Pure-Rust Steam authentication (`IAuthenticationService` over HTTPS + `rustls`/`ring`).
+//!
+//! Supports QR challenge/poll login, password + RSA + Steam Guard (email/TOTP/device confirm)
+//! login, and silent `refresh_token` session restoration. Secrets are never written to logs.
+
+use std::fmt;
+use std::future::Future;
+use std::pin::Pin;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use base64::Engine as _;
+use rand::rngs::OsRng;
+use rsa::BigUint;
+use rsa::Pkcs1v15Encrypt;
+use rsa::RsaPublicKey;
+use serde::{Deserialize, Serialize};
+
+use super::proto::{
+    decode_generate_access_token_resp, encode_begin_auth_credentials_req,
+    encode_begin_auth_qr_req, encode_generate_access_token_req, encode_get_rsa_key_req,
+    encode_poll_auth_req, encode_update_steam_guard_code_req, BeginAuthViaCredentialsResponse,
+    BeginAuthViaQrResponse, PasswordRsaPublicKey, PollAuthStatusResponse,
+};
+use super::{redact_secret, SteamError};
+
+pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
+
+/// Serializable authenticated Steam session.
+///
+/// Custom `Debug` implementation redacts `refresh_token` and `access_token`.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SteamSession {
+    pub steam_id: u64,
+    pub account_name: String,
+    pub refresh_token: String,
+    pub access_token: String,
+    #[serde(default)]
+    pub client_id: u64,
+}
+
+impl fmt::Debug for SteamSession {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SteamSession")
+            .field("steam_id", &self.steam_id)
+            .field("account_name", &self.account_name)
+            .field("refresh_token", &redact_secret(&self.refresh_token))
+            .field("access_token", &redact_secret(&self.access_token))
+            .field("client_id", &self.client_id)
+            .finish()
+    }
+}
+
+/// QR login challenge returned by `start_qr_login`.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+pub struct QrChallenge {
+    pub client_id: u64,
+    pub request_id: String,
+    pub challenge_url: String,
+    pub interval_secs: f32,
+}
+
+/// Result of polling a QR login session.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct QrPollResult {
+    /// `"pending"`, `"authenticated"`, or `"expired"`.
+    pub status: String,
+    pub new_challenge_url: Option<String>,
+    pub session: Option<SteamSession>,
+}
+
+/// Credentials login payload (deserializable from JSON).
+///
+/// Custom `Debug` redacts `password`.
+#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialsLoginRequest {
+    pub account_name: String,
+    pub password: String,
+    #[serde(default)]
+    pub guard_code: Option<String>,
+    /// Optional hint: `"email"`, `"totp"`, or `"device_confirm"`.
+    #[serde(default)]
+    pub guard_type: Option<String>,
+    /// Optional existing challenge `client_id` / `request_id` when submitting a follow-up guard code.
+    #[serde(default)]
+    pub client_id: Option<u64>,
+    #[serde(default)]
+    pub request_id: Option<String>,
+    #[serde(default)]
+    pub steam_id: Option<u64>,
+}
+
+impl fmt::Debug for CredentialsLoginRequest {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CredentialsLoginRequest")
+            .field("account_name", &self.account_name)
+            .field("password", &redact_secret(&self.password))
+            .field("guard_code", &self.guard_code.as_deref().map(redact_secret))
+            .field("guard_type", &self.guard_type)
+            .field("client_id", &self.client_id)
+            .field("steam_id", &self.steam_id)
+            .finish()
+    }
+}
+
+/// Result of a credentials login attempt.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CredentialsLoginResult {
+    /// `"authenticated"`, `"guard_required"`, or `"device_confirm_pending"`.
+    pub status: String,
+    pub guard_type: Option<String>,
+    pub client_id: Option<u64>,
+    pub request_id: Option<String>,
+    pub steam_id: Option<u64>,
+    pub session: Option<SteamSession>,
+}
+
+/// Decoded non-secret claims from a Steam JWT token.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct JwtClaims {
+    pub steam_id: u64,
+    pub exp: u64,
+}
+
+/// Parses non-secret `sub` (steam_id) and `exp` fields from a Steam JWT.
+pub fn parse_jwt_claims(jwt: &str) -> Result<JwtClaims, SteamError> {
+    let mut parts = jwt.split('.');
+    let _hdr = parts
+        .next()
+        .ok_or_else(|| SteamError::AuthRequired("malformed token header".to_string()))?;
+    let payload_b64 = parts
+        .next()
+        .ok_or_else(|| SteamError::AuthRequired("malformed token payload".to_string()))?;
+    let _sig = parts
+        .next()
+        .ok_or_else(|| SteamError::AuthRequired("malformed token signature".to_string()))?;
+
+    let decoded = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(payload_b64)
+        .or_else(|_| base64::engine::general_purpose::STANDARD_NO_PAD.decode(payload_b64))
+        .map_err(|_| SteamError::AuthRequired("token payload decoding failed".to_string()))?;
+
+    let v: serde_json::Value = serde_json::from_slice(&decoded)
+        .map_err(|_| SteamError::AuthRequired("token payload is not JSON".to_string()))?;
+    let steam_id = v
+        .get("sub")
+        .and_then(|s| s.as_str())
+        .and_then(|s| s.parse::<u64>().ok())
+        .or_else(|| v.get("sub").and_then(|n| n.as_u64()))
+        .unwrap_or(0);
+    let exp = v.get("exp").and_then(|e| e.as_u64()).unwrap_or(0);
+    if steam_id == 0 {
+        return Err(SteamError::AuthRequired(
+            "token missing valid SteamID subject".to_string(),
+        ));
+    }
+    Ok(JwtClaims { steam_id, exp })
+}
+
+/// Pluggable transport trait for `IAuthenticationService` WebAPI requests.
+pub trait AuthApiTransport: Send + Sync {
+    fn call_service<'a>(
+        &'a self,
+        interface_method: &'a str,
+        use_post: bool,
+        input_protobuf: &'a [u8],
+    ) -> BoxFuture<'a, Result<Vec<u8>, SteamError>>;
+}
+
+/// Live HTTPS transport using `reqwest` (`rustls` + `ring` + `webpki-roots`).
+pub struct HttpAuthApiTransport {
+    client: reqwest::Client,
+    base_url: String,
+}
+
+impl HttpAuthApiTransport {
+    pub fn new() -> Result<Self, SteamError> {
+        super::ensure_crypto_provider();
+        let client = reqwest::Client::builder()
+            .user_agent("MachBox/0.4.0 (iOS/macOS)")
+            .timeout(std::time::Duration::from_secs(20))
+            .build()
+            .map_err(|e| SteamError::Network(format!("auth http client init: {e}")))?;
+        Ok(Self {
+            client,
+            base_url: "https://api.steampowered.com".to_string(),
+        })
+    }
+}
+
+impl AuthApiTransport for HttpAuthApiTransport {
+    fn call_service<'a>(
+        &'a self,
+        interface_method: &'a str,
+        use_post: bool,
+        input_protobuf: &'a [u8],
+    ) -> BoxFuture<'a, Result<Vec<u8>, SteamError>> {
+        Box::pin(async move {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(input_protobuf);
+            let url = format!("{}/{}/", self.base_url.trim_end_matches('/'), interface_method);
+
+            let resp = if use_post {
+                self.client
+                    .post(&url)
+                    .form(&[("input_protobuf_encoded", encoded)])
+                    .send()
+                    .await
+            } else {
+                self.client
+                    .get(&url)
+                    .query(&[("input_protobuf_encoded", encoded)])
+                    .send()
+                    .await
+            }
+            .map_err(|e| SteamError::Network(format!("Steam auth request failed: {e}")))?;
+
+            let eresult = resp
+                .headers()
+                .get("x-eresult")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<i32>().ok())
+                .unwrap_or(1);
+
+            if !resp.status().is_success() {
+                return Err(SteamError::Network(format!(
+                    "Steam auth HTTP status {}",
+                    resp.status()
+                )));
+            }
+
+            if eresult != 1 {
+                return match eresult {
+                    5 => Err(SteamError::AuthRequired(
+                        "invalid account credentials or guard code (EResult=5)".to_string(),
+                    )),
+                    20 => Err(SteamError::Network("Steam auth service unavailable".to_string())),
+                    42 => Err(SteamError::AuthRequired("auth session expired".to_string())),
+                    84 => Err(SteamError::Network("Steam auth rate limited (try later)".to_string())),
+                    _ => Err(SteamError::AuthRequired(format!(
+                        "Steam authentication rejected (EResult={eresult})"
+                    ))),
+                };
+            }
+
+            let bytes = resp
+                .bytes()
+                .await
+                .map_err(|e| SteamError::Network(format!("Steam auth body read failed: {e}")))?;
+            Ok(bytes.to_vec())
+        })
+    }
+}
+
+fn confirmation_label(code_type: u32) -> &'static str {
+    match code_type {
+        2 => "email",
+        3 => "totp",
+        4 => "device_confirm",
+        5 => "email_confirm",
+        _ => "guard",
+    }
+}
+
+fn confirmation_code_type(hint: Option<&str>, allowed: &[super::proto::AllowedConfirmation]) -> u32 {
+    if let Some(h) = hint {
+        match h.to_ascii_lowercase().as_str() {
+            "email" => return 2,
+            "totp" | "device_code" | "mobile" => return 3,
+            "device_confirm" => return 4,
+            _ => {}
+        }
+    }
+    if let Some(first) = allowed.iter().find(|c| matches!(c.confirmation_type, 2 | 3)) {
+        return first.confirmation_type;
+    }
+    3
+}
+
+fn decode_hex_biguint(hex_str: &str, label: &str) -> Result<BigUint, SteamError> {
+    let trimmed = hex_str.trim();
+    if trimmed.is_empty() {
+        return Err(SteamError::Crypto(format!("empty Steam RSA {label}")));
+    }
+    let padded = if trimmed.len() % 2 == 1 {
+        format!("0{trimmed}")
+    } else {
+        trimmed.to_string()
+    };
+    let bytes = hex::decode(&padded)
+        .map_err(|_| SteamError::Crypto(format!("invalid Steam RSA {label} hex")))?;
+    Ok(BigUint::from_bytes_be(&bytes))
+}
+
+/// Encrypts a Steam password with Valve's hex RSA modulus & exponent using PKCS#1 v1.5.
+pub fn encrypt_steam_password(password: &str, mod_hex: &str, exp_hex: &str) -> Result<String, SteamError> {
+    let n = decode_hex_biguint(mod_hex, "modulus")?;
+    let e = decode_hex_biguint(exp_hex, "exponent")?;
+    let pub_key = RsaPublicKey::new(n, e)
+        .map_err(|err| SteamError::Crypto(format!("invalid Steam RSA key: {err}")))?;
+    let mut rng = OsRng;
+    let encrypted = pub_key
+        .encrypt(&mut rng, Pkcs1v15Encrypt, password.as_bytes())
+        .map_err(|err| SteamError::Crypto(format!("RSA password encryption failed: {err}")))?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(encrypted))
+}
+
+/// Initiates a Steam QR code authentication session.
+pub async fn start_qr_login(transport: &dyn AuthApiTransport) -> Result<QrChallenge, SteamError> {
+    let req_bytes = encode_begin_auth_qr_req("MachBox iOS");
+    let resp_bytes = transport
+        .call_service("IAuthenticationService/BeginAuthSessionViaQR/v1", true, &req_bytes)
+        .await?;
+    let resp = BeginAuthViaQrResponse::decode(&resp_bytes)?;
+    if resp.client_id == 0 || resp.challenge_url.is_empty() {
+        return Err(SteamError::Protocol(
+            "Steam BeginAuthSessionViaQR returned empty challenge".to_string(),
+        ));
+    }
+    Ok(QrChallenge {
+        client_id: resp.client_id,
+        request_id: base64::engine::general_purpose::STANDARD.encode(&resp.request_id),
+        challenge_url: resp.challenge_url,
+        interval_secs: if resp.interval > 0.0 { resp.interval } else { 5.0 },
+    })
+}
+
+/// Polls an active QR or Steam Guard authentication session.
+pub async fn poll_qr_login(
+    transport: &dyn AuthApiTransport,
+    client_id: u64,
+    request_id_b64: &str,
+) -> Result<QrPollResult, SteamError> {
+    if client_id == 0 || request_id_b64.trim().is_empty() {
+        return Err(SteamError::InvalidInput(
+            "client_id and request_id are required".to_string(),
+        ));
+    }
+    let request_id = base64::engine::general_purpose::STANDARD
+        .decode(request_id_b64.trim())
+        .map_err(|e| SteamError::InvalidInput(format!("invalid base64 request_id: {e}")))?;
+
+    let req_bytes = encode_poll_auth_req(client_id, &request_id);
+    let resp_bytes = transport
+        .call_service("IAuthenticationService/PollAuthSessionStatus/v1", true, &req_bytes)
+        .await?;
+    let resp = PollAuthStatusResponse::decode(&resp_bytes)?;
+
+    if !resp.refresh_token.is_empty() && !resp.access_token.is_empty() {
+        let steam_id = parse_jwt_claims(&resp.refresh_token)
+            .map(|c| c.steam_id)
+            .unwrap_or(0);
+        return Ok(QrPollResult {
+            status: "authenticated".to_string(),
+            new_challenge_url: None,
+            session: Some(SteamSession {
+                steam_id,
+                account_name: resp.account_name,
+                refresh_token: resp.refresh_token,
+                access_token: resp.access_token,
+                client_id: if resp.new_client_id != 0 {
+                    resp.new_client_id
+                } else {
+                    client_id
+                },
+            }),
+        });
+    }
+
+    Ok(QrPollResult {
+        status: "pending".to_string(),
+        new_challenge_url: if resp.new_challenge_url.is_empty() {
+            None
+        } else {
+            Some(resp.new_challenge_url)
+        },
+        session: None,
+    })
+}
+
+/// Authenticates using Steam account credentials + optional Steam Guard code.
+pub async fn login_with_credentials(
+    transport: &dyn AuthApiTransport,
+    req: &CredentialsLoginRequest,
+) -> Result<CredentialsLoginResult, SteamError> {
+    // Follow-up 2FA code submission against an already-open auth session:
+    if let (Some(cid), Some(req_id_b64), Some(code)) = (
+        req.client_id,
+        req.request_id.as_deref(),
+        req.guard_code.as_deref(),
+    ) {
+        let steam_id = req.steam_id.ok_or_else(|| {
+            SteamError::InvalidInput("steam_id is required when submitting follow-up guard code".to_string())
+        })?;
+        let code_type = confirmation_code_type(req.guard_type.as_deref(), &[]);
+        let update_bytes = encode_update_steam_guard_code_req(cid, steam_id, code.trim(), code_type);
+        transport
+            .call_service(
+                "IAuthenticationService/UpdateAuthSessionWithSteamGuardCode/v1",
+                true,
+                &update_bytes,
+            )
+            .await?;
+
+        let poll = poll_qr_login(transport, cid, req_id_b64).await?;
+        if let Some(session) = poll.session {
+            return Ok(CredentialsLoginResult {
+                status: "authenticated".to_string(),
+                guard_type: None,
+                client_id: Some(cid),
+                request_id: Some(req_id_b64.to_string()),
+                steam_id: Some(session.steam_id),
+                session: Some(session),
+            });
+        }
+        return Ok(CredentialsLoginResult {
+            status: "device_confirm_pending".to_string(),
+            guard_type: req.guard_type.clone(),
+            client_id: Some(cid),
+            request_id: Some(req_id_b64.to_string()),
+            steam_id: Some(steam_id),
+            session: None,
+        });
+    }
+
+    if req.account_name.trim().is_empty() || req.password.is_empty() {
+        return Err(SteamError::InvalidInput(
+            "account_name and password are required".to_string(),
+        ));
+    }
+
+    // 1. Fetch RSA key for account
+    let rsa_req = encode_get_rsa_key_req(req.account_name.trim());
+    let rsa_resp_bytes = transport
+        .call_service("IAuthenticationService/GetPasswordRSAPublicKey/v1", false, &rsa_req)
+        .await?;
+    let rsa_key = PasswordRsaPublicKey::decode(&rsa_resp_bytes)?;
+    let encrypted_b64 =
+        encrypt_steam_password(&req.password, &rsa_key.publickey_mod, &rsa_key.publickey_exp)?;
+
+    // 2. Begin credentials session
+    let cred_req = encode_begin_auth_credentials_req(
+        "MachBox iOS",
+        req.account_name.trim(),
+        &encrypted_b64,
+        rsa_key.timestamp,
+    );
+    let cred_resp_bytes = transport
+        .call_service(
+            "IAuthenticationService/BeginAuthSessionViaCredentials/v1",
+            true,
+            &cred_req,
+        )
+        .await?;
+    let cred_resp = BeginAuthViaCredentialsResponse::decode(&cred_resp_bytes)?;
+    let req_id_b64 = base64::engine::general_purpose::STANDARD.encode(&cred_resp.request_id);
+
+    // 3. Submit Steam Guard code immediately if caller passed it up-front
+    if let Some(code) = req.guard_code.as_deref().filter(|c| !c.trim().is_empty()) {
+        let code_type =
+            confirmation_code_type(req.guard_type.as_deref(), &cred_resp.allowed_confirmations);
+        let update_bytes = encode_update_steam_guard_code_req(
+            cred_resp.client_id,
+            cred_resp.steamid,
+            code.trim(),
+            code_type,
+        );
+        transport
+            .call_service(
+                "IAuthenticationService/UpdateAuthSessionWithSteamGuardCode/v1",
+                true,
+                &update_bytes,
+            )
+            .await?;
+    }
+
+    // 4. Poll once to check whether tokens are already minted
+    let poll = poll_qr_login(transport, cred_resp.client_id, &req_id_b64).await?;
+    if let Some(mut session) = poll.session {
+        if session.account_name.is_empty() {
+            session.account_name = req.account_name.trim().to_string();
+        }
+        if session.steam_id == 0 {
+            session.steam_id = cred_resp.steamid;
+        }
+        return Ok(CredentialsLoginResult {
+            status: "authenticated".to_string(),
+            guard_type: None,
+            client_id: Some(cred_resp.client_id),
+            request_id: Some(req_id_b64),
+            steam_id: Some(session.steam_id),
+            session: Some(session),
+        });
+    }
+
+    let primary_conf = cred_resp
+        .allowed_confirmations
+        .first()
+        .map(|c| c.confirmation_type)
+        .unwrap_or(3);
+    let label = confirmation_label(primary_conf).to_string();
+    let status = if primary_conf == 4 {
+        "device_confirm_pending".to_string()
+    } else {
+        "guard_required".to_string()
+    };
+
+    Ok(CredentialsLoginResult {
+        status,
+        guard_type: Some(label),
+        client_id: Some(cred_resp.client_id),
+        request_id: Some(req_id_b64),
+        steam_id: Some(cred_resp.steamid),
+        session: None,
+    })
+}
+
+/// Restores a session from a persisted `refresh_token` by validating JWT expiry and minting a fresh `access_token`.
+pub async fn restore_session_from_refresh_token(
+    transport: &dyn AuthApiTransport,
+    refresh_token: &str,
+    account_name_hint: Option<&str>,
+) -> Result<SteamSession, SteamError> {
+    let trimmed = refresh_token.trim();
+    if trimmed.is_empty() {
+        return Err(SteamError::AuthRequired(
+            "empty refresh_token cannot restore Steam session".to_string(),
+        ));
+    }
+
+    let claims = parse_jwt_claims(trimmed)?;
+    let now = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    if claims.exp > 0 && claims.exp <= now {
+        return Err(SteamError::AuthRequired(
+            "stored refresh_token has expired; please sign in again".to_string(),
+        ));
+    }
+
+    let req_bytes = encode_generate_access_token_req(trimmed, claims.steam_id);
+    let resp_bytes = transport
+        .call_service("IAuthenticationService/GenerateAccessTokenForApp/v1", true, &req_bytes)
+        .await?;
+    let (access_token, rotated_refresh) = decode_generate_access_token_resp(&resp_bytes)?;
+    if access_token.is_empty() {
+        return Err(SteamError::AuthRequired(
+            "Steam did not issue an access_token for refresh_token".to_string(),
+        ));
+    }
+
+    Ok(SteamSession {
+        steam_id: claims.steam_id,
+        account_name: account_name_hint.unwrap_or_default().to_string(),
+        refresh_token: if rotated_refresh.is_empty() {
+            trimmed.to_string()
+        } else {
+            rotated_refresh
+        },
+        access_token,
+        client_id: 0,
+    })
+}
