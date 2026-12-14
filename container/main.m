@@ -32,6 +32,9 @@
 #import "preflight_guard.h"
 #import "shim_loader.h"
 #import "steam_store_ui.h"
+#import "aot_optimizer.h"
+#import "thermal_guard.h"
+#import "unified_hud.h"
 
 #define SURROUND_AUDIO_PROBE_EMBEDDED 1
 #include "../tools/surround_audio_probe.c"
@@ -1570,6 +1573,14 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
 
     [self reloadLibrary];
 
+    static BOOL idleAotChecked;
+    if (!idleAotChecked && gBootMode == BOOT_MODE_LAUNCHER) {
+        idleAotChecked = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [[MCAotOptimizer shared] startIdleOptimizationForGamesDir:MCGamesDir() appSupportDir:MCAppSupportDir()];
+        });
+    }
+
     static BOOL vpadPreviewed;
     const char *vpadPreviewEnv = getenv("MC_PREVIEW_VPAD");
     if (vpadPreviewEnv && vpadPreviewEnv[0] && !vpadPreviewed) {
@@ -2558,6 +2569,22 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
             });
         }]];
     }
+    NSString *engLower = [[g.manifest[@"engine"] description] lowercaseString] ?: @"";
+    if ([engLower isEqualToString:@"fna"] || [engLower isEqualToString:@"monogame"]) {
+        [items addObject:[MCActionMenuItem itemWithTitle:MCLoc(@"生成 Mono AOT 加速缓存", @"Generate Mono AOT Cache")
+                                                subtitle:MCLoc(@"免 JIT 渐进预编译热点程序集并新 Inode 签名（安全回退解释器）",
+                                                               @"In-process zero-JIT precompile + new-inode sign (safe interpreter fallback)")
+                                              symbolName:@"hare.fill"
+                                             destructive:NO
+                                                 handler:^{
+            [[MCAotOptimizer shared] optimizeGameAtDir:g.dirPath
+                                         appSupportDir:MCAppSupportDir()
+                                        manualOverride:YES
+                                            completion:^(__unused BOOL ok, __unused NSInteger compiledCount, NSString *summary) {
+                [weakSelf showAlert:MCLoc(@"Mono AOT 加速引擎", @"Mono AOT Optimizer") message:summary ?: @""];
+            }];
+        }]];
+    }
     [items addObject:[MCActionMenuItem itemWithTitle:MCLoc(@"移除游戏", @"Remove Game")
                                             subtitle:MCLoc(@"删除 Documents/Games 中的本地游戏包", @"Deletes local game package from Documents/Games")
                                           symbolName:@"trash"
@@ -2878,6 +2905,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
 
 - (void)launchGame:(MCGameEntry *)g coldBoot:(BOOL)coldBoot {
     (void)coldBoot;
+    [[MCAotOptimizer shared] cancelAllImmediately];
     void (^launchNow)(void) = ^{
         NSString *execMode = [[g.manifest[@"execution_mode"] description] lowercaseString] ?: @"";
         if (!execMode.length) {
@@ -3394,8 +3422,25 @@ static NSString *gMCColdBootDylibPath = nil;
             gMainIpadWindow = w;
             ShimAttachGameHostWindow(w, gMCColdBootDylibPath ? gMCColdBootDylibPath.fileSystemRepresentation : "");
             ShimTriggerColdBootLaunchSequence();
+            [[MCThermalGuard shared] startForEngine:MB_ENGINE_ARM gameId:@(gBootTicket.game_id)];
+            [[MCUnifiedHUDController shared] attachToWindowScene:ws
+                                                      engineKind:MB_ENGINE_ARM
+                                                          gameId:@(gBootTicket.game_id)
+                                                       gameTitle:@(gBootTicket.game_title)
+                                                      workingDir:@(gBootTicket.working_dir)
+                                                         modeStr:@(gBootTicket.mode_str)];
             return;
         }
+    }
+
+    if (gBootMode == BOOT_MODE_X86) {
+        [[MCThermalGuard shared] startForEngine:MB_ENGINE_X86_MADEIRA gameId:@(gBootTicket.game_id)];
+        [[MCUnifiedHUDController shared] attachToWindowScene:ws
+                                                  engineKind:MB_ENGINE_X86_MADEIRA
+                                                      gameId:@(gBootTicket.game_id)
+                                                   gameTitle:@(gBootTicket.game_title)
+                                                  workingDir:@(gBootTicket.working_dir)
+                                                     modeStr:@(gBootTicket.mode_str)];
     }
 
     MCLibraryViewController *vc = [MCLibraryViewController new];

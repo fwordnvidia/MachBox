@@ -27,6 +27,7 @@
 #import <QuartzCore/CATransaction.h>
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+#include "../../container/include/runtime_control.h"
 
 extern BOOL ShimBgGateIsBlocked(void);
 extern BOOL ShimBgGateWait(const char *where, BOOL allowMainNilSkip);
@@ -932,6 +933,8 @@ static atomic_int gAutoHDRMode = ShimAutoHDROff;
 static atomic_int gDebandMode = ShimDebandLow;
 static atomic_int gExtDisplayMode = ShimExtDisplayTVOnly;
 static atomic_bool gSettingsLoaded = false;
+static atomic_int gThermalScalePermille = 1000;
+static atomic_bool gThermalSuppressSharp = false;
 
 static NSString *gActivePerfGameId = nil;
 static atomic_int gSteamDemandScore = 0;
@@ -1766,7 +1769,29 @@ double ShimEnhancerRenderScale(void) {
         ShimEnhancerReloadSettings();
     }
     int mode = atomic_load_explicit(&gUpscaleMode, memory_order_acquire);
-    return ShimScaleForUpscaleMode(mode);
+    double s = ShimScaleForUpscaleMode(mode);
+    int thPermille = atomic_load_explicit(&gThermalScalePermille, memory_order_acquire);
+    if (thPermille >= 500 && thPermille < 1000) {
+        double thScale = (double)thPermille / 1000.0;
+        if (thScale < s) s = thScale;
+    }
+    return s;
+}
+
+__attribute__((visibility("default")))
+void ShimApplyRuntimeControlBlock(const MachBoxRuntimeControlBlock *ctrl) {
+    if (!ctrl || ctrl->abi_version != MACHBOX_RUNTIME_CTRL_ABI_VERSION ||
+        ctrl->struct_size < sizeof(MachBoxRuntimeControlBlock)) {
+        return;
+    }
+    if (ctrl->effective_fps_cap > 0) {
+        atomic_store_explicit(&gFrameCap, (int)ctrl->effective_fps_cap, memory_order_release);
+    }
+    int permille = (int)ctrl->render_scale_permille;
+    if (permille < 500 || permille > 1000) permille = 1000;
+    atomic_store_explicit(&gThermalScalePermille, permille, memory_order_release);
+    atomic_store_explicit(&gThermalSuppressSharp, ctrl->suppress_heavy_sharpening, memory_order_release);
+    ShimUpdateProMotionAnchor();
 }
 
 static inline BOOL ShimEnhIsChineseUI(void) {
@@ -2387,6 +2412,16 @@ void ShimGetEnhancerMetrics(ShimEnhancerMetrics *outMetrics) {
     outMetrics->isExternalScreen = snap.activeIsExternal ? 1 : 0;
     outMetrics->sharpnessMode = sharpMode;
     outMetrics->nativeTemporalActive = tempAct;
+}
+
+__attribute__((visibility("default")))
+void ShimQueryLivePerf(float *outFps, float *outFrameMs) {
+    ShimEnhancerMetrics m;
+    memset(&m, 0, sizeof(m));
+    ShimGetEnhancerMetrics(&m);
+    double fps = (m.outFps > 0.5) ? m.outFps : m.renderFps;
+    if (outFps) *outFps = (float)fps;
+    if (outFrameMs) *outFrameMs = (fps > 0.5) ? (float)(1000.0 / fps) : 0.0f;
 }
 
 __attribute__((visibility("default")))
@@ -3863,6 +3898,7 @@ static id ShimEnhancerNextDrawable(CAMetalLayer *self, SEL _cmd) {
     ShimAutoHDRParams hdrParams = ShimEvaluateAutoHDRForLayer(st, self, usingPQHint, &snap, &hdrProfile, &guestNativeHDR, &hdrState);
     BOOL upOrFg = ShimUpscaleOrFrameGenActive();
     BOOL wantNativeRCAS = (atomic_load_explicit(&gSharpnessMode, memory_order_acquire) == ShimSharpnessHigh) &&
+                          !atomic_load_explicit(&gThermalSuppressSharp, memory_order_acquire) &&
                           !ShimIsGuestTemporalPassthroughActive();
 
     if (!upOrFg && !wantNativeRCAS && !hdrParams.engaged && !wantPrimaryEDR && !ShimIsExternalMirrorOutputReady()) {

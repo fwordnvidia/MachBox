@@ -9,10 +9,12 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use walkdir::WalkDir;
 
@@ -51,7 +53,147 @@ pub struct StageGameForIosResult {
     pub bundled_runner_path: Option<String>,
     pub files_to_sign: Vec<PendingSignItem>,
     pub generated_shims: Vec<String>,
+    #[serde(default)]
+    pub missing_optional_natives: Vec<String>,
     pub notes: Vec<String>,
+}
+
+/// Entry inside `<game_dir>/AOTCache/aot_manifest.json` linking a managed `.dll`/`.exe`
+/// SHA-256 digest to a precompiled and `.p12`-signed ARM64 `.aot.dylib`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AotCacheEntry {
+    pub assembly_name: String,
+    pub source_dll_rel: String,
+    pub source_sha256: String,
+    pub aot_dylib_rel: String,
+    pub aot_symbol_name: String,
+    #[serde(default)]
+    pub opt_level: u32,
+    #[serde(default)]
+    pub signed_team: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AotCacheManifest {
+    #[serde(default = "default_aot_schema_version")]
+    pub schema_version: u32,
+    #[serde(default)]
+    pub entries: Vec<AotCacheEntry>,
+}
+
+fn default_aot_schema_version() -> u32 {
+    1
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AotCacheValidation {
+    pub valid_entries: Vec<AotCacheEntry>,
+    pub stale_assemblies: Vec<String>,
+}
+
+/// Computes lowercase hex SHA-256 of a file without buffering the whole file in memory.
+pub fn sha256_file_hex(path: &Path) -> Result<String, String> {
+    let mut f = fs::File::open(path).map_err(|e| format!("open {}: {e}", path.display()))?;
+    let mut hasher = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = f.read(&mut buf).map_err(|e| format!("read {}: {e}", path.display()))?;
+        if n == 0 {
+            break;
+        }
+        hasher.update(&buf[..n]);
+    }
+    Ok(hex::encode(hasher.finalize()))
+}
+
+/// Validates `<game_dir>/AOTCache/aot_manifest.json` against the current `.dll`/`.exe`
+/// files on disk so updated games automatically invalidate stale `.aot.dylib` entries.
+pub fn validate_aot_cache_manifest(game_dir: &Path) -> AotCacheValidation {
+    let manifest_path = game_dir.join("AOTCache").join("aot_manifest.json");
+    let raw = match fs::read_to_string(&manifest_path) {
+        Ok(s) => s,
+        Err(_) => {
+            return AotCacheValidation {
+                valid_entries: Vec::new(),
+                stale_assemblies: Vec::new(),
+            };
+        }
+    };
+    let parsed: AotCacheManifest = match serde_json::from_str(&raw) {
+        Ok(m) => m,
+        Err(_) => {
+            return AotCacheValidation {
+                valid_entries: Vec::new(),
+                stale_assemblies: vec!["<corrupt_manifest>".to_string()],
+            };
+        }
+    };
+
+    let mut valid_entries = Vec::new();
+    let mut stale_assemblies = Vec::new();
+
+    for entry in parsed.entries {
+        if entry.source_dll_rel.contains("..")
+            || entry.aot_dylib_rel.contains("..")
+            || Path::new(&entry.source_dll_rel).is_absolute()
+            || Path::new(&entry.aot_dylib_rel).is_absolute()
+        {
+            stale_assemblies.push(entry.assembly_name);
+            continue;
+        }
+        let src_path = game_dir.join(&entry.source_dll_rel);
+        let aot_path = game_dir.join(&entry.aot_dylib_rel);
+        if !src_path.is_file() || !aot_path.is_file() {
+            stale_assemblies.push(entry.assembly_name);
+            continue;
+        }
+        match sha256_file_hex(&src_path) {
+            Ok(actual) if actual.eq_ignore_ascii_case(&entry.source_sha256) => {
+                valid_entries.push(entry);
+            }
+            _ => stale_assemblies.push(entry.assembly_name),
+        }
+    }
+
+    AotCacheValidation {
+        valid_entries,
+        stale_assemblies,
+    }
+}
+
+/// Generates a Mono `dllmap` XML file bridging Windows/FNA P/Invoke targets (`fmod`,
+/// `fmodstudio`, `SDL2`) to native ARM64 iOS libraries (`@rpath/libfmod.dylib`, etc.).
+pub fn generate_fna_dllmap_xml(fmod_target: &str, fmodstudio_target: &str) -> String {
+    let fmod = if fmod_target.is_empty() {
+        "@rpath/libfmod.dylib"
+    } else {
+        fmod_target
+    };
+    let fmodstudio = if fmodstudio_target.is_empty() {
+        "@rpath/libfmodstudio.dylib"
+    } else {
+        fmodstudio_target
+    };
+    format!(
+        r#"<configuration>
+  <dllmap dll="fmod" target="{fmod}" />
+  <dllmap dll="fmod.dll" target="{fmod}" />
+  <dllmap dll="fmod64" target="{fmod}" />
+  <dllmap dll="fmod64.dll" target="{fmod}" />
+  <dllmap dll="fmodL" target="{fmod}" />
+  <dllmap dll="fmodL.dll" target="{fmod}" />
+  <dllmap dll="fmodstudio" target="{fmodstudio}" />
+  <dllmap dll="fmodstudio.dll" target="{fmodstudio}" />
+  <dllmap dll="fmodstudio64" target="{fmodstudio}" />
+  <dllmap dll="fmodstudio64.dll" target="{fmodstudio}" />
+  <dllmap dll="fmodstudioL" target="{fmodstudio}" />
+  <dllmap dll="fmodstudioL.dll" target="{fmodstudio}" />
+  <dllmap dll="SDL2" target="@rpath/libFNAHost.dylib" />
+  <dllmap dll="SDL2.dll" target="@rpath/libFNAHost.dylib" />
+  <dllmap dll="libSDL2-2.0.so.0" target="@rpath/libFNAHost.dylib" />
+</configuration>
+"#
+    )
 }
 
 fn default_base_shim_exports() -> HashMap<String, HashSet<String>> {
@@ -331,6 +473,7 @@ fn stage_l1_repack(
         bundled_runner_path: runner_ref,
         files_to_sign: Vec::new(),
         generated_shims: Vec::new(),
+        missing_optional_natives: Vec::new(),
         notes: vec![format!("Staged L1 {engine} package without .p12 signing or JIT.")],
     })
 }
@@ -351,18 +494,32 @@ fn stage_l2_repack(
 
     let mut files_to_sign = Vec::new();
     let mut notes = Vec::new();
+    let mut missing_optional_natives = Vec::new();
     let base_exports = load_base_exports(bundled_frameworks_dir);
     let idx = load_sdk_index(bundled_frameworks_dir);
 
+    let mut needs_fmod = plan.fmod_dependency;
+    let mut needs_fmodstudio = false;
+    let mut staged_fmod = false;
+    let mut staged_fmodstudio = false;
+
     // Scan for native ARM64 Mach-O plugins (such as extracted libfmod.dylib / libfmodstudio.dylib)
+    // and Windows/managed FMOD references.
     let mut native_plugins = Vec::new();
+    let mut seen_plugin_names = HashSet::new();
     for ent in WalkDir::new(&game_dir).into_iter().flatten() {
         let p = ent.path();
+        let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+        let low = fname.to_ascii_lowercase();
+        if low.starts_with("fmodstudio") && (low.ends_with(".dll") || low.ends_with(".config")) {
+            needs_fmodstudio = true;
+            needs_fmod = true;
+        } else if low.starts_with("fmod") && (low.ends_with(".dll") || low.ends_with(".config")) {
+            needs_fmod = true;
+        }
         if !macho::is_macho_binary(p) {
             continue;
         }
-        let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-        let low = fname.to_ascii_lowercase();
         if low.starts_with("libsteam_api")
             && bundled_frameworks_dir
                 .map(|d| d.join("libsteam_api.dylib").is_file())
@@ -370,8 +527,36 @@ fn stage_l2_repack(
         {
             continue;
         }
-        if macho::macho_archs(p).iter().any(|a| a.starts_with("arm64")) {
+        if macho::macho_archs(p).iter().any(|a| a.starts_with("arm64"))
+            && seen_plugin_names.insert(low.clone())
+        {
             native_plugins.push(p.to_path_buf());
+        }
+    }
+
+    // Also inspect user-supplied sandbox `Documents/Runners/FMOD` if staging inside Documents/Games/<id>
+    if needs_fmod || needs_fmodstudio {
+        if let Some(sandbox_fmod_dir) = staged_game_dir
+            .parent()
+            .and_then(|p| p.parent())
+            .map(|docs| docs.join("Runners").join("FMOD"))
+        {
+            if sandbox_fmod_dir.is_dir() {
+                if let Ok(rd) = fs::read_dir(&sandbox_fmod_dir) {
+                    for ent in rd.flatten() {
+                        let p = ent.path();
+                        let low = ent.file_name().to_string_lossy().to_ascii_lowercase();
+                        if low.ends_with(".dylib")
+                            && low.contains("fmod")
+                            && macho::is_macho_binary(&p)
+                            && macho::macho_archs(&p).iter().any(|a| a.starts_with("arm64"))
+                            && seen_plugin_names.insert(low)
+                        {
+                            native_plugins.push(p);
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -426,6 +611,13 @@ fn stage_l2_repack(
             .map_err(|e| e.to_string())?;
             let _ = fs::remove_file(&inter_tmp);
 
+            let fname_low = fname.to_ascii_lowercase();
+            if fname_low.contains("fmodstudio") {
+                staged_fmodstudio = true;
+            } else if fname_low.contains("fmod") {
+                staged_fmod = true;
+            }
+
             files_to_sign.push(PendingSignItem {
                 tmp_unsigned_path: tmp_unsigned.to_string_lossy().into_owned(),
                 final_target_path: final_target.to_string_lossy().into_owned(),
@@ -433,6 +625,33 @@ fn stage_l2_repack(
             });
             notes.push(format!("Prepared L2 native plugin for new-inode signing: {fname}"));
         }
+    }
+
+    if needs_fmod {
+        let bundled_has_fmod = bundled_frameworks_dir
+            .map(|d| d.join("libfmod.dylib").is_file())
+            .unwrap_or(false);
+        if !staged_fmod && !bundled_has_fmod {
+            missing_optional_natives.push("libfmod.dylib".to_string());
+        }
+    }
+    if needs_fmodstudio {
+        let bundled_has_studio = bundled_frameworks_dir
+            .map(|d| d.join("libfmodstudio.dylib").is_file())
+            .unwrap_or(false);
+        if !staged_fmodstudio && !bundled_has_studio {
+            missing_optional_natives.push("libfmodstudio.dylib".to_string());
+        }
+    }
+
+    let mut dllmap_rel = String::new();
+    if plan.engine == "fna" || plan.engine == "monogame" {
+        let fmod_target = "@rpath/libfmod.dylib";
+        let fmodstudio_target = "@rpath/libfmodstudio.dylib";
+        let xml = generate_fna_dllmap_xml(fmod_target, fmodstudio_target);
+        let _ = fs::write(staged_game_dir.join("fna_dllmap.config"), &xml);
+        let _ = fs::write(res_dir.join("fna_dllmap.config"), &xml);
+        dllmap_rel = "Mac/Contents/Resources/fna_dllmap.config".to_string();
     }
 
     let requires_p12 = !files_to_sign.is_empty();
@@ -489,7 +708,9 @@ fn stage_l2_repack(
         "tier": "L2",
         "execution_mode": "arm_repack",
         "engine": plan.engine,
-        "fmod_dependency": plan.fmod_dependency,
+        "fmod_dependency": needs_fmod || plan.fmod_dependency,
+        "dllmap_rel": dllmap_rel,
+        "missing_optional_natives": missing_optional_natives,
         "requires_p12_signing": requires_p12,
         "requires_jit": false,
         "steam_app_id": plan.app_id.to_string(),
@@ -514,6 +735,7 @@ fn stage_l2_repack(
         bundled_runner_path: runner_ref,
         files_to_sign,
         generated_shims: Vec::new(),
+        missing_optional_natives,
         notes,
     })
 }
@@ -980,6 +1202,7 @@ fn stage_l0_arm_native(
         bundled_runner_path: None,
         files_to_sign,
         generated_shims,
+        missing_optional_natives: Vec::new(),
         notes: vec!["All modified Mach-O binaries staged to fresh .signing_tmp_* paths (new inode).".to_string()],
     })
 }
@@ -1040,6 +1263,7 @@ fn stage_madeira_x86(
         bundled_runner_path: None,
         files_to_sign: Vec::new(),
         generated_shims: Vec::new(),
+        missing_optional_natives: Vec::new(),
         notes: vec!["Staged L4 x86 Madeira payload ready for dual-engine loader (Step 4).".to_string()],
     })
 }

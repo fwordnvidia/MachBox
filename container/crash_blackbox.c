@@ -237,3 +237,27 @@ void machbox_blackbox_diagnose(const MachBoxBlackboxRecord *rec, int zh, char *o
                  title, stageName, detail);
     }
 }
+
+int machbox_blackbox_mark_clean_exit(const char *home_dir,
+                                     const char *game_id,
+                                     const char *game_title,
+                                     const char *mode_str) {
+    const char *home = (home_dir && home_dir[0]) ? home_dir : getenv("HOME");
+    if (!home || !home[0]) return -1;
+
+    MachBoxBlackboxRecord rec;
+    memset(&rec, 0, sizeof(rec));
+    rec.stage = MB_STAGE_06_CLEAN_EXIT;
+    snprintf(rec.stage_name, sizeof(rec.stage_name), "%s",
+             machbox_blackbox_stage_name(MB_STAGE_06_CLEAN_EXIT));
+    if (game_id) snprintf(rec.game_id, sizeof(rec.game_id), "%s", game_id);
+    if (game_title) snprintf(rec.game_title, sizeof(rec.game_title), "%s", game_title);
+    if (mode_str) snprintf(rec.mode, sizeof(rec.mode), "%s", mode_str);
+    rec.timestamp_unix = (uint64_t)time(NULL);
+
+    char ticketPath[1024];
+    snprintf(ticketPath, sizeof(ticketPath), "%s/Library/Caches/.boot_ticket.json", home);
+    unlink(ticketPath);
+
+    return machbox_blackbox_record(home, &rec);
+}

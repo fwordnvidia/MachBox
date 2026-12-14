@@ -34,6 +34,7 @@ jobs:
           python3 tools/build_container.py build/ci/iPad/MacContainer.app com.macosgametoios.maccontainer --unsigned --channel stable --version "$VER" --ipa build/ci/MachBox-iPad.ipa
           python3 tools/build_container.py build/ci/iPhone/MacContainer.app com.macosgametoios.maccontainer --unsigned --iphone --channel beta --version "${VER}-beta.ci" --ipa build/ci/MachBox-iPhone-Beta.ipa
           python3 -m unittest tools/test_boot_dispatcher.py -v
+          python3 -m unittest tools/test_step5_runtime.py -v
 
       - name: Zero-Xcode pack_game smoke test
         run: |

@@ -15,6 +15,8 @@ typedef NS_ENUM(NSInteger, MCStageSignStatus) {
 + (BOOL)isEngineReady:(NSString *)engine;
 + (BOOL)isMadeiraFullRuntimeAvailable;
 + (nullable NSString *)resolvedMadeiraEngineDylibPath;
++ (nullable NSString *)resolvedMonoAotPluginPath;
++ (nullable NSString *)resolvedFmodDylibPath;
 + (NSString *)runnerStatusSummary;
 @end
 
@@ -42,6 +44,14 @@ typedef NS_ENUM(NSInteger, MCStageSignStatus) {
 
 /// Hot-swaps an updated `libMadeiraEngine.dylib` into `Documents/Runners/Madeira/libMadeiraEngine.dylib`
 /// after re-signing via Step 3's `mc_sign_new_inode_atomic` pipeline.
++ (BOOL)ensureIdentityLoadedFromAppSupport:(NSString *)appSupportDir
+                                    outKey:(SecKeyRef _Nullable * _Nonnull)outKey
+                                  outChain:(CFArrayRef _Nullable * _Nonnull)outChain
+                                   outTeam:(char *)teamBuf
+                                  teamSize:(size_t)teamSize
+                                     outCN:(char *)cnBuf
+                                    cnSize:(size_t)cnSize;
+
 + (BOOL)installHotSwapMadeiraDylibFromPath:(NSString *)sourceDylibPath
                              appSupportDir:(NSString *)appSupportDir
                                    outTeam:(NSString * _Nullable * _Nullable)outTeam

@@ -41,6 +41,8 @@
     BOOL steam = [self hasFile:@"libsteam_api.dylib" inDirs:baseDirs];
     BOOL madeira = ([self resolvedMadeiraEngineDylibPath] != nil);
     BOOL madeiraFull = [self isMadeiraFullRuntimeAvailable];
+    BOOL monoAot = ([self resolvedMonoAotPluginPath] != nil);
+    BOOL fmodReady = ([self resolvedFmodDylibPath] != nil);
 
     return @{
         @"RpgMaker": @(rpgm),
@@ -53,6 +55,8 @@
         @"SteamAPI": @(steam),
         @"Madeira": @(madeira),
         @"MadeiraFull": @(madeiraFull),
+        @"MonoAOT": @(monoAot),
+        @"FMOD": @(fmodReady),
     };
 }
 
@@ -61,6 +65,24 @@
     NSString *hotSwap = [[self sandboxRunnersDir] stringByAppendingPathComponent:@"Madeira/libMadeiraEngine.dylib"];
     if ([fm fileExistsAtPath:hotSwap]) return hotSwap;
     NSString *bundled = [[self bundledFrameworksDir] stringByAppendingPathComponent:@"libMadeiraEngine.dylib"];
+    if ([fm fileExistsAtPath:bundled]) return bundled;
+    return nil;
+}
+
++ (nullable NSString *)resolvedMonoAotPluginPath {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *sandbox = [[self sandboxRunnersDir] stringByAppendingPathComponent:@"MonoAOT/libMachBoxMonoAOT.dylib"];
+    if ([fm fileExistsAtPath:sandbox]) return sandbox;
+    NSString *bundled = [[self bundledFrameworksDir] stringByAppendingPathComponent:@"libMachBoxMonoAOT.dylib"];
+    if ([fm fileExistsAtPath:bundled]) return bundled;
+    return nil;
+}
+
++ (nullable NSString *)resolvedFmodDylibPath {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *sandbox = [[self sandboxRunnersDir] stringByAppendingPathComponent:@"FMOD/libfmod.dylib"];
+    if ([fm fileExistsAtPath:sandbox]) return sandbox;
+    NSString *bundled = [[self bundledFrameworksDir] stringByAppendingPathComponent:@"libfmod.dylib"];
     if ([fm fileExistsAtPath:bundled]) return bundled;
     return nil;
 }
@@ -94,7 +116,7 @@
 + (NSString *)runnerStatusSummary {
     NSDictionary *m = [self availabilityMap];
     NSMutableArray<NSString *> *ready = [NSMutableArray array];
-    for (NSString *k in @[@"RpgMaker", @"FNA", @"SteamAPI", @"Godot4", @"Godot3", @"Love", @"RenPy", @"GameMaker"]) {
+    for (NSString *k in @[@"RpgMaker", @"FNA", @"SteamAPI", @"Godot4", @"Godot3", @"Love", @"RenPy", @"GameMaker", @"MonoAOT", @"FMOD"]) {
         if ([m[k] boolValue]) [ready addObject:k];
     }
     if ([m[@"MadeiraFull"] boolValue]) {

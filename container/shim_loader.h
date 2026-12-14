@@ -3,6 +3,7 @@
 #import <UIKit/UIKit.h>
 #import <QuartzCore/QuartzCore.h>
 #import <GameController/GameController.h>
+#import "include/runtime_control.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -49,6 +50,8 @@ NSDictionary * _Nullable ShimOverlayDebugSnapshot(void);
 void ShimVirtualPadConfigureGame(NSString * _Nullable gameId, NSString * _Nullable gameName);
 void ShimEnhancerConfigureGame(NSString * _Nullable gameId, NSString * _Nullable gameName, NSDictionary * _Nullable hardwareProfile);
 void ShimNS2BootIfEnabled(void);
+void ShimApplyRuntimeControlBlock(const MachBoxRuntimeControlBlock *ctrl);
+void ShimQueryLivePerf(float *outFps, float *outFrameMs);
 
 NSString *ShimVirtualPadGetLayout(void);
 void ShimVirtualPadSetLayout(NSString *layout);

@@ -353,3 +353,18 @@ void ShimZeroProgrammaticController(GCController *gc) {
     RESOLVE_FN(void, ShimZeroProgrammaticController, GCController *);
     if (fn) fn(gc);
 }
+
+void ShimApplyRuntimeControlBlock(const MachBoxRuntimeControlBlock *ctrl) {
+    RESOLVE_FN(void, ShimApplyRuntimeControlBlock, const MachBoxRuntimeControlBlock *);
+    if (fn) fn(ctrl);
+}
+
+void ShimQueryLivePerf(float *outFps, float *outFrameMs) {
+    RESOLVE_FN(void, ShimQueryLivePerf, float *, float *);
+    if (fn) {
+        fn(outFps, outFrameMs);
+    } else {
+        if (outFps) *outFps = 0.0f;
+        if (outFrameMs) *outFrameMs = 0.0f;
+    }
+}

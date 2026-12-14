@@ -39,6 +39,13 @@ int machbox_blackbox_read(const char *home_dir, MachBoxBlackboxRecord *out_rec);
 void machbox_blackbox_clear(const char *home_dir);
 void machbox_blackbox_diagnose(const MachBoxBlackboxRecord *rec, int zh, char *out_buf, size_t out_len);
 
+/// Helper called by `unified_hud` Clean Exit and `applicationWillTerminate:` to flush
+/// `06_CLEAN_EXIT` (`fsync`ed) and clear any leftover `.boot_ticket.json`.
+int machbox_blackbox_mark_clean_exit(const char *home_dir,
+                                     const char *game_id,
+                                     const char *game_title,
+                                     const char *mode_str);
+
 #ifdef __cplusplus
 }
 #endif

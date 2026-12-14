@@ -151,6 +151,7 @@ def main():
         ], [
             "-I", os.path.join(SHIM_DIR, "overrides"),
             "-I", os.path.join(SHIM_DIR, "ns2ble"),
+            "-I", os.path.join(CONTAINER_DIR, "include"),
             "-DGLES_SILENCE_DEPRECATION=1",
             "-framework", "CoreHaptics",
             "-framework", "CoreBluetooth",
@@ -273,6 +274,10 @@ def main():
         os.path.join(CONTAINER_DIR, "steam_store_ui.m"),
         os.path.join(CONTAINER_DIR, "shim_loader.m"),
         os.path.join(CONTAINER_DIR, "preflight_guard.m"),
+        os.path.join(CONTAINER_DIR, "aot_optimizer.m"),
+        os.path.join(CONTAINER_DIR, "thermal_guard.m"),
+        os.path.join(CONTAINER_DIR, "unified_hud.m"),
+        os.path.join(CONTAINER_DIR, "thermal_guard_core.c"),
         os.path.join(CONTAINER_DIR, "boot_dispatcher.c"),
         os.path.join(CONTAINER_DIR, "crash_blackbox.c"),
         os.path.join(CONTAINER_DIR, "jit_probe.c"),

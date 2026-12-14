@@ -17,7 +17,10 @@ use machbox_core::macho::{
     self, CPU_TYPE_ARM64, LC_BUILD_VERSION, LC_LOAD_DYLIB, LC_MAIN, LC_SEGMENT_64, MH_MAGIC_64,
     PLATFORM_IOS, PLATFORM_MACOS,
 };
-use machbox_core::stage::stage_game_for_ios;
+use machbox_core::stage::{
+    generate_fna_dllmap_xml, sha256_file_hex, stage_game_for_ios, validate_aot_cache_manifest,
+    AotCacheEntry, AotCacheManifest,
+};
 use machbox_core::steam::auth::SteamSession;
 use machbox_core::steam::planner::InstallPlan;
 use machbox_core::steam::store::{
@@ -557,4 +560,141 @@ fn ffi_steam_search_and_owned_apps_invalid_inputs_safe() {
         machbox_free_string(p3);
         assert!(s3.contains("\"ok\":false"));
     }
+}
+
+#[test]
+fn l2_fna_dllmap_xml_maps_fmod_fmodstudio_and_sdl2() {
+    let xml = generate_fna_dllmap_xml("@rpath/libfmod.dylib", "@rpath/libfmodstudio.dylib");
+    assert!(xml.contains("<configuration>"));
+    assert!(xml.contains("dll=\"fmod64.dll\" target=\"@rpath/libfmod.dylib\""));
+    assert!(xml.contains("dll=\"fmodstudio.dll\" target=\"@rpath/libfmodstudio.dylib\""));
+    assert!(xml.contains("dll=\"SDL2.dll\" target=\"@rpath/libFNAHost.dylib\""));
+}
+
+#[test]
+fn stage_l2_fna_with_fmod_dll_generates_dllmap_and_flags_missing_native() {
+    let td = TempDir::new("l2_fmod_missing");
+    let raw = td.path.join("raw");
+    fs::create_dir_all(&raw).unwrap();
+    fs::write(raw.join("Celeste.exe"), b"MZ").unwrap();
+    fs::write(raw.join("FNA.dll"), b"MZ").unwrap();
+    fs::write(raw.join("fmod.dll"), b"MZ").unwrap();
+    fs::write(raw.join("fmodstudio.dll"), b"MZ").unwrap();
+
+    let staged = td.path.join("staged");
+    let mut plan = base_plan("L2", ExecutionMode::ArmRepack, "fna");
+    plan.fmod_dependency = true;
+
+    let res = stage_game_for_ios(&raw, &staged, None, &plan).expect("stage L2 missing fmod");
+    assert!(res.missing_optional_natives.contains(&"libfmod.dylib".to_string()));
+    assert!(res.missing_optional_natives.contains(&"libfmodstudio.dylib".to_string()));
+    assert!(staged.join("fna_dllmap.config").is_file());
+    assert!(staged.join("Mac/Contents/Resources/fna_dllmap.config").is_file());
+
+    let man: serde_json::Value =
+        serde_json::from_str(&fs::read_to_string(&res.manifest_path).unwrap()).unwrap();
+    assert_eq!(man["fmod_dependency"], true);
+    assert_eq!(man["dllmap_rel"], "Mac/Contents/Resources/fna_dllmap.config");
+}
+
+#[test]
+fn stage_l2_fna_picks_up_sandbox_runners_fmod_arm64_for_new_inode_signing() {
+    let td = TempDir::new("l2_fmod_sandbox");
+    let docs = td.path.join("Documents");
+    let raw = td.path.join("raw");
+    let staged = docs.join("Games/celeste");
+    let runners_fmod = docs.join("Runners/FMOD");
+    fs::create_dir_all(&raw).unwrap();
+    fs::create_dir_all(&runners_fmod).unwrap();
+
+    fs::write(raw.join("Celeste.exe"), b"MZ").unwrap();
+    fs::write(raw.join("fmod.dll"), b"MZ").unwrap();
+    let fake_fmod = build_synthetic_arm64_macho(6, &["/usr/lib/libSystem.B.dylib"]);
+    fs::write(runners_fmod.join("libfmod.dylib"), &fake_fmod).unwrap();
+
+    let mut plan = base_plan("L2", ExecutionMode::ArmRepack, "fna");
+    plan.fmod_dependency = true;
+
+    let res = stage_game_for_ios(&raw, &staged, None, &plan).expect("stage L2 sandbox fmod");
+    assert!(res.requires_p12_signing);
+    assert!(res.missing_optional_natives.is_empty());
+    assert_eq!(res.files_to_sign.len(), 1);
+    assert!(res.files_to_sign[0].tmp_unsigned_path.contains(".signing_tmp_"));
+    assert!(res.files_to_sign[0].final_target_path.ends_with("Mac/Contents/Frameworks/libfmod.dylib"));
+}
+
+#[test]
+fn aot_manifest_validation_succeeds_for_matching_sha256() {
+    let td = TempDir::new("aot_valid");
+    let game_dir = td.path.join("game");
+    let dll_dir = game_dir.join("Mac/Contents/Resources/game");
+    let aot_dir = game_dir.join("AOTCache");
+    fs::create_dir_all(&dll_dir).unwrap();
+    fs::create_dir_all(&aot_dir).unwrap();
+
+    let dll_path = dll_dir.join("Celeste.exe");
+    fs::write(&dll_path, b"MZ_VALID_ASSEMBLY_BYTES").unwrap();
+    fs::write(aot_dir.join("Celeste.exe.aot.dylib"), b"FAKE_AOT").unwrap();
+
+    let sha = sha256_file_hex(&dll_path).unwrap();
+    let man = AotCacheManifest {
+        schema_version: 1,
+        entries: vec![AotCacheEntry {
+            assembly_name: "Celeste.exe".to_string(),
+            source_dll_rel: "Mac/Contents/Resources/game/Celeste.exe".to_string(),
+            source_sha256: sha,
+            aot_dylib_rel: "AOTCache/Celeste.exe.aot.dylib".to_string(),
+            aot_symbol_name: "mono_aot_module_Celeste_info".to_string(),
+            opt_level: 2,
+            signed_team: "TEAM123".to_string(),
+        }],
+    };
+    fs::write(
+        aot_dir.join("aot_manifest.json"),
+        serde_json::to_string_pretty(&man).unwrap(),
+    )
+    .unwrap();
+
+    let v = validate_aot_cache_manifest(&game_dir);
+    assert_eq!(v.valid_entries.len(), 1);
+    assert!(v.stale_assemblies.is_empty());
+}
+
+#[test]
+fn aot_manifest_validation_marks_modified_dll_as_stale() {
+    let td = TempDir::new("aot_stale");
+    let game_dir = td.path.join("game");
+    let dll_dir = game_dir.join("Mac/Contents/Resources/game");
+    let aot_dir = game_dir.join("AOTCache");
+    fs::create_dir_all(&dll_dir).unwrap();
+    fs::create_dir_all(&aot_dir).unwrap();
+
+    let dll_path = dll_dir.join("Celeste.exe");
+    fs::write(&dll_path, b"VERSION_1").unwrap();
+    fs::write(aot_dir.join("Celeste.exe.aot.dylib"), b"FAKE_AOT").unwrap();
+
+    let sha_v1 = sha256_file_hex(&dll_path).unwrap();
+    let man = AotCacheManifest {
+        schema_version: 1,
+        entries: vec![AotCacheEntry {
+            assembly_name: "Celeste.exe".to_string(),
+            source_dll_rel: "Mac/Contents/Resources/game/Celeste.exe".to_string(),
+            source_sha256: sha_v1,
+            aot_dylib_rel: "AOTCache/Celeste.exe.aot.dylib".to_string(),
+            aot_symbol_name: "mono_aot_module_Celeste_info".to_string(),
+            opt_level: 2,
+            signed_team: "TEAM123".to_string(),
+        }],
+    };
+    fs::write(
+        aot_dir.join("aot_manifest.json"),
+        serde_json::to_string_pretty(&man).unwrap(),
+    )
+    .unwrap();
+
+    // Mutate source .exe to simulate game update
+    fs::write(&dll_path, b"VERSION_2_PATCHED").unwrap();
+    let v = validate_aot_cache_manifest(&game_dir);
+    assert!(v.valid_entries.is_empty());
+    assert_eq!(v.stale_assemblies, vec!["Celeste.exe".to_string()]);
 }

@@ -4,6 +4,7 @@
 // run cleanly both natively on macOS arm64 and inside MachBox iOS without JIT.
 #import <Foundation/Foundation.h>
 #import <TargetConditionals.h>
+#include <CommonCrypto/CommonDigest.h>
 #include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <signal.h>
@@ -47,6 +48,8 @@ typedef int (*fn_coreclr_shutdown_2)(
 
 typedef void (*fn_mono_jit_set_aot_mode)(int mode);
 typedef void (*fn_mono_aot_register_module)(void **aot_info);
+typedef void (*fn_mono_config_parse)(const char *filename);
+typedef void (*fn_mono_dllmap_insert)(void *assembly, const char *dll, const char *func, const char *tdll, const char *tfunc);
 typedef void *(*fn_mono_dl_fallback_load)(const char *name, int flags, char **err, void *user_data);
 typedef void *(*fn_mono_dl_fallback_symbol)(void *handle, const char *name, char **err, void *user_data);
 typedef void *(*fn_mono_dl_fallback_close)(void *handle, void *user_data);
@@ -200,6 +203,8 @@ static void *mc_pinvoke_override(const char *libraryName, const char *entrypoint
     if (strncmp(stem, "sdl2", 4) == 0) mappedKey = "sdl2";
     else if (strncmp(stem, "fna3d", 5) == 0) mappedKey = "fna3d";
     else if (strncmp(stem, "faudio", 6) == 0) mappedKey = "faudio";
+    else if (strncmp(stem, "fmodstudio", 10) == 0) mappedKey = "fmodstudio";
+    else if (strncmp(stem, "fmod", 4) == 0) mappedKey = "fmod";
     else if (strcmp(stem, "steam_api") == 0 || strcmp(stem, "steam_api64") == 0 || strcmp(stem, "csteamworks") == 0) mappedKey = "steam_api";
     else if (strcmp(stem, "openal32") == 0 || strcmp(stem, "soft_oal") == 0 || strcmp(stem, "openal") == 0 || strcmp(stem, "openal.1") == 0) mappedKey = "openal";
 
@@ -291,6 +296,83 @@ static NSArray<NSString *> *mc_collect_tpa_array(NSString *bclDir, NSString *gam
     return paths;
 }
 
+static NSString *mc_sha256_file_hex(NSString *path) {
+    FILE *fp = fopen(path.UTF8String, "rb");
+    if (!fp) return nil;
+    CC_SHA256_CTX ctx;
+    CC_SHA256_Init(&ctx);
+    uint8_t buf[65536];
+    size_t n = 0;
+    while ((n = fread(buf, 1, sizeof(buf), fp)) > 0) {
+        CC_SHA256_Update(&ctx, buf, (CC_LONG)n);
+    }
+    fclose(fp);
+    uint8_t digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256_Final(digest, &ctx);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        [hex appendFormat:@"%02x", digest[i]];
+    }
+    return hex;
+}
+
+static NSString *mc_find_first_existing(NSArray<NSString *> *candidates) {
+    NSFileManager *fm = [NSFileManager defaultManager];
+    for (NSString *p in candidates) {
+        if (p.length && [fm fileExistsAtPath:p]) return p;
+    }
+    return nil;
+}
+
+static int mc_register_game_aot_cache(NSString *gameBundleRoot,
+                                      fn_mono_aot_register_module regAot) {
+    if (!regAot || !gameBundleRoot.length) return 0;
+    NSFileManager *fm = [NSFileManager defaultManager];
+    NSString *manPath = [gameBundleRoot stringByAppendingPathComponent:@"AOTCache/aot_manifest.json"];
+    NSData *data = [NSData dataWithContentsOfFile:manPath];
+    if (!data.length) return 0;
+
+    id rootObj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+    if (![rootObj isKindOfClass:[NSDictionary class]]) return 0;
+    NSArray *entries = rootObj[@"entries"];
+    if (![entries isKindOfClass:[NSArray class]]) return 0;
+
+    int registered = 0;
+    for (id item in entries) {
+        if (![item isKindOfClass:[NSDictionary class]]) continue;
+        NSString *srcRel = [item[@"source_dll_rel"] description];
+        NSString *expectedSha = [[item[@"source_sha256"] description] lowercaseString];
+        NSString *aotRel = [item[@"aot_dylib_rel"] description];
+        NSString *symName = [item[@"aot_symbol_name"] description];
+        if (!srcRel.length || !expectedSha.length || !aotRel.length || !symName.length) continue;
+        if ([srcRel containsString:@".."] || [aotRel containsString:@".."]) continue;
+
+        NSString *srcPath = [gameBundleRoot stringByAppendingPathComponent:srcRel];
+        NSString *aotPath = [gameBundleRoot stringByAppendingPathComponent:aotRel];
+        if (![fm fileExistsAtPath:srcPath] || ![fm fileExistsAtPath:aotPath]) continue;
+
+        NSString *actualSha = mc_sha256_file_hex(srcPath);
+        if (!actualSha || ![actualSha isEqualToString:expectedSha]) {
+            fprintf(stderr, "FNAHost: AOT stale for %s (hash changed), skipping to interp fallback\n",
+                    srcRel.UTF8String);
+            continue;
+        }
+
+        void *h = dlopen(aotPath.UTF8String, RTLD_NOW | RTLD_LOCAL);
+        if (!h) {
+            fprintf(stderr, "FNAHost: AOT dlopen(%s) failed: %s\n", aotPath.UTF8String, dlerror() ?: "unknown");
+            continue;
+        }
+        void ***sym = (void ***)dlsym(h, symName.UTF8String);
+        if (sym && *sym) {
+            regAot(*sym);
+            registered++;
+            NSLog(@"FNAHost: registered AOT module %s (%s)", symName.UTF8String, aotPath.lastPathComponent.UTF8String);
+        }
+    }
+    return registered;
+}
+
 __attribute__((visibility("default")))
 int main(int argc, const char *argv[]) {
     @autoreleasepool {
@@ -367,12 +449,31 @@ int main(int argc, const char *argv[]) {
             chdir(effectiveGameDir.UTF8String);
         }
 
-        // Preload native FNA stack so P/Invoke overrides resolve immediately
+        // Preload native FNA + optional ARM64 FMOD stack so P/Invoke overrides resolve immediately
+        NSString *gameFwDir = [contentsDir stringByAppendingPathComponent:@"Frameworks"];
+        NSString *sandboxFmodDir = nil;
+#if TARGET_OS_IPHONE
+        sandboxFmodDir = [docsDir stringByAppendingPathComponent:@"Runners/FMOD"];
+#endif
         mc_preload_dylib("sdl2", [fwDir stringByAppendingPathComponent:@"libSDL2-2.0.0.dylib"]);
         mc_preload_dylib("fna3d", [fwDir stringByAppendingPathComponent:@"libFNA3D.0.dylib"]);
         mc_preload_dylib("faudio", [fwDir stringByAppendingPathComponent:@"libFAudio.0.dylib"]);
         mc_preload_dylib("steam_api", [fwDir stringByAppendingPathComponent:@"libsteam_api.dylib"]);
         mc_preload_dylib("openal", [fwDir stringByAppendingPathComponent:@"libopenal.1.dylib"]);
+
+        NSString *fmodPath = mc_find_first_existing(@[
+            [gameFwDir stringByAppendingPathComponent:@"libfmod.dylib"],
+            [fwDir stringByAppendingPathComponent:@"libfmod.dylib"],
+            sandboxFmodDir ? [sandboxFmodDir stringByAppendingPathComponent:@"libfmod.dylib"] : @"",
+        ]);
+        if (fmodPath.length) mc_preload_dylib("fmod", fmodPath);
+
+        NSString *fmodStudioPath = mc_find_first_existing(@[
+            [gameFwDir stringByAppendingPathComponent:@"libfmodstudio.dylib"],
+            [fwDir stringByAppendingPathComponent:@"libfmodstudio.dylib"],
+            sandboxFmodDir ? [sandboxFmodDir stringByAppendingPathComponent:@"libfmodstudio.dylib"] : @"",
+        ]);
+        if (fmodStudioPath.length) mc_preload_dylib("fmodstudio", fmodStudioPath);
 
         // Load MonoVM runtime
         NSString *coreclrPath = [fwDir stringByAppendingPathComponent:@"libcoreclr.dylib"];
@@ -396,10 +497,42 @@ int main(int argc, const char *argv[]) {
         if (regDlFallback) {
             regDlFallback(mc_mono_dl_fallback_load, mc_mono_dl_fallback_symbol,
                           mc_mono_dl_fallback_close, strdup(fwDir.UTF8String));
+            if (![gameFwDir isEqualToString:fwDir] && [fm fileExistsAtPath:gameFwDir]) {
+                regDlFallback(mc_mono_dl_fallback_load, mc_mono_dl_fallback_symbol,
+                              mc_mono_dl_fallback_close, strdup(gameFwDir.UTF8String));
+            }
+        }
+
+        // Load fna_dllmap.config and explicit FMOD P/Invoke dllmap entries BEFORE initializing MonoVM.
+        NSString *gameBundleRoot = [[contentsDir stringByDeletingLastPathComponent] stringByDeletingLastPathComponent];
+        fn_mono_config_parse cfgParse = (fn_mono_config_parse)dlsym(monoLib, "mono_config_parse");
+        if (cfgParse) {
+            NSString *dllmapPath = mc_find_first_existing(@[
+                [resDir stringByAppendingPathComponent:@"fna_dllmap.config"],
+                [effectiveGameDir stringByAppendingPathComponent:@"fna_dllmap.config"],
+                [gameBundleRoot stringByAppendingPathComponent:@"fna_dllmap.config"],
+            ]);
+            if (dllmapPath.length) {
+                cfgParse(dllmapPath.UTF8String);
+            }
+        }
+        fn_mono_dllmap_insert dllmapInsert = (fn_mono_dllmap_insert)dlsym(monoLib, "mono_dllmap_insert");
+        if (dllmapInsert) {
+            const char *fmodTarget = fmodPath.length ? fmodPath.UTF8String : "@rpath/libfmod.dylib";
+            const char *studioTarget = fmodStudioPath.length ? fmodStudioPath.UTF8String : "@rpath/libfmodstudio.dylib";
+            const char *fmodNames[] = {"fmod", "fmod.dll", "fmod64", "fmod64.dll", "fmodL", "fmodL.dll"};
+            for (size_t i = 0; i < sizeof(fmodNames) / sizeof(fmodNames[0]); i++) {
+                dllmapInsert(NULL, fmodNames[i], NULL, fmodTarget, NULL);
+            }
+            const char *studioNames[] = {"fmodstudio", "fmodstudio.dll", "fmodstudio64", "fmodstudio64.dll", "fmodstudioL", "fmodstudioL.dll"};
+            for (size_t i = 0; i < sizeof(studioNames) / sizeof(studioNames[0]); i++) {
+                dllmapInsert(NULL, studioNames[i], NULL, studioTarget, NULL);
+            }
         }
 
         // Load precompiled corlib trampoline AOT module if bundled (enables MONO_AOT_MODE_INTERP = 5
-        // with zero mmap(PROT_EXEC) calls on non-JIT iOS & iOS Simulator).
+        // with zero mmap(PROT_EXEC) calls on non-JIT iOS & iOS Simulator), plus any idle-compiled
+        // game assemblies registered in <game_dir>/AOTCache/aot_manifest.json.
         NSString *corlibAotPath = [fwDir stringByAppendingPathComponent:@"libSystem.Private.CoreLib.aot.dylib"];
         void ***corlibAotSym = NULL;
         if ([fm fileExistsAtPath:corlibAotPath]) {
@@ -411,20 +544,27 @@ int main(int argc, const char *argv[]) {
             }
         }
 
-        // Enforce strict zero-JIT interpreter mode BEFORE initializing the runtime.
+        // Enforce strict zero-JIT hybrid/interpreter mode BEFORE initializing the runtime.
         fn_mono_jit_set_aot_mode setAotMode = (fn_mono_jit_set_aot_mode)dlsym(monoLib, "mono_jit_set_aot_mode");
         fn_mono_aot_register_module regAot = (fn_mono_aot_register_module)dlsym(monoLib, "mono_aot_register_module");
+
+        NSString *aotRoot = [fm fileExistsAtPath:[gameBundleRoot stringByAppendingPathComponent:@"AOTCache/aot_manifest.json"]]
+            ? gameBundleRoot
+            : effectiveGameDir;
+        int gameAotCount = mc_register_game_aot_cache(aotRoot, regAot);
+
         const char *aotEnv = getenv("SHIM_MONO_AOT_MODE");
-        int defaultMode = (corlibAotSym && *corlibAotSym && regAot) ? MC_MONO_AOT_MODE_INTERP : MC_MONO_AOT_MODE_INTERP_ONLY;
+        BOOL hasCorlibAot = (corlibAotSym && *corlibAotSym && regAot);
+        int defaultMode = (hasCorlibAot || gameAotCount > 0) ? MC_MONO_AOT_MODE_INTERP : MC_MONO_AOT_MODE_INTERP_ONLY;
         int aotMode = aotEnv ? atoi(aotEnv) : defaultMode;
-        NSLog(@"FNAHost: mono=%s aotPath=%d aotSym=%p *aotSym=%p mode=%d",
+        NSLog(@"FNAHost: mono=%s aotPath=%d gameAot=%d mode=%d",
               coreclrPath.lastPathComponent.UTF8String,
               (int)[fm fileExistsAtPath:corlibAotPath],
-              corlibAotSym, corlibAotSym ? *corlibAotSym : NULL, aotMode);
+              gameAotCount, aotMode);
         if (setAotMode && !getenv("MC_SHIM_MONO_AOT_SET")) {
             setAotMode(aotMode);
         }
-        if (aotMode == MC_MONO_AOT_MODE_INTERP && corlibAotSym && *corlibAotSym && regAot) {
+        if (aotMode == MC_MONO_AOT_MODE_INTERP && hasCorlibAot) {
             // monovm_execute_assembly runs mono_parse_env_options -> mono_main; passing "--interp"
             // in MONO_ENV_OPTIONS zeros mono_use_aot_trampolines while leaving mono_aot_only=1.
             const char *monoEnvOpts = getenv("MONO_ENV_OPTIONS");
@@ -437,7 +577,7 @@ int main(int argc, const char *argv[]) {
         NSArray<NSString *> *tpaArray = mc_collect_tpa_array(bclDir, effectiveGameDir, entryPath);
         NSString *tpa = [tpaArray componentsJoinedByString:@":"];
         NSString *appPaths = [NSString stringWithFormat:@"%@:%@", effectiveGameDir, bclDir];
-        NSString *nativeSearchDirs = [NSString stringWithFormat:@"%@:%@", fwDir, effectiveGameDir];
+        NSString *nativeSearchDirs = [NSString stringWithFormat:@"%@:%@:%@", gameFwDir, fwDir, effectiveGameDir];
         char pinvokePtrBuf[32];
         snprintf(pinvokePtrBuf, sizeof(pinvokePtrBuf), "%llu", (unsigned long long)(uintptr_t)&mc_pinvoke_override);
 
