@@ -27,7 +27,7 @@ const OPEN_TM_DRAWERS = new Set();
 const I18N = {
   zh: {
     app_title: "MachBox Desktop",
-    app_sub: "纯 Rust 原生客户端 · 零 Xcode 打包 · 扫码拉取 macOS ARM64 · 7 天自动续签",
+    app_sub: "v0.4.0 可选桌面伴侣 · 手机已支持独立下载换壳 · 7 天无线全 Frameworks 续签 · ARM/x86 双引擎存档冷备",
     btn_auto_scan: "自动找设备",
     btn_connect: "连接设备",
     tab_onboard: "1. 新手安装与免费账号",
@@ -136,7 +136,7 @@ const I18N = {
   },
   en: {
     app_title: "MachBox Desktop",
-    app_sub: "Pure-Rust Native Client · Zero-Xcode · Steam QR ARM64 Fetch · 7-Day Auto-Resign",
+    app_sub: "v0.4.0 Companion · Phone-First Direct Install · 7-Day Wireless Full-Frameworks Resign · Dual-Engine Save Vault",
     btn_auto_scan: "Find Devices",
     btn_connect: "Connect",
     tab_onboard: "1. Free Account Setup",
@@ -430,7 +430,7 @@ async function refreshAll() {
   try {
     const env = await invoke("get_env", { ipad_addr: addr });
     window.__LAST_ENV = env;
-    document.getElementById("updatePill").textContent = `v${env.version || "0.3.0"}`;
+    document.getElementById("updatePill").textContent = `v${env.version || "0.4.0"}`;
     updateUsbPill(env.usb_devices || []);
     renderFetchToolsStatus(env.fetch_tools);
     populateResignUI(env.resign_config, env.resign_profile, env.resign_eval);
@@ -1412,7 +1412,7 @@ function renderUpdateStatus(res) {
 
   card.innerHTML = `
     <div class="kv-grid">
-      <div class="kv-item"><div class="kv-k">当前桌面版本</div><div class="kv-v">v${escHtml(res.current_version || "0.3.0")}</div></div>
+      <div class="kv-item"><div class="kv-k">当前桌面版本</div><div class="kv-v">v${escHtml(res.current_version || "0.4.0")}</div></div>
       <div class="kv-item"><div class="kv-k">通道最新版本</div><div class="kv-v">${escHtml(res.latest_tag || "--")} ${res.update_available ? "🆕" : "✓ 已最新"}</div></div>
       <div class="kv-item"><div class="kv-k">更新通道</div><div class="kv-v">${res.channel === "beta" ? "Beta 抢先版" : "Stable 正式版"}</div></div>
     </div>

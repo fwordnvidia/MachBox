@@ -81,6 +81,11 @@ fn find_depotdownloader_exe() -> Option<PathBuf> {
 pub fn detect_fetch_tools() -> serde_json::Value {
     let dd = find_depotdownloader_exe();
     serde_json::json!({
+        "pure_rust_core": {
+            "available": true,
+            "version": machbox_core::VERSION,
+            "dotnet_required": false
+        },
         "depotdownloader": {
             "available": dd.is_some(),
             "path": dd.as_ref().map(|p| p.to_string_lossy().into_owned()).unwrap_or_default(),
@@ -89,6 +94,26 @@ pub fn detect_fetch_tools() -> serde_json::Value {
             "store": "steam"
         }
     })
+}
+
+/// Pure-Rust Steam store & preflight planner via `machbox_core::steam` (zero `.NET` / CLI dependency).
+pub fn plan_install_pure_rust(app_id: u32, session_json: &str) -> Result<serde_json::Value, String> {
+    let session: machbox_core::steam::auth::SteamSession =
+        serde_json::from_str(session_json).map_err(|e| format!("无效 SteamSession JSON: {e}"))?;
+    let rt = machbox_core::steam::shared_runtime().map_err(|e| e.to_string())?;
+    let backend =
+        machbox_core::steam::cm::LiveSteamCmBackend::new(session).map_err(|e| e.to_string())?;
+    let cdn = machbox_core::steam::cm::HttpCdnTransport::new().map_err(|e| e.to_string())?;
+    let guard = machbox_core::steam::TaskRegistrationGuard::new(0);
+    let plan = rt
+        .block_on(machbox_core::steam::planner::plan_install(
+            app_id,
+            &backend,
+            &cdn,
+            guard.cancel_flag(),
+        ))
+        .map_err(|e| e.to_string())?;
+    serde_json::to_value(plan).map_err(|e| e.to_string())
 }
 
 pub fn select_depotdownloader_asset<'a>(assets: &'a [serde_json::Value], os: &str, arch: &str) -> Option<(String, String)> {

@@ -278,3 +278,60 @@ fn ffi_catch_unwind_prevents_panic_across_c_boundary() {
     });
     assert_eq!(res.unwrap(), -99);
 }
+
+#[test]
+fn ffi_collect_wine_saves_roundtrip_and_null_guard() {
+    unsafe {
+        let null_p = machbox_core::ffi::machbox_save_vault_collect_wine_saves_json(std::ptr::null());
+        let null_v: serde_json::Value =
+            serde_json::from_str(CStr::from_ptr(null_p).to_str().unwrap()).unwrap();
+        assert_eq!(null_v["ok"], false);
+        machbox_free_string(null_p);
+
+        let tmp = temp_dir("ffi_wine_col");
+        let pfx = tmp.join("pfx");
+        fs::create_dir_all(pfx.join("drive_c/windows")).unwrap();
+        fs::create_dir_all(pfx.join("drive_c/users/steamuser/Saved Games/Demo")).unwrap();
+        fs::write(pfx.join("drive_c/windows/win.ini"), b"[fonts]").unwrap();
+        fs::write(pfx.join("drive_c/users/steamuser/Saved Games/Demo/slot1.sav"), b"HERO").unwrap();
+
+        let cpfx = CString::new(pfx.to_string_lossy().as_ref()).unwrap();
+        let out_p = machbox_core::ffi::machbox_save_vault_collect_wine_saves_json(cpfx.as_ptr());
+        let v: serde_json::Value =
+            serde_json::from_str(CStr::from_ptr(out_p).to_str().unwrap()).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["files"].as_array().unwrap().len(), 1);
+        machbox_free_string(out_p);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}
+
+#[test]
+fn ffi_plan_sync_blocks_empty_device_and_frees_strings() {
+    unsafe {
+        let tmp = temp_dir("ffi_plan_sync");
+        let dev = tmp.join("dev_pfx");
+        let dsk = tmp.join("dsk_dir");
+        fs::create_dir_all(dev.join("drive_c/windows")).unwrap();
+        fs::create_dir_all(&dsk).unwrap();
+        fs::write(dsk.join("save.dat"), b"PC_SAVE_DATA").unwrap();
+
+        let dev_ep = machbox_core::save_vault::scan_endpoint_state(&dev, true, "ios", "x86_madeira", true);
+        let dsk_ep = machbox_core::save_vault::scan_endpoint_state(&dsk, false, "desktop", "pc", true);
+        let cdev = CString::new(serde_json::to_string(&dev_ep).unwrap()).unwrap();
+        let cdsk = CString::new(serde_json::to_string(&dsk_ep).unwrap()).unwrap();
+
+        let out_p = machbox_core::ffi::machbox_save_vault_plan_sync_json(
+            cdev.as_ptr(),
+            cdsk.as_ptr(),
+            std::ptr::null(),
+        );
+        let v: serde_json::Value =
+            serde_json::from_str(CStr::from_ptr(out_p).to_str().unwrap()).unwrap();
+        assert_eq!(v["ok"], true);
+        assert_eq!(v["plan"]["decision"], "PushDesktopToDevice");
+        assert!(!v["plan"]["blockers"].as_array().unwrap().is_empty());
+        machbox_free_string(out_p);
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

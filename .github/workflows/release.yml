@@ -46,21 +46,25 @@ jobs:
           python3 -m py_compile companion/maccontainer_companion.py tools/*.py
           python3 -m unittest discover -s tools -p 'test_*.py' -v
 
-      - name: Install iOS Rust target
-        run: rustup target add aarch64-apple-ios
+      - name: Install iOS Rust target & build libmachbox_core.a
+        run: |
+          rustup target add aarch64-apple-ios
+          IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo build -p machbox-core --target aarch64-apple-ios --release
 
       - name: Build unsigned iPad & iPhone IPAs
         run: |
           mkdir -p build/release/assets
           python3 tools/build_container.py build/release/iPad/MacContainer.app com.macosgametoios.maccontainer --unsigned --channel "${{ steps.meta.outputs.channel }}" --version "${{ steps.meta.outputs.version }}" --ipa build/release/assets/MachBox-iPad.ipa
           python3 tools/build_container.py build/release/iPhone/MacContainer.app com.macosgametoios.maccontainer --unsigned --iphone --channel "${{ steps.meta.outputs.channel }}" --version "${{ steps.meta.outputs.version }}" --ipa build/release/assets/MachBox-iPhone.ipa
+          test -f build/release/iPad/MacContainer.app/LICENSES/LICENSE-MACHBOX-EXCEPTIONS.md
 
       - name: Package Universal Base Shims, Cross-Platform Companion & Release Manifest
         run: |
           mkdir -p build/release/shims_pkg
           cp -R build/release/iPad/MacContainer.app/Frameworks build/release/shims_pkg/
+          cp -R build/release/iPad/MacContainer.app/LICENSES build/release/shims_pkg/
           cp build/release/iPad/MacContainer.app/base_shims.json build/release/shims_pkg/
-          (cd build/release/shims_pkg && zip -r -y ../assets/MachBox-Universal-Shims.zip Frameworks base_shims.json)
+          (cd build/release/shims_pkg && zip -r -y ../assets/MachBox-Universal-Shims.zip Frameworks LICENSES base_shims.json)
 
           mkdir -p tools/runners build/release/companion_pkg/companion build/release/companion_pkg/tools/runners build/release/companion_pkg/desktop/ui build/release/companion_pkg/assets
           xcrun -sdk macosx clang -arch arm64 -target arm64-apple-macos11.0 -fobjc-arc -O2 -framework Cocoa -framework WebKit tools/rpgmaker_host.m -o tools/runners/RpgMakerHost
@@ -110,12 +114,11 @@ jobs:
             cat > build/release/notes.md << 'EOF'
           ## ✅ MachBox Stable Release (`v${{ steps.meta.outputs.version }}`)
 
-          **Channel / 通道**: `stable` (**Recommended**) — Major Pure-Rust Desktop Rewrite, Unity 2020/IL2CPP Shims & Cross-Platform UX Update:
-          - **100% Pure-Rust MachBox Desktop (Windows & macOS, Zero Python / Zero PATH)**: Native Tauri 2.0 IPC eliminates `TypeError: Failed to fetch`; built-in concurrent LAN/USB device discovery (`usbmuxd` + `/24` probe); auto-managed `DepotDownloader` with in-app Steam QR code login & interactive 2FA; Windows Steam `appinfo.vdf` macOS availability detection (`mac_fetchable`); and beginner-friendly visual cards with zero raw JSON dumps.
-          - **Unity 2020 / IL2CPP & Runtime Shims**: Fixed Metal `MTLStorageModeManaged` class-cluster swizzling, added `SystemConfiguration` (`SCDynamicStoreCopyComputerName`), legacy CoreAudio HAL forwarding, and `CFBundleExecutable` `.bundle` plugin resolution (`steam_api.bundle` etc.).
-          - **L1/L2 Zero-JIT Repacker & OpenGL Bridge**: Supports RPG Maker MV/MZ, Love2D, Godot 3/4, and FNA/MonoGame repack/host pipelines.
-          - **Save Vault & 1-Click Time Machine Rollback**: 6-layer anti-overwrite guards, PC master lock, undoable snapshots, and Same-Wi-Fi LAN / iCloud Drive / WebDAV sync.
-          - **Handheld Pacing, HDR, Spatial Audio & NS2 Controller**: 120Hz ProMotion / 80Hz anti-backpressure pacing, 10-bit PQ Auto HDR, 7.1 spatial audio + AirPods route recovery, perceptual Core Haptics, and Switch 2 BLE controller background reconnect without re-syncing.
+          **Channel / 通道**: `stable` (**Recommended**) — `v0.4.0` Standalone iOS All-in-One Dual-Engine + Companion Architecture:
+          - **On-Device Steam Auth, Smart ARM/x86 Selection & `pwrite` Streaming (`crates/machbox-core`)**: Pure-Rust zero-process Steam login, first-chunk `CPU_TYPE_ARM64` verification, and atomic resumable `pwrite` depot streaming directly on iPhone/iPad.
+          - **Zero-Contamination 3-State Cold Boot & Madeira ABI (`container/`)**: Pure POSIX line-1 boot dispatcher (`Launcher` / `ARM Zero-JIT` / `x86 Madeira`), `os_proc_available_memory()` + `csops` preflight guards, 6-stage crash blackbox, and GPLv3 exception compliance (`LICENSES/`).
+          - **L2 FMOD P/Invoke Bridge, Idle Mono AOT, Thermal LTPO Guard & Unified HUD**: Zero-JIT hybrid AOT+Interp runner loading, 15s thermal cooldown hysteresis, and cross-engine native gamepad HUD.
+          - **Desktop Companion (`desktop/`)**: Optional 7-day wireless full-`Frameworks/*.dylib` re-signing, dual-engine (ARM + x86 Wine Prefix) Save Vault cold backup, and pure-Rust LAN pre-staging.
           EOF
           fi
 

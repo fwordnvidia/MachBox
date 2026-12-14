@@ -1,6 +1,14 @@
 # MachBox Roadmap / 待办事项
 
 ## 已完成阶段（最新）
+- [x] **`v0.4.0` 全链路架构演进收官（Step 1–Step 6）**
+  - **Step 1**：抽离跨端纯 Rust 核心库 `crates/machbox-core`（`MIT OR GPL-3.0-or-later`），打通 `aarch64-apple-ios` `libmachbox_core.a` + Panic-Safe C FFI（`machbox_core.h`），冻结 `tools/*.py` 旧核心脚本；
+  - **Step 2**：实现单进程纯 Rust Steam 登录（QR/密码+2FA/Refresh Token）、首 Chunk `CPU_TYPE_ARM64` 防虚标智能选源器及 `rustls` + `pwrite` 零双倍空间流式下载器；
+  - **Step 3**：随 `.ipa` 预置 21 个原生引擎宿主/垫片 `Frameworks/*.dylib`，实现 `keychain_vault`、手机端原生 Steam 商店下载 UI（双层后台保活）与新 Inode 原子 `.p12` 自签名闭环；
+  - **Step 4**：落地 `main.m` 首行零分配冷启动票据分流器（Launcher / ARM 免 JIT / x86 Madeira 三态物理隔离）、三大运行前熔断守卫（IML 高内存 / `csops` JIT 向导 / 6 阶段崩溃黑匣子）、`upstream/madeira` 插件 ABI 及 `LICENSE-MACHBOX-EXCEPTIONS.md` 合规豁免；
+  - **Step 5**：补齐 L2 `libfmod` P/Invoke 映射、充电空闲态单进程 Mono AOT 新 Inode 签名与混合执行、15 秒滞回热控护栏，以及跨 ARM/x86 统一手柄原生 HUD；
+  - **Step 6**：将 `desktop/` 转型为纯 MIT 无线续签（全 `Frameworks/*.dylib` 无越权深签）与 ARM/x86 Wine Prefix 双向 Save Vault 冷备伴侣，全仓版本统一升级至 `0.4.0`。
+
 - [x] **L2.1 阶段 a：`FNA / MonoGame` & 纯 `.NET IL` 免 JIT 运行时底座与换壳打包闭环**
   - 完成双目标 ARM64 `FNAHost.app`（macOS `libcoreclr.dylib` `MONO_AOT_MODE_INTERP_ONLY=8` + iOS Simulator/真机 `libmonosgen-2.0.dylib` `MONO_AOT_MODE_INTERP=5`、静态重联 `marshal-ilgen` + 预编 `libSystem.Private.CoreLib.aot.dylib` 跳板与匹配 iOS BCL）；
   - 完成离线 ARM64 `libsteam_api.dylib` C 空壳（`tools/steam_api_stub.c`）、`repack_fna()`、`engine_inspector.py` `L2`/`L3` 守卫分流与 `pack_game.py` iOS MonoVM/BCL 运行时切换，并通过 macOS 与 iOS 模拟器 `FNAProbe.dll` 端到端实测及单元测试回归。

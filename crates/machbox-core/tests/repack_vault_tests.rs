@@ -340,3 +340,103 @@ fn save_vault_apply_staged_respects_pc_readonly_and_blockers() {
     let _ = Path::new(&st.zip_path);
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn wine_prefix_collection_excludes_system_and_captures_user_saves() {
+    let tmp = temp_dir("wine_collect");
+    let prefix = tmp.join("pfx");
+    fs::create_dir_all(prefix.join("drive_c/windows/system32")).unwrap();
+    fs::create_dir_all(prefix.join("drive_c/Program Files/TestGame")).unwrap();
+    fs::create_dir_all(prefix.join("drive_c/Program Files (x86)/Common")).unwrap();
+    fs::create_dir_all(prefix.join("drive_c/users/steamuser/AppData/Roaming/TestGame")).unwrap();
+    fs::create_dir_all(prefix.join("drive_c/users/steamuser/Documents/My Games/TestGame")).unwrap();
+    fs::create_dir_all(prefix.join("drive_c/users/steamuser/AppData/Local/CrashDumps")).unwrap();
+
+    fs::write(prefix.join("drive_c/windows/system32/kernel32.dll"), b"MZ_FAKE_SYS").unwrap();
+    fs::write(prefix.join("drive_c/Program Files/TestGame/game.exe"), b"MZ_FAKE_EXE").unwrap();
+    fs::write(prefix.join("drive_c/Program Files (x86)/Common/helper.dll"), b"MZ_FAKE_DLL").unwrap();
+    fs::write(prefix.join("drive_c/users/steamuser/AppData/Roaming/TestGame/save1.dat"), b"USER_SAVE_1").unwrap();
+    fs::write(prefix.join("drive_c/users/steamuser/Documents/My Games/TestGame/slot0.sav"), b"USER_SAVE_2").unwrap();
+    fs::write(prefix.join("drive_c/users/steamuser/AppData/Local/CrashDumps/dump.dmp"), b"CRASH_LOG").unwrap();
+
+    let col = save_vault::collect_wine_prefix_saves(&prefix);
+    assert_eq!(col.files.len(), 2);
+    assert!(col.files.iter().any(|f| f.ends_with("save1.dat")));
+    assert!(col.files.iter().any(|f| f.ends_with("slot0.sav")));
+    assert_eq!(col.file_count, 2);
+    assert!(col.non_zero_bytes > 0);
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn wine_prefix_snapshot_creation_and_empty_device_overwrite_blocked() {
+    let tmp = temp_dir("wine_sync_block");
+    let vault = tmp.join("vault");
+    let desktop_pfx = tmp.join("desktop_pfx");
+    let fresh_device_pfx = tmp.join("device_pfx");
+
+    fs::create_dir_all(desktop_pfx.join("drive_c/users/steamuser/AppData/Roaming/GameA")).unwrap();
+    fs::write(
+        desktop_pfx.join("drive_c/users/steamuser/AppData/Roaming/GameA/progress.json"),
+        br#"{"level":12,"gold":999}"#,
+    )
+    .unwrap();
+    // Fresh Wine prefix has system dir only, 0 user save files
+    fs::create_dir_all(fresh_device_pfx.join("drive_c/windows/system32")).unwrap();
+    fs::write(fresh_device_pfx.join("drive_c/windows/system32/ntdll.dll"), b"SYSTEM").unwrap();
+
+    let snap = save_vault::create_wine_prefix_snapshot_in_vault(
+        &vault,
+        "game_a",
+        &desktop_pfx,
+        "cold_backup",
+        "desktop",
+        Some(true),
+        "history",
+        10,
+    )
+    .unwrap();
+    assert_eq!(snap.file_count, 1);
+
+    let device_ep = save_vault::scan_endpoint_state(&fresh_device_pfx, true, "ios", "x86_madeira", true);
+    let desktop_ep = save_vault::scan_endpoint_state(&desktop_pfx, true, "desktop", "arm_or_pc", true);
+    let plan = save_vault::plan_bidirectional_sync(&device_ep, &desktop_ep, None);
+    assert_eq!(plan.decision, save_vault::SyncDecision::PushDesktopToDevice);
+    assert!(!plan.blockers.is_empty());
+
+    let _ = fs::remove_dir_all(&tmp);
+}
+
+#[test]
+fn bidirectional_sync_detects_pull_up_to_date_and_conflict() {
+    let tmp = temp_dir("sync_matrix");
+    let dev_dir = tmp.join("dev");
+    let dsk_dir = tmp.join("dsk");
+    fs::create_dir_all(&dev_dir).unwrap();
+    fs::create_dir_all(&dsk_dir).unwrap();
+
+    fs::write(dev_dir.join("save.bin"), b"STATE_V1_DEVICE").unwrap();
+    fs::write(dsk_dir.join("save.bin"), b"STATE_V1_DEVICE").unwrap();
+
+    let dev1 = save_vault::scan_endpoint_state(&dev_dir, false, "ios", "arm_repack", true);
+    let dsk1 = save_vault::scan_endpoint_state(&dsk_dir, false, "desktop", "pc", true);
+    let base_sha = dev1.tree_sha256.clone();
+
+    let up = save_vault::plan_bidirectional_sync(&dev1, &dsk1, Some(&base_sha));
+    assert_eq!(up.decision, save_vault::SyncDecision::UpToDate);
+
+    // Only device advances
+    fs::write(dev_dir.join("save.bin"), b"STATE_V2_FROM_IOS").unwrap();
+    let dev2 = save_vault::scan_endpoint_state(&dev_dir, false, "ios", "arm_repack", true);
+    let pull = save_vault::plan_bidirectional_sync(&dev2, &dsk1, Some(&base_sha));
+    assert_eq!(pull.decision, save_vault::SyncDecision::PullDeviceToDesktop);
+
+    // Desktop also advances differently -> conflict
+    fs::write(dsk_dir.join("save.bin"), b"STATE_V2_FROM_PC").unwrap();
+    let dsk2 = save_vault::scan_endpoint_state(&dsk_dir, false, "desktop", "pc", true);
+    let conflict = save_vault::plan_bidirectional_sync(&dev2, &dsk2, Some(&base_sha));
+    assert_eq!(conflict.decision, save_vault::SyncDecision::ConflictRequiresResolution);
+
+    let _ = fs::remove_dir_all(&tmp);
+}

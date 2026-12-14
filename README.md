@@ -10,7 +10,13 @@
 >
 > Unofficial open-source research project, not affiliated with or endorsed by Apple, Valve, Supergiant Games, CD PROJEKT, AMD, NVIDIA, Sony, Microsoft, or Nintendo. See [Legal & Safety](#legal-and-safety).
 
-Run **native Apple-silicon macOS games & apps on iPad and iPhone** without modifying their source code or recompiling the game, paired with a cross-platform **MachBox Desktop** companion for Windows & macOS. Mach-O platform tags, dynamic library install names, and load paths are retargeted cleanly to iOS while macOS-only system frameworks (`AppKit`, `CoreGraphics`, `IOKit`, `AudioUnit`, `Carbon`, etc.) are bridged to iOS via `UIKit`, `Metal`, `MetalFX`, and `GameController`.
+Run **native Apple-silicon macOS games & cross-platform Windows indie games on iPad and iPhone** without jailbreaking. In **v0.4.0**, MachBox transitions into an **on-device dual-engine all-in-one handheld container** powered by the pure-Rust `crates/machbox-core` library:
+
+- **Zero-PC On-Device Steam & Dual-Engine Execution**:
+  - **ARM JIT-Free First (`L0`–`L2`)**: Native `arm64` macOS titles (via new-inode `.p12` atomic self-signing and `libMachBoxShim.dylib`), cross-platform L1 packages (`LÖVE`, `Godot`, `RPG Maker`, `Ren'Py`), and L2 `FNA`/`MonoGame`/`.NET IL` titles (pre-bundled host + `libfmod` `dllmap` + idle-charging in-process Mono AOT + 15s hysteresis LTPO thermal guard + cross-engine Unified HUD).
+  - **x86 `Madeira` Fallback (`L4`)**: Isolated early-VA cold-boot dispatcher (`boot_dispatcher.c` + `madeira_bridge.h`) integrating [`willfaust/Madeira`](https://github.com/willfaust/Madeira) (`FEX + Wine + DXMT`) alongside `os_proc_available_memory()` IML gating, `csops` JIT probing, and a 6-stage crash blackbox.
+- **MachBox Desktop Companion (`desktop/`, MIT)**: Optional wireless 7-day auto-resigning (deeply signing all `Frameworks/*.dylib` before the main bundle while keeping inner dylibs free of restricted entitlements), ARM + x86 Wine Prefix bidirectional Save Vault cold backup (`6`-layer anti-overwrite protection), and LAN push.
+- **Dual-Track Licensing**: `crates/machbox-core` & `shim/` are dual-licensed under `MIT OR GPL-3.0-or-later`; `desktop/` remains pure `MIT`; `container/` (`MachBox.ipa`) is `GPL-3.0-or-later` with [MachBox Linking & Runtime Exceptions](LICENSE-MACHBOX-EXCEPTIONS.md).
 
 ## Dual-Channel Releases & Auto-Update
 

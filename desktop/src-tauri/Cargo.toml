@@ -1,7 +1,7 @@
 [package]
 name = "maccontainer_desktop"
-version = "0.3.0"
-description = "MachBox Desktop Companion (Pure Rust: Zero-Xcode, Steam QR ARM64 Fetcher, 7-Day Auto-Resign, Auto-Update)"
+version = "0.4.0"
+description = "MachBox Desktop Companion (v0.4.0: 7-Day Wireless Full-Frameworks Auto-Resign, ARM/x86 Dual-Engine Save Vault & Pure-Rust Steam Fetch)"
 authors = ["MachBox contributors"]
 license = "MIT"
 edition = "2021"

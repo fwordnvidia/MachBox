@@ -629,3 +629,50 @@ pub unsafe extern "C" fn machbox_steam_list_owned_apps_json(
     })
 }
 
+/// Scans an x86 Wine Prefix directory for pure user save files while excluding system directories
+/// and executables/libraries (`drive_c/windows`, `Program Files`, `.dll`, `.exe`, etc.).
+/// Ownership: Heap-allocated C string — caller MUST free with `machbox_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn machbox_save_vault_collect_wine_saves_json(
+    prefix_root: *const c_char,
+) -> *mut c_char {
+    ffi_guard_json(|| {
+        let root = read_required_str(prefix_root, "prefix_root").map_err(|(_, m)| m)?;
+        let col = save_vault::collect_wine_prefix_saves(Path::new(&root));
+        Ok(serde_json::json!({
+            "ok": true,
+            "file_count": col.file_count,
+            "total_bytes": col.total_bytes,
+            "non_zero_bytes": col.non_zero_bytes,
+            "content_hash": col.content_hash,
+            "files": col.files,
+        }))
+    })
+}
+
+/// Computes a bidirectional Save Vault sync plan between device (`ARM` or `x86` Wine Prefix) and
+/// desktop cold-backup endpoint states using the 6-layer anti-overwrite guards.
+/// `last_synced_sha256` may be `NULL` or empty.
+/// Ownership: Heap-allocated C string — caller MUST free with `machbox_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn machbox_save_vault_plan_sync_json(
+    device_state_json: *const c_char,
+    desktop_state_json: *const c_char,
+    last_synced_sha256: *const c_char,
+) -> *mut c_char {
+    ffi_guard_json(|| {
+        let dev_raw = read_required_str(device_state_json, "device_state_json").map_err(|(_, m)| m)?;
+        let pc_raw = read_required_str(desktop_state_json, "desktop_state_json").map_err(|(_, m)| m)?;
+        let dev: save_vault::SyncEndpointState =
+            serde_json::from_str(&dev_raw).map_err(|e| format!("invalid device_state_json: {e}"))?;
+        let pc: save_vault::SyncEndpointState =
+            serde_json::from_str(&pc_raw).map_err(|e| format!("invalid desktop_state_json: {e}"))?;
+        let base = read_optional_str(last_synced_sha256).map_err(|(_, m)| m)?;
+        let plan = save_vault::plan_bidirectional_sync(&dev, &pc, base.as_deref());
+        Ok(serde_json::json!({
+            "ok": true,
+            "plan": plan,
+        }))
+    })
+}
+

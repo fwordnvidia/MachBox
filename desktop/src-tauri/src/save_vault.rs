@@ -12,7 +12,8 @@ use serde_json::Value;
 
 use machbox_core::save_vault as core_sv;
 pub use machbox_core::save_vault::{
-    scan_dir_stats, write_dir_to_zip_bytes, SnapshotMeta, StagedSave,
+    create_wine_prefix_snapshot_in_vault, plan_bidirectional_sync, scan_dir_stats,
+    scan_endpoint_state, write_dir_to_zip_bytes, SnapshotMeta, StagedSave, SyncEndpointState,
 };
 
 use crate::device;
@@ -542,6 +543,55 @@ pub fn sync_pull(
     Ok(serde_json::json!({ "ok": true, "auto_applied": false, "staged": staged }))
 }
 
+/// Evaluates dual-engine (ARM sandbox or x86 Wine Prefix) bidirectional Save Vault sync
+/// against the local desktop cold-backup directory.
+pub fn plan_dual_engine_sync(
+    game_id: &str,
+    device_save_dir: &str,
+    device_is_wine_prefix: bool,
+    device_clean_exit: bool,
+    last_synced_sha256: Option<&str>,
+) -> Result<Value, String> {
+    let dev_state = scan_endpoint_state(
+        Path::new(device_save_dir),
+        device_is_wine_prefix,
+        if device_is_wine_prefix { "iOS (x86 Wine Prefix)" } else { "iOS (ARM)" },
+        if device_is_wine_prefix { "x86_wine" } else { "arm" },
+        device_clean_exit,
+    );
+    let pc_state = if let Some((pc_dir_str, _, _)) = find_game_pc_dir(game_id) {
+        scan_endpoint_state(Path::new(&pc_dir_str), false, "Desktop Cold Vault", "pc", true)
+    } else {
+        SyncEndpointState {
+            label: "Desktop Cold Vault".to_string(),
+            engine_kind: "pc".to_string(),
+            clean_exit: true,
+            ..Default::default()
+        }
+    };
+    let plan = plan_bidirectional_sync(&dev_state, &pc_state, last_synced_sha256);
+    Ok(serde_json::json!({
+        "ok": true,
+        "device": dev_state,
+        "desktop": pc_state,
+        "plan": plan,
+    }))
+}
+
+pub fn backup_wine_prefix_save(game_id: &str, prefix_root: &str, note: &str) -> Result<SnapshotMeta, String> {
+    let max_snap = load_config().max_snapshots;
+    create_wine_prefix_snapshot_in_vault(
+        &vault_root(),
+        game_id,
+        Path::new(prefix_root),
+        "wine_prefix_cold_backup",
+        "ios_x86",
+        None,
+        note,
+        max_snap,
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use machbox_core::save_vault::inspect_incoming_zip;
@@ -563,5 +613,22 @@ mod tests {
         let rep_zero = inspect_incoming_zip(&buf.into_inner(), true, None);
         assert_eq!(rep_zero.file_count, 1);
         assert!(!rep_zero.blockers.is_empty());
+    }
+
+    #[test]
+    fn dual_engine_sync_blocks_empty_device_overwrite() {
+        let tmp = std::env::temp_dir().join(format!("mb_sv_dual_{}", uuid::Uuid::new_v4()));
+        let dsk = tmp.join("desktop_vault");
+        let empty_dev = tmp.join("empty_wine");
+        std::fs::create_dir_all(&dsk).unwrap();
+        std::fs::create_dir_all(empty_dev.join("drive_c/windows/system32")).unwrap();
+        std::fs::write(dsk.join("save.dat"), b"DESKTOP_SAVE_VALID").unwrap();
+
+        let dev_ep = super::scan_endpoint_state(&empty_dev, true, "ios", "x86_wine", true);
+        let dsk_ep = super::scan_endpoint_state(&dsk, false, "desktop", "pc", true);
+        let plan = super::plan_bidirectional_sync(&dev_ep, &dsk_ep, None);
+        assert_eq!(plan.decision, machbox_core::save_vault::SyncDecision::PushDesktopToDevice);
+        assert!(!plan.blockers.is_empty());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

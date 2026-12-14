@@ -483,3 +483,441 @@ pub fn discard_staged_in_vault(vault_root: &Path, game_id: &str) -> Result<(), S
     }
     save_game_meta_in_vault(vault_root, game_id, &meta)
 }
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct WineSaveCollection {
+    pub files: Vec<String>,
+    pub file_count: usize,
+    pub total_bytes: u64,
+    pub non_zero_bytes: u64,
+    pub content_hash: String,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, Default)]
+pub struct SyncEndpointState {
+    pub label: String,
+    #[serde(default)]
+    pub engine_kind: String,
+    pub file_count: usize,
+    pub non_zero_bytes: u64,
+    #[serde(default)]
+    pub latest_mtime_unix: u64,
+    pub tree_sha256: String,
+    #[serde(default = "default_true_clean")]
+    pub clean_exit: bool,
+}
+
+fn default_true_clean() -> bool {
+    true
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum SyncDecision {
+    UpToDate,
+    PullDeviceToDesktop,
+    PushDesktopToDevice,
+    ConflictRequiresResolution,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BidirectionalSyncPlan {
+    pub decision: SyncDecision,
+    pub blockers: Vec<String>,
+    pub warnings: Vec<String>,
+    pub reason: String,
+}
+
+/// Filters out OS, Wine system directories, caches, logs, and executable/library binaries
+/// when snapshotting an x86 Wine Prefix.
+pub fn should_exclude_wine_rel_path(rel_path: &str) -> bool {
+    if should_exclude_rel_path(rel_path) {
+        return true;
+    }
+    let norm = rel_path.replace('\\', "/").to_ascii_lowercase();
+    let norm_trimmed = norm.trim_start_matches('/');
+    if norm_trimmed.starts_with("drive_c/windows/")
+        || norm_trimmed.starts_with("drive_c/program files/")
+        || norm_trimmed.starts_with("drive_c/program files (x86)/")
+        || norm_trimmed.starts_with("drive_c/programdata/microsoft/")
+        || norm_trimmed.starts_with("dosdevices/")
+        || norm_trimmed.contains("/temp/")
+        || norm_trimmed.contains("/tmp/")
+        || norm_trimmed.contains("/cache/")
+        || norm_trimmed.contains("/shadercache/")
+        || norm_trimmed.contains("/dxcache/")
+        || norm_trimmed.contains("/d3dscache/")
+        || norm_trimmed.contains("/crashdumps/")
+        || norm_trimmed.contains("/inetcache/")
+    {
+        return true;
+    }
+    let base = norm_trimmed.rsplit('/').next().unwrap_or(norm_trimmed);
+    base.ends_with(".dll")
+        || base.ends_with(".exe")
+        || base.ends_with(".sys")
+        || base.ends_with(".ocx")
+        || base.ends_with(".drv")
+        || base.ends_with(".msi")
+        || base.ends_with(".cab")
+        || base.ends_with(".pdb")
+        || base.ends_with(".dylib")
+        || base.ends_with(".so")
+        || base.ends_with(".reg")
+}
+
+fn is_wine_user_save_zone(rel_path: &str) -> bool {
+    let norm = rel_path.replace('\\', "/").to_ascii_lowercase();
+    let trimmed = norm.trim_start_matches('/');
+    let Some(rest) = trimmed.strip_prefix("drive_c/users/") else {
+        return false;
+    };
+    let Some((_, sub)) = rest.split_once('/') else {
+        return false;
+    };
+    if sub.starts_with("appdata/local/microsoft/")
+        || sub.starts_with("appdata/roaming/microsoft/")
+        || sub.starts_with("appdata/local/temp/")
+    {
+        return false;
+    }
+    sub.starts_with("appdata/roaming/")
+        || sub.starts_with("appdata/local/")
+        || sub.starts_with("appdata/locallow/")
+        || sub.starts_with("documents/")
+        || sub.starts_with("my documents/")
+        || sub.starts_with("saved games/")
+}
+
+/// Scans an x86 Wine Prefix (`drive_c/users/<user>/...`) for pure user save files,
+/// strictly excluding system folders, executables, and GPU shader caches.
+pub fn collect_wine_prefix_saves(prefix_root: &Path) -> WineSaveCollection {
+    if !prefix_root.is_dir() {
+        return WineSaveCollection::default();
+    }
+    let mut pairs: Vec<(String, PathBuf)> = Vec::new();
+    for ent in WalkDir::new(prefix_root).into_iter().flatten() {
+        if !ent.file_type().is_file() {
+            continue;
+        }
+        let Ok(rel) = ent.path().strip_prefix(prefix_root) else {
+            continue;
+        };
+        let rs = rel.to_string_lossy().replace('\\', "/");
+        if should_exclude_wine_rel_path(&rs) || !is_wine_user_save_zone(&rs) {
+            continue;
+        }
+        pairs.push((rs, ent.path().to_path_buf()));
+    }
+    pairs.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut total_bytes = 0u64;
+    let mut non_zero_bytes = 0u64;
+    let mut hasher = Sha256::new();
+    let mut files = Vec::with_capacity(pairs.len());
+
+    for (rs, fp) in &pairs {
+        hasher.update(rs.as_bytes());
+        hasher.update([0u8]);
+        if let Ok(data) = fs::read(fp) {
+            total_bytes += data.len() as u64;
+            if !data.is_empty() && !data.iter().all(|&b| b == 0) {
+                non_zero_bytes += data.len() as u64;
+            }
+            hasher.update(&(data.len() as u64).to_le_bytes());
+            hasher.update(&data);
+        }
+        files.push(rs.clone());
+    }
+
+    let content_hash = if files.is_empty() {
+        String::new()
+    } else {
+        hex::encode(hasher.finalize())
+    };
+    WineSaveCollection {
+        file_count: files.len(),
+        files,
+        total_bytes,
+        non_zero_bytes,
+        content_hash,
+    }
+}
+
+pub fn write_wine_prefix_saves_to_zip_bytes(prefix_root: &Path) -> Result<(Vec<u8>, usize, u64), String> {
+    let col = collect_wine_prefix_saves(prefix_root);
+    if col.file_count == 0 {
+        return Err("Wine Prefix 内未检测到用户存档文件，拒绝创建空快照".to_string());
+    }
+    let mut buf = Cursor::new(Vec::new());
+    let mut zf = ZipWriter::new(&mut buf);
+    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    for rs in &col.files {
+        let fp = prefix_root.join(rs);
+        let data = fs::read(&fp).map_err(|e| format!("读取存档失败 {}: {e}", fp.display()))?;
+        zf.start_file(rs, opts).map_err(|e| e.to_string())?;
+        zf.write_all(&data).map_err(|e| e.to_string())?;
+    }
+    zf.finish().map_err(|e| e.to_string())?;
+    Ok((buf.into_inner(), col.file_count, col.total_bytes))
+}
+
+pub fn create_wine_prefix_snapshot_in_vault(
+    vault_root: &Path,
+    game_id: &str,
+    prefix_root: &Path,
+    reason: &str,
+    source_device: &str,
+    lock: Option<bool>,
+    note: &str,
+    max_snapshots: usize,
+) -> Result<SnapshotMeta, String> {
+    if !prefix_root.is_dir() {
+        return Err(format!("Wine Prefix 目录不存在: {}", prefix_root.display()));
+    }
+    let (zip_bytes, fc, tb) = write_wine_prefix_saves_to_zip_bytes(prefix_root)?;
+    let sha = hex::encode(Sha256::digest(&zip_bytes));
+    let ts = now_unix_secs();
+    let snap_id = format!("snap_{ts}_{}", &sha[..6]);
+    let zip_name = format!("{snap_id}.zip");
+    let snap_p = game_vault_dir(vault_root, game_id)
+        .join("snapshots")
+        .join(&zip_name);
+    fs::write(&snap_p, &zip_bytes).map_err(|e| e.to_string())?;
+
+    let mut meta = load_game_meta_in_vault(vault_root, game_id);
+    let is_first = meta.snapshots.is_empty();
+    let snap = SnapshotMeta {
+        id: snap_id,
+        created_at: ts,
+        reason: reason.to_string(),
+        source_device: source_device.to_string(),
+        locked: lock.unwrap_or(is_first),
+        note: note.to_string(),
+        file_count: fc,
+        total_bytes: tb,
+        sha256: sha,
+        zip_name,
+    };
+    meta.snapshots.insert(0, snap.clone());
+
+    let max_keep = max_snapshots.max(3);
+    while meta.snapshots.len() > max_keep {
+        if let Some(pos) = meta.snapshots.iter().rposition(|s| !s.locked) {
+            let rem = meta.snapshots.remove(pos);
+            let _ = fs::remove_file(
+                game_vault_dir(vault_root, game_id)
+                    .join("snapshots")
+                    .join(&rem.zip_name),
+            );
+        } else {
+            break;
+        }
+    }
+    save_game_meta_in_vault(vault_root, game_id, &meta)?;
+    Ok(snap)
+}
+
+/// Scans either a regular save dir (`ARM`) or a Wine Prefix (`x86`) into a comparable endpoint state.
+pub fn scan_endpoint_state(
+    dir: &Path,
+    is_wine_prefix: bool,
+    label: &str,
+    engine_kind: &str,
+    clean_exit: bool,
+) -> SyncEndpointState {
+    if !dir.is_dir() {
+        return SyncEndpointState {
+            label: label.to_string(),
+            engine_kind: engine_kind.to_string(),
+            clean_exit,
+            ..Default::default()
+        };
+    }
+
+    if is_wine_prefix {
+        let col = collect_wine_prefix_saves(dir);
+        let mut latest = 0u64;
+        for rs in &col.files {
+            if let Ok(md) = fs::metadata(dir.join(rs)) {
+                if let Ok(mt) = md.modified() {
+                    if let Ok(sec) = mt.duration_since(UNIX_EPOCH) {
+                        latest = latest.max(sec.as_secs());
+                    }
+                }
+            }
+        }
+        return SyncEndpointState {
+            label: label.to_string(),
+            engine_kind: engine_kind.to_string(),
+            file_count: col.file_count,
+            non_zero_bytes: col.non_zero_bytes,
+            latest_mtime_unix: latest,
+            tree_sha256: col.content_hash,
+            clean_exit,
+        };
+    }
+
+    let mut files = Vec::new();
+    for ent in WalkDir::new(dir).into_iter().flatten() {
+        if ent.file_type().is_file() {
+            if let Ok(rel) = ent.path().strip_prefix(dir) {
+                let rs = rel.to_string_lossy().replace('\\', "/");
+                if !should_exclude_rel_path(&rs) {
+                    files.push((rs, ent.path().to_path_buf()));
+                }
+            }
+        }
+    }
+    files.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut non_zero_bytes = 0u64;
+    let mut latest = 0u64;
+    let mut hasher = Sha256::new();
+    for (rs, fp) in &files {
+        hasher.update(rs.as_bytes());
+        hasher.update([0u8]);
+        if let Ok(md) = fs::metadata(fp) {
+            if let Ok(mt) = md.modified() {
+                if let Ok(sec) = mt.duration_since(UNIX_EPOCH) {
+                    latest = latest.max(sec.as_secs());
+                }
+            }
+        }
+        if let Ok(data) = fs::read(fp) {
+            if !data.is_empty() && !data.iter().all(|&b| b == 0) {
+                non_zero_bytes += data.len() as u64;
+            }
+            hasher.update(&(data.len() as u64).to_le_bytes());
+            hasher.update(&data);
+        }
+    }
+    let tree_sha256 = if files.is_empty() {
+        String::new()
+    } else {
+        hex::encode(hasher.finalize())
+    };
+    SyncEndpointState {
+        label: label.to_string(),
+        engine_kind: engine_kind.to_string(),
+        file_count: files.len(),
+        non_zero_bytes,
+        latest_mtime_unix: latest,
+        tree_sha256,
+        clean_exit,
+    }
+}
+
+/// Evaluates bidirectional Save Vault sync across ARM or x86 Wine Prefix device saves and
+/// the desktop cold-backup vault while strictly enforcing anti-overwrite safety guards.
+pub fn plan_bidirectional_sync(
+    device: &SyncEndpointState,
+    desktop: &SyncEndpointState,
+    last_synced_sha256: Option<&str>,
+) -> BidirectionalSyncPlan {
+    let mut blockers = Vec::new();
+    let mut warnings = Vec::new();
+
+    let dev_valid = device.file_count > 0 && device.non_zero_bytes > 0;
+    let pc_valid = desktop.file_count > 0 && desktop.non_zero_bytes > 0;
+
+    if !dev_valid && !pc_valid {
+        return BidirectionalSyncPlan {
+            decision: SyncDecision::UpToDate,
+            blockers,
+            warnings,
+            reason: "双端均无有效存档，无需同步。".to_string(),
+        };
+    }
+
+    if dev_valid && pc_valid && !device.tree_sha256.is_empty() && device.tree_sha256 == desktop.tree_sha256 {
+        return BidirectionalSyncPlan {
+            decision: SyncDecision::UpToDate,
+            blockers,
+            warnings,
+            reason: "双端存档 SHA-256 树哈希完全一致。".to_string(),
+        };
+    }
+
+    // Anti-overwrite guard 1: empty / zero-byte device save (e.g. fresh Wine Prefix init) MUST NOT wipe PC history
+    if !dev_valid && pc_valid {
+        blockers.push(format!(
+            "防覆盖拦截：手机端 ({}) 存档为空或全 0 字节，禁止覆盖电脑端既有冷备存档（{}）。",
+            device.label,
+            format_bytes(desktop.non_zero_bytes)
+        ));
+        return BidirectionalSyncPlan {
+            decision: SyncDecision::PushDesktopToDevice,
+            blockers,
+            warnings,
+            reason: "检测到设备端初始空目录/损坏存档，建议从电脑冷备推回设备。".to_string(),
+        };
+    }
+
+    // Anti-overwrite guard 2: unclean previous exit on device
+    if !device.clean_exit {
+        blockers.push(format!(
+            "防覆盖拦截：设备端 ({}) 上次未正常退出（无 06_CLEAN_EXIT 标记），可能存在写入截断。",
+            device.label
+        ));
+        return BidirectionalSyncPlan {
+            decision: SyncDecision::ConflictRequiresResolution,
+            blockers,
+            warnings,
+            reason: "设备端未正常退出，已转入人工冲突裁决队列。".to_string(),
+        };
+    }
+
+    // Anti-overwrite guard 3: drastic shrinkage guard
+    if pc_valid && desktop.non_zero_bytes > 4096 && device.non_zero_bytes * 100 < desktop.non_zero_bytes * 35 {
+        blockers.push(format!(
+            "体积异常缩小拦截：电脑端 {} -> 设备端 {}，疑似空档覆盖风险。",
+            format_bytes(desktop.non_zero_bytes),
+            format_bytes(device.non_zero_bytes)
+        ));
+        return BidirectionalSyncPlan {
+            decision: SyncDecision::ConflictRequiresResolution,
+            blockers,
+            warnings,
+            reason: "设备存档体积异常缩水，需要人工确认冲突裁决。".to_string(),
+        };
+    }
+
+    if dev_valid && !pc_valid {
+        return BidirectionalSyncPlan {
+            decision: SyncDecision::PullDeviceToDesktop,
+            blockers,
+            warnings,
+            reason: "电脑冷备为空而设备存档健康，可安全拉取备份至电脑。".to_string(),
+        };
+    }
+
+    // Both endpoints have valid different trees: check 3-way anchor if available
+    if let Some(base) = last_synced_sha256.filter(|s| !s.is_empty()) {
+        if desktop.tree_sha256 == base && device.tree_sha256 != base {
+            return BidirectionalSyncPlan {
+                decision: SyncDecision::PullDeviceToDesktop,
+                blockers,
+                warnings,
+                reason: "仅手机端自上次同步后产生新进度，可安全拉取冷备至电脑。".to_string(),
+            };
+        }
+        if device.tree_sha256 == base && desktop.tree_sha256 != base {
+            return BidirectionalSyncPlan {
+                decision: SyncDecision::PushDesktopToDevice,
+                blockers,
+                warnings,
+                reason: "仅电脑端自上次同步后更新，可推送至设备。".to_string(),
+            };
+        }
+    }
+
+    if device.latest_mtime_unix > 0 && desktop.latest_mtime_unix > 0 {
+        warnings.push("双端存档均已发生变更且哈希不一致，需保留快照并选择保留哪一侧。".to_string());
+    }
+    BidirectionalSyncPlan {
+        decision: SyncDecision::ConflictRequiresResolution,
+        blockers,
+        warnings,
+        reason: "双端存在独立变更或缺少同步基线，请手动裁决保留方向（已保留本地快照）。".to_string(),
+    }
+}

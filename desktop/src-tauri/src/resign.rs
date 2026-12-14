@@ -1,10 +1,14 @@
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
+use walkdir::WalkDir;
+use zip::write::SimpleFileOptions;
+use zip::{CompressionMethod, ZipWriter};
 
 use crate::device;
 use crate::paths::home_dir;
@@ -281,7 +285,426 @@ pub fn evaluate_resign_due(
     if due && cfg.last_prompt_at > 0 && now.saturating_sub(cfg.last_prompt_at) < 4 * 3600 {
         due = false;
     }
-    serde_json::json!({ "due": due, "urgency": urgency, "trigger": trigger, "hours_remaining": hours_rem })
+    let health = evaluate_cert_health(cfg, profile_info, Some(now));
+    serde_json::json!({
+        "due": due,
+        "urgency": urgency,
+        "trigger": trigger,
+        "hours_remaining": hours_rem,
+        "health": health
+    })
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub enum CertHealthStatus {
+    Healthy,
+    ExpiringSoon,
+    Expired,
+}
+
+/// Computes device certificate health status (`Healthy`, `ExpiringSoon`, `Expired`).
+pub fn evaluate_cert_health(cfg: &ResignConfig, profile_info: &Value, now_ts: Option<u64>) -> Value {
+    let now = now_ts.unwrap_or_else(now_unix_secs);
+    let mut hours_rem: Option<f64> = None;
+    let mut expired = false;
+    if profile_info.get("ok").and_then(|v| v.as_bool()).unwrap_or(false) {
+        hours_rem = profile_info.get("hours_remaining").and_then(|v| v.as_f64());
+        expired = profile_info.get("expired").and_then(|v| v.as_bool()).unwrap_or(false);
+    } else if cfg.last_renew_at > 0 {
+        let elapsed_h = (now.saturating_sub(cfg.last_renew_at)) as f64 / 3600.0;
+        let rem = (((168.0 - elapsed_h) * 100.0).round()) / 100.0;
+        hours_rem = Some(rem);
+        expired = rem <= 0.0;
+    }
+
+    let threshold = cfg.renew_threshold_hours.max(1.0);
+    let status = if expired || hours_rem.map(|h| h <= 0.0).unwrap_or(false) {
+        CertHealthStatus::Expired
+    } else if hours_rem.map(|h| h <= threshold).unwrap_or(true) {
+        CertHealthStatus::ExpiringSoon
+    } else {
+        CertHealthStatus::Healthy
+    };
+    let status_str = match status {
+        CertHealthStatus::Healthy => "Healthy",
+        CertHealthStatus::ExpiringSoon => "ExpiringSoon",
+        CertHealthStatus::Expired => "Expired",
+    };
+
+    serde_json::json!({
+        "status": status_str,
+        "hours_remaining": hours_rem,
+        "threshold_hours": threshold,
+        "due_auto_renew": !matches!(status, CertHealthStatus::Healthy),
+    })
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct IpaInventory {
+    pub app_name: String,
+    pub bundle_id: String,
+    pub version: String,
+    pub main_executable: String,
+    pub url_schemes: Vec<String>,
+    pub frameworks_dylibs: Vec<String>,
+    pub frameworks_bundles: Vec<String>,
+    pub license_files: Vec<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct IpaResignReport {
+    pub ok: bool,
+    pub output_ipa: String,
+    pub app_name: String,
+    pub signed_inner_dylibs: Vec<String>,
+    pub signed_inner_frameworks: Vec<String>,
+    pub preserved_licenses: Vec<String>,
+    pub preserved_url_schemes: Vec<String>,
+    pub main_entitlements_preserved: Vec<String>,
+}
+
+fn find_payload_app_dir(extract_root: &Path) -> Result<PathBuf, String> {
+    let payload = extract_root.join("Payload");
+    if !payload.is_dir() {
+        return Err("IPA 中缺少 Payload/ 目录".to_string());
+    }
+    for ent in fs::read_dir(&payload).map_err(|e| e.to_string())?.flatten() {
+        let p = ent.path();
+        if p.is_dir()
+            && p.extension()
+                .and_then(|s| s.to_str())
+                .map(|s| s.eq_ignore_ascii_case("app"))
+                .unwrap_or(false)
+        {
+            return Ok(p);
+        }
+    }
+    Err("Payload/ 中未找到 .app 目录".to_string())
+}
+
+fn extract_info_metadata(plist_path: &Path) -> (String, String, String, Vec<String>) {
+    let Ok(val) = plist::Value::from_file(plist_path) else {
+        return (String::new(), String::new(), String::new(), Vec::new());
+    };
+    let Some(dict) = val.as_dictionary() else {
+        return (String::new(), String::new(), String::new(), Vec::new());
+    };
+    let exe = dict
+        .get("CFBundleExecutable")
+        .and_then(|v| v.as_string())
+        .unwrap_or("MacContainer")
+        .to_string();
+    let bid = dict
+        .get("CFBundleIdentifier")
+        .and_then(|v| v.as_string())
+        .unwrap_or("")
+        .to_string();
+    let ver = dict
+        .get("CFBundleShortVersionString")
+        .and_then(|v| v.as_string())
+        .unwrap_or("")
+        .to_string();
+    let mut schemes = Vec::new();
+    if let Some(arr) = dict.get("CFBundleURLTypes").and_then(|v| v.as_array()) {
+        for item in arr {
+            if let Some(sc_arr) = item
+                .as_dictionary()
+                .and_then(|d| d.get("CFBundleURLSchemes"))
+                .and_then(|v| v.as_array())
+            {
+                for s in sc_arr {
+                    if let Some(st) = s.as_string() {
+                        schemes.push(st.to_string());
+                    }
+                }
+            }
+        }
+    }
+    (exe, bid, ver, schemes)
+}
+
+/// Inspects an unsigned or signed `.ipa` archive to dynamically discover every `.dylib`,
+/// `.framework`, `LICENSES/` entry, and `Info.plist` URL scheme requiring preservation.
+pub fn inspect_ipa_resign_targets(ipa_path: &Path) -> Result<IpaInventory, String> {
+    if !ipa_path.is_file() {
+        return Err(format!("IPA 文件不存在: {}", ipa_path.display()));
+    }
+    let tmp_dir = std::env::temp_dir().join(format!("mb_ipa_inspect_{}", uuid::Uuid::new_v4()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+    let res = (|| -> Result<IpaInventory, String> {
+        machbox_core::archive::extract_zip_utf8_nfc(ipa_path, &tmp_dir, None)
+            .map_err(|e| e.to_string())?;
+        let app_dir = find_payload_app_dir(&tmp_dir)?;
+        let app_name = app_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("MacContainer.app")
+            .to_string();
+        let (main_executable, bundle_id, version, url_schemes) =
+            extract_info_metadata(&app_dir.join("Info.plist"));
+
+        let mut frameworks_dylibs = Vec::new();
+        let mut frameworks_bundles = Vec::new();
+        let fw_dir = app_dir.join("Frameworks");
+        if fw_dir.is_dir() {
+            for ent in WalkDir::new(&fw_dir).max_depth(2).into_iter().flatten() {
+                let p = ent.path();
+                let rel = p
+                    .strip_prefix(&fw_dir)
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                if rel.is_empty() {
+                    continue;
+                }
+                if p.is_file() && rel.ends_with(".dylib") {
+                    frameworks_dylibs.push(rel);
+                } else if p.is_dir() && rel.ends_with(".framework") {
+                    frameworks_bundles.push(rel);
+                }
+            }
+        }
+        frameworks_dylibs.sort();
+        frameworks_bundles.sort();
+
+        let mut license_files = Vec::new();
+        let lic_dir = app_dir.join("LICENSES");
+        if lic_dir.is_dir() {
+            for ent in WalkDir::new(&lic_dir).into_iter().flatten() {
+                if ent.file_type().is_file() {
+                    if let Ok(rel) = ent.path().strip_prefix(&lic_dir) {
+                        license_files.push(rel.to_string_lossy().replace('\\', "/"));
+                    }
+                }
+            }
+        }
+        license_files.sort();
+
+        Ok(IpaInventory {
+            app_name,
+            bundle_id,
+            version,
+            main_executable,
+            url_schemes,
+            frameworks_dylibs,
+            frameworks_bundles,
+            license_files,
+        })
+    })();
+    let _ = fs::remove_dir_all(&tmp_dir);
+    res
+}
+
+fn build_preserved_entitlements(
+    profile_path: Option<&Path>,
+    out_ent_path: &Path,
+) -> Vec<String> {
+    let mut keys = Vec::new();
+    let mut dict = plist::Dictionary::new();
+    if let Some(pp) = profile_path {
+        let info = inspect_mobileprovision(&pp.to_string_lossy(), None);
+        if let Some(app_id) = info.get("app_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            dict.insert(
+                "application-identifier".to_string(),
+                plist::Value::String(app_id.to_string()),
+            );
+            keys.push("application-identifier".to_string());
+        }
+        if info.get("has_iml").and_then(|v| v.as_bool()).unwrap_or(false) {
+            dict.insert(
+                "com.apple.developer.kernel.increased-memory-limit".to_string(),
+                plist::Value::Boolean(true),
+            );
+            keys.push("com.apple.developer.kernel.increased-memory-limit".to_string());
+        }
+        dict.insert("get-task-allow".to_string(), plist::Value::Boolean(true));
+        keys.push("get-task-allow".to_string());
+    } else {
+        dict.insert(
+            "com.apple.developer.kernel.increased-memory-limit".to_string(),
+            plist::Value::Boolean(true),
+        );
+        dict.insert("get-task-allow".to_string(), plist::Value::Boolean(true));
+        keys.push("com.apple.developer.kernel.increased-memory-limit".to_string());
+        keys.push("get-task-allow".to_string());
+    }
+    let _ = plist::Value::Dictionary(dict).to_file_xml(out_ent_path);
+    keys
+}
+
+/// Deeply re-signs an `.ipa` package by signing every dynamically discovered
+/// `Frameworks/*.dylib` and `*.framework` BEFORE signing the main `.app` bundle.
+///
+/// Inner libraries are strictly invoked with `entitlements = None` so restricted
+/// app entitlements never leak onto dynamically loaded libraries.
+pub fn repack_resigned_ipa<F>(
+    input_ipa: &Path,
+    output_ipa: &Path,
+    profile_path: Option<&Path>,
+    mut signer: F,
+) -> Result<IpaResignReport, String>
+where
+    F: FnMut(&Path, bool, Option<&Path>) -> Result<(), String>,
+{
+    if !input_ipa.is_file() {
+        return Err(format!("输入 IPA 不存在: {}", input_ipa.display()));
+    }
+    let tmp_dir = std::env::temp_dir().join(format!("mb_ipa_resign_{}", uuid::Uuid::new_v4()));
+    let _ = fs::remove_dir_all(&tmp_dir);
+    fs::create_dir_all(&tmp_dir).map_err(|e| e.to_string())?;
+
+    let res = (|| -> Result<IpaResignReport, String> {
+        machbox_core::archive::extract_zip_utf8_nfc(input_ipa, &tmp_dir, None)
+            .map_err(|e| e.to_string())?;
+        let app_dir = find_payload_app_dir(&tmp_dir)?;
+        let app_name = app_dir
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("MacContainer.app")
+            .to_string();
+
+        if let Some(pp) = profile_path {
+            if pp.is_file() {
+                fs::copy(pp, app_dir.join("embedded.mobileprovision")).map_err(|e| e.to_string())?;
+            }
+        }
+
+        let ent_path = tmp_dir.join("main_entitlements.plist");
+        let main_entitlements_preserved = build_preserved_entitlements(profile_path, &ent_path);
+
+        // 1. Dynamically discover & sign all inner Frameworks/*.dylib and *.framework FIRST (entitlements = None)
+        let fw_dir = app_dir.join("Frameworks");
+        let mut dylibs = Vec::new();
+        let mut fw_bundles = Vec::new();
+        if fw_dir.is_dir() {
+            for ent in WalkDir::new(&fw_dir).max_depth(2).into_iter().flatten() {
+                let p = ent.path();
+                if p.is_dir()
+                    && p.extension()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.eq_ignore_ascii_case("framework"))
+                        .unwrap_or(false)
+                {
+                    fw_bundles.push(p.to_path_buf());
+                } else if p.is_file()
+                    && p.extension()
+                        .and_then(|s| s.to_str())
+                        .map(|s| s.eq_ignore_ascii_case("dylib"))
+                        .unwrap_or(false)
+                {
+                    dylibs.push(p.to_path_buf());
+                }
+            }
+        }
+        dylibs.sort();
+        fw_bundles.sort();
+
+        let mut signed_inner_dylibs = Vec::new();
+        for dl in &dylibs {
+            signer(dl, false, None)?;
+            if let Ok(rel) = dl.strip_prefix(&app_dir) {
+                signed_inner_dylibs.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+
+        let mut signed_inner_frameworks = Vec::new();
+        for fb in &fw_bundles {
+            signer(fb, false, None)?;
+            if let Ok(rel) = fb.strip_prefix(&app_dir) {
+                signed_inner_frameworks.push(rel.to_string_lossy().replace('\\', "/"));
+            }
+        }
+
+        // 2. Sign outer main .app with preserved main entitlements
+        signer(&app_dir, true, Some(&ent_path))?;
+
+        let mut preserved_licenses = Vec::new();
+        let lic_dir = app_dir.join("LICENSES");
+        if lic_dir.is_dir() {
+            for ent in WalkDir::new(&lic_dir).into_iter().flatten() {
+                if ent.file_type().is_file() {
+                    if let Ok(rel) = ent.path().strip_prefix(&lic_dir) {
+                        preserved_licenses.push(rel.to_string_lossy().replace('\\', "/"));
+                    }
+                }
+            }
+        }
+        preserved_licenses.sort();
+        let (_, _, _, preserved_url_schemes) = extract_info_metadata(&app_dir.join("Info.plist"));
+
+        // 3. Repack Payload/<App>.app atomically to output_ipa
+        if let Some(par) = output_ipa.parent() {
+            fs::create_dir_all(par).map_err(|e| e.to_string())?;
+        }
+        let tmp_ipa = output_ipa.with_extension(format!("ipa.tmp_{}", uuid::Uuid::new_v4().simple()));
+        {
+            let out_f = fs::File::create(&tmp_ipa).map_err(|e| e.to_string())?;
+            let mut zw = ZipWriter::new(out_f);
+            let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+            let payload_dir = tmp_dir.join("Payload");
+            let mut entries = Vec::new();
+            for ent in WalkDir::new(&payload_dir).into_iter().flatten() {
+                if ent.file_type().is_file() {
+                    if let Ok(rel) = ent.path().strip_prefix(&tmp_dir) {
+                        entries.push((rel.to_string_lossy().replace('\\', "/"), ent.path().to_path_buf()));
+                    }
+                }
+            }
+            entries.sort_by(|a, b| a.0.cmp(&b.0));
+            for (rel, path) in entries {
+                let data = fs::read(&path).map_err(|e| e.to_string())?;
+                zw.start_file(rel, opts).map_err(|e| e.to_string())?;
+                zw.write_all(&data).map_err(|e| e.to_string())?;
+            }
+            zw.finish().map_err(|e| e.to_string())?;
+        }
+        fs::rename(&tmp_ipa, output_ipa).map_err(|e| e.to_string())?;
+
+        Ok(IpaResignReport {
+            ok: true,
+            output_ipa: output_ipa.to_string_lossy().into_owned(),
+            app_name,
+            signed_inner_dylibs,
+            signed_inner_frameworks,
+            preserved_licenses,
+            preserved_url_schemes,
+            main_entitlements_preserved,
+        })
+    })();
+    let _ = fs::remove_dir_all(&tmp_dir);
+    res
+}
+
+/// Runs real `codesign` across all inner `Frameworks/*` dylibs and outer `.app` bundle on macOS.
+pub fn resign_ipa_with_codesign(
+    input_ipa: &Path,
+    output_ipa: &Path,
+    identity: &str,
+    profile_path: Option<&Path>,
+) -> Result<IpaResignReport, String> {
+    if identity.trim().is_empty() {
+        return Err("签名证书标识 identity 不能为空".to_string());
+    }
+    let ident = identity.trim().to_string();
+    repack_resigned_ipa(input_ipa, output_ipa, profile_path, |target, is_main, ent_opt| {
+        let mut cmd = Command::new("codesign");
+        cmd.arg("-f").arg("-s").arg(&ident);
+        if is_main {
+            if let Some(ep) = ent_opt {
+                cmd.arg("--entitlements").arg(ep);
+            }
+        }
+        cmd.arg(target);
+        let out = cmd.output().map_err(|e| format!("codesign 执行失败: {e}"))?;
+        if !out.status.success() {
+            return Err(format!(
+                "codesign 签名失败 {}: {}",
+                target.display(),
+                String::from_utf8_lossy(&out.stderr)
+            ));
+        }
+        Ok(())
+    })
 }
 
 pub fn launch_sideloadly(ipa_path: &str) -> Value {
@@ -395,5 +818,106 @@ mod tests {
         assert_eq!(info["team_id"], "TEAM9999");
         assert_eq!(info["has_iml"], true);
         let _ = fs::remove_file(&tmp);
+    }
+
+    #[test]
+    fn cert_health_reports_healthy_expiring_soon_and_expired() {
+        let now = 1_700_000_000u64;
+        let cfg = ResignConfig::default();
+        let healthy_info = serde_json::json!({ "ok": true, "hours_remaining": 120.0, "expired": false });
+        let soon_info = serde_json::json!({ "ok": true, "hours_remaining": 24.0, "expired": false });
+        let exp_info = serde_json::json!({ "ok": true, "hours_remaining": -1.0, "expired": true });
+        assert_eq!(evaluate_cert_health(&cfg, &healthy_info, Some(now))["status"], "Healthy");
+        assert_eq!(evaluate_cert_health(&cfg, &soon_info, Some(now))["status"], "ExpiringSoon");
+        assert_eq!(evaluate_cert_health(&cfg, &exp_info, Some(now))["status"], "Expired");
+    }
+
+    #[test]
+    fn repack_resigned_ipa_signs_all_21_plus_dylibs_without_entitlements_and_preserves_licenses() {
+        use std::cell::RefCell;
+
+        let tmp = std::env::temp_dir().join(format!("mb_ipa_resign_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+        let src_ipa = tmp.join("in.ipa");
+        let dst_ipa = tmp.join("out.ipa");
+        let prov = tmp.join("test.mobileprovision");
+
+        // Create mobileprovision with increased-memory-limit + get-task-allow
+        let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>Entitlements</key><dict>
+    <key>application-identifier</key><string>TEAM9999.com.macosgametoios.maccontainer</string>
+    <key>com.apple.developer.kernel.increased-memory-limit</key><true/>
+    <key>get-task-allow</key><true/>
+  </dict>
+</dict></plist>"#;
+        let mut cms = b"\x30\x82\x01\x00CMS".to_vec();
+        cms.extend_from_slice(xml.as_bytes());
+        fs::write(&prov, cms).unwrap();
+
+        {
+            let f = fs::File::create(&src_ipa).unwrap();
+            let mut zw = ZipWriter::new(f);
+            let opts = SimpleFileOptions::default();
+            zw.start_file("Payload/MacContainer.app/MacContainer", opts).unwrap();
+            zw.write_all(b"MAIN_BIN").unwrap();
+            zw.start_file("Payload/MacContainer.app/Info.plist", opts).unwrap();
+            zw.write_all(
+                br#"<?xml version="1.0" encoding="UTF-8"?><plist version="1.0"><dict>
+                <key>CFBundleShortVersionString</key><string>0.4.0</string>
+                <key>CFBundleURLTypes</key><array><dict><key>CFBundleURLSchemes</key><array><string>machbox</string></array></dict></array>
+                </dict></plist>"#,
+            )
+            .unwrap();
+            zw.start_file("Payload/MacContainer.app/LICENSES/LICENSE-MACHBOX-EXCEPTIONS.md", opts)
+                .unwrap();
+            zw.write_all(b"MachBox GPLv3 Exception").unwrap();
+            for idx in 0..22 {
+                zw.start_file(format!("Payload/MacContainer.app/Frameworks/libShim_{idx}.dylib"), opts)
+                    .unwrap();
+                zw.write_all(b"DYLIB").unwrap();
+            }
+            zw.finish().unwrap();
+        }
+
+        let log: RefCell<Vec<(String, bool, bool)>> = RefCell::new(Vec::new());
+        let rep = repack_resigned_ipa(&src_ipa, &dst_ipa, Some(&prov), |target, is_main, ent| {
+            let name = target.file_name().unwrap().to_string_lossy().into_owned();
+            log.borrow_mut().push((name, is_main, ent.is_some()));
+            Ok(())
+        })
+        .unwrap();
+
+        assert!(rep.signed_inner_dylibs.len() >= 21);
+        assert!(rep.main_entitlements_preserved.iter().any(|k| k == "com.apple.developer.kernel.increased-memory-limit"));
+        assert!(rep.preserved_licenses.contains(&"LICENSE-MACHBOX-EXCEPTIONS.md".to_string()));
+        assert!(rep.preserved_url_schemes.contains(&"machbox".to_string()));
+
+        let calls = log.borrow();
+        // Inner dylibs must NEVER receive main-app entitlements, and main app is signed LAST with entitlements
+        assert!(calls.iter().filter(|(_, is_main, _)| !*is_main).all(|(_, _, has_ent)| !*has_ent));
+        let last = calls.last().unwrap();
+        assert_eq!(last.1, true);
+        assert_eq!(last.2, true);
+
+        // Verify output IPA kept LICENSES/
+        let inv = inspect_ipa_resign_targets(&dst_ipa).unwrap();
+        assert!(inv.frameworks_dylibs.len() >= 21);
+        assert!(inv.license_files.contains(&"LICENSE-MACHBOX-EXCEPTIONS.md".to_string()));
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn inspect_real_ci_ipa_if_present_verifies_21_plus_dylibs_and_licenses() {
+        let ipa = Path::new("../../build/ci/MachBox-iPad.ipa");
+        if !ipa.is_file() {
+            return;
+        }
+        let inv = inspect_ipa_resign_targets(ipa).unwrap();
+        assert!(inv.frameworks_dylibs.len() >= 21, "expected >=21 dylibs, got {}", inv.frameworks_dylibs.len());
+        assert!(inv.license_files.contains(&"LICENSE-MACHBOX-EXCEPTIONS.md".to_string()));
+        assert!(inv.url_schemes.contains(&"machbox".to_string()));
     }
 }

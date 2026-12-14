@@ -69,6 +69,27 @@ static NSString *MCBootHome(void) {
     return NSHomeDirectory();
 }
 
+__attribute__((visibility("default")))
+NSString *MCCollectWinePrefixSavesJSON(NSString *prefixRoot) {
+    if (!prefixRoot.length) return @"{\"ok\":false,\"error\":\"empty prefixRoot\"}";
+    char *raw = machbox_save_vault_collect_wine_saves_json(prefixRoot.fileSystemRepresentation);
+    if (!raw) return @"{\"ok\":false,\"error\":\"null\"}";
+    NSString *s = @(raw);
+    machbox_free_string(raw);
+    return s;
+}
+
+__attribute__((visibility("default")))
+NSString *MCPlanDualEngineSyncJSON(NSString *deviceStateJSON, NSString *desktopStateJSON, NSString *lastSyncedSha256) {
+    char *raw = machbox_save_vault_plan_sync_json(deviceStateJSON.UTF8String ?: "",
+                                                  desktopStateJSON.UTF8String ?: "",
+                                                  lastSyncedSha256.length ? lastSyncedSha256.UTF8String : NULL);
+    if (!raw) return @"{\"ok\":false,\"error\":\"null\"}";
+    NSString *s = @(raw);
+    machbox_free_string(raw);
+    return s;
+}
+
 static NSString *MCLastErrorPath(void) {
     return [MCDocsDir() stringByAppendingPathComponent:@".last_launch_error.txt"];
 }

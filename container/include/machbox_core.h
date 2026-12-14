@@ -176,6 +176,23 @@ char *machbox_steam_search_apps_json(const char *query, uint32_t limit);
  */
 char *machbox_steam_list_owned_apps_json(const char *session_json);
 
+/**
+ * Scans an x86 Wine Prefix directory for pure user save files while excluding system directories
+ * and executables/libraries (`drive_c/windows`, `Program Files`, `.dll`, `.exe`, etc.).
+ * Ownership: Heap-allocated C string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_save_vault_collect_wine_saves_json(const char *prefix_root);
+
+/**
+ * Computes a bidirectional Save Vault sync plan between device (`ARM` or `x86` Wine Prefix) and
+ * desktop cold-backup endpoint states using the 6-layer anti-overwrite guards.
+ * `last_synced_sha256` may be `NULL` or empty.
+ * Ownership: Heap-allocated C string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_save_vault_plan_sync_json(const char *device_state_json,
+                                        const char *desktop_state_json,
+                                        const char *last_synced_sha256);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus

@@ -993,6 +993,88 @@ async fn download_update(
     Ok(json!({ "ok": true, "job_id": job_id }))
 }
 
+#[tauri::command(rename_all = "snake_case")]
+async fn inspect_ipa_resign_plan(ipa_path: String) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let inv = resign::inspect_ipa_resign_targets(Path::new(&ipa_path))?;
+        serde_json::to_value(inv).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn resign_ipa_full_frameworks(
+    input_ipa: String,
+    output_ipa: String,
+    identity: String,
+    profile_path: Option<String>,
+) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let prof = profile_path
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from);
+        let rep = resign::resign_ipa_with_codesign(
+            Path::new(&input_ipa),
+            Path::new(&output_ipa),
+            &identity,
+            prof.as_deref(),
+        )?;
+        serde_json::to_value(rep).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn plan_save_sync(
+    game_id: String,
+    device_save_dir: String,
+    device_is_wine_prefix: bool,
+    device_clean_exit: bool,
+    last_synced_sha256: Option<String>,
+) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        save_vault::plan_dual_engine_sync(
+            &game_id,
+            &device_save_dir,
+            device_is_wine_prefix,
+            device_clean_exit,
+            last_synced_sha256.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn backup_wine_prefix_save(
+    game_id: String,
+    prefix_root: String,
+    note: Option<String>,
+) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let meta = save_vault::backup_wine_prefix_save(
+            &game_id,
+            &prefix_root,
+            note.as_deref().unwrap_or("Wine Prefix Cold Backup"),
+        )?;
+        serde_json::to_value(meta).map_err(|e| e.to_string())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn plan_steam_pure_rust(app_id: u32, session_json: String) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        store_fetcher::plan_install_pure_rust(app_id, &session_json)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -1031,6 +1113,11 @@ pub fn run() {
             save_update_config,
             check_updates,
             download_update,
+            inspect_ipa_resign_plan,
+            resign_ipa_full_frameworks,
+            plan_save_sync,
+            backup_wine_prefix_save,
+            plan_steam_pure_rust,
         ])
         .setup(|app| {
             let res_dir = app.path().resource_dir().ok();
