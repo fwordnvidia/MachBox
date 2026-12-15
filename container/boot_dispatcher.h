@@ -15,7 +15,8 @@ extern "C" {
 typedef enum {
     BOOT_MODE_LAUNCHER = 0,
     BOOT_MODE_ARM = 1,
-    BOOT_MODE_X86 = 2
+    BOOT_MODE_X86 = 2,
+    BOOT_MODE_BB = 3
 } MachBoxBootMode;
 
 typedef struct {

@@ -24,6 +24,10 @@
 #include "crash_blackbox.h"
 #include "jit_probe.h"
 #include "include/madeira_bridge.h"
+#include "include/bb_machbox_bridge.h"
+#if defined(__APPLE__) && TARGET_OS_IPHONE && __has_include(<os/proc.h>)
+#include <os/proc.h>
+#endif
 #import "cloud_saves.h"
 #import "lan_import.h"
 #import "gamepad_nav.h"
@@ -61,6 +65,16 @@ static void *gMadeiraHandle = NULL;
 static bool gMadeiraEarlyVAReserved = false;
 static uint64_t gMadeiraEarlyVABytes = 0;
 static char gMadeiraEarlyBootErr[512] = "";
+static void *gBBEngineHandle = NULL;
+static bb_machbox_start_game_fn gBBStartGameFn = NULL;
+static struct bb_machbox_launch_config gBBLaunchConfig;
+static char gBBDataDirBuf[1024] = "";
+static char gBBGameDirBuf[1024] = "";
+static char gBBUserDirBuf[1024] = "";
+static char gBBPatchesXmlBuf[1024] = "";
+static char gBBRecompPathBuf[1024] = "";
+static char gBBEarlyBootErr[512] = "";
+static bool gBBLaunchReady = false;
 static int gHostArgc = 0;
 static char **gHostArgv = NULL;
 
@@ -2050,11 +2064,14 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
 
     BOOL isX86Madeira = ([[g.manifest[@"execution_mode"] description] isEqualToString:@"x86_madeira"] ||
                          [g.manifest[@"requires_jit"] boolValue]);
+    BOOL isBBNative = [[g.manifest[@"execution_mode"] description] isEqualToString:@"bb_native"];
     NSString *statusText = g.needsResign
         ? [NSString stringWithFormat:MCLoc(@"需签名 (%@)", @"Needs Sign (%@)"), g.signedTeam.length ? g.signedTeam : MCLoc(@"未签", @"Unsigned")]
-        : (isX86Madeira
-           ? MCLoc(@"x86 动态模式 (L4 · 需 JIT)", @"x86 Dynamic (L4 · JIT)")
-           : MCLoc(@"ARM64 原生就绪", @"ARM64 Native Ready"));
+        : (isBBNative
+           ? MCLoc(@"PS4 原生就绪 (Bloodborne)", @"PS4 Native Ready (Bloodborne)")
+           : (isX86Madeira
+              ? MCLoc(@"x86 动态模式 (L4 · 需 JIT)", @"x86 Dynamic (L4 · JIT)")
+              : MCLoc(@"ARM64 原生就绪", @"ARM64 Native Ready")));
     UIColor *statusAccent = (g.needsResign || isX86Madeira) ? [UIColor systemOrangeColor] : accent;
     [self.heroStatusChip updateWithDotColor:statusAccent
                                  symbolName:nil
@@ -2213,14 +2230,79 @@ static dispatch_queue_t mc_library_scan_queue(void) {
         NSMutableArray<MCGameEntry *> *scanned = [NSMutableArray arrayWithCapacity:items.count];
         NSUInteger decodedIconCount = 0;
 
+        NSString *bbEnginePath = [MCBootHome() stringByAppendingPathComponent:@"Documents/Runners/Bloodborne/libBloodborneEngine.dylib"];
+        BOOL hasBBEngine = [fm fileExistsAtPath:bbEnginePath];
+
         for (NSString *sub in items) {
             NSString *dir = [root stringByAppendingPathComponent:sub];
             NSString *mp = [dir stringByAppendingPathComponent:@"game_manifest.json"];
             if (![fm fileExistsAtPath:mp]) mp = [dir stringByAppendingPathComponent:@"manifest.json"];
             NSData *md = [NSData dataWithContentsOfFile:mp];
-            if (!md) continue;
-            NSDictionary *m = [NSJSONSerialization JSONObjectWithData:md options:0 error:nil];
-            if (![m isKindOfClass:NSDictionary.class]) continue;
+            NSDictionary *rawManifest = md ? [NSJSONSerialization JSONObjectWithData:md options:0 error:nil] : nil;
+
+            NSString *bbGameDir = nil;
+            if ([fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"eboot.bin"]]) {
+                bbGameDir = dir;
+            } else if ([fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"CUSA03173/eboot.bin"]]) {
+                bbGameDir = [dir stringByAppendingPathComponent:@"CUSA03173"];
+            }
+            NSString *bbRecompPath = nil;
+            if (bbGameDir && hasBBEngine) {
+                NSArray<NSString *> *recompCandidates = @[
+                    [dir stringByAppendingPathComponent:@"librecomp.dylib"],
+                    [bbGameDir stringByAppendingPathComponent:@"librecomp.dylib"],
+                    [MCBootHome() stringByAppendingPathComponent:@"Documents/Runners/Bloodborne/librecomp.dylib"],
+                ];
+                for (NSString *cand in recompCandidates) {
+                    if ([fm fileExistsAtPath:cand]) {
+                        bbRecompPath = cand;
+                        break;
+                    }
+                }
+            }
+
+            if (bbGameDir && hasBBEngine && bbRecompPath) {
+                NSMutableDictionary *mMut = [rawManifest isKindOfClass:NSDictionary.class]
+                    ? [rawManifest mutableCopy]
+                    : [NSMutableDictionary dictionary];
+                if (!mMut[@"id"]) mMut[@"id"] = sub;
+                if (!mMut[@"name"]) {
+                    NSString *lowSub = sub.lowercaseString;
+                    mMut[@"name"] = ([lowSub containsString:@"bloodborne"] || [lowSub containsString:@"cusa03173"])
+                        ? @"Bloodborne"
+                        : sub;
+                }
+                mMut[@"execution_mode"] = @"bb_native";
+                mMut[@"engine"] = @"bloodborne-native";
+                mMut[@"requires_jit"] = @NO;
+                mMut[@"bb_game_dir"] = bbGameDir;
+                mMut[@"bb_engine_dylib"] = bbEnginePath;
+                mMut[@"bb_recomp_dylib"] = bbRecompPath;
+
+                MCGameEntry *e = [MCGameEntry new];
+                e.gameId = [mMut[@"id"] isKindOfClass:NSString.class] ? mMut[@"id"] : sub;
+                e.dirPath = dir;
+                e.manifest = [mMut copy];
+
+                char engTeam[64] = "", recTeam[64] = "";
+                BOOL engOk = (mc_read_macho_team(bbEnginePath.fileSystemRepresentation, engTeam, sizeof engTeam) == 0);
+                BOOL recOk = (mc_read_macho_team(bbRecompPath.fileSystemRepresentation, recTeam, sizeof recTeam) == 0);
+                NSString *engTeamStr = engOk ? @(engTeam) : @"";
+                NSString *recTeamStr = recOk ? @(recTeam) : @"";
+                e.signedTeam = recTeamStr.length ? recTeamStr : engTeamStr;
+                if (hostTeam.length > 0) {
+                    e.needsResign = !([engTeamStr isEqualToString:hostTeam] && [recTeamStr isEqualToString:hostTeam]);
+                } else {
+                    e.needsResign = NO;
+                }
+                e.artwork = MCLoadArtworkForGame(dir, e.manifest);
+                if (!e.artwork.isSynthesized) decodedIconCount++;
+                [scanned addObject:e];
+                continue;
+            }
+
+            if (![rawManifest isKindOfClass:NSDictionary.class]) continue;
+            NSDictionary *m = rawManifest;
 
             MCGameEntry *e = [MCGameEntry new];
             e.gameId = [m[@"id"] isKindOfClass:NSString.class] ? m[@"id"] : sub;
@@ -2295,11 +2377,14 @@ static dispatch_queue_t mc_library_scan_queue(void) {
         NSString *title = g.manifest[@"name"] ?: g.gameId;
         BOOL isX86Cell = ([[g.manifest[@"execution_mode"] description] isEqualToString:@"x86_madeira"] ||
                           [g.manifest[@"requires_jit"] boolValue]);
+        BOOL isBBCell = [[g.manifest[@"execution_mode"] description] isEqualToString:@"bb_native"];
         NSString *badge = g.needsResign
             ? MCLoc(@"待签", @"Sign")
-            : (isX86Cell
-               ? @"x86 · JIT"
-               : (g.artwork.versionString.length ? [NSString stringWithFormat:@"v%@", g.artwork.versionString] : @"ARM64"));
+            : (isBBCell
+               ? @"PS4 · Native"
+               : (isX86Cell
+                  ? @"x86 · JIT"
+                  : (g.artwork.versionString.length ? [NSString stringWithFormat:@"v%@", g.artwork.versionString] : @"ARM64")));
         [cell configureWithTitle:title
                        badgeText:badge
                          artwork:g.artwork.image
@@ -3442,7 +3527,9 @@ static void MCPopulateBootTicketInMemory(MCGameEntry *g,
         }
         NSString *engine = [[g.manifest[@"engine"] description] lowercaseString] ?: @"";
         NSString *modeStr = @"arm_native";
-        if ([execMode isEqualToString:@"x86_madeira"] || [engine containsString:@"madeira"]) {
+        if ([execMode isEqualToString:@"bb_native"] || [engine isEqualToString:@"bloodborne-native"]) {
+            modeStr = @"bb_native";
+        } else if ([execMode isEqualToString:@"x86_madeira"] || [engine containsString:@"madeira"]) {
             modeStr = @"x86_madeira";
         } else if ([execMode isEqualToString:@"arm_repack"] ||
                    [engine isEqualToString:@"rpgmaker"] ||
@@ -3454,7 +3541,8 @@ static void MCPopulateBootTicketInMemory(MCGameEntry *g,
                    [engine isEqualToString:@"gamemaker"]) {
             modeStr = @"arm_repack";
         }
-        BOOL reqJit = [modeStr isEqualToString:@"x86_madeira"] || [g.manifest[@"requires_jit"] boolValue];
+        BOOL isBB = [modeStr isEqualToString:@"bb_native"];
+        BOOL reqJit = !isBB && ([modeStr isEqualToString:@"x86_madeira"] || [g.manifest[@"requires_jit"] boolValue]);
 
         NSString *entryRel = [g.manifest[@"entry_exe"] description];
         if (!entryRel.length) entryRel = [g.manifest[@"exe_rel"] description];
@@ -3464,12 +3552,24 @@ static void MCPopulateBootTicketInMemory(MCGameEntry *g,
         if (entryRel.length && ![entryRel hasPrefix:@"/"] && ![entryRel hasPrefix:@"@"]) {
             entryPath = [g.dirPath stringByAppendingPathComponent:entryRel];
         }
-        NSString *runnerDylib = [modeStr isEqualToString:@"x86_madeira"]
-            ? ([MCRunnerRegistry resolvedMadeiraEngineDylibPath] ?: @"")
-            : ([g.manifest[@"dylib_rel"] description] ?: @"");
+        if (isBB) {
+            NSString *bbGameDir = [g.manifest[@"bb_game_dir"] isKindOfClass:NSString.class] ? g.manifest[@"bb_game_dir"] : nil;
+            if (!bbGameDir.length) {
+                NSString *subCusa = [g.dirPath stringByAppendingPathComponent:@"CUSA03173"];
+                bbGameDir = [NSFileManager.defaultManager fileExistsAtPath:[subCusa stringByAppendingPathComponent:@"eboot.bin"]]
+                    ? subCusa
+                    : g.dirPath;
+            }
+            entryPath = bbGameDir;
+        }
+        NSString *runnerDylib = isBB
+            ? ([g.manifest[@"bb_recomp_dylib"] isKindOfClass:NSString.class] ? g.manifest[@"bb_recomp_dylib"] : @"")
+            : ([modeStr isEqualToString:@"x86_madeira"]
+               ? ([MCRunnerRegistry resolvedMadeiraEngineDylibPath] ?: @"")
+               : ([g.manifest[@"dylib_rel"] description] ?: @""));
 
         BOOL isX86 = [modeStr isEqualToString:@"x86_madeira"];
-        if (!coldBoot && !gBootGameActive) {
+        if (!coldBoot && !gBootGameActive && !isBB) {
             if (isX86 && !MCShimIsLoaded()) {
                 [self launchX86InCurrentPIDForGame:g
                                          entryPath:entryPath
@@ -3507,7 +3607,29 @@ static void MCPopulateBootTicketInMemory(MCGameEntry *g,
         });
     };
 
-    if (g.needsResign) {
+    if ([[g.manifest[@"execution_mode"] description] isEqualToString:@"bb_native"]) {
+        NSString *bbEnginePath = [g.manifest[@"bb_engine_dylib"] isKindOfClass:NSString.class]
+            ? g.manifest[@"bb_engine_dylib"]
+            : [MCBootHome() stringByAppendingPathComponent:@"Documents/Runners/Bloodborne/libBloodborneEngine.dylib"];
+        NSString *bbRecompPath = [g.manifest[@"bb_recomp_dylib"] isKindOfClass:NSString.class]
+            ? g.manifest[@"bb_recomp_dylib"]
+            : [MCBootHome() stringByAppendingPathComponent:@"Documents/Runners/Bloodborne/librecomp.dylib"];
+        char engTeam[64] = "", recTeam[64] = "";
+        BOOL engOk = (mc_read_macho_team(bbEnginePath.fileSystemRepresentation, engTeam, sizeof engTeam) == 0);
+        BOOL recOk = (mc_read_macho_team(bbRecompPath.fileSystemRepresentation, recTeam, sizeof recTeam) == 0);
+        BOOL teamMatch = (!self.hostTeam.length) ||
+            (engOk && recOk && [self.hostTeam isEqualToString:@(engTeam)] && [self.hostTeam isEqualToString:@(recTeam)]);
+        if (!teamMatch) {
+            [self showAlert:MCLoc(@"需要同团队预签动态库", @"Pre-Signed Dylibs Required")
+                    message:[NSString stringWithFormat:
+                        MCLoc(@"为避免对 294 MB librecomp.dylib 端侧重签触发高内存 OOM，请使用当前团队证书 (%@) 在 Mac 端预签 libBloodborneEngine.dylib (%s) 与 librecomp.dylib (%s) 后放入 Documents/Runners/Bloodborne/。",
+                              @"To avoid an on-device OOM spike on 294 MB librecomp.dylib, pre-sign libBloodborneEngine.dylib (%s) and librecomp.dylib (%s) with team %@ on Mac before placing them in Documents/Runners/Bloodborne/."),
+                        self.hostTeam, engOk ? engTeam : "unsigned", recOk ? recTeam : "unsigned",
+                        engOk ? engTeam : "unsigned", recOk ? recTeam : "unsigned", self.hostTeam]];
+            return;
+        }
+        syncThenLaunch();
+    } else if (g.needsResign) {
         [self resignGame:g force:NO completion:^(BOOL ok) {
             if (ok) syncThenLaunch();
         }];
@@ -3853,6 +3975,7 @@ static void MCPopulateBootTicketInMemory(MCGameEntry *g,
 @implementation MCExternalMirrorSceneDelegate
 - (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options {
     (void)session; (void)options;
+    if (gBootMode == BOOT_MODE_BB) return;
     UIWindowScene *ws = (UIWindowScene *)scene;
     UIWindow *w = [[UIWindow alloc] initWithWindowScene:ws];
     MCExternalMirrorViewController *vc = [MCExternalMirrorViewController new];
@@ -3877,6 +4000,7 @@ static void MCPopulateBootTicketInMemory(MCGameEntry *g,
 didUpdateCoordinateSpace:(id<UICoordinateSpace>)previousCoordinateSpace
 interfaceOrientation:(UIInterfaceOrientation)previousInterfaceOrientation
     traitCollection:(UITraitCollection *)previousTraitCollection {
+    if (gBootMode == BOOT_MODE_BB) return;
     (void)windowScene; (void)previousCoordinateSpace;
     (void)previousInterfaceOrientation; (void)previousTraitCollection;
     [self.mirrorVC syncMetalDrawableSize];
@@ -3884,6 +4008,7 @@ interfaceOrientation:(UIInterfaceOrientation)previousInterfaceOrientation
 }
 - (void)sceneDidDisconnect:(UIScene *)scene {
     (void)scene;
+    if (gBootMode == BOOT_MODE_BB) return;
     UIViewController *gameVC = ShimGetRootVC();
     if (gameVC && self.window && self.window.rootViewController == gameVC && gMainIpadWindow) {
         gMainIpadWindow.rootViewController = gameVC;
@@ -3944,6 +4069,88 @@ static bool MCResolveMadeiraEnginePathC(const char *home, char *outPath, size_t 
         }
     }
     return false;
+}
+
+static bool MCResolveBBEnginePathC(const char *home, char *outPath, size_t outLen) {
+    if (!home || !home[0] || !outPath || outLen < 64) return false;
+    char raw[PATH_MAX];
+    snprintf(raw, sizeof(raw), "%s/Documents/Runners/Bloodborne/libBloodborneEngine.dylib", home);
+    char resolved[PATH_MAX];
+    const char *p = realpath(raw, resolved) ? resolved : raw;
+    if (access(p, R_OK) != 0) return false;
+    snprintf(outPath, outLen, "%s", p);
+    return true;
+}
+
+static bool MCResolveBBRecompPathC(const char *home, const MachBoxBootTicket *t, char *outPath, size_t outLen) {
+    if (!outPath || outLen < 64) return false;
+    const char *candidates[4] = { NULL, NULL, NULL, NULL };
+    char buf1[PATH_MAX], buf2[PATH_MAX], buf3[PATH_MAX], buf4[PATH_MAX];
+    int n = 0;
+    if (t && t->runner_dylib[0]) {
+        if (t->runner_dylib[0] == '/') {
+            snprintf(buf1, sizeof(buf1), "%s", t->runner_dylib);
+        } else if (home && home[0]) {
+            snprintf(buf1, sizeof(buf1), "%s/%s", home, t->runner_dylib);
+        } else {
+            snprintf(buf1, sizeof(buf1), "%s", t->runner_dylib);
+        }
+        candidates[n++] = buf1;
+    }
+    if (t && t->working_dir[0]) {
+        if (t->working_dir[0] == '/') {
+            snprintf(buf2, sizeof(buf2), "%s/librecomp.dylib", t->working_dir);
+        } else if (home && home[0]) {
+            snprintf(buf2, sizeof(buf2), "%s/%s/librecomp.dylib", home, t->working_dir);
+        } else {
+            snprintf(buf2, sizeof(buf2), "%s/librecomp.dylib", t->working_dir);
+        }
+        candidates[n++] = buf2;
+    }
+    if (t && t->entry_path[0]) {
+        if (t->entry_path[0] == '/') {
+            snprintf(buf3, sizeof(buf3), "%s/librecomp.dylib", t->entry_path);
+        } else if (home && home[0]) {
+            snprintf(buf3, sizeof(buf3), "%s/%s/librecomp.dylib", home, t->entry_path);
+        } else {
+            snprintf(buf3, sizeof(buf3), "%s/librecomp.dylib", t->entry_path);
+        }
+        candidates[n++] = buf3;
+    }
+    if (home && home[0]) {
+        snprintf(buf4, sizeof(buf4), "%s/Documents/Runners/Bloodborne/librecomp.dylib", home);
+        candidates[n++] = buf4;
+    }
+    for (int i = 0; i < n; i++) {
+        char resolved[PATH_MAX];
+        const char *p = realpath(candidates[i], resolved) ? resolved : candidates[i];
+        if (access(p, R_OK) == 0) {
+            snprintf(outPath, outLen, "%s", p);
+            return true;
+        }
+    }
+    return false;
+}
+
+static void MCBBLifecycleCallback(int event_code, int exit_status, void *userdata) {
+    (void)userdata;
+    const char *home = getenv("HOME");
+    if (!home || !home[0]) home = ".";
+    if (event_code == BB_MACHBOX_EVENT_RESTART) {
+        gBootTicket.created_at_unix = (uint64_t)time(NULL);
+        machbox_boot_write_ticket(home, &gBootTicket, NULL, 0);
+        MCRecordBlackboxWithTicket(home, MB_STAGE_06_CLEAN_EXIT, &gBootTicket, 0, 0, false, "bb_native restart");
+    } else if (event_code == BB_MACHBOX_EVENT_EXIT) {
+        char tpath[1024];
+        if (machbox_boot_ticket_path(home, tpath, sizeof(tpath)) == 0) {
+            unlink(tpath);
+        }
+        char msg[64] = "";
+        if (exit_status != 0) {
+            snprintf(msg, sizeof(msg), "bb_native exit=%d", exit_status);
+        }
+        MCRecordBlackboxWithTicket(home, MB_STAGE_06_CLEAN_EXIT, &gBootTicket, 0, 0, false, msg);
+    }
 }
 
 static bool MCMadeiraIsFullRuntimeLoaded(void) {
@@ -5067,6 +5274,11 @@ static void MCFinishMadeiraLaunchAfterJitReady(UIViewController *presenter) {
 @implementation MCSceneDelegate
 - (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options {
     (void)session;
+    if (gBootMode == BOOT_MODE_BB) {
+        (void)scene; (void)options;
+        UIApplication.sharedApplication.idleTimerDisabled = YES;
+        return;
+    }
     UIWindowScene *ws = (UIWindowScene *)scene;
     MCWindow *w = [[MCWindow alloc] initWithWindowScene:ws];
     UIApplication.sharedApplication.idleTimerDisabled = YES;
@@ -5162,7 +5374,67 @@ static void MCFinishMadeiraLaunchAfterJitReady(UIViewController *presenter) {
         });
     }
 
+    if (gBBEarlyBootErr[0] != '\0') {
+        NSString *bbErr = @(gBBEarlyBootErr);
+        gBBEarlyBootErr[0] = '\0';
+        NSLog(@"[BOOT_MODE_BB] fallback alert: %@", bbErr);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            UIAlertController *ac = [UIAlertController alertControllerWithTitle:MCLoc(@"Bloodborne 启动状态", @"Bloodborne Runner Notice")
+                                                                        message:bbErr
+                                                                 preferredStyle:UIAlertControllerStyleAlert];
+            [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"确定", @"OK") style:UIAlertActionStyleDefault handler:nil]];
+            [nav presentViewController:ac animated:YES completion:nil];
+        });
+    }
+
     (void)options;
+}
+- (void)sceneDidBecomeActive:(UIScene *)scene {
+    (void)scene;
+    if (gBootMode == BOOT_MODE_BB) {
+        static bool sBBGameLaunched = false;
+        if (!sBBGameLaunched && gBBLaunchReady && gBBStartGameFn != NULL) {
+            sBBGameLaunched = true;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                int rc = gBBStartGameFn(&gBBLaunchConfig);
+                fprintf(stderr, "[BOOT_MODE_BB] bb_machbox_start_game returned %d\n", rc);
+                fflush(stderr);
+                if (rc != BB_MACHBOX_OK) {
+                    const char *home = getenv("HOME");
+                    MCRecordBlackboxWithTicket(home ? home : ".",
+                                               MB_STAGE_04_ENGINE_DLOPEN_OK,
+                                               &gBootTicket, 0, 0, false,
+                                               "bb_machbox_start_game failed");
+                }
+            });
+        }
+    } else if (gBootMode == BOOT_MODE_LAUNCHER) {
+        const char *extractSpec = getenv("MACHBOX_EXTRACT_ZIP_SPEC");
+        if (extractSpec && extractSpec[0]) {
+            static bool sExtractStarted = false;
+            if (!sExtractStarted) {
+                sExtractStarted = true;
+                NSString *spec = @(extractSpec);
+                UIApplication.sharedApplication.idleTimerDisabled = YES;
+                dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                    NSArray<NSString *> *parts = [spec componentsSeparatedByString:@"|"];
+                    if (parts.count == 2 && parts[0].length && parts[1].length) {
+                        NSString *src = [parts[0] hasPrefix:@"/"] ? parts[0] : [MCBootHome() stringByAppendingPathComponent:parts[0]];
+                        NSString *dst = [parts[1] hasPrefix:@"/"] ? parts[1] : [MCBootHome() stringByAppendingPathComponent:parts[1]];
+                        NSString *zErr = nil;
+                        BOOL zOk = MCExtractZip(src, dst, &zErr);
+                        fprintf(stderr, "[MCExtractZipSpec] src=%s dst=%s ok=%d err=%s\n",
+                                src.fileSystemRepresentation, dst.fileSystemRepresentation,
+                                zOk ? 1 : 0, zErr ? zErr.UTF8String : "");
+                        fflush(stderr);
+                        if (zOk) unlink(src.fileSystemRepresentation);
+                        _exit(zOk ? 0 : 1);
+                    }
+                    _exit(2);
+                });
+            }
+        }
+    }
 }
 - (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)URLContexts {
     (void)scene;
@@ -5174,6 +5446,7 @@ static void MCFinishMadeiraLaunchAfterJitReady(UIViewController *presenter) {
 didUpdateCoordinateSpace:(id<UICoordinateSpace>)previousCoordinateSpace
 interfaceOrientation:(UIInterfaceOrientation)previousInterfaceOrientation
     traitCollection:(UITraitCollection *)previousTraitCollection {
+    if (gBootMode == BOOT_MODE_BB) return;
     (void)windowScene; (void)previousCoordinateSpace;
     (void)previousInterfaceOrientation; (void)previousTraitCollection;
     if (MCShimIsLoaded()) {
@@ -5182,10 +5455,12 @@ interfaceOrientation:(UIInterfaceOrientation)previousInterfaceOrientation
 }
 - (void)sceneWillResignActive:(UIScene *)scene {
     (void)scene;
+    if (gBootMode == BOOT_MODE_BB) return;
     MCCloudTriggerActiveGamePushIfNeeded("sceneWillResignActive");
 }
 - (void)sceneDidEnterBackground:(UIScene *)scene {
     (void)scene;
+    if (gBootMode == BOOT_MODE_BB) return;
     MCCloudTriggerActiveGamePushIfNeeded("sceneDidEnterBackground");
 }
 @end
@@ -5302,6 +5577,104 @@ int main(int argc, char *argv[]) {
         }
     }
 
+    if (gBootMode == BOOT_MODE_BB) {
+        // Strict isolation: NEVER calls MCReserveHostEarlyVA(), MCShimEnsureLoaded(), or libMadeiraEngine.
+        char enginePath[PATH_MAX];
+        char recompPath[PATH_MAX];
+        if (!MCResolveBBEnginePathC(home, enginePath, sizeof(enginePath))) {
+            snprintf(gBBEarlyBootErr, sizeof(gBBEarlyBootErr),
+                     "libBloodborneEngine.dylib not found in Documents/Runners/Bloodborne");
+            fprintf(stderr, "[BOOT_MODE_BB] ERROR: %s (home=%s)\n", gBBEarlyBootErr, home);
+            fflush(stderr);
+            machbox_diag_log(MB_DIAG_ERR, "BB", "%s (home=%s)", gBBEarlyBootErr, home);
+            MCRecordBlackboxWithTicket(home, MB_STAGE_01_TICKET_CONSUMED, &gBootTicket, 0, 0, false, gBBEarlyBootErr);
+            gBootMode = BOOT_MODE_LAUNCHER;
+        } else {
+            fprintf(stderr, "[BOOT_MODE_BB] attempting dlopen(%s)\n", enginePath);
+            fflush(stderr);
+            machbox_diag_log(MB_DIAG_INFO, "BB", "attempting dlopen(%s)", enginePath);
+            dlerror();
+            gBBEngineHandle = dlopen(enginePath, RTLD_NOW | RTLD_LOCAL);
+            if (!gBBEngineHandle) {
+                const char *de = dlerror();
+                snprintf(gBBEarlyBootErr, sizeof(gBBEarlyBootErr),
+                         "dlopen libBloodborneEngine.dylib failed: %s", de ? de : "unknown");
+                fprintf(stderr, "[BOOT_MODE_BB] ERROR: %s\n", gBBEarlyBootErr);
+                fflush(stderr);
+                machbox_diag_log(MB_DIAG_ERR, "BB", "%s", gBBEarlyBootErr);
+                MCRecordBlackboxWithTicket(home, MB_STAGE_01_TICKET_CONSUMED, &gBootTicket, 0, 0, false, gBBEarlyBootErr);
+                gBootMode = BOOT_MODE_LAUNCHER;
+            } else {
+                bb_machbox_abi_version_fn abiFn = (bb_machbox_abi_version_fn)dlsym(gBBEngineHandle, "bb_machbox_abi_version");
+                bb_machbox_check_early_va_fn vaFn = (bb_machbox_check_early_va_fn)dlsym(gBBEngineHandle, "bb_machbox_check_early_va");
+                bb_machbox_preload_recomp_fn preloadFn = (bb_machbox_preload_recomp_fn)dlsym(gBBEngineHandle, "bb_machbox_preload_recomp");
+                gBBStartGameFn = (bb_machbox_start_game_fn)dlsym(gBBEngineHandle, "bb_machbox_start_game");
+
+                uint32_t abiVer = abiFn ? abiFn() : 0;
+                uint64_t vaBase = 0, vaSize = 0;
+                int vaRc = (vaFn != NULL) ? vaFn(&vaBase, &vaSize) : BB_MACHBOX_ERR_VA_MISSING;
+#if defined(__APPLE__) && TARGET_OS_IPHONE && __has_include(<os/proc.h>)
+                size_t availBytes = os_proc_available_memory();
+#else
+                size_t availBytes = 0;
+#endif
+                fprintf(stderr, "[BOOT_MODE_BB] engine=%s abi=%u vaRc=%d vaBase=0x%llx vaSize=%lluMiB availMem=%zuMiB\n",
+                        enginePath, (unsigned)abiVer, vaRc,
+                        (unsigned long long)vaBase, (unsigned long long)(vaSize >> 20),
+                        availBytes >> 20);
+                fflush(stderr);
+                machbox_diag_log(MB_DIAG_INFO, "BB",
+                                 "engine=%s abi=%u vaRc=%d vaBase=0x%llx vaSize=%lluMiB availMem=%zuMiB",
+                                 enginePath, (unsigned)abiVer, vaRc,
+                                 (unsigned long long)vaBase, (unsigned long long)(vaSize >> 20),
+                                 availBytes >> 20);
+
+                if (abiVer != BB_MACHBOX_ABI_VERSION || vaRc != BB_MACHBOX_OK || !preloadFn || !gBBStartGameFn) {
+                    snprintf(gBBEarlyBootErr, sizeof(gBBEarlyBootErr),
+                             "BB early VA/ABI check failed (abi=%u vaRc=%d vaBase=0x%llx vaSize=%lluMiB)",
+                             (unsigned)abiVer, vaRc, (unsigned long long)vaBase, (unsigned long long)(vaSize >> 20));
+                    fprintf(stderr, "[BOOT_MODE_BB] ERROR: %s\n", gBBEarlyBootErr);
+                    fflush(stderr);
+                    machbox_diag_log(MB_DIAG_ERR, "BB", "%s", gBBEarlyBootErr);
+                    MCRecordBlackboxWithTicket(home, MB_STAGE_01_TICKET_CONSUMED, &gBootTicket,
+                                               (uint32_t)(availBytes >> 20), 0, false, gBBEarlyBootErr);
+                    gBootMode = BOOT_MODE_LAUNCHER;
+                } else {
+                    MCRecordBlackboxWithTicket(home, MB_STAGE_02_EARLY_VA_RESERVED, &gBootTicket,
+                                               (uint32_t)(availBytes >> 20), 0, false, "");
+                    if (!MCResolveBBRecompPathC(home, &gBootTicket, recompPath, sizeof(recompPath))) {
+                        snprintf(gBBEarlyBootErr, sizeof(gBBEarlyBootErr), "librecomp.dylib not found");
+                        fprintf(stderr, "[BOOT_MODE_BB] ERROR: %s\n", gBBEarlyBootErr);
+                        fflush(stderr);
+                        machbox_diag_log(MB_DIAG_ERR, "BB", "%s", gBBEarlyBootErr);
+                        MCRecordBlackboxWithTicket(home, MB_STAGE_02_EARLY_VA_RESERVED, &gBootTicket,
+                                                   (uint32_t)(availBytes >> 20), 0, false, gBBEarlyBootErr);
+                        gBootMode = BOOT_MODE_LAUNCHER;
+                    } else {
+                        char preErr[256] = "";
+                        int preRc = preloadFn(recompPath, preErr, sizeof(preErr));
+                        fprintf(stderr, "[BOOT_MODE_BB] preload_recomp=%s rc=%d err=%s\n", recompPath, preRc, preErr);
+                        fflush(stderr);
+                        machbox_diag_log(preRc == BB_MACHBOX_OK ? MB_DIAG_INFO : MB_DIAG_ERR, "BB",
+                                         "preload_recomp=%s rc=%d err=%s", recompPath, preRc, preErr);
+                        if (preRc != BB_MACHBOX_OK) {
+                            snprintf(gBBEarlyBootErr, sizeof(gBBEarlyBootErr), "%s",
+                                     preErr[0] ? preErr : "bb_machbox_preload_recomp failed");
+                            MCRecordBlackboxWithTicket(home, MB_STAGE_02_EARLY_VA_RESERVED, &gBootTicket,
+                                                       (uint32_t)(availBytes >> 20), 0, false, gBBEarlyBootErr);
+                            gBootMode = BOOT_MODE_LAUNCHER;
+                        } else {
+                            snprintf(gBBRecompPathBuf, sizeof(gBBRecompPathBuf), "%s", recompPath);
+                            MCRecordBlackboxWithTicket(home, MB_STAGE_04_ENGINE_DLOPEN_OK, &gBootTicket,
+                                                       (uint32_t)(availBytes >> 20), 0, false, "");
+                            gBBLaunchReady = true;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     @autoreleasepool {
         NSLog(@"MC machbox-core v%s boot_mode=%d", machbox_core_version(), (int)gBootMode);
 
@@ -5396,6 +5769,70 @@ int main(int argc, char *argv[]) {
                     _exit(1);
                 }
             }
+            return UIApplicationMain(argc, argv, nil, NSStringFromClass(MCAppDelegate.class));
+        }
+
+        if (gBootMode == BOOT_MODE_BB) {
+            if (gBootTicket.working_dir[0] == '/') {
+                snprintf(gBBDataDirBuf, sizeof(gBBDataDirBuf), "%s", gBootTicket.working_dir);
+            } else if (gBootTicket.working_dir[0]) {
+                snprintf(gBBDataDirBuf, sizeof(gBBDataDirBuf), "%s/%s", home, gBootTicket.working_dir);
+            } else {
+                snprintf(gBBDataDirBuf, sizeof(gBBDataDirBuf), "%s/Documents/Games/Bloodborne", home);
+            }
+            if (gBootTicket.entry_path[0] == '/') {
+                snprintf(gBBGameDirBuf, sizeof(gBBGameDirBuf), "%s", gBootTicket.entry_path);
+            } else if (gBootTicket.entry_path[0]) {
+                snprintf(gBBGameDirBuf, sizeof(gBBGameDirBuf), "%s/%s", home, gBootTicket.entry_path);
+            } else {
+                snprintf(gBBGameDirBuf, sizeof(gBBGameDirBuf), "%s/CUSA03173", gBBDataDirBuf);
+                char ebootProbe[PATH_MAX];
+                snprintf(ebootProbe, sizeof(ebootProbe), "%s/eboot.bin", gBBGameDirBuf);
+                if (access(ebootProbe, R_OK) != 0) {
+                    snprintf(gBBGameDirBuf, sizeof(gBBGameDirBuf), "%s", gBBDataDirBuf);
+                }
+            }
+            snprintf(gBBUserDirBuf, sizeof(gBBUserDirBuf), "%s/user", gBBDataDirBuf);
+            char xmlCand[PATH_MAX];
+            snprintf(xmlCand, sizeof(xmlCand), "%s/Documents/Runners/Bloodborne/Bloodborne.xml", home);
+            if (access(xmlCand, R_OK) == 0) {
+                snprintf(gBBPatchesXmlBuf, sizeof(gBBPatchesXmlBuf), "%s", xmlCand);
+            }
+
+            memset(&gBBLaunchConfig, 0, sizeof(gBBLaunchConfig));
+            gBBLaunchConfig.struct_size = sizeof(gBBLaunchConfig);
+#if defined(__APPLE__) && TARGET_OS_IPHONE && __has_include(<os/proc.h>)
+            size_t availBytes = os_proc_available_memory();
+#else
+            size_t availBytes = 0;
+#endif
+            if (availBytes > (4608ULL << 20)) {
+                gBBLaunchConfig.flags |= BB_MACHBOX_FLAG_HIGH_MEM_PROFILE;
+            }
+            gBBLaunchConfig.game_dir = gBBGameDirBuf;
+            gBBLaunchConfig.data_dir = gBBDataDirBuf;
+            gBBLaunchConfig.user_dir = gBBUserDirBuf;
+            gBBLaunchConfig.patches_xml_path = gBBPatchesXmlBuf[0] ? gBBPatchesXmlBuf : NULL;
+            gBBLaunchConfig.recomp_dylib_path = gBBRecompPathBuf;
+            gBBLaunchConfig.render_width = 640;
+            gBBLaunchConfig.render_height = 360;
+            gBBLaunchConfig.output_width = 960;
+            gBBLaunchConfig.output_height = 540;
+            gBBLaunchConfig.fps_limit = 30;
+            gBBLaunchConfig.dmem_mb = 4608;
+            gBBLaunchConfig.dmem_extra_mb = 0;
+            gBBLaunchConfig.touch_controls = 1;
+            gBBLaunchConfig.metal_archive = 0;
+            gBBLaunchConfig.lifecycle_cb = MCBBLifecycleCallback;
+            gBBLaunchConfig.lifecycle_userdata = NULL;
+
+            gBootGameActive = true;
+            fprintf(stderr,
+                    "[BOOT_MODE_BB] config ready data=%s game=%s xml=%s availMem=%zuMiB flags=0x%x\n",
+                    gBBDataDirBuf, gBBGameDirBuf,
+                    gBBPatchesXmlBuf[0] ? gBBPatchesXmlBuf : "(none)",
+                    availBytes >> 20, gBBLaunchConfig.flags);
+            fflush(stderr);
             return UIApplicationMain(argc, argv, nil, NSStringFromClass(MCAppDelegate.class));
         }
 

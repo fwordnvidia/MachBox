@@ -34,7 +34,9 @@ MCPreflightMemoryStatus MCPreflightCheckMemoryForMode(NSString *mode, BOOL bypas
     st.highMemEntitlementMissing = (st.isHighMemoryDevice && st.availableBytes < kQuotaFloorBytes);
 
     NSString *low = mode.lowercaseString;
-    BOOL heavyMode = ([low isEqualToString:@"arm_native"] || [low isEqualToString:@"x86_madeira"]);
+    BOOL heavyMode = ([low isEqualToString:@"arm_native"] ||
+                      [low isEqualToString:@"x86_madeira"] ||
+                      [low isEqualToString:@"bb_native"]);
     st.shouldWarn = (st.highMemEntitlementMissing && heavyMode && !bypassFlag);
     return st;
 }
