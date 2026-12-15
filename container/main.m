@@ -11,6 +11,7 @@
 #import <mach-o/loader.h>
 #include <limits.h>
 #include <sys/resource.h>
+#include <sys/stat.h>
 #import <stdlib.h>
 #import <stdio.h>
 #import <string.h>
@@ -3617,15 +3618,16 @@ static void MCPopulateBootTicketInMemory(MCGameEntry *g,
         char engTeam[64] = "", recTeam[64] = "";
         BOOL engOk = (mc_read_macho_team(bbEnginePath.fileSystemRepresentation, engTeam, sizeof engTeam) == 0);
         BOOL recOk = (mc_read_macho_team(bbRecompPath.fileSystemRepresentation, recTeam, sizeof recTeam) == 0);
+        NSString *engTeamStr = engOk ? @(engTeam) : @"unsigned";
+        NSString *recTeamStr = recOk ? @(recTeam) : @"unsigned";
         BOOL teamMatch = (!self.hostTeam.length) ||
-            (engOk && recOk && [self.hostTeam isEqualToString:@(engTeam)] && [self.hostTeam isEqualToString:@(recTeam)]);
+            (engOk && recOk && [self.hostTeam isEqualToString:engTeamStr] && [self.hostTeam isEqualToString:recTeamStr]);
         if (!teamMatch) {
             [self showAlert:MCLoc(@"需要同团队预签动态库", @"Pre-Signed Dylibs Required")
                     message:[NSString stringWithFormat:
-                        MCLoc(@"为避免对 294 MB librecomp.dylib 端侧重签触发高内存 OOM，请使用当前团队证书 (%@) 在 Mac 端预签 libBloodborneEngine.dylib (%s) 与 librecomp.dylib (%s) 后放入 Documents/Runners/Bloodborne/。",
-                              @"To avoid an on-device OOM spike on 294 MB librecomp.dylib, pre-sign libBloodborneEngine.dylib (%s) and librecomp.dylib (%s) with team %@ on Mac before placing them in Documents/Runners/Bloodborne/."),
-                        self.hostTeam, engOk ? engTeam : "unsigned", recOk ? recTeam : "unsigned",
-                        engOk ? engTeam : "unsigned", recOk ? recTeam : "unsigned", self.hostTeam]];
+                        MCLoc(@"为避免对 294 MB librecomp.dylib 端侧重签触发高内存 OOM，请先在 Mac 端运行 tools/presign_bb_runner.sh（mc_sign_mac），使用团队证书 (%@) 预签 libBloodborneEngine.dylib (%@) 与 librecomp.dylib (%@) 后放入 Documents/Runners/Bloodborne/。",
+                              @"To avoid an on-device OOM spike on 294 MB librecomp.dylib, run tools/presign_bb_runner.sh (mc_sign_mac) on Mac with team %@ to pre-sign libBloodborneEngine.dylib (%@) and librecomp.dylib (%@) before placing them in Documents/Runners/Bloodborne/."),
+                        self.hostTeam, engTeamStr, recTeamStr]];
             return;
         }
         syncThenLaunch();
@@ -4150,6 +4152,7 @@ static void MCBBLifecycleCallback(int event_code, int exit_status, void *userdat
             snprintf(msg, sizeof(msg), "bb_native exit=%d", exit_status);
         }
         MCRecordBlackboxWithTicket(home, MB_STAGE_06_CLEAN_EXIT, &gBootTicket, 0, 0, false, msg);
+        MCSaveMarkGameSessionCleanExit(gBootTicket.game_id[0] ? @(gBootTicket.game_id) : nil);
     }
 }
 
@@ -5409,6 +5412,7 @@ static void MCFinishMadeiraLaunchAfterJitReady(UIViewController *presenter) {
             });
         }
     } else if (gBootMode == BOOT_MODE_LAUNCHER) {
+#if defined(MACHBOX_QA_BUILD) && MACHBOX_QA_BUILD
         const char *extractSpec = getenv("MACHBOX_EXTRACT_ZIP_SPEC");
         if (extractSpec && extractSpec[0]) {
             static bool sExtractStarted = false;
@@ -5434,6 +5438,7 @@ static void MCFinishMadeiraLaunchAfterJitReady(UIViewController *presenter) {
                 });
             }
         }
+#endif
     }
 }
 - (void)scene:(UIScene *)scene openURLContexts:(NSSet<UIOpenURLContext *> *)URLContexts {
@@ -5455,12 +5460,28 @@ interfaceOrientation:(UIInterfaceOrientation)previousInterfaceOrientation
 }
 - (void)sceneWillResignActive:(UIScene *)scene {
     (void)scene;
-    if (gBootMode == BOOT_MODE_BB) return;
+    if (gBootMode == BOOT_MODE_BB) {
+        if (gBootGameActive) {
+            const char *home = getenv("HOME");
+            MCRecordBlackboxWithTicket(home ? home : ".", MB_STAGE_06_CLEAN_EXIT, &gBootTicket,
+                                       0, 0, false, "bb_native resignActive");
+            MCSaveMarkGameSessionCleanExit(@(gBootTicket.game_id));
+        }
+        return;
+    }
     MCCloudTriggerActiveGamePushIfNeeded("sceneWillResignActive");
 }
 - (void)sceneDidEnterBackground:(UIScene *)scene {
     (void)scene;
-    if (gBootMode == BOOT_MODE_BB) return;
+    if (gBootMode == BOOT_MODE_BB) {
+        if (gBootGameActive) {
+            const char *home = getenv("HOME");
+            MCRecordBlackboxWithTicket(home ? home : ".", MB_STAGE_06_CLEAN_EXIT, &gBootTicket,
+                                       0, 0, false, "bb_native backgrounded");
+            MCSaveMarkGameSessionCleanExit(@(gBootTicket.game_id));
+        }
+        return;
+    }
     MCCloudTriggerActiveGamePushIfNeeded("sceneDidEnterBackground");
 }
 @end
@@ -5579,6 +5600,18 @@ int main(int argc, char *argv[]) {
 
     if (gBootMode == BOOT_MODE_BB) {
         // Strict isolation: NEVER calls MCReserveHostEarlyVA(), MCShimEnsureLoaded(), or libMadeiraEngine.
+        // Set BB_GPU_USER_DIR BEFORE dlopen() because path_util.cpp evaluates it in a static initializer
+        // and requires the target directory to already exist, keeping shader caches in Library/Caches (no iCloud backup).
+        {
+            char libDir[PATH_MAX], cachesDir[PATH_MAX], bbCacheDir[PATH_MAX];
+            snprintf(libDir, sizeof(libDir), "%s/Library", home);
+            mkdir(libDir, 0755);
+            snprintf(cachesDir, sizeof(cachesDir), "%s/Library/Caches", home);
+            mkdir(cachesDir, 0755);
+            snprintf(bbCacheDir, sizeof(bbCacheDir), "%s/Library/Caches/Bloodborne", home);
+            mkdir(bbCacheDir, 0755);
+            setenv("BB_GPU_USER_DIR", bbCacheDir, 0);
+        }
         char enginePath[PATH_MAX];
         char recompPath[PATH_MAX];
         if (!MCResolveBBEnginePathC(home, enginePath, sizeof(enginePath))) {
@@ -5827,6 +5860,7 @@ int main(int argc, char *argv[]) {
             gBBLaunchConfig.lifecycle_userdata = NULL;
 
             gBootGameActive = true;
+            MCSaveMarkGameSessionStarted(@(gBootTicket.game_id));
             fprintf(stderr,
                     "[BOOT_MODE_BB] config ready data=%s game=%s xml=%s availMem=%zuMiB flags=0x%x\n",
                     gBBDataDirBuf, gBBGameDirBuf,
