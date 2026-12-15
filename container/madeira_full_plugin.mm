@@ -54,6 +54,8 @@ typedef struct {
 
 int32_t NtUserGetGUIThreadInfo(uint32_t id, MBWineGuiThreadInfo *info);
 int32_t NtUserGetClassName(void *hwnd, int32_t real, MBWineUnicodeString *name);
+int32_t NtUserGetClipCursor(int32_t *rect4);
+void winios_screen_size(int *w, int *h);
 
 void wine_log_set_file(const char *path);
 uint64_t madeira_frame_count(void);
@@ -96,6 +98,12 @@ static double g_last_retrigger_time = 0.0;
 static double g_last_touch_up_time = -10.0;
 static int32_t g_last_touch_x = 0;
 static int32_t g_last_touch_y = 0;
+static uint32_t g_touch_mouse_mode = 0;
+static int g_cursor_locked_for_3d = 0;
+static int32_t g_prev_cursor_px = -1;
+static int32_t g_prev_cursor_py = -1;
+static uint32_t g_center_snap_count = 0;
+static double g_center_snap_window_start = 0.0;
 static uint32_t g_cursor_bgra_buf[WINIOS_CURSOR_MAX * WINIOS_CURSOR_MAX];
 
 static void mc_madeira_cursor_notify(void) {
@@ -113,6 +121,44 @@ static void mc_madeira_cursor_notify(void) {
     }
 
     double now = CACurrentMediaTime();
+
+    // Anti-2D-custom-cursor 3D lock detector:
+    // NEVER infer 3D camera lock from st.shown == 0 (2D games call ShowCursor(FALSE) and draw their own cursor).
+    // Only mark locked if NtUserGetClipCursor pins cursor to a tiny rect (<= 64x64) OR the game repeatedly
+    // warps/recenters the cursor back to screen center within a 0.5s window.
+    int32_t clipRect[4] = {0, 0, 0, 0};
+    bool tightClip = false;
+    if (NtUserGetClipCursor(clipRect) != 0) {
+        int32_t cw = clipRect[2] - clipRect[0];
+        int32_t ch = clipRect[3] - clipRect[1];
+        if (cw > 0 && ch > 0 && cw <= 64 && ch <= 64) {
+            tightClip = true;
+        }
+    }
+
+    int gw = 1280, gh = 720;
+    winios_screen_size(&gw, &gh);
+    if (gw <= 0) gw = 1280;
+    if (gh <= 0) gh = 720;
+    int32_t midX = gw / 2;
+    int32_t midY = gh / 2;
+    bool nearCenter = (abs(st.x - midX) <= 4 && abs(st.y - midY) <= 4);
+    bool wasAway = (g_prev_cursor_px >= 0 && (abs(g_prev_cursor_px - midX) > 10 || abs(g_prev_cursor_py - midY) > 10));
+    if (nearCenter && wasAway) {
+        if (g_center_snap_window_start <= 0.0 || (now - g_center_snap_window_start) > 0.6) {
+            g_center_snap_window_start = now;
+            g_center_snap_count = 1;
+        } else {
+            g_center_snap_count++;
+        }
+    } else if ((now - g_center_snap_window_start) > 0.9) {
+        g_center_snap_count = 0;
+    }
+    g_prev_cursor_px = st.x;
+    g_prev_cursor_py = st.y;
+    bool recentered = (g_center_snap_count >= 3);
+    __atomic_store_n(&g_cursor_locked_for_3d, (tightClip || recentered) ? 1 : 0, __ATOMIC_RELEASE);
+
     double touchTime = g_last_touch_up_time;
     double dtTap = now - touchTime;
     bool serialChanged = (st.image_serial != 0 && st.image_serial != g_last_cursor_serial);
@@ -526,6 +572,16 @@ void machbox_madeira_set_screen_size(int32_t width, int32_t height) {
     winios_display_mode_changed(width, height);
 }
 
+static void mc_schedule_post_tap_probe(int32_t tapX, int32_t tapY) {
+    g_last_touch_up_time = CACurrentMediaTime();
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.14 * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        if (wine_process_is_running() != 0) {
+            winios_pointer(tapX, tapY, 0x8001u /* MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE */, 0);
+        }
+    });
+}
+
 void machbox_madeira_touch_event(int32_t kind, int32_t x, int32_t y) {
     g_last_touch_x = x;
     g_last_touch_y = y;
@@ -535,16 +591,89 @@ void machbox_madeira_touch_event(int32_t kind, int32_t x, int32_t y) {
         winios_post_touch_move(x, y);
     } else if (kind == 2) {
         winios_post_touch_up(x, y);
-        g_last_touch_up_time = CACurrentMediaTime();
-        int32_t tapX = x;
-        int32_t tapY = y;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.14 * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            if (wine_process_is_running() != 0) {
-                winios_pointer(tapX, tapY, 0x8001u /* MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE */, 0);
-            }
-        });
+        mc_schedule_post_tap_probe(x, y);
     }
+}
+
+void machbox_madeira_get_guest_size(int32_t *w_out, int32_t *h_out) {
+    int cx = 0, cy = 0, cw = 0, ch = 0;
+    if (winios_game_client_rect(&cx, &cy, &cw, &ch) != 0 && cw > 0 && ch > 0) {
+        if (w_out) *w_out = cw;
+        if (h_out) *h_out = ch;
+        return;
+    }
+    int sw = 0, sh = 0;
+    winios_screen_size(&sw, &sh);
+    if (w_out) *w_out = (sw > 0) ? sw : 1280;
+    if (h_out) *h_out = (sh > 0) ? sh : 720;
+}
+
+int32_t machbox_madeira_set_touch_mouse_mode(uint32_t mode) {
+    if (mode > 3u) return -1;
+    __atomic_store_n(&g_touch_mouse_mode, mode, __ATOMIC_RELEASE);
+    setenv("MADEIRA_TOUCH_MOUSE", "1", 1);
+    return MACHBOX_MADEIRA_OK;
+}
+
+bool machbox_madeira_is_cursor_locked_for_3d(void) {
+    return __atomic_load_n(&g_cursor_locked_for_3d, __ATOMIC_ACQUIRE) != 0;
+}
+
+int32_t machbox_madeira_inject_mouse_event(uint32_t event_kind,
+                                           int32_t x_norm_65535,
+                                           int32_t y_norm_65535,
+                                           uint32_t flags) {
+    (void)flags;
+    if (event_kind > MACHBOX_MOUSE_EV_WHEEL) return -1;
+
+    if (event_kind == MACHBOX_MOUSE_EV_MOVE_REL) {
+        winios_pointer(x_norm_65535, y_norm_65535, 0x0001u /* MOUSEEVENTF_MOVE */, 0);
+        return MACHBOX_MADEIRA_OK;
+    }
+    if (event_kind == MACHBOX_MOUSE_EV_WHEEL) {
+        winios_pointer(0, 0, 0x0800u /* MOUSEEVENTF_WHEEL */, (unsigned int)y_norm_65535);
+        return MACHBOX_MADEIRA_OK;
+    }
+
+    int32_t nx = x_norm_65535 < 0 ? 0 : (x_norm_65535 > 65535 ? 65535 : x_norm_65535);
+    int32_t ny = y_norm_65535 < 0 ? 0 : (y_norm_65535 > 65535 ? 65535 : y_norm_65535);
+
+    int cx = 0, cy = 0, cw = 0, ch = 0;
+    if (winios_game_client_rect(&cx, &cy, &cw, &ch) == 0 || cw <= 0 || ch <= 0) {
+        cx = 0;
+        cy = 0;
+        winios_screen_size(&cw, &ch);
+        if (cw <= 0) cw = 1280;
+        if (ch <= 0) ch = 720;
+    }
+
+    int px = cx + (int)llround(((double)nx * (double)(cw > 1 ? cw - 1 : 1)) / 65535.0);
+    int py = cy + (int)llround(((double)ny * (double)(ch > 1 ? ch - 1 : 1)) / 65535.0);
+
+    g_last_touch_x = px;
+    g_last_touch_y = py;
+
+    switch (event_kind) {
+        case MACHBOX_MOUSE_EV_MOVE_ABS:
+            winios_pointer(px, py, 0x8001u /* MOVE | ABSOLUTE */, 0);
+            break;
+        case MACHBOX_MOUSE_EV_LEFT_DOWN:
+            winios_pointer(px, py, 0x8003u /* MOVE | LEFTDOWN | ABSOLUTE */, 0);
+            break;
+        case MACHBOX_MOUSE_EV_LEFT_UP:
+            winios_pointer(px, py, 0x8004u /* LEFTUP | ABSOLUTE */, 0);
+            mc_schedule_post_tap_probe(px, py);
+            break;
+        case MACHBOX_MOUSE_EV_RIGHT_DOWN:
+            winios_pointer(px, py, 0x8009u /* MOVE | RIGHTDOWN | ABSOLUTE */, 0);
+            break;
+        case MACHBOX_MOUSE_EV_RIGHT_UP:
+            winios_pointer(px, py, 0x8010u /* RIGHTUP | ABSOLUTE */, 0);
+            break;
+        default:
+            return -1;
+    }
+    return MACHBOX_MADEIRA_OK;
 }
 
 void machbox_madeira_key_event(int32_t vk, bool down) {
@@ -607,12 +736,18 @@ bool machbox_madeira_is_running(void) {
 int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
                                     char *err_buf,
                                     size_t err_buf_len) {
-    if (!cfg || cfg->struct_size < sizeof(MachBoxMadeiraLaunchConfig) ||
+    uint32_t minCfgSize = (uint32_t)(offsetof(MachBoxMadeiraLaunchConfig, shift_jis_locale) + sizeof(bool));
+    if (!cfg || cfg->struct_size < minCfgSize ||
         !cfg->exe_path || cfg->exe_path[0] == '\0' ||
         !cfg->wine_prefix_dir || cfg->wine_prefix_dir[0] == '\0') {
         write_err(err_buf, err_buf_len, "Invalid Madeira launch config: missing exe_path or wine_prefix_dir");
         return MACHBOX_MADEIRA_ERR_LAUNCH_FAILED;
     }
+
+    uint32_t tmMode = (cfg->struct_size >= sizeof(MachBoxMadeiraLaunchConfig))
+        ? cfg->touch_mouse_mode
+        : 0u;
+    machbox_madeira_set_touch_mouse_mode(tmMode <= 3u ? tmMode : 0u);
 
     if (access(cfg->exe_path, F_OK) != 0) {
         write_err(err_buf, err_buf_len, "Target Windows executable does not exist on disk");
@@ -746,6 +881,11 @@ int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
         g_last_text_active = false;
         g_last_probe_time = 0.0;
         g_last_retrigger_time = 0.0;
+        g_prev_cursor_px = -1;
+        g_prev_cursor_py = -1;
+        g_center_snap_count = 0;
+        g_center_snap_window_start = 0.0;
+        __atomic_store_n(&g_cursor_locked_for_3d, 0, __ATOMIC_RELEASE);
         winios_direct_cursor_enable(mc_madeira_cursor_notify);
         winios_direct_cursor_track(1);
 

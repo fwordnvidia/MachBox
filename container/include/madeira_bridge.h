@@ -16,6 +16,14 @@ extern "C" {
 #define MACHBOX_MADEIRA_ERR_PAYLOAD_MISSING -3
 #define MACHBOX_MADEIRA_ERR_LAUNCH_FAILED -4
 
+#define MACHBOX_MOUSE_EV_MOVE_ABS   0u
+#define MACHBOX_MOUSE_EV_MOVE_REL   1u
+#define MACHBOX_MOUSE_EV_LEFT_DOWN  2u
+#define MACHBOX_MOUSE_EV_LEFT_UP    3u
+#define MACHBOX_MOUSE_EV_RIGHT_DOWN 4u
+#define MACHBOX_MOUSE_EV_RIGHT_UP   5u
+#define MACHBOX_MOUSE_EV_WHEEL      6u
+
 typedef struct {
     uint32_t struct_size;
     const char *exe_path;
@@ -25,6 +33,7 @@ typedef struct {
     uint32_t target_fps_cap;
     bool low_memory_mode;   /* Automatically trims JIT pool and caps 30 FPS on <= 6 GB devices */
     bool shift_jis_locale;  /* Japanese Windows Shift-JIS locale compatibility */
+    uint32_t touch_mouse_mode; /* MachBoxTouchMouseMode (0=DirectTap,1=Trackpad,2=Camera3D,3=Auto) */
 } MachBoxMadeiraLaunchConfig;
 
 uint32_t machbox_madeira_abi_version(void);
@@ -40,6 +49,13 @@ void machbox_madeira_set_screen_size(int32_t width, int32_t height);
 typedef void (*MachBoxMadeiraTextInputCallback)(bool active, const char *reason, void *ctx);
 
 void machbox_madeira_touch_event(int32_t kind, int32_t x, int32_t y);
+int32_t machbox_madeira_set_touch_mouse_mode(uint32_t mode);
+int32_t machbox_madeira_inject_mouse_event(uint32_t event_kind,
+                                           int32_t x_norm_65535,
+                                           int32_t y_norm_65535,
+                                           uint32_t flags);
+bool machbox_madeira_is_cursor_locked_for_3d(void);
+void machbox_madeira_get_guest_size(int32_t *w_out, int32_t *h_out);
 void machbox_madeira_key_event(int32_t vk, bool down);
 void machbox_madeira_text_event(const char *utf8_text);
 void machbox_madeira_set_text_input_callback(MachBoxMadeiraTextInputCallback cb, void *ctx);

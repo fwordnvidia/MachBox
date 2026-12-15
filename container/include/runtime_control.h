@@ -25,6 +25,13 @@ typedef enum {
     MB_ENGINE_X86_MADEIRA = 2
 } MachBoxEngineKind;
 
+typedef enum {
+    MB_TOUCH_MOUSE_DIRECT_TAP = 0,    /* UI: "点哪点哪" (default) */
+    MB_TOUCH_MOUSE_TRACKPAD_DRAG = 1, /* UI: "拖动光标" */
+    MB_TOUCH_MOUSE_CAMERA_3D = 2,     /* UI: "3D转视角" */
+    MB_TOUCH_MOUSE_AUTO = 3           /* UI: "自动" */
+} MachBoxTouchMouseMode;
+
 /// Pure-C thermal hysteresis state machine shared across ARM and x86_madeira modes.
 typedef struct {
     MachBoxEngineKind engine_kind;
@@ -72,6 +79,8 @@ typedef struct {
     bool auto_hdr_enabled;
     uint32_t rcas_level;                /* 0=off, 1=medium, 2=high */
     bool audio_haptics_enabled;
+    MachBoxTouchMouseMode touch_mouse_mode;
+    bool show_touch_pill;
 } MachBoxRuntimeControlBlock;
 
 #ifdef __cplusplus

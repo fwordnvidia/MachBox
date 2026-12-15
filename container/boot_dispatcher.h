@@ -30,6 +30,7 @@ typedef struct {
     char runner_dylib[1024];
     bool requires_jit;
     bool bypass_mem_guard;
+    uint32_t touch_mouse_mode;
     uint64_t created_at_unix;
 } MachBoxBootTicket;
 

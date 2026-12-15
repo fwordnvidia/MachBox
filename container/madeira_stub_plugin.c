@@ -78,7 +78,8 @@ int32_t machbox_madeira_reserve_early_va(uint64_t *reserved_bytes_out,
 int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
                                     char *err_buf,
                                     size_t err_buf_len) {
-    if (!cfg || cfg->struct_size < sizeof(MachBoxMadeiraLaunchConfig) ||
+    uint32_t min_cfg_size = (uint32_t)(offsetof(MachBoxMadeiraLaunchConfig, shift_jis_locale) + sizeof(bool));
+    if (!cfg || cfg->struct_size < min_cfg_size ||
         !cfg->exe_path || cfg->exe_path[0] == '\0') {
         write_err(err_buf, err_buf_len, "Invalid Madeira launch config: missing exe_path");
         return MACHBOX_MADEIRA_ERR_LAUNCH_FAILED;
@@ -113,6 +114,35 @@ void machbox_madeira_touch_event(int32_t kind, int32_t x, int32_t y) {
     (void)kind;
     (void)x;
     (void)y;
+}
+
+static uint32_t g_stub_touch_mouse_mode = 0;
+
+int32_t machbox_madeira_set_touch_mouse_mode(uint32_t mode) {
+    if (mode > 3u) return -1;
+    g_stub_touch_mouse_mode = mode;
+    return MACHBOX_MADEIRA_OK;
+}
+
+int32_t machbox_madeira_inject_mouse_event(uint32_t event_kind,
+                                           int32_t x_norm_65535,
+                                           int32_t y_norm_65535,
+                                           uint32_t flags) {
+    (void)x_norm_65535;
+    (void)y_norm_65535;
+    (void)flags;
+    if (event_kind > MACHBOX_MOUSE_EV_WHEEL) return -1;
+    return MACHBOX_MADEIRA_OK;
+}
+
+bool machbox_madeira_is_cursor_locked_for_3d(void) {
+    (void)g_stub_touch_mouse_mode;
+    return false;
+}
+
+void machbox_madeira_get_guest_size(int32_t *w_out, int32_t *h_out) {
+    if (w_out) *w_out = 1280;
+    if (h_out) *h_out = 720;
 }
 
 void machbox_madeira_key_event(int32_t vk, bool down) {

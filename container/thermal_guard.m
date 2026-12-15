@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: GPL-3.0-or-later WITH MachBox-Linking-Runtime-Exception
 #import "thermal_guard.h"
 #import "shim_loader.h"
+#import "touch_mouse_controller.h"
 #import <time.h>
 
 NSString *const MCThermalGuardDidUpdateNotification = @"MCThermalGuardDidUpdateNotification";
@@ -171,6 +172,8 @@ static MachBoxThermalLevel mc_from_os_thermal(NSProcessInfoThermalState st) {
     ctrl.auto_hdr_enabled = !([hdr isEqualToString:@"off"] || [hdr isEqualToString:@"0"]);
     ctrl.rcas_level = [sharp isEqualToString:@"high"] ? 2u : ([sharp isEqualToString:@"off"] ? 0u : 1u);
     ctrl.audio_haptics_enabled = !([hap isEqualToString:@"off"] || [hap isEqualToString:@"0"]);
+    ctrl.touch_mouse_mode = [MCTouchMouseController shared].mode;
+    ctrl.show_touch_pill = [MCTouchMouseController shared].showTouchPill ? true : false;
     return ctrl;
 }
 

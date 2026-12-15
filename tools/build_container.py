@@ -495,6 +495,8 @@ def main():
         os.path.join(CONTAINER_DIR, "aot_optimizer.m"),
         os.path.join(CONTAINER_DIR, "thermal_guard.m"),
         os.path.join(CONTAINER_DIR, "unified_hud.m"),
+        os.path.join(CONTAINER_DIR, "touch_mouse_controller.m"),
+        os.path.join(CONTAINER_DIR, "touch_mouse_core.c"),
         os.path.join(CONTAINER_DIR, "thermal_guard_core.c"),
         os.path.join(CONTAINER_DIR, "boot_dispatcher.c"),
         os.path.join(CONTAINER_DIR, "crash_blackbox.c"),

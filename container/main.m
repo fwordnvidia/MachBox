@@ -36,6 +36,7 @@
 #import "steam_store_ui.h"
 #import "aot_optimizer.h"
 #import "thermal_guard.h"
+#import "touch_mouse_controller.h"
 #import "unified_hud.h"
 
 #define SURROUND_AUDIO_PROBE_EMBEDDED 1
@@ -2566,14 +2567,48 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     [self presentViewController:vc animated:(tabIdx == 0 && !focusId.length) completion:nil];
 }
 
+- (void)openTouchMouseSelectorForEntry:(MCGameEntry *)g {
+    NSString *title = g.manifest[@"name"] ?: g.gameId;
+    MachBoxTouchMouseMode curMode = [[MCTouchMouseController shared] persistedModeForGameId:g.gameId workingDir:g.dirPath];
+    NSArray<NSString *> *symbols = @[@"hand.tap.fill", @"rectangle.and.hand.point.up.left.filled", @"view.3d", @"sparkles"];
+    NSMutableArray<MCActionMenuItem *> *modeItems = [NSMutableArray arrayWithCapacity:4];
+    __weak typeof(self) weakSelf = self;
+    for (uint32_t i = 0; i < 4; i++) {
+        MachBoxTouchMouseMode m = (MachBoxTouchMouseMode)i;
+        BOOL selected = (m == curMode);
+        NSString *mTitle = selected
+            ? [NSString stringWithFormat:@"✓ %@", [MCTouchMouseController titleForMode:m]]
+            : [MCTouchMouseController titleForMode:m];
+        NSString *sym = selected ? @"checkmark.circle.fill" : symbols[i];
+        [modeItems addObject:[MCActionMenuItem itemWithTitle:mTitle
+                                                    subtitle:[MCTouchMouseController hintForMode:m]
+                                                  symbolName:sym
+                                                 destructive:NO
+                                                     handler:^{
+            [[MCTouchMouseController shared] setMode:m persistForGameId:g.gameId workingDir:g.dirPath];
+            [weakSelf reloadLibrary];
+            [weakSelf presentGameMenuForEntry:g];
+        }]];
+    }
+    [self presentMenuWithTitle:@"触屏鼠标"
+                      subtitle:[NSString stringWithFormat:@"「%@」当前：%@", title, [MCTouchMouseController titleForMode:curMode]]
+                         items:modeItems];
+}
+
 - (void)presentGameMenuForEntry:(MCGameEntry *)g {
     NSString *title = g.manifest[@"name"] ?: g.gameId;
     NSString *sub = g.needsResign
         ? MCLoc(@"当前需使用同团队 .p12 重签后启动", @"Requires re-signing with a matching-team .p12 cert before launch")
         : [NSString stringWithFormat:@"Bundle ID: %@", g.manifest[@"bundle_id"] ?: g.gameId];
 
+    MachBoxTouchMouseMode curTouchMode = [[MCTouchMouseController shared] persistedModeForGameId:g.gameId workingDir:g.dirPath];
     __weak typeof(self) weakSelf = self;
     NSMutableArray<MCActionMenuItem *> *items = [NSMutableArray arrayWithArray:@[
+        [MCActionMenuItem itemWithTitle:[NSString stringWithFormat:@"触屏鼠标 · %@", [MCTouchMouseController titleForMode:curTouchMode]]
+                               subtitle:[MCTouchMouseController hintForMode:curTouchMode]
+                             symbolName:@"hand.tap.fill"
+                            destructive:NO
+                                handler:^{ [weakSelf openTouchMouseSelectorForEntry:g]; }],
         [MCActionMenuItem itemWithTitle:MCLoc(@"立即启动游戏", @"Launch Game")
                                subtitle:MCLoc(@"应用超分/锁帧/插帧并在启动前自动拉取云存档", @"Applies MetalFX/Pacing/HDR & pulls cloud saves before launch")
                              symbolName:@"play.fill"
@@ -2904,6 +2939,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     snprintf(ticket.runner_dylib, sizeof(ticket.runner_dylib), "%s", (runnerDylib ?: @"").UTF8String);
     ticket.requires_jit = (requiresJit == YES);
     ticket.bypass_mem_guard = (bypassMemGuard == YES);
+    ticket.touch_mouse_mode = (uint32_t)[[MCTouchMouseController shared] persistedModeForGameId:g.gameId workingDir:g.dirPath];
     ticket.created_at_unix = (uint64_t)time(NULL);
 
     char errBuf[256] = "";
@@ -3494,6 +3530,7 @@ static int32_t MCExecuteMadeiraLaunchWithCurrentTicket(const MCPreflightMemorySt
     cfg.game_id = gBootTicket.game_id;
     cfg.target_fps_cap = (memSt->physicalGB < 6.5) ? 30 : 60;
     cfg.low_memory_mode = (memSt->physicalGB < 6.5);
+    cfg.touch_mouse_mode = gBootTicket.touch_mouse_mode;
     BOOL useShiftJIS = NO;
     if (x86Work.length) {
         NSData *md = [NSData dataWithContentsOfFile:[x86Work stringByAppendingPathComponent:@"game_manifest.json"]];
@@ -3716,6 +3753,7 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
 
 - (void)dealloc {
     [NSNotificationCenter.defaultCenter removeObserver:self];
+    [[MCTouchMouseController shared] detachSession];
     if (gMadeiraHandle) {
         typedef void (*set_ti_cb_t)(MachBoxMadeiraTextInputCallback, void *);
         set_ti_cb_t setCb = (set_ti_cb_t)dlsym(gMadeiraHandle, "machbox_madeira_set_text_input_callback");
@@ -3727,6 +3765,7 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
+    [[MCTouchMouseController shared] detachSession];
     if (gMadeiraHandle) {
         typedef void (*set_ti_cb_t)(MachBoxMadeiraTextInputCallback, void *);
         set_ti_cb_t setCb = (set_ti_cb_t)dlsym(gMadeiraHandle, "machbox_madeira_set_text_input_callback");
@@ -3738,6 +3777,7 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
 }
 
 - (void)returnToLibrary {
+    [[MCTouchMouseController shared] detachSession];
     if (gMadeiraHandle) {
         typedef void (*set_ti_cb_t)(MachBoxMadeiraTextInputCallback, void *);
         set_ti_cb_t setCb = (set_ti_cb_t)dlsym(gMadeiraHandle, "machbox_madeira_set_text_input_callback");
@@ -4054,6 +4094,15 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
     if (self.launchStarted) return;
     self.launchStarted = YES;
 
+    NSString *x86Work = @(gBootTicket.working_dir);
+    if (x86Work.length && ![x86Work hasPrefix:@"/"]) {
+        x86Work = [NSHomeDirectory() stringByAppendingPathComponent:x86Work];
+    }
+    [[MCTouchMouseController shared] configureForGameId:@(gBootTicket.game_id)
+                                             workingDir:x86Work
+                                            defaultMode:(MachBoxTouchMouseMode)gBootTicket.touch_mouse_mode
+                                          madeiraHandle:gMadeiraHandle];
+
     UIWindowScene *ws = self.view.window.windowScene;
     if (ws) {
         [[MCThermalGuard shared] startForEngine:MB_ENGINE_X86_MADEIRA gameId:@(gBootTicket.game_id)];
@@ -4061,7 +4110,7 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
                                                   engineKind:MB_ENGINE_X86_MADEIRA
                                                       gameId:@(gBootTicket.game_id)
                                                    gameTitle:@(gBootTicket.game_title)
-                                                  workingDir:@(gBootTicket.working_dir)
+                                                  workingDir:x86Work
                                                      modeStr:@(gBootTicket.mode_str)];
     }
 
@@ -4129,22 +4178,34 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
 
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     (void)event;
-    [self forwardTouch:touches.anyObject kind:0];
+    [[MCTouchMouseController shared] handleTouchesBegan:touches
+                                                 inView:self.view
+                                              guestSize:self.guestSize
+                                          madeiraHandle:gMadeiraHandle];
 }
 
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     (void)event;
-    [self forwardTouch:touches.anyObject kind:1];
+    [[MCTouchMouseController shared] handleTouchesMoved:touches
+                                                 inView:self.view
+                                              guestSize:self.guestSize
+                                          madeiraHandle:gMadeiraHandle];
 }
 
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     (void)event;
-    [self forwardTouch:touches.anyObject kind:2];
+    [[MCTouchMouseController shared] handleTouchesEnded:touches
+                                                 inView:self.view
+                                              guestSize:self.guestSize
+                                          madeiraHandle:gMadeiraHandle];
 }
 
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     (void)event;
-    [self forwardTouch:touches.anyObject kind:2];
+    [[MCTouchMouseController shared] handleTouchesCancelled:touches
+                                                     inView:self.view
+                                                  guestSize:self.guestSize
+                                              madeiraHandle:gMadeiraHandle];
 }
 
 @end

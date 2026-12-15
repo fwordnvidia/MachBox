@@ -195,11 +195,13 @@ int machbox_boot_write_ticket(const char *home_dir,
         "  \"runner_dylib\": \"%s\",\n"
         "  \"requires_jit\": %s,\n"
         "  \"bypass_mem_guard\": %s,\n"
+        "  \"touch_mouse_mode\": %u,\n"
         "  \"created_at_unix\": %llu\n"
         "}\n",
         (unsigned)ver, etid, egid, etitle, emode, eentry, ework, erunner,
         ticket->requires_jit ? "true" : "false",
         ticket->bypass_mem_guard ? "true" : "false",
+        (unsigned)ticket->touch_mouse_mode,
         (unsigned long long)created
     );
     if (n <= 0 || (size_t)n >= sizeof(buf)) {
@@ -283,6 +285,7 @@ MachBoxBootMode machbox_boot_consume_ticket(const char *home_dir,
     parse_str_field(buf, "runner_dylib", t.runner_dylib, sizeof(t.runner_dylib));
     t.requires_jit = parse_bool_field(buf, "requires_jit", false);
     t.bypass_mem_guard = parse_bool_field(buf, "bypass_mem_guard", false);
+    t.touch_mouse_mode = (uint32_t)parse_u64_field(buf, "touch_mouse_mode", 0);
     t.created_at_unix = parse_u64_field(buf, "created_at_unix", 0);
 
     uint64_t now = now_unix ? now_unix : (uint64_t)time(NULL);
