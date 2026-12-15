@@ -125,6 +125,50 @@ pub fn sanitize_manifest_path(dest_root: &Path, raw_rel: &str) -> Result<PathBuf
     Ok(out)
 }
 
+fn validate_symlink_target_within_root(
+    dest_root: &Path,
+    link_path: &Path,
+    link_target: &str,
+) -> Result<(), SteamError> {
+    if link_target.is_empty() || link_target.contains('\0') {
+        return Err(SteamError::ZipSlip(format!(
+            "empty or NUL symlink target rejected: {link_target}"
+        )));
+    }
+    let norm = link_target.replace('\\', "/");
+    if norm.starts_with('/') || (norm.len() >= 2 && norm.as_bytes()[0].is_ascii_alphabetic() && norm.as_bytes()[1] == b':') {
+        return Err(SteamError::ZipSlip(format!(
+            "absolute/drive symlink target rejected: {link_target}"
+        )));
+    }
+    let rel_parent = link_path
+        .parent()
+        .and_then(|p| p.strip_prefix(dest_root).ok())
+        .ok_or_else(|| SteamError::ZipSlip("symlink outside output root".to_string()))?;
+    let mut stack: Vec<String> = rel_parent
+        .components()
+        .filter_map(|c| match c {
+            Component::Normal(s) => s.to_str().map(|x| x.to_string()),
+            _ => None,
+        })
+        .collect();
+    for seg in norm.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if stack.pop().is_none() {
+                return Err(SteamError::ZipSlip(format!(
+                    "symlink traversal escapes depot root: {link_target}"
+                )));
+            }
+        } else {
+            stack.push(seg.to_string());
+        }
+    }
+    Ok(())
+}
+
 /// Writes `data` directly at `offset` in `file` without changing its seek cursor or staging temp files.
 pub fn write_all_at_offset(file: &File, offset: u64, data: &[u8]) -> std::io::Result<()> {
     #[cfg(unix)]
@@ -257,6 +301,7 @@ where
             fs::create_dir_all(parent)?;
         }
         if mf.is_symlink {
+            validate_symlink_target_within_root(output_dir, dst, &mf.linktarget)?;
             #[cfg(unix)]
             {
                 let _ = fs::remove_file(dst);
@@ -264,6 +309,18 @@ where
             }
             file_paths.push(None);
             continue;
+        }
+
+        if let Ok(meta) = fs::symlink_metadata(dst) {
+            if meta.file_type().is_symlink() {
+                let _ = fs::remove_file(dst);
+            } else {
+                let mut p = meta.permissions();
+                if p.readonly() {
+                    p.set_readonly(false);
+                    let _ = fs::set_permissions(dst, p);
+                }
+            }
         }
 
         let need_resize = match fs::metadata(dst) {
@@ -407,8 +464,19 @@ where
                 .acquire_owned()
                 .await
                 .map_err(|_| SteamError::Cancelled)?;
+            let cancel_wr = cancel.clone();
             tokio::task::spawn_blocking(move || -> Result<(), SteamError> {
                 let _fd_guard = write_permit;
+                if cancel_wr.load(Ordering::SeqCst) {
+                    return Err(SteamError::Cancelled);
+                }
+                if let Ok(meta) = fs::metadata(&target_path) {
+                    let mut perms = meta.permissions();
+                    if perms.readonly() {
+                        perms.set_readonly(false);
+                        let _ = fs::set_permissions(&target_path, perms);
+                    }
+                }
                 let file = OpenOptions::new()
                     .create(true)
                     .write(true)
@@ -462,6 +530,9 @@ where
             }
         }
     }
+    // Drain all remaining worker tasks cleanly before writing resume state so 0 open FDs linger after cancel/error.
+    join_set.abort_all();
+    while join_set.join_next().await.is_some() {}
 
     if cancel.load(Ordering::SeqCst) {
         if let Ok(guard) = shared_state.lock() {

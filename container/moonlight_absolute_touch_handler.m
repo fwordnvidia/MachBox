@@ -28,7 +28,9 @@
     __weak UITouch *_lastTouchDown;
     CGPoint _lastTouchDownLocation;
     BOOL _deadzoneBroken;
+    BOOL _leftPressed;
     BOOL _rightPressedByLongPress;
+    BOOL _suppressedMultiTouch;
     NSTimeInterval _lastTouchUpTimestamp;
     CGPoint _lastTouchUpLocation;
 
@@ -50,24 +52,42 @@
     _longPressTimer = nil;
 }
 
+- (void)releaseActiveButtons {
+    id<MCMoonlightTouchSink> sink = _sink;
+    if (_leftPressed) {
+        _leftPressed = NO;
+        [sink sendMouseButtonAction:MC_LI_BUTTON_ACTION_RELEASE button:MC_LI_BUTTON_LEFT];
+    }
+    if (_rightPressedByLongPress) {
+        _rightPressedByLongPress = NO;
+        [sink sendMouseButtonAction:MC_LI_BUTTON_ACTION_RELEASE button:MC_LI_BUTTON_RIGHT];
+    }
+}
+
 - (void)reset {
     [_longPressTimer invalidate];
     _longPressTimer = nil;
+    [self releaseActiveButtons];
     _deadzoneBroken = NO;
-    _rightPressedByLongPress = NO;
     _twoFingerMode = NO;
     _twoFingerMoved = NO;
+    _suppressedMultiTouch = NO;
     _lastTouchDown = nil;
 }
 
-- (void)onLongPressStart:(__unused NSTimer *)timer {
+- (void)onLongPressStart {
     _longPressTimer = nil;
-    if (_twoFingerMode || _deadzoneBroken) return;
+    if (_twoFingerMode || _deadzoneBroken || _suppressedMultiTouch) return;
     id<MCMoonlightTouchSink> sink = _sink;
     // Raise the left click and start a right click
-    [sink sendMouseButtonAction:MC_LI_BUTTON_ACTION_RELEASE button:MC_LI_BUTTON_LEFT];
-    [sink sendMouseButtonAction:MC_LI_BUTTON_ACTION_PRESS button:MC_LI_BUTTON_RIGHT];
-    _rightPressedByLongPress = YES;
+    if (_leftPressed) {
+        _leftPressed = NO;
+        [sink sendMouseButtonAction:MC_LI_BUTTON_ACTION_RELEASE button:MC_LI_BUTTON_LEFT];
+    }
+    if (!_rightPressedByLongPress) {
+        _rightPressedByLongPress = YES;
+        [sink sendMouseButtonAction:MC_LI_BUTTON_ACTION_PRESS button:MC_LI_BUTTON_RIGHT];
+    }
 }
 
 - (NSArray<UITouch *> *)activeTouchesFromEvent:(nullable UIEvent *)event inView:(UIView *)view fallback:(NSSet<UITouch *> *)touches {
@@ -92,17 +112,24 @@
     if (!sink || !view) return;
 
     NSArray<UITouch *> *active = [self activeTouchesFromEvent:event inView:view fallback:touches];
+    if (active.count > 2 || _suppressedMultiTouch) {
+        if (active.count > 2) {
+            [_longPressTimer invalidate];
+            _longPressTimer = nil;
+            [self releaseActiveButtons];
+            _twoFingerMode = NO;
+            _twoFingerMoved = NO;
+            _deadzoneBroken = NO;
+            _lastTouchDown = nil;
+            _suppressedMultiTouch = YES;
+        }
+        return;
+    }
     if (active.count == 2) {
         [_longPressTimer invalidate];
         _longPressTimer = nil;
-        if (_lastTouchDown) {
-            [sink sendMouseButtonAction:MC_LI_BUTTON_ACTION_RELEASE button:MC_LI_BUTTON_LEFT];
-            _lastTouchDown = nil;
-        }
-        if (_rightPressedByLongPress) {
-            [sink sendMouseButtonAction:MC_LI_BUTTON_ACTION_RELEASE button:MC_LI_BUTTON_RIGHT];
-            _rightPressedByLongPress = NO;
-        }
+        [self releaseActiveButtons];
+        _lastTouchDown = nil;
         CGPoint p0 = [active[0] locationInView:view];
         CGPoint p1 = [active[1] locationInView:view];
         _lastTwoFingerAvg = CGPointMake((p0.x + p1.x) * 0.5, (p0.y + p1.y) * 0.5);
@@ -110,7 +137,7 @@
         _twoFingerMoved = NO;
         return;
     }
-    if (active.count > 2 || _twoFingerMode) {
+    if (_twoFingerMode) {
         return;
     }
 
@@ -129,20 +156,26 @@
     }
 
     // Press the left button down
-    [sink sendMouseButtonAction:MC_LI_BUTTON_ACTION_PRESS button:MC_LI_BUTTON_LEFT];
+    if (!_leftPressed) {
+        _leftPressed = YES;
+        [sink sendMouseButtonAction:MC_LI_BUTTON_ACTION_PRESS button:MC_LI_BUTTON_LEFT];
+    }
 
-    // Start the long press timer
+    // Start the long press timer with weak self so teardown never leaks.
     [_longPressTimer invalidate];
+    __weak typeof(self) weakSelf = self;
     _longPressTimer = [NSTimer scheduledTimerWithTimeInterval:LONG_PRESS_ACTIVATION_DELAY
-                                                       target:self
-                                                     selector:@selector(onLongPressStart:)
-                                                     userInfo:nil
-                                                      repeats:NO];
+                                                      repeats:NO
+                                                        block:^(__unused NSTimer *t) {
+        [weakSelf onLongPressStart];
+    }];
+    if (_longPressTimer) {
+        [[NSRunLoop mainRunLoop] addTimer:_longPressTimer forMode:NSRunLoopCommonModes];
+    }
 
     _lastTouchDown = touch;
     _lastTouchDownLocation = touchLocation;
     _deadzoneBroken = NO;
-    _rightPressedByLongPress = NO;
 }
 
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(nullable UIEvent *)event inView:(UIView *)view {
@@ -150,6 +183,19 @@
     if (!sink || !view) return;
 
     NSArray<UITouch *> *active = [self activeTouchesFromEvent:event inView:view fallback:touches];
+    if (active.count > 2 || _suppressedMultiTouch) {
+        if (active.count > 2 && !_suppressedMultiTouch) {
+            [_longPressTimer invalidate];
+            _longPressTimer = nil;
+            [self releaseActiveButtons];
+            _twoFingerMode = NO;
+            _twoFingerMoved = NO;
+            _deadzoneBroken = NO;
+            _lastTouchDown = nil;
+            _suppressedMultiTouch = YES;
+        }
+        return;
+    }
     if (_twoFingerMode && active.count >= 2) {
         CGPoint p0 = [active[0] locationInView:view];
         CGPoint p1 = [active[1] locationInView:view];
@@ -208,6 +254,14 @@
         }
     }
 
+    if (_suppressedMultiTouch) {
+        [self releaseActiveButtons];
+        if (trulyRemaining.count == 0 || (pool.count > 0 && pool.count == touches.count)) {
+            [self reset];
+        }
+        return;
+    }
+
     if (_twoFingerMode) {
         if (trulyRemaining.count == 0) {
             BOOL wasTap = !_twoFingerMoved;
@@ -233,14 +287,8 @@
             }
         }
 
-        // Left button up on finger up
-        [sink sendMouseButtonAction:MC_LI_BUTTON_ACTION_RELEASE button:MC_LI_BUTTON_LEFT];
-
-        // Raise right button too in case we triggered a long press gesture
-        if (_rightPressedByLongPress) {
-            [sink sendMouseButtonAction:MC_LI_BUTTON_ACTION_RELEASE button:MC_LI_BUTTON_RIGHT];
-            _rightPressedByLongPress = NO;
-        }
+        // Release any active left/right buttons deterministically
+        [self releaseActiveButtons];
 
         UITouch *upTouch = touches.anyObject;
         if (upTouch) {
@@ -254,8 +302,24 @@
 
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(nullable UIEvent *)event inView:(UIView *)view {
     _twoFingerMoved = YES; // Suppress right-click tap on cancelled 2-finger touch
-    [self touchesEnded:touches withEvent:event inView:view];
-    [self reset];
+    [_longPressTimer invalidate];
+    _longPressTimer = nil;
+    [self releaseActiveButtons];
+    NSArray<UITouch *> *remaining = [self activeTouchesFromEvent:event inView:view fallback:[NSSet set]];
+    NSMutableArray<UITouch *> *trulyRemaining = [NSMutableArray array];
+    for (UITouch *t in remaining) {
+        if (![touches containsObject:t]) {
+            [trulyRemaining addObject:t];
+        }
+    }
+    if (trulyRemaining.count == 0) {
+        [self reset];
+    } else {
+        _suppressedMultiTouch = YES;
+        _twoFingerMode = NO;
+        _deadzoneBroken = NO;
+        _lastTouchDown = nil;
+    }
 }
 
 @end

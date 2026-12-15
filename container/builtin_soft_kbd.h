@@ -28,6 +28,8 @@ extern NSString *const MCGameKeyboardForceSystemNotification;
 @property (nonatomic, copy, nullable) void (^onRequestHide)(void);
 @property (nonatomic, assign, readonly) BOOL shiftActive;
 
+- (void)clampToSuperviewSafeArea;
+
 @end
 
 NS_ASSUME_NONNULL_END

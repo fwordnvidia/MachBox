@@ -2212,3 +2212,146 @@ fn download_650_scattered_files_zero_emfile_and_exact_bytes() {
         assert_eq!(&got, payload, "mismatch on {rel}");
     }
 }
+
+#[test]
+fn download_rejects_symlink_traversal_resumes_readonly_and_drains_rapid_cancel_restart() {
+    let td = TempDir::new("chaos_symlink_readonly_cancel");
+    let key = test_depot_key();
+
+    // 1) Symlink traversal outside output_dir must be rejected before creating anything dangerous
+    let bad_manifest = DepotManifest {
+        depot_id: 7101,
+        manifest_id: 1,
+        creation_time: 1_700_000_000,
+        total_original_bytes: 0,
+        total_compressed_bytes: 0,
+        files: vec![ManifestFile {
+            filename: "sub/evil_link".to_string(),
+            size: 0,
+            flags: 0,
+            is_directory: false,
+            is_executable: false,
+            is_symlink: true,
+            linktarget: "../../etc/passwd".to_string(),
+            chunks: vec![],
+        }],
+    };
+    let cdn_empty: Arc<dyn CdnTransport> = Arc::new(MockCdn::new());
+    let servers = vec![CdnServer {
+        host: "mock.cdn.local".to_string(),
+        https_supported: true,
+        priority: 0,
+    }];
+    let rt = shared_runtime().unwrap();
+    let res_sym = rt.block_on(download_depot_manifest(
+        71001,
+        &bad_manifest,
+        &key,
+        &servers,
+        cdn_empty,
+        &td.path,
+        Arc::new(AtomicBool::new(false)),
+        DownloadConfig::default(),
+        |_, _| {},
+    ));
+    assert!(matches!(res_sym, Err(SteamError::ZipSlip(_))), "got {res_sym:?}");
+
+    // 2) Pre-existing read-only target file + 3x rapid cancel then clean completion
+    let ro_path = td.path.join("ro_dir/target.bin");
+    fs::create_dir_all(ro_path.parent().unwrap()).unwrap();
+    fs::write(&ro_path, b"LOCKED").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut p = fs::metadata(&ro_path).unwrap().permissions();
+        p.set_mode(0o444);
+        fs::set_permissions(&ro_path, p).unwrap();
+    }
+
+    let mut files = Vec::new();
+    let mut cdn_map = HashMap::new();
+    let mut expected = Vec::new();
+    let mut total = 0u64;
+    for i in 0..48usize {
+        let rel = if i == 0 {
+            "ro_dir/target.bin".to_string()
+        } else {
+            format!("ro_dir/part_{i:02}.bin")
+        };
+        let payload: Vec<u8> = (0..512).map(|b| ((i * 37 + b * 11) & 0xFF) as u8).collect();
+        let (enc, mut chunk) = encode_encrypted_vzip_chunk(&payload, &key, ((i % 250) + 1) as u8);
+        chunk.offset = 0;
+        cdn_map.insert((7102, chunk.sha_hex.clone()), enc);
+        total += payload.len() as u64;
+        files.push(ManifestFile {
+            filename: rel.clone(),
+            size: payload.len() as u64,
+            flags: 0,
+            is_directory: false,
+            is_executable: false,
+            is_symlink: false,
+            linktarget: String::new(),
+            chunks: vec![chunk],
+        });
+        expected.push((rel, payload));
+    }
+    let manifest = DepotManifest {
+        depot_id: 7102,
+        manifest_id: 71022,
+        creation_time: 1_700_000_000,
+        total_original_bytes: total,
+        total_compressed_bytes: 0,
+        files,
+    };
+    let mut mock_cdn = MockCdn::new();
+    mock_cdn.chunks = cdn_map;
+    let cdn: Arc<dyn CdnTransport> = Arc::new(mock_cdn);
+
+    for cancel_frac in [4usize, 2usize] {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_cb = cancel.clone();
+        let threshold = total / cancel_frac as u64;
+        let _ = rt.block_on(download_depot_manifest(
+            71002,
+            &manifest,
+            &key,
+            &servers,
+            cdn.clone(),
+            &td.path,
+            cancel,
+            DownloadConfig {
+                max_concurrency: 6,
+                base_backoff_ms: 1,
+                ..Default::default()
+            },
+            move |done, _| {
+                if done >= threshold {
+                    cancel_cb.store(true, std::sync::atomic::Ordering::SeqCst);
+                }
+            },
+        ));
+    }
+
+    let receipt = rt
+        .block_on(download_depot_manifest(
+            71002,
+            &manifest,
+            &key,
+            &servers,
+            cdn,
+            &td.path,
+            Arc::new(AtomicBool::new(false)),
+            DownloadConfig {
+                max_concurrency: 6,
+                base_backoff_ms: 1,
+                ..Default::default()
+            },
+            |_, _| {},
+        ))
+        .unwrap();
+    assert_eq!(receipt.files_written, 48);
+    assert_eq!(receipt.bytes_written, total);
+    for (rel, payload) in &expected {
+        assert_eq!(&fs::read(td.path.join(rel)).unwrap(), payload);
+    }
+}

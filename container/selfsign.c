@@ -1696,14 +1696,7 @@ int mc_sign_new_inode_atomic(const char *tmp_unsigned_path,
         return -1;
     }
 
-    // Step 5: unlink(old) then atomic rename(tmp, final)
-    if (had_old) {
-        if (unlink(final_target_path) != 0 && errno != ENOENT) {
-            if (why && why_n) snprintf(why, why_n, "unlink existing target failed (%s)", strerror(errno));
-            unlink(tmp_unsigned_path);
-            return -1;
-        }
-    }
+    // Step 5: atomic rename(tmp, final) directly without premature unlink so original file stays intact on error.
     if (rename(tmp_unsigned_path, final_target_path) != 0) {
         if (why && why_n) snprintf(why, why_n, "atomic rename failed (%s)", strerror(errno));
         unlink(tmp_unsigned_path);

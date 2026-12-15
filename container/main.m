@@ -637,7 +637,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
 @end
 
 @implementation MCWindow
-- (void)sendEvent:(UIEvent *)event {
+- (void)mc_handleTouchEventForWakeAndCancel:(UIEvent *)event {
     if (event.type == UIEventTypeTouches) {
         NSSet<UITouch *> *all = [event allTouches];
         float xs[3] = {0}, ys[3] = {0};
@@ -655,10 +655,18 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
         struct timespec ts = {0};
         clock_gettime(CLOCK_MONOTONIC, &ts);
         uint64_t nowMs = (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+        if (activeCount >= 3) {
+            [[MCTouchMouseController shared] cancelActiveTouchesAndReleaseButtons];
+        }
         if (machbox_three_finger_wake_feed(&_wakeState, activeCount, xs, ys, nowMs)) {
+            [[MCTouchMouseController shared] cancelActiveTouchesAndReleaseButtons];
             [[MCUnifiedHUDController shared] revealFromFullHideIfNeeded];
         }
     }
+}
+
+- (void)sendEvent:(UIEvent *)event {
+    [self mc_handleTouchEventForWakeAndCancel:event];
     [super sendEvent:event];
 }
 
@@ -4621,10 +4629,14 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
         return;
     }
     self.keyboardOpenedAutomatically = NO;
+    self.keyboardVisible = NO;
     self.kbdRequestToken++;
     machbox_kbd_fallback_reset(&_kbdFallbackState);
     if ([self.keyboardField isFirstResponder]) {
         [self.keyboardField resignFirstResponder];
+    }
+    if (self.metalView && !CGAffineTransformIsIdentity(self.metalView.transform)) {
+        self.metalView.transform = CGAffineTransformIdentity;
     }
     if (!isAuto) {
         [NSNotificationCenter.defaultCenter postNotificationName:MCBuiltinKeyboardSetVisibleNotification
@@ -4643,6 +4655,10 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
 
 - (void)onThreeFingerTap:(UITapGestureRecognizer *)gr {
     if (gr.state == UIGestureRecognizerStateEnded) {
+        MCUnifiedHUDController *hud = [MCUnifiedHUDController shared];
+        if (hud.isFullHidden || (CACurrentMediaTime() - hud.lastFullHideRevealMediaTime) < 0.45) {
+            return;
+        }
         [self toggleSoftKeyboard];
     }
 }
@@ -4715,11 +4731,14 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
     }
     NSTimeInterval dur = [info[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
     if (dur <= 0.0) dur = 0.22;
-    [UIView animateWithDuration:dur animations:^{
+    [UIView animateWithDuration:dur
+                          delay:0.0
+                        options:UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{
         self.metalView.transform = (shift > 1.0)
             ? CGAffineTransformMakeTranslation(0.0, -shift)
             : CGAffineTransformIdentity;
-    }];
+    } completion:nil];
 }
 
 - (void)onSystemKeyboardWillHide:(NSNotification *)n {
@@ -4729,14 +4748,24 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
     machbox_diag_log(MB_DIAG_INFO, "KBD", "UIKeyboardWillHide received");
     NSTimeInterval dur = [info[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
     if (dur <= 0.0) dur = 0.20;
-    [UIView animateWithDuration:dur animations:^{
+    [UIView animateWithDuration:dur
+                          delay:0.0
+                        options:UIViewAnimationOptionBeginFromCurrentState
+                     animations:^{
         self.metalView.transform = CGAffineTransformIdentity;
+    } completion:^(__unused BOOL finished) {
+        if (!self.keyboardVisible && !CGAffineTransformIsIdentity(self.metalView.transform)) {
+            self.metalView.transform = CGAffineTransformIdentity;
+        }
     }];
 }
 
 - (void)layoutMetalViewForCurrentSurface {
     CGSize pts = self.view.bounds.size;
     if (pts.width <= 0 || pts.height <= 0 || !self.metalView) return;
+    if (!self.keyboardVisible && !CGAffineTransformIsIdentity(self.metalView.transform)) {
+        self.metalView.transform = CGAffineTransformIdentity;
+    }
 
     CAMetalLayer *ml = self.metalView.metalLayer;
     ml.contentsGravity = kCAGravityResize;
@@ -5079,6 +5108,10 @@ static void MCFinishMadeiraLaunchAfterJitReady(UIViewController *presenter) {
     [w makeKeyAndVisible];
     self.window = w;
     gMainIpadWindow = w;
+#if defined(MACHBOX_QA_BUILD) && MACHBOX_QA_BUILD
+    extern void MCQAStartIfRequested(UIWindow *mainWindow);
+    MCQAStartIfRequested(w);
+#endif
 
     if (gBootMode == BOOT_MODE_ARM && MCShimIsLoaded()) {
         ShimRegisterExternalAccessoryOnVC(nav);

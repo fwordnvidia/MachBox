@@ -21,6 +21,7 @@ extern NSString *const MCGameKeyboardSetVisibleNotification;
 @property (nonatomic, readonly, getter=isVisible) BOOL visible;
 @property (nonatomic, readonly, getter=isFullHidden) BOOL fullHidden;
 @property (nonatomic, readonly, getter=isBuiltinKeyboardVisible) BOOL builtinKeyboardVisible;
+@property (nonatomic, readonly) CFTimeInterval lastFullHideRevealMediaTime;
 
 /// Attaches the pass-through HUD overlay window to `scene` for the active game.
 - (void)attachToWindowScene:(UIWindowScene *)scene

@@ -243,12 +243,30 @@ static MachBoxTouchMouseMode mc_sanitize_touch_mode(NSInteger raw) {
     }
 }
 
+- (void)cancelActiveTouchesAndReleaseButtons {
+    [_absoluteHandler reset];
+    [_relativeHandler reset];
+    [_sinkLock lock];
+    int32_t x = _state.cursor_x_norm;
+    int32_t y = _state.cursor_y_norm;
+    MBInjectMouseEventFn fn = _injectMouseFn;
+    BOOL relLeft = _leftDown;
+    BOOL relRight = _rightDown;
+    _leftDown = NO;
+    _rightDown = NO;
+    [_sinkLock unlock];
+
+    if (fn) {
+        if (relLeft) fn(MACHBOX_MOUSE_EV_LEFT_UP, x, y, 0);
+        if (relRight) fn(MACHBOX_MOUSE_EV_RIGHT_UP, x, y, 0);
+    }
+}
+
 - (void)detachSession {
     [self.tickTimer invalidate];
     self.tickTimer = nil;
     [self.activeTouches removeAllObjects];
-    [_absoluteHandler reset];
-    [_relativeHandler reset];
+    [self cancelActiveTouchesAndReleaseButtons];
     [_sinkLock lock];
     _activeRenderView = nil;
     _madeiraHandle = NULL;
@@ -257,8 +275,6 @@ static MachBoxTouchMouseMode mc_sanitize_touch_mode(NSInteger raw) {
     _isLockedFn = NULL;
     _guestSizeFn = NULL;
     _getCursorPosFn = NULL;
-    _leftDown = NO;
-    _rightDown = NO;
     [_sinkLock unlock];
     self.activeGameId = nil;
     self.activeWorkingDir = nil;
@@ -567,16 +583,18 @@ static MachBoxTouchMouseMode mc_sanitize_touch_mode(NSInteger raw) {
                         inView:(UIView *)view
                      guestSize:(CGSize)guestSize
                  madeiraHandle:(nullable void *)handle {
-    if (!view || !touches.count) return;
+    if (!view) return;
     [self bindHandle:handle];
     _activeRenderView = view;
     _activeGuestSize = guestSize;
+    NSSet<UITouch *> *eff = touches ?: [NSSet set];
     id handler = [self activeMoonlightHandler];
     if (handler == _absoluteHandler) {
-        [_absoluteHandler touchesCancelled:touches withEvent:event inView:view];
+        [_absoluteHandler touchesCancelled:eff withEvent:event inView:view];
     } else {
-        [_relativeHandler touchesCancelled:touches withEvent:event inView:view];
+        [_relativeHandler touchesCancelled:eff withEvent:event inView:view];
     }
+    [self cancelActiveTouchesAndReleaseButtons];
 }
 
 - (void)handleTouchesBegan:(NSSet<UITouch *> *)touches
@@ -614,5 +632,25 @@ static MachBoxTouchMouseMode mc_sanitize_touch_mode(NSInteger raw) {
 + (NSString *)hintForMode:(MachBoxTouchMouseMode)mode {
     return @(machbox_touch_mouse_mode_hint_zh(mode));
 }
+
+#if defined(MACHBOX_QA_BUILD) && MACHBOX_QA_BUILD
+- (void)qaSetInjectCallback:(MBInjectMouseEventFn)fn {
+    [_sinkLock lock];
+    _injectMouseFn = fn;
+    [_sinkLock unlock];
+}
+- (BOOL)qaIsLeftDown {
+    [_sinkLock lock];
+    BOOL v = _leftDown;
+    [_sinkLock unlock];
+    return v;
+}
+- (BOOL)qaIsRightDown {
+    [_sinkLock lock];
+    BOOL v = _rightDown;
+    [_sinkLock unlock];
+    return v;
+}
+#endif
 
 @end

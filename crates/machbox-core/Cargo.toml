@@ -13,6 +13,7 @@ crate-type = ["rlib", "staticlib"]
 [features]
 default = ["ffi"]
 ffi = []
+qa = []
 
 [dependencies]
 serde = { version = "1", features = ["derive"] }

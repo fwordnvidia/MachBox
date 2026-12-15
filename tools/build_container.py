@@ -33,12 +33,12 @@ def run(*cmd, cwd=None, env=None):
     return r.stdout
 
 
-def ensure_machbox_core_lib(simulator: bool) -> str:
+def ensure_machbox_core_lib(simulator: bool, qa_build: bool = False) -> str:
     """Build (or reuse) the Rust machbox-core static library for iOS device/simulator."""
     rust_target = "aarch64-apple-ios-sim" if simulator else "aarch64-apple-ios"
     env = os.environ.copy()
     env.setdefault("IPHONEOS_DEPLOYMENT_TARGET", "17.0")
-    run(
+    cmd = [
         "cargo",
         "build",
         "-p",
@@ -46,9 +46,10 @@ def ensure_machbox_core_lib(simulator: bool) -> str:
         "--target",
         rust_target,
         "--release",
-        cwd=ROOT,
-        env=env,
-    )
+    ]
+    if qa_build:
+        cmd.extend(["--features", "qa"])
+    run(*cmd, cwd=ROOT, env=env)
     lib_path = os.path.join(ROOT, "target", rust_target, "release", "libmachbox_core.a")
     if not os.path.isfile(lib_path):
         sys.exit(f"FAILED: expected static library at {lib_path}")
@@ -187,6 +188,7 @@ def main():
     ap.add_argument("--overflow-margin-mb", type=int, default=512)
     ap.add_argument("--madeira-prebuilt", default=None, help="Optional directory containing prebuilt libMadeiraEngine.dylib + Wine/FEX payload")
     ap.add_argument("--jit-helper-profile", default=None, help="Optional .mobileprovision for PlugIns/MachBoxJITHelper.appex")
+    ap.add_argument("--qa-build", action="store_true", help="Compile isolated #if MACHBOX_QA_BUILD harness for automated QA only (stripped in release builds)")
     a = ap.parse_args()
 
     if not a.version:
@@ -432,7 +434,7 @@ def main():
         "-o", cxx_alloc_o,
     )
 
-    machbox_core_lib = ensure_machbox_core_lib(a.simulator)
+    machbox_core_lib = ensure_machbox_core_lib(a.simulator, qa_build=a.qa_build)
     rppairing_lib = None if a.simulator else ensure_rppairing_lib()
     rppairing_inc = os.path.join(ROOT, "upstream", "madeira", "app", "Madeira")
     has_rppairing = bool(rppairing_lib and os.path.isfile(os.path.join(rppairing_inc, "MadeiraRPPairing.h")))
@@ -508,6 +510,7 @@ def main():
         os.path.join(CONTAINER_DIR, "crash_blackbox.c"),
         os.path.join(CONTAINER_DIR, "jit_probe.c"),
         os.path.join(CONTAINER_DIR, "selfsign.c"),
+        *([f"-DMACHBOX_QA_BUILD=1", os.path.join(CONTAINER_DIR, "qa_harness.m")] if a.qa_build else []),
         cxx_alloc_o,
         machbox_core_lib,
         "-Wl,-export_dynamic",

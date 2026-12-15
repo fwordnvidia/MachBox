@@ -909,6 +909,47 @@ typedef NS_ENUM(NSInteger, MCArmTouchMode) {
     [self restartPerfTimer];
 }
 
+- (void)clampOverlayPositionsToSafeArea {
+    CGRect safe = self.view.safeAreaLayoutGuide.layoutFrame;
+    if (safe.size.width <= 0.0 || safe.size.height <= 0.0) return;
+
+    CGFloat capW = MAX(100.0, self.unifiedCapsuleView.bounds.size.width);
+    CGFloat minTrailing = -(MAX(2.0, safe.size.width - capW - 2.0));
+    CGFloat maxTopCap = MAX(4.0, safe.size.height - 34.0);
+    self.capsuleTrailingConstraint.constant = MAX(minTrailing, MIN(-2.0, self.capsuleTrailingConstraint.constant));
+    self.capsuleTopConstraint.constant = MAX(4.0, MIN(maxTopCap, self.capsuleTopConstraint.constant));
+
+    CGFloat maxTopEdge = MAX(4.0, safe.size.height - 52.0);
+    self.edgeHandleTopConstraint.constant = MAX(4.0, MIN(maxTopEdge, self.edgeHandleTopConstraint.constant));
+
+    if (self.builtinKbdView && !self.builtinKbdView.hidden) {
+        [self.builtinKbdView clampToSuperviewSafeArea];
+    }
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    [self clampOverlayPositionsToSafeArea];
+}
+
+- (void)viewSafeAreaInsetsDidChange {
+    [super viewSafeAreaInsetsDidChange];
+    [self clampOverlayPositionsToSafeArea];
+}
+
+- (void)viewWillTransitionToSize:(CGSize)size
+       withTransitionCoordinator:(id<UIViewControllerTransitionCoordinator>)coordinator {
+    [super viewWillTransitionToSize:size withTransitionCoordinator:coordinator];
+    __weak typeof(self) weakSelf = self;
+    [coordinator animateAlongsideTransition:^(__unused id<UIViewControllerTransitionCoordinatorContext> ctx) {
+        [weakSelf clampOverlayPositionsToSafeArea];
+        [weakSelf.view layoutIfNeeded];
+    } completion:^(__unused id<UIViewControllerTransitionCoordinatorContext> ctx) {
+        [weakSelf clampOverlayPositionsToSafeArea];
+        [weakSelf.view layoutIfNeeded];
+    }];
+}
+
 - (UILabel *)makeSectionLabel:(NSString *)title {
     UILabel *l = [UILabel new];
     l.text = title;
@@ -1201,9 +1242,12 @@ typedef NS_ENUM(NSInteger, MCArmTouchMode) {
         if (distLeft <= 24.0 || distRight <= 24.0) {
             self.edgeDocked = YES;
             self.edgeDockedLeft = (distLeft < distRight);
-            self.edgeHandleTopConstraint.constant = MAX(4.0, self.capsuleTopConstraint.constant - 6.0);
+            CGFloat maxEdgeTop = MAX(4.0, safe.size.height - 52.0);
+            self.edgeHandleTopConstraint.constant = MAX(4.0, MIN(maxEdgeTop, self.capsuleTopConstraint.constant - 6.0));
             [self refreshOverlayVisibilityState];
+            [self clampOverlayPositionsToSafeArea];
         } else {
+            [self clampOverlayPositionsToSafeArea];
             [self scheduleTouchPillIdleFade];
         }
     }
@@ -1327,8 +1371,9 @@ typedef NS_ENUM(NSInteger, MCArmTouchMode) {
         @"FPS: %.1f (%.1f ms) · Threads: %u · Cap: %@ · Free: %llu MB",
         fps, ms, threads, effCap == 0 ? @"Unlim" : [NSString stringWithFormat:@"%uHz", effCap],
         (unsigned long long)availMB];
-    self.pipelineStatusLabel.text = pipe[0]
-        ? [NSString stringWithFormat:@"%@ · %s", [self isX86Engine] ? @"x86" : @"ARM", pipe]
+    NSString *pipeStr = pipe[0] ? ([NSString stringWithUTF8String:pipe] ?: @"") : @"";
+    self.pipelineStatusLabel.text = pipeStr.length
+        ? [NSString stringWithFormat:@"%@ · %@", [self isX86Engine] ? @"x86" : @"ARM", pipeStr]
         : @"Pipeline Active";
 }
 
@@ -1490,11 +1535,14 @@ typedef NS_ENUM(NSInteger, MCArmTouchMode) {
         self.builtinKbdView.hidden = !visible;
         if (visible) {
             self.builtinKbdView.alpha = 1.0;
+            self.builtinKbdView.transform = CGAffineTransformIdentity;
             [self.view bringSubviewToFront:self.builtinKbdView];
             [self.view bringSubviewToFront:self.unifiedCapsuleView];
             [self.view bringSubviewToFront:self.backdropView];
             [self.view bringSubviewToFront:self.panelView];
             [self.view bringSubviewToFront:self.toastLabel];
+            [self.view layoutIfNeeded];
+            [self.builtinKbdView clampToSuperviewSafeArea];
         }
         machbox_diag_log(MB_DIAG_INFO, "KBD", "builtinKbd visible=%d reason=%s", (int)visible, reason.UTF8String ?: "");
     });
@@ -1611,6 +1659,7 @@ typedef NS_ENUM(NSInteger, MCArmTouchMode) {
 @property (nonatomic, strong, nullable) NSTimer *comboPollTimer;
 @property (nonatomic) NSTimeInterval bothSticksHeldStart;
 @property (nonatomic) BOOL comboTriggered;
+@property (nonatomic, readwrite) CFTimeInterval lastFullHideRevealMediaTime;
 @end
 
 @implementation MCUnifiedHUDController
@@ -1832,6 +1881,9 @@ typedef NS_ENUM(NSInteger, MCArmTouchMode) {
 
 - (void)revealFromFullHideIfNeeded {
     dispatch_block_t blk = ^{
+        if (self.hudVC.fullHidden) {
+            self.lastFullHideRevealMediaTime = CACurrentMediaTime();
+        }
         [self.hudVC revealFromFullHideIfNeeded];
     };
     if ([NSThread isMainThread]) {

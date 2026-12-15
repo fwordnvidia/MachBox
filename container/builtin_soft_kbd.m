@@ -159,10 +159,12 @@ NSString *const MCGameKeyboardForceSystemNotification = @"MCGameKeyboardForceSys
     ]];
 
     UILabel *titleLbl = [UILabel new];
-    titleLbl.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
+    titleLbl.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightSemibold];
     titleLbl.textColor = [UIColor colorWithWhite:0.92 alpha:0.95];
-    titleLbl.text = MCLoc(@"⌨️ 内置键盘 (拖动移动)", @"⌨️ Built-in Keyboard (Drag)");
-    [titleLbl setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    titleLbl.text = MCLoc(@"⌨️ 键盘 · 拖动", @"⌨️ Kbd · Drag");
+    titleLbl.adjustsFontSizeToFitWidth = YES;
+    titleLbl.minimumScaleFactor = 0.75;
+    [titleLbl setContentCompressionResistancePriority:UILayoutPriorityDefaultHigh forAxis:UILayoutConstraintAxisHorizontal];
     self.titleLabel = titleLbl;
 
     UIButton *pasteBtn = [self makeHeaderActionButton:MCLoc(@"粘贴剪贴板", @"Paste")
@@ -398,17 +400,43 @@ NSString *const MCGameKeyboardForceSystemNotification = @"MCGameKeyboardForceSys
     }
 }
 
+- (void)clampToSuperviewSafeArea {
+    if (!self.superview) return;
+    CGRect safe = self.superview.safeAreaLayoutGuide.layoutFrame;
+    if (safe.size.width <= 0.0 || safe.size.height <= 0.0) {
+        safe = self.superview.bounds;
+    }
+    CGRect cur = self.frame;
+    if (cur.size.width <= 0.0 || cur.size.height <= 0.0) return;
+
+    CGFloat minX = CGRectGetMinX(safe) + 4.0;
+    CGFloat maxX = MAX(minX, CGRectGetMaxX(safe) - cur.size.width - 4.0);
+    CGFloat minY = CGRectGetMinY(safe) + 4.0;
+    CGFloat maxY = MAX(minY, CGRectGetMaxY(safe) - cur.size.height - 4.0);
+
+    CGFloat nextX = MAX(minX, MIN(maxX, cur.origin.x));
+    CGFloat nextY = MAX(minY, MIN(maxY, cur.origin.y));
+    CGFloat dx = nextX - cur.origin.x;
+    CGFloat dy = nextY - cur.origin.y;
+    if (fabs(dx) > 0.25 || fabs(dy) > 0.25) {
+        self.transform = CGAffineTransformTranslate(self.transform, dx, dy);
+    }
+}
+
 - (void)onPanKeyboard:(UIPanGestureRecognizer *)gr {
     if (!self.superview) return;
     CGPoint t = [gr translationInView:self.superview];
     [gr setTranslation:CGPointZero inView:self.superview];
 
     CGRect cur = self.frame;
-    CGSize pSz = self.superview.bounds.size;
-    CGFloat minX = 4.0;
-    CGFloat maxX = MAX(minX, pSz.width - cur.size.width - 4.0);
-    CGFloat minY = 4.0;
-    CGFloat maxY = MAX(minY, pSz.height - cur.size.height - 4.0);
+    CGRect safe = self.superview.safeAreaLayoutGuide.layoutFrame;
+    if (safe.size.width <= 0.0 || safe.size.height <= 0.0) {
+        safe = self.superview.bounds;
+    }
+    CGFloat minX = CGRectGetMinX(safe) + 4.0;
+    CGFloat maxX = MAX(minX, CGRectGetMaxX(safe) - cur.size.width - 4.0);
+    CGFloat minY = CGRectGetMinY(safe) + 4.0;
+    CGFloat maxY = MAX(minY, CGRectGetMaxY(safe) - cur.size.height - 4.0);
 
     CGFloat nextX = MAX(minX, MIN(maxX, cur.origin.x + t.x));
     CGFloat nextY = MAX(minY, MIN(maxY, cur.origin.y + t.y));

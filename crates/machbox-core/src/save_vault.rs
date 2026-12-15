@@ -191,8 +191,8 @@ pub fn create_snapshot_in_vault(
         return Err(format!("存档目录不存在: {}", save_dir.display()));
     }
     let (zip_bytes, fc, tb) = write_dir_to_zip_bytes(save_dir)?;
-    if fc == 0 {
-        return Err("存档目录为空，拒绝创建空快照".to_string());
+    if fc == 0 || tb == 0 {
+        return Err("存档目录为空或全为空文件，拒绝创建空快照".to_string());
     }
     let sha = hex::encode(Sha256::digest(&zip_bytes));
     let ts = now_unix_secs();

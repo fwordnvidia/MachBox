@@ -40,6 +40,7 @@
 @property (nonatomic, strong) MCGlassButton *qrGenerateBtn;
 @property (nonatomic) BOOL isFetchingQr;
 @property (nonatomic) BOOL isPollingQr;
+@property (nonatomic) BOOL viewDismissed;
 @property (nonatomic) NSInteger qrPollConsecutiveErrors;
 @property (nonatomic, strong) UITextField *userField;
 @property (nonatomic, strong) UITextField *passField;
@@ -198,18 +199,41 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
+    self.viewDismissed = NO;
     [[MCGamepadNavigator shared] pushTarget:self];
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
+    self.viewDismissed = YES;
     [[MCGamepadNavigator shared] popTarget:self];
     [self.qrPollTimer invalidate];
     self.qrPollTimer = nil;
 }
 
-- (void)dealloc {
+- (void)viewDidDisappear:(BOOL)animated {
+    [super viewDidDisappear:animated];
+    self.viewDismissed = YES;
+    [self.view endEditing:YES];
     [self.qrPollTimer invalidate];
+    self.qrPollTimer = nil;
+    if (self.isBeingDismissed || self.movingFromParentViewController) {
+        self.resultsTable.dataSource = nil;
+        self.resultsTable.delegate = nil;
+        self.searchField.delegate = nil;
+        self.searchField.inputAccessoryView = nil;
+        self.userField.delegate = nil;
+        self.userField.inputAccessoryView = nil;
+        self.passField.delegate = nil;
+        self.passField.inputAccessoryView = nil;
+        self.guardField.delegate = nil;
+        self.guardField.inputAccessoryView = nil;
+    }
+}
+
+- (void)dealloc {
+    [_qrPollTimer invalidate];
+    _qrPollTimer = nil;
     [self stopSilentAudioKeepalive];
 }
 
@@ -747,16 +771,19 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
 
     NSString *savedAcct = [saved[@"account_name"] isKindOfClass:NSString.class] ? saved[@"account_name"] : @"";
     [self activateSession:saved];
+    __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSDictionary *res = mc_parse_rust_json(machbox_steam_restore_session_json(refresh.UTF8String));
         dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) ss = weakSelf;
+            if (!ss || ss.viewDismissed) return;
             if ([res[@"ok"] boolValue] && [res[@"session"] isKindOfClass:NSDictionary.class]) {
                 NSMutableDictionary *merged = [res[@"session"] mutableCopy];
                 NSString *newAcct = [merged[@"account_name"] isKindOfClass:NSString.class] ? merged[@"account_name"] : @"";
                 if (!newAcct.length && savedAcct.length) {
                     merged[@"account_name"] = savedAcct;
                 }
-                self.activeSession = merged;
+                ss.activeSession = merged;
                 sMCRecentSteamSession = merged;
                 NSData *d = [NSJSONSerialization dataWithJSONObject:merged options:0 error:nil];
                 if (d.length) {
@@ -765,9 +792,9 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
                 }
                 NSString *acct = [merged[@"account_name"] description];
                 if (!acct.length) acct = [merged[@"steam_id"] description] ?: @"Steam User";
-                self.accountStatusLabel.text = [NSString stringWithFormat:MCLoc(@"已登录: %@", @"Signed In: %@"), acct];
-                if (self.allOwnedApps.count == 0) {
-                    [self fetchOwnedApps];
+                ss.accountStatusLabel.text = [NSString stringWithFormat:MCLoc(@"已登录: %@", @"Signed In: %@"), acct];
+                if (ss.allOwnedApps.count == 0) {
+                    [ss fetchOwnedApps];
                 }
             }
         });
@@ -818,7 +845,7 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
 }
 
 - (void)startQrTapped {
-    if (self.isFetchingQr) return;
+    if (self.isFetchingQr || self.viewDismissed) return;
     mc_sync_system_proxy_env();
     self.isFetchingQr = YES;
     self.isPollingQr = NO;
@@ -826,73 +853,86 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     self.qrGenerateBtn.enabled = NO;
     [self.qrSpinner startAnimating];
     self.qrStatusLabel.text = MCLoc(@"正在连接 Steam 申请二维码...", @"Requesting QR challenge from Steam...");
+    __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSDictionary *res = mc_parse_rust_json(machbox_steam_qr_start_json());
         dispatch_async(dispatch_get_main_queue(), ^{
-            self.isFetchingQr = NO;
-            self.qrGenerateBtn.enabled = YES;
-            [self.qrSpinner stopAnimating];
+            __strong typeof(weakSelf) ss = weakSelf;
+            if (!ss) return;
+            ss.isFetchingQr = NO;
+            ss.qrGenerateBtn.enabled = YES;
+            [ss.qrSpinner stopAnimating];
+            if (ss.viewDismissed || ss.activeSession != nil) return;
             if (![res[@"ok"] boolValue]) {
-                self.qrStatusLabel.text = res[@"error"] ?: MCLoc(@"二维码申请失败，请点击重试", @"QR request failed, tap to retry");
+                ss.qrStatusLabel.text = res[@"error"] ?: MCLoc(@"二维码申请失败，请点击重试", @"QR request failed, tap to retry");
                 return;
             }
-            self.qrClientId = [res[@"client_id"] description];
-            self.qrRequestId = [res[@"request_id"] description];
+            ss.qrClientId = [res[@"client_id"] description];
+            ss.qrRequestId = [res[@"request_id"] description];
             NSString *url = [res[@"challenge_url"] description];
-            self.qrImageView.image = [self renderQRCodeImage:url size:352.0];
-            self.qrStatusLabel.text = MCLoc(@"请使用手机 Steam App 扫码并确认登录", @"Scan this QR code with the Steam Mobile App");
-            [self.qrPollTimer invalidate];
-            self.qrPollTimer = [NSTimer scheduledTimerWithTimeInterval:2.5
-                                                                target:self
-                                                              selector:@selector(pollQrTick)
-                                                              userInfo:nil
-                                                               repeats:YES];
+            ss.qrImageView.image = [ss renderQRCodeImage:url size:352.0];
+            ss.qrStatusLabel.text = MCLoc(@"请使用手机 Steam App 扫码并确认登录", @"Scan this QR code with the Steam Mobile App");
+            [ss.qrPollTimer invalidate];
+            ss.qrPollTimer = [NSTimer scheduledTimerWithTimeInterval:2.5 repeats:YES block:^(__unused NSTimer *t) {
+                [weakSelf pollQrTick];
+            }];
+            if (ss.qrPollTimer) {
+                [[NSRunLoop mainRunLoop] addTimer:ss.qrPollTimer forMode:NSRunLoopCommonModes];
+            }
         });
     });
 }
 
 - (void)pollQrTick {
-    if (self.isFetchingQr || self.isPollingQr) return;
+    if (self.viewDismissed || self.isFetchingQr || self.isPollingQr) return;
     if (!self.qrClientId.length || !self.qrRequestId.length) return;
     mc_sync_system_proxy_env();
     self.isPollingQr = YES;
     uint64_t cid = (uint64_t)strtoull(self.qrClientId.UTF8String, NULL, 10);
     NSString *reqId = [self.qrRequestId copy];
+    __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSDictionary *res = mc_parse_rust_json(machbox_steam_qr_poll_json(cid, reqId.UTF8String));
         dispatch_async(dispatch_get_main_queue(), ^{
-            self.isPollingQr = NO;
+            __strong typeof(weakSelf) ss = weakSelf;
+            if (!ss) return;
+            ss.isPollingQr = NO;
+            if (ss.viewDismissed) {
+                [ss.qrPollTimer invalidate];
+                ss.qrPollTimer = nil;
+                return;
+            }
             if (![res[@"ok"] boolValue]) {
-                self.qrPollConsecutiveErrors += 1;
+                ss.qrPollConsecutiveErrors += 1;
                 NSString *errStr = [res[@"error"] isKindOfClass:NSString.class] ? res[@"error"] : @"";
                 if ([errStr rangeOfString:@"expired" options:NSCaseInsensitiveSearch].location != NSNotFound ||
                     [errStr rangeOfString:@"EResult=42" options:NSCaseInsensitiveSearch].location != NSNotFound) {
-                    [self.qrPollTimer invalidate];
-                    self.qrPollTimer = nil;
-                    [self startQrTapped];
+                    [ss.qrPollTimer invalidate];
+                    ss.qrPollTimer = nil;
+                    [ss startQrTapped];
                     return;
                 }
-                if (self.qrPollConsecutiveErrors >= 3) {
-                    self.qrStatusLabel.text = errStr.length ? errStr : MCLoc(@"等待扫码确认时网络轮询异常，请点击刷新重试", @"QR poll network error, tap refresh to retry");
+                if (ss.qrPollConsecutiveErrors >= 3) {
+                    ss.qrStatusLabel.text = errStr.length ? errStr : MCLoc(@"等待扫码确认时网络轮询异常，请点击刷新重试", @"QR poll network error, tap refresh to retry");
                 }
                 return;
             }
-            self.qrPollConsecutiveErrors = 0;
+            ss.qrPollConsecutiveErrors = 0;
             if ([res[@"session"] isKindOfClass:NSDictionary.class]) {
-                [self activateSession:res[@"session"]];
+                [ss activateSession:res[@"session"]];
                 return;
             }
             if ([res[@"new_client_id"] respondsToSelector:@selector(unsignedLongLongValue)]) {
                 uint64_t newCid = [res[@"new_client_id"] unsignedLongLongValue];
                 if (newCid != 0) {
-                    self.qrClientId = [NSString stringWithFormat:@"%llu", newCid];
+                    ss.qrClientId = [NSString stringWithFormat:@"%llu", newCid];
                 }
             }
             if ([res[@"new_challenge_url"] isKindOfClass:NSString.class] && [res[@"new_challenge_url"] length]) {
-                self.qrImageView.image = [self renderQRCodeImage:res[@"new_challenge_url"] size:352.0];
+                ss.qrImageView.image = [ss renderQRCodeImage:res[@"new_challenge_url"] size:352.0];
             }
             if ([res[@"had_remote_interaction"] boolValue]) {
-                self.qrStatusLabel.text = MCLoc(@"已检测到扫码，请在手机 Steam App 点击确认登录...", @"QR scanned! Confirm sign-in in the Steam Mobile App...");
+                ss.qrStatusLabel.text = MCLoc(@"已检测到扫码，请在手机 Steam App 点击确认登录...", @"QR scanned! Confirm sign-in in the Steam Mobile App...");
             }
         });
     });
@@ -916,28 +956,31 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     NSString *reqJSON = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
     self.accountStatusLabel.text = MCLoc(@"正在验证凭据...", @"Authenticating with Steam...");
 
+    __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSDictionary *res = mc_parse_rust_json(machbox_steam_login_credentials_json(reqJSON.UTF8String));
         dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) ss = weakSelf;
+            if (!ss || ss.viewDismissed) return;
             if (![res[@"ok"] boolValue]) {
-                self.accountStatusLabel.text = MCLoc(@"登录失败", @"Sign-in Failed");
-                [self showAlert:MCLoc(@"Steam 登录失败", @"Steam Sign-In Failed")
-                        message:res[@"error"] ?: @"Unknown error"];
+                ss.accountStatusLabel.text = MCLoc(@"登录失败", @"Sign-in Failed");
+                [ss showAlert:MCLoc(@"Steam 登录失败", @"Steam Sign-In Failed")
+                      message:res[@"error"] ?: @"Unknown error"];
                 return;
             }
             if ([res[@"session"] isKindOfClass:NSDictionary.class]) {
-                self.credClientId = nil;
-                self.credRequestId = nil;
-                self.credSteamId = nil;
-                [self activateSession:res[@"session"]];
+                ss.credClientId = nil;
+                ss.credRequestId = nil;
+                ss.credSteamId = nil;
+                [ss activateSession:res[@"session"]];
                 return;
             }
-            self.credClientId = [res[@"client_id"] description];
-            self.credRequestId = [res[@"request_id"] description];
-            self.credSteamId = [res[@"steam_id"] description];
+            ss.credClientId = [res[@"client_id"] description];
+            ss.credRequestId = [res[@"request_id"] description];
+            ss.credSteamId = [res[@"steam_id"] description];
             NSString *gt = [res[@"guard_type"] description] ?: @"2FA";
-            [self showAlert:MCLoc(@"需要 Steam Guard 验证", @"Steam Guard Verification Required")
-                    message:[NSString stringWithFormat:MCLoc(@"请在输入框填入 %@ 验证码后再次点击登录。", @"Enter your %@ verification code and tap Sign In again."), gt]];
+            [ss showAlert:MCLoc(@"需要 Steam Guard 验证", @"Steam Guard Verification Required")
+                  message:[NSString stringWithFormat:MCLoc(@"请在输入框填入 %@ 验证码后再次点击登录。", @"Enter your %@ verification code and tap Sign In again."), gt]];
         });
     });
 }
@@ -1072,32 +1115,35 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
                                                                       @"Showing %lu cached owned games while refreshing..."),
                                       (unsigned long)self.allOwnedApps.count];
     }
+    __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSDictionary *res = mc_parse_rust_json(machbox_steam_list_owned_apps_json(sessJSON.UTF8String));
         dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) ss = weakSelf;
+            if (!ss || ss.viewDismissed) return;
             if ([res[@"ok"] boolValue] && [res[@"items"] isKindOfClass:NSArray.class]) {
-                self.allOwnedApps = res[@"items"];
-                [self saveOwnedAppsToCache:self.allOwnedApps];
-                self.appResults = [self filteredOwnedAppsForQuery:self.searchField.text ?: @""];
-                [self.resultsTable reloadData];
-                [self updateListCountLabel];
-                if (self.allOwnedApps.count == 0) {
-                    self.planDetailsLabel.text = MCLoc(@"未读取到公开已购列表（Steam 个人资料可能为私密）。可直接在上方输入游戏名搜索商店。",
-                                                       @"No owned games returned (profile may be private). Enter any game title above to search the Steam Store.");
+                ss.allOwnedApps = res[@"items"];
+                [ss saveOwnedAppsToCache:ss.allOwnedApps];
+                ss.appResults = [ss filteredOwnedAppsForQuery:ss.searchField.text ?: @""];
+                [ss.resultsTable reloadData];
+                [ss updateListCountLabel];
+                if (ss.allOwnedApps.count == 0) {
+                    ss.planDetailsLabel.text = MCLoc(@"未读取到公开已购列表（Steam 个人资料可能为私密）。可直接在上方输入游戏名搜索商店。",
+                                                     @"No owned games returned (profile may be private). Enter any game title above to search the Steam Store.");
                 } else {
-                    self.planDetailsLabel.text = [NSString stringWithFormat:MCLoc(@"已加载 %lu 款已购游戏，输入关键词实时筛选或点击任意游戏自动检测 ARM/x86 方案。",
-                                                                                  @"Loaded %lu owned games. Type to filter or tap any game to auto-plan ARM vs x86."),
-                                                  (unsigned long)self.allOwnedApps.count];
+                    ss.planDetailsLabel.text = [NSString stringWithFormat:MCLoc(@"已加载 %lu 款已购游戏，输入关键词实时筛选或点击任意游戏自动检测 ARM/x86 方案。",
+                                                                                @"Loaded %lu owned games. Type to filter or tap any game to auto-plan ARM vs x86."),
+                                                (unsigned long)ss.allOwnedApps.count];
                 }
-            } else if (self.allOwnedApps.count > 0) {
-                self.planDetailsLabel.text = [NSString stringWithFormat:MCLoc(@"已加载缓存库 %lu 款游戏（本次在线刷新失败，可直接选中预检或重试）。",
-                                                                              @"Using %lu cached owned games (online refresh failed; tap any game to inspect)."),
-                                              (unsigned long)self.allOwnedApps.count];
+            } else if (ss.allOwnedApps.count > 0) {
+                ss.planDetailsLabel.text = [NSString stringWithFormat:MCLoc(@"已加载缓存库 %lu 款游戏（本次在线刷新失败，可直接选中预检或重试）。",
+                                                                            @"Using %lu cached owned games (online refresh failed; tap any game to inspect)."),
+                                            (unsigned long)ss.allOwnedApps.count];
             } else {
                 NSString *err = [res[@"error"] isKindOfClass:NSString.class] ? res[@"error"] : @"";
-                self.planDetailsLabel.text = [NSString stringWithFormat:MCLoc(@"已购库同步失败：%@\n可直接输入游戏名搜索商店。",
-                                                                              @"Failed to load owned library: %@\nType a game name above to search."),
-                                              err.length ? err : @"Network error"];
+                ss.planDetailsLabel.text = [NSString stringWithFormat:MCLoc(@"已购库同步失败：%@\n可直接输入游戏名搜索商店。",
+                                                                            @"Failed to load owned library: %@\nType a game name above to search."),
+                                            err.length ? err : @"Network error"];
             }
         });
     });
@@ -1137,9 +1183,12 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     self.modeSegment.selectedSegmentIndex = 1;
     self.planDetailsLabel.text = [NSString stringWithFormat:MCLoc(@"正在搜索 Steam 商店: \"%@\"...", @"Searching Steam Store for \"%@\"..."), q];
 
+    __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSDictionary *res = mc_parse_rust_json(machbox_steam_search_apps_json(q.UTF8String, 30));
         dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) ss = weakSelf;
+            if (!ss || ss.viewDismissed) return;
             NSMutableArray<NSDictionary *> *items = [NSMutableArray new];
             if ([res[@"ok"] boolValue] && [res[@"items"] isKindOfClass:NSArray.class]) {
                 [items addObjectsFromArray:res[@"items"]];
@@ -1162,16 +1211,16 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
             }
 
             if (items.count > 0) {
-                self.appResults = items;
-                [self.resultsTable reloadData];
-                [self updateListCountLabel];
-                [self.resultsTable setContentOffset:CGPointZero animated:NO];
-                self.planDetailsLabel.text = [NSString stringWithFormat:MCLoc(@"找到 %lu 个商店结果，点击左侧条目开始 ARM/x86 自动检测。",
-                                                                              @"Found %lu store results. Tap an item to inspect ARM vs x86."),
-                                              (unsigned long)items.count];
+                ss.appResults = items;
+                [ss.resultsTable reloadData];
+                [ss updateListCountLabel];
+                [ss.resultsTable setContentOffset:CGPointZero animated:NO];
+                ss.planDetailsLabel.text = [NSString stringWithFormat:MCLoc(@"找到 %lu 个商店结果，点击左侧条目开始 ARM/x86 自动检测。",
+                                                                            @"Found %lu store results. Tap an item to inspect ARM vs x86."),
+                                            (unsigned long)items.count];
             } else {
-                [self showAlert:MCLoc(@"未找到匹配游戏", @"No Matching Games")
-                        message:res[@"error"] ?: MCLoc(@"未在商店找到匹配结果，请换个关键词重试。", @"Try a different keyword or AppID.")];
+                [ss showAlert:MCLoc(@"未找到匹配游戏", @"No Matching Games")
+                      message:res[@"error"] ?: MCLoc(@"未在商店找到匹配结果，请换个关键词重试。", @"Try a different keyword or AppID.")];
             }
         });
     });
@@ -1195,18 +1244,21 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
 
     NSData *sd = [NSJSONSerialization dataWithJSONObject:self.activeSession options:0 error:nil];
     NSString *sessJSON = [[NSString alloc] initWithData:sd encoding:NSUTF8StringEncoding];
+    __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSDictionary *plan = mc_parse_rust_json(machbox_steam_plan_install_json(appId, sessJSON.UTF8String));
         dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) ss = weakSelf;
+            if (!ss || ss.viewDismissed) return;
             NSDictionary *upd = [plan[@"updated_session"] isKindOfClass:NSDictionary.class] ? plan[@"updated_session"] : nil;
             if (upd.count) {
                 NSMutableDictionary *merged = [upd mutableCopy];
                 NSString *newAcct = [merged[@"account_name"] isKindOfClass:NSString.class] ? merged[@"account_name"] : @"";
-                NSString *curAcct = [self.activeSession[@"account_name"] isKindOfClass:NSString.class] ? self.activeSession[@"account_name"] : @"";
+                NSString *curAcct = [ss.activeSession[@"account_name"] isKindOfClass:NSString.class] ? ss.activeSession[@"account_name"] : @"";
                 if (!newAcct.length && curAcct.length) {
                     merged[@"account_name"] = curAcct;
                 }
-                self.activeSession = merged;
+                ss.activeSession = merged;
                 sMCRecentSteamSession = merged;
                 NSData *ud = [NSJSONSerialization dataWithJSONObject:merged options:0 error:nil];
                 if (ud.length) {
@@ -1215,21 +1267,21 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
                 }
             }
             if (![plan[@"ok"] boolValue]) {
-                self.planBadgeChip = self.planBadgeChip;
+                ss.planBadgeChip = ss.planBadgeChip;
                 NSString *err = [plan[@"error"] isKindOfClass:NSString.class] ? plan[@"error"] : nil;
-                self.planDetailsLabel.text = err ?: MCLoc(@"预检失败", @"Pre-flight failed");
+                ss.planDetailsLabel.text = err ?: MCLoc(@"预检失败", @"Pre-flight failed");
                 return;
             }
-            self.pendingPlan = plan;
+            ss.pendingPlan = plan;
             NSData *pd = [NSJSONSerialization dataWithJSONObject:plan options:0 error:nil];
-            self.pendingPlanJSON = [[NSString alloc] initWithData:pd encoding:NSUTF8StringEncoding];
+            ss.pendingPlanJSON = [[NSString alloc] initWithData:pd encoding:NSUTF8StringEncoding];
 
             NSString *tier = [plan[@"tier"] isKindOfClass:NSString.class] ? plan[@"tier"] : @"";
             NSString *mode = [plan[@"execution_mode"] isKindOfClass:NSString.class] ? plan[@"execution_mode"] : @"";
             NSString *engine = [plan[@"engine"] isKindOfClass:NSString.class] ? plan[@"engine"] : @"";
             uint64_t estDisk = [plan[@"estimated_disk_bytes"] isKindOfClass:NSNumber.class] ? [plan[@"estimated_disk_bytes"] unsignedLongLongValue] : 0;
             uint64_t estDL = [plan[@"estimated_download_bytes"] isKindOfClass:NSNumber.class] ? [plan[@"estimated_download_bytes"] unsignedLongLongValue] : 0;
-            uint64_t freeBytes = [self availableSandboxBytes];
+            uint64_t freeBytes = [ss availableSandboxBytes];
 
             UIColor *chipColor = [UIColor systemGreenColor];
             NSString *badgeText = @"";
@@ -1258,9 +1310,9 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
                 }
             }
 
-            [self.planBadgeChip updateWithDotColor:chipColor symbolName:@"cpu" text:badgeText textColor:UIColor.whiteColor];
+            [ss.planBadgeChip updateWithDotColor:chipColor symbolName:@"cpu" text:badgeText textColor:UIColor.whiteColor];
             NSString *resolvedName = [plan[@"app_name"] isKindOfClass:NSString.class] ? plan[@"app_name"] : nil;
-            self.planTitleLabel.text = resolvedName.length ? resolvedName : title;
+            ss.planTitleLabel.text = resolvedName.length ? resolvedName : title;
 
             double dlMB = (double)estDL / (1024.0 * 1024.0);
             double diskMB = (double)estDisk / (1024.0 * 1024.0);
@@ -1273,11 +1325,11 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
                 allowDownload = NO;
                 spaceWarn = MCLoc(@"\n⚠️ 设备剩余存储空间不足，已拦截下载。", @"\n⚠️ Insufficient free storage on device.");
             }
-            self.planDetailsLabel.text = [NSString stringWithFormat:
+            ss.planDetailsLabel.text = [NSString stringWithFormat:
                 MCLoc(@"AppID: %u · 引擎: %@ · 选中 OS: %@\n预计下载: %.1f MB · 解压占用: %.1f MB · 可用空间: %.1f GB%@%@",
                       @"AppID: %u · Engine: %@ · Target OS: %@\nDownload: %.1f MB · Disk: %.1f MB · Free: %.1f GB%@%@"),
                 appId, engine, selOS, dlMB, diskMB, freeGB, spaceWarn, extraReason];
-            self.actionInstallBtn.enabled = allowDownload;
+            ss.actionInstallBtn.enabled = allowDownload;
         });
     });
 }
@@ -1418,26 +1470,29 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
         free(ctx);
 
         dispatch_async(dispatch_get_main_queue(), ^{
-            [self stopSilentAudioKeepalive];
-            [self endBgTaskSafely];
-            self.isDownloading = NO;
-            self.cancelDownloadBtn.enabled = NO;
+            __strong typeof(weakSelf) ss = weakSelf;
+            if (!ss) return;
+            [ss stopSilentAudioKeepalive];
+            [ss endBgTaskSafely];
+            ss.isDownloading = NO;
+            ss.cancelDownloadBtn.enabled = NO;
+            if (ss.viewDismissed) return;
 
             if (rc == MACHBOX_ERR_CANCELLED) {
-                self.actionInstallBtn.enabled = YES;
-                self.progressLabel.text = MCLoc(@"已暂停下载 (断点位图已保存，可随时继续)", @"Paused (resume bitmap saved)");
+                ss.actionInstallBtn.enabled = YES;
+                ss.progressLabel.text = MCLoc(@"已暂停下载 (断点位图已保存，可随时继续)", @"Paused (resume bitmap saved)");
                 return;
             }
             if (rc != MACHBOX_OK) {
-                self.actionInstallBtn.enabled = YES;
-                self.progressLabel.text = errMsg ?: MCLoc(@"下载失败", @"Download failed");
-                [self showAlert:MCLoc(@"下载出错", @"Download Error") message:self.progressLabel.text];
+                ss.actionInstallBtn.enabled = YES;
+                ss.progressLabel.text = errMsg ?: MCLoc(@"下载失败", @"Download failed");
+                [ss showAlert:MCLoc(@"下载出错", @"Download Error") message:ss.progressLabel.text];
                 return;
             }
 
-            self.progressBar.progress = 1.0f;
-            self.progressLabel.text = MCLoc(@"下载校验完成，正在执行端侧换壳/新 Inode 签名...", @"Verified. Staging & signing on-device...");
-            [self runStageAndSign];
+            ss.progressBar.progress = 1.0f;
+            ss.progressLabel.text = MCLoc(@"下载校验完成，正在执行端侧换壳/新 Inode 签名...", @"Verified. Staging & signing on-device...");
+            [ss runStageAndSign];
         });
     });
 }
@@ -1463,31 +1518,38 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
 
 - (void)runStageAndSign {
     if (!self.pendingRawDir.length || !self.pendingStagedDir.length || !self.pendingPlanJSON.length) return;
+    NSString *rawDir = [self.pendingRawDir copy];
+    NSString *stagedDir = [self.pendingStagedDir copy];
+    NSString *planJSON = [self.pendingPlanJSON copy];
+    NSString *appSupportDir = [[self effectiveAppSupportDir] copy];
+    __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSString *errMsg = nil;
         NSInteger signedCnt = 0;
-        MCStageSignStatus st = [MCOnDevicePackager stageAndSignGameFromDir:self.pendingRawDir
-                                                                 toGameDir:self.pendingStagedDir
-                                                           installPlanJSON:self.pendingPlanJSON
-                                                             appSupportDir:[self effectiveAppSupportDir]
+        MCStageSignStatus st = [MCOnDevicePackager stageAndSignGameFromDir:rawDir
+                                                                 toGameDir:stagedDir
+                                                           installPlanJSON:planJSON
+                                                             appSupportDir:appSupportDir
                                                             outManifestDir:nil
                                                               outSignedCnt:&signedCnt
                                                                   outError:&errMsg];
         dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) ss = weakSelf;
+            if (!ss || ss.viewDismissed) return;
             if (st == MCStageSignStatusNeedsP12) {
-                [self promptOnDemandP12Picker:errMsg];
+                [ss promptOnDemandP12Picker:errMsg];
                 return;
             }
             if (st != MCStageSignStatusSuccess) {
-                self.actionInstallBtn.enabled = YES;
-                [self showAlert:MCLoc(@"端侧组装/签名失败", @"Packaging / Signing Failed")
-                        message:errMsg ?: @"Unknown error"];
+                ss.actionInstallBtn.enabled = YES;
+                [ss showAlert:MCLoc(@"端侧组装/签名失败", @"Packaging / Signing Failed")
+                      message:errMsg ?: @"Unknown error"];
                 return;
             }
-            self.progressLabel.text = [NSString stringWithFormat:MCLoc(@"✅ 已入库游戏库 (签名模块 %ld 个)", @"✅ Installed into Library (%ld signed binaries)"), (long)signedCnt];
-            if (self.onLibraryUpdated) self.onLibraryUpdated();
-            [self showAlert:MCLoc(@"安装完成", @"Installation Complete")
-                    message:self.progressLabel.text];
+            ss.progressLabel.text = [NSString stringWithFormat:MCLoc(@"✅ 已入库游戏库 (签名模块 %ld 个)", @"✅ Installed into Library (%ld signed binaries)"), (long)signedCnt];
+            if (ss.onLibraryUpdated) ss.onLibraryUpdated();
+            [ss showAlert:MCLoc(@"安装完成", @"Installation Complete")
+                  message:ss.progressLabel.text];
         });
     });
 }

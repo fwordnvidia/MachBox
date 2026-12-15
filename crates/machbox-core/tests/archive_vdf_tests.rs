@@ -277,3 +277,64 @@ fn vdf_parse_truncated_appinfo_never_panics() {
     assert!(vdf::parse_appinfo_platforms_bytes(&[]).is_empty());
     assert!(vdf::parse_appinfo_platforms_bytes(&[0x29, 0x44, 0x56, 0x07, 0, 0, 0, 0, 0xFF, 0, 0, 0, 0, 0, 0, 0]).is_empty());
 }
+
+#[test]
+fn archive_chaos_mixed_encodings_deep_zero_byte_readonly_overwrite_and_case_collision() {
+    let dir = temp_dir("chaos");
+    let dst = dir.join("out");
+    fs::create_dir_all(dst.join("a/b/c/d/e/f")).unwrap();
+
+    // Pre-seed read-only (0o444) file to verify extraction clears read-only mode before overwriting
+    let ro_target = dst.join("a/b/c/d/e/f/readonly.txt");
+    fs::write(&ro_target, b"OLD_LOCKED").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mut perms = fs::metadata(&ro_target).unwrap().permissions();
+        perms.set_mode(0o444);
+        fs::set_permissions(&ro_target, perms).unwrap();
+    }
+
+    let (cp932_bytes, _, _) = encoding_rs::SHIFT_JIS.encode("游戏/テスト/データ.bin");
+    let (gb_bytes, _, _) = encoding_rs::GB18030.encode("中文存档/深层目录/配置.json");
+
+    let zip_bytes = build_raw_zip(&[
+        (b"a/b/c/d/e/f/readonly.txt", b"NEW_OVERWRITTEN", 0x0800),
+        (b"empty_zero.dat", b"", 0x0800),
+        (b"Assets/Config.ini", b"v1", 0x0800),
+        (b"assets/config.ini", b"v2_latest", 0x0800),
+        (&cp932_bytes, b"CP932_DATA", 0x0000),
+        (&gb_bytes, br#"{"ok":true}"#, 0x0000),
+    ]);
+
+    let good_zip_path = dir.join("chaos_good.zip");
+    fs::write(&good_zip_path, &zip_bytes).unwrap();
+    let mut progress_calls = 0usize;
+    let stats = archive::extract_zip_utf8_nfc(&good_zip_path, &dst, Some(&mut |_, _| {
+        progress_calls += 1;
+    }))
+    .unwrap();
+    assert_eq!(stats.files_extracted, 6);
+    assert!(progress_calls >= 2);
+    assert_eq!(fs::read(&ro_target).unwrap(), b"NEW_OVERWRITTEN");
+    assert_eq!(fs::read(dst.join("empty_zero.dat")).unwrap(), b"");
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&ro_target).unwrap().permissions().mode();
+        assert_ne!(mode & 0o200, 0, "extracted file must be owner-writable");
+    }
+
+    // Confirm Zip-Slip with mixed valid + traversal entry is rejected atomically
+    let bad_zip = build_raw_zip(&[
+        (b"safe.txt", b"ok", 0x0800),
+        (b"sub/../../escape.txt", b"pwn", 0x0800),
+    ]);
+    let bad_zip_path = dir.join("chaos_bad.zip");
+    fs::write(&bad_zip_path, &bad_zip).unwrap();
+    assert!(matches!(
+        archive::extract_zip_utf8_nfc(&bad_zip_path, &dst, None),
+        Err(ArchiveError::ZipSlip(_))
+    ));
+    let _ = fs::remove_dir_all(&dir);
+}

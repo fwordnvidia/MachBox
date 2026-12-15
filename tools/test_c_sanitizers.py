@@ -15,6 +15,7 @@ C_HARNESS = r"""
 #include <limits.h>
 #include <math.h>
 #include <stdint.h>
+#include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -136,6 +137,19 @@ static void test_selfsign_malformed(const char *tmp) {
     why[0] = '\0';
     assert(mc_sign_new_inode_atomic(p1, p2, "com.test.link", "TEAM123456", NULL, NULL, NULL, NULL, why, sizeof(why)) != 0);
     assert(strstr(why, "same inode") != NULL);
+
+    // 6. Verify failure during signing keeps an existing target file intact and cleans up tmp_unsigned_path
+    snprintf(p1, sizeof(p1), "%s/bad_tmp.dylib.signing_tmp_unit", tmp);
+    snprintf(p2, sizeof(p2), "%s/existing_final.dylib", tmp);
+    write_bytes(p1, trunc, sizeof(trunc));
+    write_bytes(p2, bad_sb, sizeof(bad_sb));
+    int ro_fd = open(p2, O_RDONLY);
+    assert(ro_fd >= 0);
+    uint64_t old_ino = 0, new_ino = 0;
+    assert(mc_sign_new_inode_atomic(p1, p2, "com.test.fail", "TEAM123456", NULL, NULL, &old_ino, &new_ino, why, sizeof(why)) != 0);
+    assert(access(p1, F_OK) != 0); // tmp_unsigned_path was cleaned up
+    assert(access(p2, F_OK) == 0); // original final_target_path preserved intact!
+    close(ro_fd);
     printf("[ASAN/UBSAN] selfsign malformed + src==dst checks passed\n");
 }
 

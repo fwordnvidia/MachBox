@@ -79,6 +79,7 @@ extern NSString *const MCTouchMouseCrosshairNotification;
                      guestSize:(CGSize)guestSize
                  madeiraHandle:(nullable void *)handle;
 
+- (void)cancelActiveTouchesAndReleaseButtons;
 - (void)detachSession;
 
 + (NSString *)titleForMode:(MachBoxTouchMouseMode)mode;

@@ -183,6 +183,30 @@ pub fn extract_zip_utf8_nfc(
             fs::create_dir_all(par)
                 .map_err(|e| ArchiveError::Io(format!("mkdir {}: {e}", par.display())))?;
         }
+        // Clear read-only permissions or stale symlinks/files on target before overwriting (case-insensitive / repeat unpack).
+        if let Ok(meta) = fs::symlink_metadata(&out_path) {
+            if meta.file_type().is_symlink() {
+                let _ = fs::remove_file(&out_path);
+            } else {
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let mut p = meta.permissions();
+                    if p.mode() & 0o200 == 0 {
+                        p.set_mode(p.mode() | 0o600);
+                        let _ = fs::set_permissions(&out_path, p);
+                    }
+                }
+                #[cfg(not(unix))]
+                {
+                    let mut p = meta.permissions();
+                    if p.readonly() {
+                        p.set_readonly(false);
+                        let _ = fs::set_permissions(&out_path, p);
+                    }
+                }
+            }
+        }
         let mut ent = zf
             .by_index(idx)
             .map_err(|e| ArchiveError::InvalidArchive(format!("zip entry {idx}: {e}")))?;
@@ -201,6 +225,18 @@ pub fn extract_zip_utf8_nfc(
             stats.total_bytes = stats.total_bytes.saturating_add(n as u64);
             if let Some(cb) = on_progress.as_deref_mut() {
                 cb(processed_bytes, total_bytes);
+            }
+        }
+        drop(dst);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Ok(meta) = fs::metadata(&out_path) {
+                let mut p = meta.permissions();
+                if p.mode() & 0o600 != 0o600 {
+                    p.set_mode(p.mode() | 0o600);
+                    let _ = fs::set_permissions(&out_path, p);
+                }
             }
         }
         stats.files_extracted += 1;

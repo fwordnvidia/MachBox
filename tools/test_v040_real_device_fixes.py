@@ -304,6 +304,40 @@ static void test_moonlight_relative_tap_and_scroll(void) {
     }
     t.phase = UITouchPhaseEnded;
     [relHandler touchesEnded:ev.mockTouches withEvent:ev inView:view];
+
+    // Cancelled relative touch MUST suppress its delayed 100ms click
+    @synchronized (sink) {
+        [sink.buttonEvents removeAllObjects];
+    }
+    t.phase = UITouchPhaseBegan;
+    t.mockPoint = CGPointMake(500.0, 300.0);
+    [relHandler touchesBegan:ev.mockTouches withEvent:ev inView:view];
+    t.phase = UITouchPhaseEnded;
+    [relHandler touchesEnded:ev.mockTouches withEvent:ev inView:view];
+    [relHandler touchesCancelled:ev.mockTouches withEvent:ev inView:view];
+    usleep(160000);
+    @synchronized (sink) {
+        assert(sink.buttonEvents.count == 0);
+    }
+
+    // Cancelled absolute long-press MUST release RIGHT button and zero active press
+    MCMoonlightAbsoluteTouchHandler *abs2 = [[MCMoonlightAbsoluteTouchHandler alloc] initWithSink:sink];
+    @synchronized (sink) {
+        [sink.buttonEvents removeAllObjects];
+    }
+    UITouch *ta = [UITouch new];
+    ta.phase = UITouchPhaseBegan;
+    ta.timestamp = 30.0;
+    ta.mockPoint = CGPointMake(320.0, 240.0);
+    UIEvent *eva = [UIEvent new];
+    eva.mockTouches = [NSSet setWithObject:ta];
+    [abs2 touchesBegan:eva.mockTouches withEvent:eva inView:view];
+    [abs2 touchesCancelled:eva.mockTouches withEvent:eva inView:view];
+    @synchronized (sink) {
+        assert(sink.buttonEvents.count == 2);
+        assert([sink.buttonEvents[0][0] intValue] == MC_LI_BUTTON_ACTION_PRESS);
+        assert([sink.buttonEvents[1][0] intValue] == MC_LI_BUTTON_ACTION_RELEASE);
+    }
 }
 
 // Compiled host test verifying onDemandEnabled=NO -> save -> stopVPNTunnel ordering
@@ -596,6 +630,34 @@ class RealDeviceFixesV040Test(unittest.TestCase):
             run_res = subprocess.run([out_bin], capture_output=True, text=True)
             self.assertEqual(run_res.returncode, 0, f"host binary failed:\n{run_res.stderr}\n{run_res.stdout}")
             self.assertIn("host_v040_objc_tests=OK", run_res.stdout)
+
+    def test_qa_hardening_retain_cycles_utf8_and_safe_area_contracts(self) -> None:
+        steam_ui = _read("container/steam_store_ui.m")
+        hud_m = _read("container/unified_hud.m")
+        kbd_m = _read("container/builtin_soft_kbd.m")
+        main_m = _read("container/main.m")
+        abs_m = _read("container/moonlight_absolute_touch_handler.m")
+        rel_m = _read("container/moonlight_relative_touch_handler.m")
+
+        # 1. Steam UI weak-self timer & viewDidDisappear cleanup (no retain cycle)
+        self.assertIn("ss.qrPollTimer = [NSTimer scheduledTimerWithTimeInterval:2.5 repeats:YES block:", steam_ui)
+        self.assertNotIn("selector:@selector(pollQrTick)", steam_ui)
+        self.assertIn("self.resultsTable.dataSource = nil;", steam_ui)
+        self.assertIn("__weak typeof(self) weakSelf = self;", steam_ui)
+
+        # 2. HUD UTF-8 pipe formatting (never %s MacRoman mojibake) + safe area clamping
+        self.assertIn("[NSString stringWithUTF8String:pipe]", hud_m)
+        self.assertNotIn("@\"%@ · %s\"", hud_m)
+        self.assertIn("clampOverlayPositionsToSafeArea", hud_m)
+        self.assertIn("viewSafeAreaInsetsDidChange", hud_m)
+        self.assertIn("clampToSuperviewSafeArea", kbd_m)
+
+        # 3. 3-finger HUD wake skips keyboard toggle & cancels active touch presses
+        self.assertIn("lastFullHideRevealMediaTime", main_m)
+        self.assertIn("cancelActiveTouchesAndReleaseButtons", main_m)
+        self.assertIn("_leftPressed", abs_m)
+        self.assertIn("_suppressedMultiTouch", abs_m)
+        self.assertIn("_gestureGen", rel_m)
 
 
 if __name__ == "__main__":

@@ -440,3 +440,47 @@ fn bidirectional_sync_detects_pull_up_to_date_and_conflict() {
 
     let _ = fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn save_vault_rejects_zero_byte_truncated_save_preserving_existing_cold_snapshot() {
+    let tmp = temp_dir("sv_zero_byte_guard");
+    let vault = tmp.join("vault");
+    let save_dir = tmp.join("saves");
+    fs::create_dir_all(&save_dir).unwrap();
+    fs::write(save_dir.join("slot1.sav"), b"VALID_GAME_SAVE_DATA_1234").unwrap();
+
+    let s1 = save_vault::create_snapshot_in_vault(
+        &vault,
+        "hollow",
+        &save_dir,
+        "manual",
+        "ios",
+        Some(true),
+        "good save",
+        10,
+    )
+    .unwrap();
+    assert_eq!(s1.file_count, 1);
+    assert!(s1.total_bytes > 0);
+
+    // Crash truncates slot1.sav to 0 bytes (file exists, 0 bytes total)
+    fs::write(save_dir.join("slot1.sav"), b"").unwrap();
+    let err = save_vault::create_snapshot_in_vault(
+        &vault,
+        "hollow",
+        &save_dir,
+        "crash_empty",
+        "ios",
+        None,
+        "empty save",
+        10,
+    )
+    .unwrap_err();
+    assert!(err.contains("为空"), "unexpected err: {err}");
+
+    let snaps = save_vault::list_snapshots_in_vault(&vault, "hollow");
+    assert_eq!(snaps.len(), 1);
+    assert_eq!(snaps[0].id, s1.id);
+
+    let _ = fs::remove_dir_all(&tmp);
+}

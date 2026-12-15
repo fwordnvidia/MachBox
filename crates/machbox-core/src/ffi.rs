@@ -689,3 +689,194 @@ pub unsafe extern "C" fn machbox_save_vault_plan_sync_json(
     })
 }
 
+/// Runs isolated loopback HTTP mock Steam streaming download + mid-flight cancel + resume cycles
+/// for QA leak/FD benchmarking (`--features qa` only; never compiled in release builds).
+#[cfg(feature = "qa")]
+#[no_mangle]
+pub unsafe extern "C" fn machbox_qa_run_mock_steam_download_cycles_json(
+    out_dir: *const c_char,
+    cycles: i32,
+    files_per_cycle: i32,
+) -> *mut c_char {
+    use std::collections::HashMap;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::Duration;
+
+    use crate::steam::cm::CdnServer;
+    use crate::steam::crypto::{compress_vzip, steam_adler32, symmetric_encrypt_depot_chunk};
+    use crate::steam::manifest::{DepotManifest, ManifestChunk, ManifestFile};
+
+    ffi_guard_json(|| {
+        let root_raw = read_required_str(out_dir, "out_dir").map_err(|(_, m)| m)?;
+        let n_cycles = cycles.max(1) as usize;
+        let n_files = files_per_cycle.clamp(10, 1000) as usize;
+
+        let depot_key: [u8; 32] = [0x5Au8; 32];
+        let mut files = Vec::with_capacity(n_files);
+        let mut chunks_by_sha: HashMap<String, Vec<u8>> = HashMap::with_capacity(n_files);
+        let mut total_bytes: u64 = 0;
+
+        for i in 0..n_files {
+            let rel = format!("qa_assets/grp_{:02}/file_{:04}.bin", i % 13, i);
+            let payload: Vec<u8> = (0..256).map(|b| ((i * 29 + b * 13) & 0xFF) as u8).collect();
+            let comp = compress_vzip(&payload).map_err(|e| e.to_string())?;
+            let iv = [((i % 250) + 1) as u8; 16];
+            let enc = symmetric_encrypt_depot_chunk(&comp, &depot_key, &iv).map_err(|e| e.to_string())?;
+            let sha_hex = format!("{:040x}", 0x9000_0000_0000_0000u64 + i as u64);
+            chunks_by_sha.insert(sha_hex.clone(), enc);
+            total_bytes += payload.len() as u64;
+            files.push(ManifestFile {
+                filename: rel,
+                size: payload.len() as u64,
+                flags: 0,
+                is_directory: false,
+                is_executable: false,
+                is_symlink: false,
+                linktarget: String::new(),
+                chunks: vec![ManifestChunk {
+                    sha_hex,
+                    crc_adler32: steam_adler32(&payload),
+                    offset: 0,
+                    cb_original: payload.len() as u32,
+                    cb_compressed: comp.len() as u32,
+                }],
+            });
+        }
+
+        let listener = TcpListener::bind("127.0.0.1:0").map_err(|e| e.to_string())?;
+        listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+        let addr = listener.local_addr().map_err(|e| e.to_string())?;
+        let chunk_map = Arc::new(chunks_by_sha);
+        let stop_srv = Arc::new(AtomicBool::new(false));
+        let stop_srv_th = stop_srv.clone();
+        let chunk_map_th = chunk_map.clone();
+
+        let srv_handle = std::thread::spawn(move || {
+            while !stop_srv_th.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_millis(500)));
+                        let map = chunk_map_th.clone();
+                        std::thread::spawn(move || {
+                            let mut buf = [0u8; 4096];
+                            if let Ok(n) = stream.read(&mut buf) {
+                                if n > 0 {
+                                    let req = String::from_utf8_lossy(&buf[..n]);
+                                    let first_line = req.lines().next().unwrap_or("");
+                                    let path = first_line.split_whitespace().nth(1).unwrap_or("");
+                                    let sha = path.rsplit('/').next().unwrap_or("");
+                                    if let Some(body) = map.get(sha) {
+                                        let hdr = format!(
+                                            "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                                            body.len()
+                                        );
+                                        let _ = stream.write_all(hdr.as_bytes());
+                                        let _ = stream.write_all(body);
+                                    } else {
+                                        let _ = stream.write_all(
+                                            b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                        );
+                                    }
+                                    let _ = stream.flush();
+                                }
+                            }
+                        });
+                    }
+                    Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let rt = steam::shared_runtime().map_err(|e| e.to_string())?;
+        let cdn: Arc<dyn crate::steam::cm::CdnTransport> =
+            Arc::new(HttpCdnTransport::new().map_err(|e| e.to_string())?);
+        let servers = vec![CdnServer {
+            host: format!("127.0.0.1:{}", addr.port()),
+            https_supported: false,
+            priority: 0,
+        }];
+        let mut total_written_bytes: u64 = 0;
+
+        let run_res: Result<(), String> = (|| {
+            for cycle in 0..n_cycles {
+                let cycle_dir = Path::new(&root_raw).join(format!("cycle_{cycle}"));
+                let manifest = DepotManifest {
+                    depot_id: 9901 + cycle as u32,
+                    manifest_id: 88000 + cycle as u64,
+                    creation_time: 1_700_000_000,
+                    total_original_bytes: total_bytes,
+                    total_compressed_bytes: 0,
+                    files: files.clone(),
+                };
+                // Phase 1: stream until ~40% then trigger cooperative cancel
+                let cancel1 = Arc::new(AtomicBool::new(false));
+                let cancel1_cb = cancel1.clone();
+                let res1 = rt.block_on(download_depot_manifest(
+                    999_900 + cycle as u32,
+                    &manifest,
+                    &depot_key,
+                    &servers,
+                    cdn.clone(),
+                    &cycle_dir,
+                    cancel1,
+                    DownloadConfig {
+                        max_concurrency: 6,
+                        max_inflight_bytes: 4 * 1024 * 1024,
+                        max_cdn_retries: 2,
+                        base_backoff_ms: 10,
+                    },
+                    move |done, total| {
+                        if total > 0 && done >= (total * 2) / 5 {
+                            cancel1_cb.store(true, Ordering::SeqCst);
+                        }
+                    },
+                ));
+                if !matches!(res1, Err(steam::SteamError::Cancelled) | Ok(_)) {
+                    return Err(format!("cycle {cycle} cancel phase failed: {res1:?}"));
+                }
+
+                // Phase 2: immediate resume to 100% completion
+                let cancel2 = Arc::new(AtomicBool::new(false));
+                let receipt = rt
+                    .block_on(download_depot_manifest(
+                        999_900 + cycle as u32,
+                        &manifest,
+                        &depot_key,
+                        &servers,
+                        cdn.clone(),
+                        &cycle_dir,
+                        cancel2,
+                        DownloadConfig {
+                            max_concurrency: 6,
+                            max_inflight_bytes: 4 * 1024 * 1024,
+                            max_cdn_retries: 2,
+                            base_backoff_ms: 10,
+                        },
+                        |_, _| {},
+                    ))
+                    .map_err(|e| format!("cycle {cycle} resume failed: {e}"))?;
+                total_written_bytes += receipt.bytes_written;
+                let _ = std::fs::remove_dir_all(&cycle_dir);
+            }
+            Ok(())
+        })();
+
+        stop_srv.store(true, Ordering::Relaxed);
+        let _ = srv_handle.join();
+        run_res?;
+
+        Ok(serde_json::json!({
+            "ok": true,
+            "cycles": n_cycles,
+            "files_per_cycle": n_files,
+            "total_written_bytes": total_written_bytes,
+        }))
+    })
+}
+
