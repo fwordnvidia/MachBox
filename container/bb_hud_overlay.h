@@ -5,14 +5,20 @@
 NS_ASSUME_NONNULL_BEGIN
 
 typedef NS_ENUM(NSInteger, BBProfilePreset) {
-    BBProfilePresetLow1080 = 0,    /* 640x360 (or legal min) -> MetalFX 1920x1080 */
+    BBProfilePresetLow1080 = 0,    /* 640x360 -> MetalFX 1920x1080 (A19 Pro natively supports 3.0x) */
     BBProfilePresetBal1080 = 1,    /* 960x540 -> MetalFX 1920x1080 (high-mem default) */
-    BBProfilePresetRet1260 = 2,    /* 1120x630 -> MetalFX 2240x1260 */
-    BBProfilePresetCompat540 = 3,  /* 640x360 -> MetalFX 960x540 (<4.5 GiB fallback) */
+    BBProfilePresetRet1260 = 2,    /* 1124x632 -> MetalFX 2240x1260 (4px aligned) */
+    BBProfilePresetCompat540 = 3,  /* 640x360 -> MetalFX 960x540 (High-FPS 540p / <4.5 GiB compat) */
+};
+
+typedef NS_ENUM(NSInteger, BBProfileCpuMode) {
+    BBProfileCpuModePureStatic = 0, /* BB_CPU_JIT=0 (instant boot, zero handshake) */
+    BBProfileCpuModeAutoJIT = 1,    /* Seamless same-PID handshake -> hybrid ARM64 JIT, silent fallback */
 };
 
 typedef struct {
     BBProfilePreset preset;
+    BBProfileCpuMode cpu_mode;
     uint32_t aspect_mode;          /* BB_MACHBOX_ASPECT_16_9 or BB_MACHBOX_ASPECT_AUTO */
     uint32_t render_width;
     uint32_t render_height;

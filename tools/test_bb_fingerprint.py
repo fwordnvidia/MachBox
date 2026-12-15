@@ -13,10 +13,18 @@ EXPECTED_109_SHA256 = "071df19c8880086d97182dbc057bc8cb37badaca57d9112683836b24a
 
 HARNESS_C = r'''
 #include <stdio.h>
+#include <string.h>
 #include "bb_fingerprint.h"
 
 int main(int argc, char *argv[]) {
     if (argc < 2) return 2;
+    if (strcmp(argv[1], "--resolve-user") == 0) {
+        if (argc < 4) return 2;
+        char out_dir[1024] = "";
+        int rc = bb_fingerprint_resolve_user_dir(argv[2], argv[3], out_dir, sizeof(out_dir));
+        printf("rc=%d\nout_dir=%s\n", rc, out_dir);
+        return 0;
+    }
     BBFingerprintResult r;
     int ok = bb_fingerprint_scan_dir(argv[1], &r);
     printf("matched=%d\nlayer=%d\nshell=%d\nhas_save=%d\ncompat=%d\ncache_hit=%d\n"
@@ -206,6 +214,71 @@ class TestBBFingerprint(unittest.TestCase):
             self.assertEqual(r2["compat"], "1")
             self.assertEqual(r2["cache_hit"], "1")
             self.assertEqual(r2["sha"], EXPECTED_109_SHA256)
+
+    def test_6_retail_self_zero_segs_and_u64_overflow(self):
+        # 6a: Retail encrypted SELF with self_seg_count == 0 (no 0x800 plaintext segments)
+        d_retail = tempfile.mkdtemp(dir=self.tmp)
+        os.makedirs(os.path.join(d_retail, "sce_sys"))
+        with open(os.path.join(d_retail, "sce_sys", "param.sfo"), "wb") as f:
+            f.write(build_psf({"TITLE_ID": "CUSA03179", "TITLE": "Bloodborne"}))
+        elf = build_minimal_x86_64_elf(b"SPRJ0005")
+        self_hdr = bytearray(32)
+        self_hdr[0:4] = b"\x4f\x15\x3d\x1d"
+        struct.pack_into("<H", self_hdr, 24, 1)
+        # Segment flags without 0x800 plaintext bit -> self_seg_count remains 0
+        self_seg = struct.pack("<QQQQ", 0x0, 64, 0, 0)
+        with open(os.path.join(d_retail, "eboot.bin"), "wb") as f:
+            f.write(bytes(self_hdr) + self_seg + elf)
+        r_retail = self.run_scan(d_retail)
+        self.assertEqual(r_retail["matched"], "1")
+        self.assertEqual(r_retail["title_id"], "CUSA03179")
+        self.assertEqual(r_retail["compat"], "3")
+        self.assertIn("no plaintext 0x800 segments", r_retail["reason"])
+
+        # 6b: Malformed ELF phdr with vaddr + memsz unsigned 64-bit wraparound
+        d_ov = tempfile.mkdtemp(dir=self.tmp)
+        os.makedirs(os.path.join(d_ov, "sce_sys"))
+        with open(os.path.join(d_ov, "sce_sys", "param.sfo"), "wb") as f:
+            f.write(build_psf({"TITLE_ID": "CUSA03173", "TITLE": "Bloodborne"}))
+        ehdr = bytearray(64)
+        ehdr[0:7] = b"\x7fELF\x02\x01\x01"
+        struct.pack_into("<HHIQQQIHHHHHH", ehdr, 16, 2, 62, 1, 0x400000, 64, 0, 0, 64, 56, 1, 0, 0, 0)
+        phdr_ov = struct.pack("<IIQQQQQQ", 1, 5, 0, 0xFFFFFFFFFFFFF000, 0, 64, 0x2000, 0x1000)
+        with open(os.path.join(d_ov, "eboot.bin"), "wb") as f:
+            f.write(bytes(ehdr) + phdr_ov + b"\x00" * 128)
+        r_ov = self.run_scan(d_ov)
+        self.assertEqual(r_ov["matched"], "1")
+        self.assertEqual(r_ov["compat"], "3")
+        self.assertIn("overflow", r_ov["reason"])
+
+    def test_7_resolve_user_dir_realpath_confinement(self):
+        games_root = tempfile.mkdtemp(dir=self.tmp)
+        escape_user = os.path.join(games_root, "user")
+        os.makedirs(os.path.join(escape_user, "savedata"))
+
+        game_dir = os.path.join(games_root, "BloodbornePack")
+        nested_user = os.path.join(game_dir, "mods", "pack", "user")
+        os.makedirs(os.path.join(nested_user, "savedata", "1", "CUSA03173", "SPRJ0005"))
+
+        # Must reject '../user' hint outside game_dir and instead locate 2-level nested user/savedata inside game_dir
+        p = subprocess.run(
+            [self.bin, "--resolve-user", game_dir, os.path.join(game_dir, "..", "user")],
+            capture_output=True, text=True, check=True,
+        )
+        kv = parse_kv(p.stdout)
+        self.assertEqual(kv["rc"], "1")
+        self.assertEqual(os.path.realpath(kv["out_dir"]), os.path.realpath(nested_user))
+
+        # Clean game_dir with no savedata -> falls back to <realpath(game_dir)>/user with rc=0
+        empty_game = os.path.join(games_root, "CleanGame")
+        os.makedirs(empty_game)
+        p2 = subprocess.run(
+            [self.bin, "--resolve-user", empty_game, os.path.join(empty_game, "..", "user")],
+            capture_output=True, text=True, check=True,
+        )
+        kv2 = parse_kv(p2.stdout)
+        self.assertEqual(kv2["rc"], "0")
+        self.assertEqual(os.path.realpath(kv2["out_dir"]), os.path.realpath(os.path.join(empty_game, "user")))
 
 
 if __name__ == "__main__":

@@ -8,7 +8,45 @@
 
 static uint32_t bb_round_even(double v) {
     uint32_t r = (uint32_t)(llround(v / 2.0) * 2LL);
-    return r >= 2 ? r : 2;
+    return r >= 2u ? r : 2u;
+}
+
+static uint32_t bb_round_mult4(double v) {
+    uint32_t r = (uint32_t)(llround(v / 4.0) * 4LL);
+    return r >= 4u ? r : 4u;
+}
+
+static uint32_t bb_ceil_mult4(double v) {
+    uint32_t r = (uint32_t)(ceil(v / 4.0) * 4.0);
+    return r >= 4u ? r : 4u;
+}
+
+static void BBQueryLandscapeNativePixels(uint32_t *outW, uint32_t *outH) {
+    CGSize nativeSize = CGSizeZero;
+    for (UIScene *cand in UIApplication.sharedApplication.connectedScenes) {
+        if ([cand isKindOfClass:UIWindowScene.class]) {
+            UIWindowScene *ws = (UIWindowScene *)cand;
+            if (ws.screen) {
+                nativeSize = ws.screen.nativeBounds.size;
+                if (cand.activationState == UISceneActivationStateForegroundActive) break;
+            }
+        }
+    }
+    if (nativeSize.width <= 0 || nativeSize.height <= 0) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        nativeSize = UIScreen.mainScreen.nativeBounds.size;
+#pragma clang diagnostic pop
+    }
+    if (nativeSize.width <= 0 || nativeSize.height <= 0) {
+        *outW = 2736u;
+        *outH = 1260u;
+        return;
+    }
+    double big = fmax(nativeSize.width, nativeSize.height);
+    double small = fmin(nativeSize.width, nativeSize.height);
+    *outW = bb_round_even(big);
+    *outH = bb_round_even(small);
 }
 
 static NSString *BBPresetKey(BBProfilePreset preset) {
@@ -44,20 +82,40 @@ void BBMachBoxComputeDimensions(BBProfilePreset preset,
             rw = 960; rh = 540; ow = 1920; oh = 1080;
             break;
         case BBProfilePresetRet1260:
-            rw = 1120; rh = 630; ow = 2240; oh = 1260;
+            /* 1124x632 aligns height to multiple of 4 (matches MetalFX / Gnm alignment). */
+            rw = 1124; rh = 632; ow = 2240; oh = 1260;
             break;
         case BBProfilePresetCompat540:
             rw = 640; rh = 360; ow = 960; oh = 540;
             break;
     }
     if (aspectMode == BB_MACHBOX_ASPECT_AUTO) {
-        /* 2736x1260 (iPhone Air full landscape ultrawide aspect ~2.171:1) */
-        const double ratio = 2736.0 / 1260.0;
-        ow = (preset == BBProfilePresetCompat540) ? bb_round_even((double)oh * ratio) : 2736U;
-        if (preset != BBProfilePresetCompat540) {
-            oh = 1260U;
+        uint32_t scrW = 2736u, scrH = 1260u;
+        BBQueryLandscapeNativePixels(&scrW, &scrH);
+        const double ratio = (double)scrW / (double)scrH;
+        if (preset == BBProfilePresetCompat540) {
+            oh = 540u;
+            ow = bb_round_mult4((double)oh * ratio);
+        } else {
+            ow = scrW;
+            oh = scrH;
         }
-        rw = bb_round_even((double)rh * ((double)ow / (double)oh));
+        rw = bb_round_mult4((double)rh * ((double)ow / (double)oh));
+        /* Clamp BOTH axes so MetalFX upscale ratio never exceeds hardware 3.0x limit. */
+        const uint32_t minRH = bb_ceil_mult4((double)oh / 3.0);
+        const uint32_t minRW = bb_ceil_mult4((double)ow / 3.0);
+        if (rh < minRH) {
+            rh = minRH;
+            rw = bb_round_mult4((double)rh * ((double)ow / (double)oh));
+        }
+        if (rw < minRW) {
+            rw = minRW;
+            rh = bb_round_mult4((double)rw * ((double)oh / (double)ow));
+        }
+    }
+    if (rw == 1920u && rh == 1080u) {
+        rw = 1916u;
+        rh = 1076u;
     }
     if (outRenderW) *outRenderW = rw;
     if (outRenderH) *outRenderH = rh;
@@ -73,6 +131,7 @@ void BBMachBoxLoadProfile(NSString *dataDir, BOOL highMemoryAvailable, BBMachBox
     if (!outProfile) return;
     memset(outProfile, 0, sizeof(*outProfile));
     outProfile->preset = highMemoryAvailable ? BBProfilePresetBal1080 : BBProfilePresetCompat540;
+    outProfile->cpu_mode = BBProfileCpuModeAutoJIT;
     outProfile->aspect_mode = BB_MACHBOX_ASPECT_16_9;
     outProfile->effects_mask = BB_MACHBOX_FX_CA | BB_MACHBOX_FX_MOTION_BLUR | BB_MACHBOX_FX_DOF |
                                BB_MACHBOX_FX_SSAO | BB_MACHBOX_FX_DYNAMIC_SHADOWS | BB_MACHBOX_FX_SHARPEN;
@@ -80,9 +139,21 @@ void BBMachBoxLoadProfile(NSString *dataDir, BOOL highMemoryAvailable, BBMachBox
 
     NSData *raw = dataDir.length ? [NSData dataWithContentsOfFile:BBProfilePath(dataDir)] : nil;
     NSDictionary *dict = raw ? [NSJSONSerialization JSONObjectWithData:raw options:0 error:nil] : nil;
+    BOOL isCustom = NO;
     if ([dict isKindOfClass:NSDictionary.class]) {
         if ([dict[@"preset"] isKindOfClass:NSString.class]) {
-            outProfile->preset = BBPresetFromString(dict[@"preset"], highMemoryAvailable);
+            NSString *ps = dict[@"preset"];
+            if ([ps isEqualToString:@"custom"] && highMemoryAvailable) {
+                isCustom = YES;
+            } else {
+                outProfile->preset = BBPresetFromString(ps, highMemoryAvailable);
+            }
+        }
+        if ([dict[@"cpu_mode"] isKindOfClass:NSString.class]) {
+            NSString *cm = dict[@"cpu_mode"];
+            outProfile->cpu_mode = [cm isEqualToString:@"pure_static"]
+                ? BBProfileCpuModePureStatic
+                : BBProfileCpuModeAutoJIT;
         }
         if ([dict[@"aspect_mode"] isKindOfClass:NSString.class]) {
             NSString *am = dict[@"aspect_mode"];
@@ -98,7 +169,7 @@ void BBMachBoxLoadProfile(NSString *dataDir, BOOL highMemoryAvailable, BBMachBox
     BBMachBoxComputeDimensions(outProfile->preset, outProfile->aspect_mode,
                                &outProfile->render_width, &outProfile->render_height,
                                &outProfile->output_width, &outProfile->output_height);
-    if ([dict isKindOfClass:NSDictionary.class] && highMemoryAvailable) {
+    if (isCustom) {
         uint32_t rw = [dict[@"render_width"] unsignedIntValue];
         uint32_t rh = [dict[@"render_height"] unsignedIntValue];
         uint32_t ow = [dict[@"output_width"] unsignedIntValue];
@@ -114,14 +185,12 @@ void BBMachBoxLoadProfile(NSString *dataDir, BOOL highMemoryAvailable, BBMachBox
 
 BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
     if (!dataDir.length || !profile) return NO;
-    uint32_t rw = profile->render_width, rh = profile->render_height;
-    uint32_t ow = profile->output_width, oh = profile->output_height;
-    if (rw < 320 || rh < 180 || ow < 320 || oh < 180) {
-        BBMachBoxComputeDimensions(profile->preset, profile->aspect_mode, &rw, &rh, &ow, &oh);
-    }
+    uint32_t rw = 0, rh = 0, ow = 0, oh = 0;
+    BBMachBoxComputeDimensions(profile->preset, profile->aspect_mode, &rw, &rh, &ow, &oh);
     NSDictionary *dict = @{
-        @"schema_version": @1,
+        @"schema_version": @2,
         @"preset": BBPresetKey(profile->preset),
+        @"cpu_mode": (profile->cpu_mode == BBProfileCpuModePureStatic ? @"pure_static" : @"auto_jit"),
         @"aspect_mode": (profile->aspect_mode == BB_MACHBOX_ASPECT_AUTO ? @"auto" : @"16:9"),
         @"render_width": @(rw),
         @"render_height": @(rh),
@@ -136,7 +205,7 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
 }
 
 /* ============================================================================
- * Pass-Through Overlay Window
+ * Pass-Through Overlay Window (never steals keyWindow from SDL3)
  * ============================================================================ */
 
 @interface BBMachBoxOverlayWindow : UIWindow
@@ -147,6 +216,10 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
 @end
 
 @implementation BBMachBoxOverlayWindow
+- (BOOL)canBecomeKeyWindow {
+    return NO;
+}
+
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
     if (self.panelExpanded && self.panelBackdropView) {
         return [super hitTest:point withEvent:event];
@@ -168,7 +241,7 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
 @end
 
 /* ============================================================================
- * Bloodborne HUD & Retina Panel View Controller
+ * Bloodborne HUD & Retina Control Center View Controller
  * ============================================================================ */
 
 @interface BBMachBoxOverlayViewController : UIViewController
@@ -192,7 +265,9 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
 @property (nonatomic, strong) UIView *panelCard;
 @property (nonatomic, strong) UIView *dirtyBanner;
 @property (nonatomic, strong) UILabel *statsHeaderLabel;
+@property (nonatomic, strong) UILabel *cpuFallbackLabel;
 @property (nonatomic, strong) NSMutableArray<UIButton *> *presetButtons;
+@property (nonatomic, strong) UISegmentedControl *cpuSeg;
 @property (nonatomic, strong) UISegmentedControl *aspectSeg;
 @property (nonatomic, strong) NSMutableArray<UISwitch *> *fxSwitches;
 @property (nonatomic, strong) UISwitch *touchSwitch;
@@ -230,7 +305,6 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
 - (void)buildCapsule {
     UIBlurEffect *blur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterialDark];
     UIVisualEffectView *blurView = [[UIVisualEffectView alloc] initWithEffect:blur];
-    blurView.frame = CGRectMake(0, 0, 214, 34);
     blurView.layer.cornerRadius = 17.0;
     blurView.layer.masksToBounds = YES;
     blurView.layer.borderWidth = 0.75;
@@ -238,7 +312,7 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
     self.capsuleView = blurView;
 
     CGFloat w = MAX(self.view.bounds.size.width, 400.0);
-    blurView.frame = CGRectMake(w - 230.0, 14.0, 214.0, 34.0);
+    blurView.frame = CGRectMake(w - 260.0, 14.0, 246.0, 34.0);
     blurView.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleBottomMargin;
     [self.view addSubview:blurView];
     self.overlayWindow.capsuleView = blurView;
@@ -249,15 +323,15 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
     [blurView.contentView addSubview:dot];
     self.thermalDot = dot;
 
-    UILabel *lbl = [[UILabel alloc] initWithFrame:CGRectMake(25, 0, 152, 34)];
-    lbl.font = [UIFont monospacedDigitSystemFontOfSize:11.5 weight:UIFontWeightSemibold];
+    UILabel *lbl = [[UILabel alloc] initWithFrame:CGRectMake(25, 0, 184, 34)];
+    lbl.font = [UIFont monospacedDigitSystemFontOfSize:11.0 weight:UIFontWeightSemibold];
     lbl.textColor = [UIColor colorWithWhite:0.96 alpha:1.0];
-    lbl.text = @"-- FPS · -- ms";
+    lbl.text = @"-- FPS · -- ms · STATIC";
     [blurView.contentView addSubview:lbl];
     self.capsuleLabel = lbl;
 
     UIButton *hideBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    hideBtn.frame = CGRectMake(180, 2, 30, 30);
+    hideBtn.frame = CGRectMake(212, 2, 30, 30);
     [hideBtn setImage:[UIImage systemImageNamed:@"chevron.right.2"] forState:UIControlStateNormal];
     hideBtn.tintColor = [UIColor colorWithWhite:0.75 alpha:0.9];
     [hideBtn addTarget:self action:@selector(collapseCapsule) forControlEvents:UIControlEventTouchUpInside];
@@ -349,7 +423,7 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
     [NSLayoutConstraint activateConstraints:@[
         [card.centerXAnchor constraintEqualToAnchor:backdrop.centerXAnchor],
         [card.centerYAnchor constraintEqualToAnchor:backdrop.centerYAnchor],
-        [card.widthAnchor constraintEqualToConstant:430.0],
+        [card.widthAnchor constraintEqualToConstant:436.0],
         [card.heightAnchor constraintLessThanOrEqualToAnchor:backdrop.heightAnchor multiplier:0.88],
     ]];
 
@@ -421,7 +495,7 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
         [bStack.trailingAnchor constraintEqualToAnchor:banner.trailingAnchor],
     ]];
     UILabel *bLbl = [[UILabel alloc] init];
-    bLbl.text = MCLoc(@"分辨率/比例需重启生效", @"Resolution/aspect change needs restart");
+    bLbl.text = MCLoc(@"分辨率/比例/CPU模式需重启生效", @"Settings change needs restart");
     bLbl.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightSemibold];
     bLbl.textColor = UIColor.whiteColor;
     UIButton *bBtn = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -447,11 +521,14 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
 
     /* Section A: Resolution Presets */
     [stack addArrangedSubview:[self sectionLabel:MCLoc(@"A. 视网膜分辨率与 MetalFX 超分档位", @"A. Retina Resolution & MetalFX Presets")]];
+    NSString *compatTitle = self.highMemory
+        ? MCLoc(@"高帧竞技档 · 640×360 → MetalFX 960×540", @"High-FPS 540p · 640×360 → MetalFX 960×540")
+        : MCLoc(@"兼容基准档 · 640×360 → MetalFX 960×540", @"Compat Baseline · 640×360 → MetalFX 960×540");
     NSArray<NSDictionary *> *presets = @[
         @{@"id": @(BBProfilePresetLow1080), @"title": MCLoc(@"低温省电档 · 640×360 → MetalFX 1920×1080", @"Eco 1080p · 640×360 → MetalFX 1920×1080"), @"hi": @YES},
         @{@"id": @(BBProfilePresetBal1080), @"title": MCLoc(@"高清均衡档 · 960×540 → MetalFX 1920×1080 (推荐)", @"Balanced 1080p · 960×540 → MetalFX 1920×1080 (Default)"), @"hi": @YES},
-        @{@"id": @(BBProfilePresetRet1260), @"title": MCLoc(@"视网膜点对点 · 1120×630 → MetalFX 2240×1260", @"Retina 1:1 · 1120×630 → MetalFX 2240×1260"), @"hi": @YES},
-        @{@"id": @(BBProfilePresetCompat540), @"title": MCLoc(@"兼容基准档 · 640×360 → MetalFX 960×540", @"Compat Baseline · 640×360 → MetalFX 960×540"), @"hi": @NO},
+        @{@"id": @(BBProfilePresetRet1260), @"title": MCLoc(@"视网膜点对点 · 1124×632 → MetalFX 2240×1260", @"Retina 1:1 · 1124×632 → MetalFX 2240×1260"), @"hi": @YES},
+        @{@"id": @(BBProfilePresetCompat540), @"title": compatTitle, @"hi": @NO},
     ];
     for (NSDictionary *p in presets) {
         UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -486,15 +563,32 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
         [stack addArrangedSubview:warn];
     }
 
-    /* Section B: Aspect Ratio */
-    [stack addArrangedSubview:[self sectionLabel:MCLoc(@"B. 画面比例", @"B. Aspect Ratio")]];
+    /* Section B: Aspect Ratio & CPU Acceleration */
+    [stack addArrangedSubview:[self sectionLabel:MCLoc(@"B. 画面比例与 CPU 加速模式", @"B. Aspect Ratio & CPU Acceleration")]];
     UISegmentedControl *seg = [[UISegmentedControl alloc] initWithItems:@[
         MCLoc(@"16:9 标准（居中黑边）", @"16:9 Standard"),
-        MCLoc(@"全屏超宽（2736×1260）", @"Full Ultrawide (2736×1260)"),
+        MCLoc(@"全屏超宽（适配屏幕）", @"Full Ultrawide"),
     ]];
     [seg addTarget:self action:@selector(onAspectChanged:) forControlEvents:UIControlEventValueChanged];
     [stack addArrangedSubview:seg];
     self.aspectSeg = seg;
+
+    UISegmentedControl *cpuSeg = [[UISegmentedControl alloc] initWithItems:@[
+        MCLoc(@"自动无感混合 JIT（推荐）", @"Auto Hybrid JIT"),
+        MCLoc(@"强制纯静态免 JIT", @"Force Pure Static"),
+    ]];
+    [cpuSeg addTarget:self action:@selector(onCpuModeChanged:) forControlEvents:UIControlEventValueChanged];
+    [stack addArrangedSubview:cpuSeg];
+    self.cpuSeg = cpuSeg;
+
+    UILabel *fbLbl = [[UILabel alloc] init];
+    fbLbl.text = MCLoc(@"未检测到调试挂载，已自动静默回退纯静态运行", @"No JIT debugger attachment detected; running silently in Pure Static mode");
+    fbLbl.font = [UIFont systemFontOfSize:11.0];
+    fbLbl.textColor = [UIColor colorWithRed:0.96 green:0.78 blue:0.32 alpha:1.0];
+    fbLbl.numberOfLines = 0;
+    fbLbl.hidden = YES;
+    [stack addArrangedSubview:fbLbl];
+    self.cpuFallbackLabel = fbLbl;
 
     /* Section C: Live Effects */
     [stack addArrangedSubview:[self sectionLabel:MCLoc(@"C. 画面特效实时热开关（免重启）", @"C. Live Post-Processing Effects (Instant)")]];
@@ -606,13 +700,15 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
         b.configuration = cfg;
     }
     self.aspectSeg.selectedSegmentIndex = (self.editedProfile.aspect_mode == BB_MACHBOX_ASPECT_AUTO) ? 1 : 0;
+    self.cpuSeg.selectedSegmentIndex = (self.editedProfile.cpu_mode == BBProfileCpuModePureStatic) ? 1 : 0;
     for (UISwitch *sw in self.fxSwitches) {
         sw.on = ((self.editedProfile.effects_mask & (uint32_t)sw.tag) != 0);
     }
     self.touchSwitch.on = (self.editedProfile.touch_controls != 0);
 
     BOOL dirty = (self.editedProfile.preset != self.activeProfile.preset ||
-                  self.editedProfile.aspect_mode != self.activeProfile.aspect_mode);
+                  self.editedProfile.aspect_mode != self.activeProfile.aspect_mode ||
+                  self.editedProfile.cpu_mode != self.activeProfile.cpu_mode);
     self.dirtyBanner.hidden = !dirty;
 }
 
@@ -644,6 +740,13 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
     BBMachBoxComputeDimensions(next.preset, next.aspect_mode,
                                &next.render_width, &next.render_height,
                                &next.output_width, &next.output_height);
+    self.editedProfile = next;
+    [self syncPanelUI];
+}
+
+- (void)onCpuModeChanged:(UISegmentedControl *)seg {
+    BBMachBoxProfile next = self.editedProfile;
+    next.cpu_mode = (seg.selectedSegmentIndex == 1) ? BBProfileCpuModePureStatic : BBProfileCpuModeAutoJIT;
     self.editedProfile = next;
     [self syncPanelUI];
 }
@@ -713,11 +816,12 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
     memset(&tel, 0, sizeof(tel));
     tel.struct_size = sizeof(tel);
     int rc = self.telemetryFn ? self.telemetryFn(&tel) : -1;
+    const char *cpuTag = (rc == 0 && tel.cpu_jit_active) ? "JIT" : "STATIC";
     if (rc == 0 && tel.fps > 0.01f) {
-        self.capsuleLabel.text = [NSString stringWithFormat:@"%.1f FPS · %.1f ms", tel.fps, tel.frame_ms_p50];
+        self.capsuleLabel.text = [NSString stringWithFormat:@"%.1f FPS · %.0f ms · %s", tel.fps, tel.frame_ms_p50, cpuTag];
     } else {
-        self.capsuleLabel.text = [NSString stringWithFormat:@"%ux%u · MetalFX",
-                                  self.activeProfile.output_width, self.activeProfile.output_height];
+        self.capsuleLabel.text = [NSString stringWithFormat:@"%ux%u · %s",
+                                  self.activeProfile.output_width, self.activeProfile.output_height, cpuTag];
     }
 
     NSProcessInfoThermalState ts = NSProcessInfo.processInfo.thermalState;
@@ -739,19 +843,27 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
     uint32_t rh = tel.render_height ? tel.render_height : self.activeProfile.render_height;
     uint32_t ow = tel.output_width ? tel.output_width : self.activeProfile.output_width;
     uint32_t oh = tel.output_height ? tel.output_height : self.activeProfile.output_height;
+    NSString *cpuLine = (rc == 0 && tel.cpu_jit_active)
+        ? [NSString stringWithFormat:@"CPU: HYBRID JIT (%u blks, %u KiB) | Trans %u/s",
+           tel.jit_blocks, tel.jit_pool_used_kb, tel.translator_calls_per_sec]
+        : [NSString stringWithFormat:@"CPU: STATIC | Trans %u/s", tel.translator_calls_per_sec];
     self.statsHeaderLabel.text = [NSString stringWithFormat:
         @"Render %ux%u → MetalFX %ux%u | Metal %u MiB\n"
-        @"FPS %.1f | p50 %.1f ms | p95 %.1f ms | Thermal %s",
-        rw, rh, ow, oh, tel.metal_allocated_mb, tel.fps, tel.frame_ms_p50, tel.frame_ms_p95, tsStr];
+        @"FPS %.1f | p50 %.1f ms | p95 %.1f ms | Thermal %s\n%@",
+        rw, rh, ow, oh, tel.metal_allocated_mb, tel.fps, tel.frame_ms_p50, tel.frame_ms_p95, tsStr, cpuLine];
 
-    /* Optional automated smoke verification under BB_HUD_SMOKE=1 */
+    BOOL autoJitFellBack = (self.activeProfile.cpu_mode == BBProfileCpuModeAutoJIT && rc == 0 && !tel.cpu_jit_active);
+    self.cpuFallbackLabel.hidden = !autoJitFellBack;
+
+    /* Automated HUD & fallback verification under BB_HUD_SMOKE=1 */
     const char *smoke = getenv("BB_HUD_SMOKE");
     if (smoke && smoke[0] == '1' && !self.smokeTriggered) {
         self.smokeTicks++;
         if ((rc == 0 && tel.fps > 1.0f && self.smokeTicks >= 6) || self.smokeTicks >= 20) {
             self.smokeTriggered = YES;
-            fprintf(stderr, "[BB_HUD_SMOKE] capsule fps=%.1f p50=%.2f p95=%.2f metal=%uMiB res=%ux%u->%ux%u\n",
-                    tel.fps, tel.frame_ms_p50, tel.frame_ms_p95, tel.metal_allocated_mb, rw, rh, ow, oh);
+            fprintf(stderr, "[BB_HUD_SMOKE] capsule fps=%.1f p50=%.2f p95=%.2f metal=%uMiB res=%ux%u->%ux%u cpu=%s fallbackNotice=%d\n",
+                    tel.fps, tel.frame_ms_p50, tel.frame_ms_p95, tel.metal_allocated_mb,
+                    rw, rh, ow, oh, cpuTag, autoJitFellBack ? 1 : 0);
             fflush(stderr);
             [self runSmokeSequence];
         }
@@ -783,7 +895,7 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
             fprintf(stderr, "[BB_HUD_SMOKE] f1_menu_toggled rc=%d\n", mrc);
             fflush(stderr);
             [weakSelf closePanel];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 fprintf(stderr, "[BB_HUD_SMOKE] triggering_clean_exit\n");
                 fflush(stderr);
                 if (weakSelf.exitHandler) weakSelf.exitHandler();
@@ -866,17 +978,21 @@ void BBMachBoxPresentProfileSheet(UIViewController *presenter,
     __block BBMachBoxProfile prof;
     BBMachBoxLoadProfile(dataDir, highMemoryAvailable, &prof);
 
-    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:MCLoc(@"《血源诅咒》视网膜画质预设", @"Bloodborne Retina Profile")
-                                                                   message:[NSString stringWithFormat:@"%ux%u → MetalFX %ux%u (%@)",
+    UIAlertController *sheet = [UIAlertController alertControllerWithTitle:MCLoc(@"《血源诅咒》视网膜与 CPU 预设", @"Bloodborne Retina & CPU Profile")
+                                                                   message:[NSString stringWithFormat:@"%ux%u → MetalFX %ux%u (%@, %@)",
                                                                             prof.render_width, prof.render_height,
                                                                             prof.output_width, prof.output_height,
-                                                                            prof.aspect_mode == BB_MACHBOX_ASPECT_AUTO ? @"21:9/Full" : @"16:9"]
+                                                                            prof.aspect_mode == BB_MACHBOX_ASPECT_AUTO ? @"Ultrawide" : @"16:9",
+                                                                            prof.cpu_mode == BBProfileCpuModePureStatic ? @"Pure Static" : @"Auto Hybrid JIT"]
                                                             preferredStyle:UIAlertControllerStyleActionSheet];
+    NSString *compatOpt = highMemoryAvailable
+        ? MCLoc(@"高帧竞技 · 640×360 → 960×540", @"High-FPS · 640×360 → 960×540")
+        : MCLoc(@"兼容基准 · 640×360 → 960×540", @"Compat · 640×360 → 960×540");
     NSArray<NSDictionary *> *opts = @[
         @{@"p": @(BBProfilePresetLow1080), @"t": MCLoc(@"低温省电 · 640×360 → 1920×1080", @"Eco · 640×360 → 1920×1080"), @"hi": @YES},
         @{@"p": @(BBProfilePresetBal1080), @"t": MCLoc(@"高清均衡 · 960×540 → 1920×1080", @"Balanced · 960×540 → 1920×1080"), @"hi": @YES},
-        @{@"p": @(BBProfilePresetRet1260), @"t": MCLoc(@"视网膜 1:1 · 1120×630 → 2240×1260", @"Retina 1:1 · 1120×630 → 2240×1260"), @"hi": @YES},
-        @{@"p": @(BBProfilePresetCompat540), @"t": MCLoc(@"兼容基准 · 640×360 → 960×540", @"Compat · 640×360 → 960×540"), @"hi": @NO},
+        @{@"p": @(BBProfilePresetRet1260), @"t": MCLoc(@"视网膜 1:1 · 1124×632 → 2240×1260", @"Retina 1:1 · 1124×632 → 2240×1260"), @"hi": @YES},
+        @{@"p": @(BBProfilePresetCompat540), @"t": compatOpt, @"hi": @NO},
     ];
     for (NSDictionary *o in opts) {
         if ([o[@"hi"] boolValue] && !highMemoryAvailable) continue;
@@ -895,7 +1011,7 @@ void BBMachBoxPresentProfileSheet(UIViewController *presenter,
     }
     NSString *aspectTitle = (prof.aspect_mode == BB_MACHBOX_ASPECT_AUTO)
         ? MCLoc(@"切换画面比例 → 16:9 标准", @"Switch Aspect → 16:9 Standard")
-        : MCLoc(@"切换画面比例 → 全屏超宽 2736×1260", @"Switch Aspect → Full Ultrawide 2736×1260");
+        : MCLoc(@"切换画面比例 → 全屏超宽", @"Switch Aspect → Full Ultrawide");
     [sheet addAction:[UIAlertAction actionWithTitle:aspectTitle style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
         prof.aspect_mode = (prof.aspect_mode == BB_MACHBOX_ASPECT_AUTO) ? BB_MACHBOX_ASPECT_16_9 : BB_MACHBOX_ASPECT_AUTO;
         BBMachBoxComputeDimensions(prof.preset, prof.aspect_mode,
@@ -904,7 +1020,17 @@ void BBMachBoxPresentProfileSheet(UIViewController *presenter,
         BBMachBoxSaveProfile(dataDir, &prof);
         if (onSaved) onSaved();
     }]];
-    [sheet addAction:[UIAlertAction actionWithTitle:MCLoc(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    NSString *cpuTitle = (prof.cpu_mode == BBProfileCpuModePureStatic)
+        ? MCLoc(@"切换 CPU 模式 → 自动无感混合 JIT", @"Switch CPU → Auto Hybrid JIT")
+        : MCLoc(@"切换 CPU 模式 → 强制纯静态免 JIT", @"Switch CPU → Force Pure Static");
+    [sheet addAction:[UIAlertAction actionWithTitle:cpuTitle style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+        prof.cpu_mode = (prof.cpu_mode == BBProfileCpuModePureStatic)
+            ? BBProfileCpuModeAutoJIT
+            : BBProfileCpuModePureStatic;
+        BBMachBoxSaveProfile(dataDir, &prof);
+        if (onSaved) onSaved();
+    }]];
+    [sheet addAction:[UIAlertAction actionWithTitle:MCLoc(@"取消", @"Cancel") style:UIControlStateNormal == 0 ? UIAlertActionStyleCancel : UIAlertActionStyleCancel handler:nil]];
     if (sheet.popoverPresentationController) {
         sheet.popoverPresentationController.sourceView = presenter.view;
         sheet.popoverPresentationController.sourceRect = CGRectMake(CGRectGetMidX(presenter.view.bounds), CGRectGetMidY(presenter.view.bounds), 1, 1);

@@ -22,7 +22,7 @@ static const char *const BB_SUPPORTED_109_SHA256 =
 
 static const char *const BB_WHITELIST_TITLE_IDS[] = {
     "CUSA00900", "CUSA00207", "CUSA00208", "CUSA00209", "CUSA00299",
-    "CUSA01363", "CUSA03014", "CUSA03023", "CUSA03173"
+    "CUSA01363", "CUSA03014", "CUSA03023", "CUSA03173", "CUSA03179"
 };
 
 static uint16_t rd_u16(const uint8_t *p) {
@@ -354,8 +354,9 @@ static BBEbootCompat compute_eboot_image_sha256(const char *eboot_path,
             uint64_t s_off = rd_u64(segbuf + 8);
             uint64_t s_sz = rd_u64(segbuf + 16);
             uint64_t s_mem = rd_u64(segbuf + 24);
+            uint64_t s_end = 0;
             unsigned idx = (unsigned)((flags >> 20) & 4095U);
-            if (s_sz != s_mem || s_off > fsize || s_sz > fsize - s_off) {
+            if (s_sz != s_mem || __builtin_add_overflow(s_off, s_sz, &s_end) || s_end > fsize) {
                 free(self_segs);
                 close(fd);
                 snprintf(reason_out, reason_cap, "invalid SELF segment layout");
@@ -364,6 +365,12 @@ static BBEbootCompat compute_eboot_image_sha256(const char *eboot_path,
             /* Temporarily store ph index in elf_off, resolved after reading phdrs. */
             self_segs[self_seg_count++] = (BBSelfSeg){(uint64_t)idx, s_off, s_sz};
         }
+        if (self_seg_count == 0) {
+            free(self_segs);
+            close(fd);
+            snprintf(reason_out, reason_cap, "encrypted retail SELF with no plaintext 0x800 segments");
+            return BB_EBOOT_ENCRYPTED_OR_INVALID;
+        }
     } else {
         close(fd);
         snprintf(reason_out, reason_cap, "unknown eboot.bin magic (expected ELF or PS4 FSELF)");
@@ -371,7 +378,9 @@ static BBEbootCompat compute_eboot_image_sha256(const char *eboot_path,
     }
 
     uint8_t ehdr[64];
-    if (elf_base + 64 > fsize || pread_exact(fd, ehdr, 64, elf_base) != 0 ||
+    uint64_t ehdr_end = 0;
+    if (__builtin_add_overflow(elf_base, 64ULL, &ehdr_end) || ehdr_end > fsize ||
+        pread_exact(fd, ehdr, 64, elf_base) != 0 ||
         memcmp(ehdr, "\x7f" "ELF\x02\x01\x01", 7) != 0 || rd_u16(ehdr + 18) != 62) {
         free(self_segs);
         close(fd);
@@ -383,8 +392,11 @@ static BBEbootCompat compute_eboot_image_sha256(const char *eboot_path,
     uint64_t phoff = rd_u64(ehdr + 32);
     unsigned phentsize = rd_u16(ehdr + 54);
     unsigned phnum = rd_u16(ehdr + 56);
+    uint64_t ph_abs_start = 0, ph_abs_end = 0;
     if (phentsize != 56 || phnum == 0 || phnum >= 256 ||
-        elf_base + phoff + (uint64_t)phnum * 56ULL > fsize) {
+        __builtin_add_overflow(elf_base, phoff, &ph_abs_start) ||
+        __builtin_add_overflow(ph_abs_start, (uint64_t)phnum * 56ULL, &ph_abs_end) ||
+        ph_abs_end > fsize) {
         free(self_segs);
         close(fd);
         snprintf(reason_out, reason_cap, "unsupported ELF program headers");
@@ -394,7 +406,7 @@ static BBEbootCompat compute_eboot_image_sha256(const char *eboot_path,
     BBPhdr ph[256];
     uint8_t pbuf[56];
     for (unsigned i = 0; i < phnum; ++i) {
-        if (pread_exact(fd, pbuf, 56, elf_base + phoff + (uint64_t)i * 56ULL) != 0) {
+        if (pread_exact(fd, pbuf, 56, ph_abs_start + (uint64_t)i * 56ULL) != 0) {
             free(self_segs);
             close(fd);
             snprintf(reason_out, reason_cap, "failed reading ELF program headers");
@@ -428,17 +440,22 @@ static BBEbootCompat compute_eboot_image_sha256(const char *eboot_path,
     for (unsigned i = 0; i < phnum; ++i) {
         /* PT_LOAD = 1, PT_SCE_RELRO = 0x61000010 */
         if (ph[i].type == 1U || ph[i].type == 0x61000010U) {
-            if (ph[i].filesz > ph[i].memsz) {
+            uint64_t v_end = 0, f_end = 0, entry_next = 0;
+            if (ph[i].filesz > ph[i].memsz ||
+                __builtin_add_overflow(ph[i].vaddr, ph[i].memsz, &v_end) ||
+                __builtin_add_overflow(ph[i].offset, ph[i].filesz, &f_end) ||
+                (!is_self && f_end > fsize)) {
                 free(self_segs);
                 close(fd);
-                snprintf(reason_out, reason_cap, "segment filesz exceeds memsz");
+                snprintf(reason_out, reason_cap, "integer overflow or out-of-bounds ELF segment");
                 return BB_EBOOT_ENCRYPTED_OR_INVALID;
             }
             loads[load_count++] = ph[i];
-            if (ph[i].vaddr + ph[i].memsz > image_size) {
-                image_size = ph[i].vaddr + ph[i].memsz;
+            if (v_end > image_size) {
+                image_size = v_end;
             }
-            if (ph[i].vaddr <= entry && entry + 1ULL <= ph[i].vaddr + ph[i].memsz) {
+            if (!__builtin_add_overflow(entry, 1ULL, &entry_next) &&
+                ph[i].vaddr <= entry && entry_next <= v_end) {
                 entry_mapped = 1;
             }
         }
@@ -689,4 +706,84 @@ int bb_fingerprint_scan_dir(const char *game_root_dir, BBFingerprintResult *out)
 
     verify_eboot_layer4_with_cache(out->app0_dir, out);
     return 1;
+}
+
+static int path_is_within_root(const char *candidate, const char *real_root,
+                               char *real_out, size_t real_cap) {
+    char tmp[PATH_MAX];
+    if (!candidate || !*candidate || !real_root || !*real_root) return 0;
+    if (!realpath(candidate, tmp) || !is_dir_path(tmp)) return 0;
+    size_t rlen = strlen(real_root);
+    if (strcmp(tmp, real_root) != 0) {
+        if (strncmp(tmp, real_root, rlen) != 0) return 0;
+        if (real_root[rlen - 1] != '/' && tmp[rlen] != '/') return 0;
+    }
+    if (real_out && real_cap > 0) {
+        if ((size_t)snprintf(real_out, real_cap, "%s", tmp) >= real_cap) return 0;
+    }
+    return 1;
+}
+
+static int find_user_dir_depth3(const char *dir, const char *real_root, int depth,
+                                char *out_dir, size_t out_cap) {
+    if (!dir || depth > BB_SCAN_MAX_DEPTH) return 0;
+
+    char udir[2048], sdir[2048], real_u[PATH_MAX];
+    if (path_join2(udir, sizeof(udir), dir, "user") == 0 &&
+        path_is_within_root(udir, real_root, real_u, sizeof(real_u)) &&
+        path_join2(sdir, sizeof(sdir), real_u, "savedata") == 0 &&
+        is_dir_path(sdir)) {
+        if ((size_t)snprintf(out_dir, out_cap, "%s", real_u) < out_cap) {
+            return 1;
+        }
+    }
+
+    if (depth >= BB_SCAN_MAX_DEPTH) return 0;
+    DIR *dp = opendir(dir);
+    if (!dp) return 0;
+    struct dirent *de;
+    while ((de = readdir(dp)) != NULL) {
+        if (is_pruned_dirname(de->d_name)) continue;
+        char child[2048];
+        if (path_join2(child, sizeof(child), dir, de->d_name) == 0 && is_dir_path(child)) {
+            if (find_user_dir_depth3(child, real_root, depth + 1, out_dir, out_cap)) {
+                closedir(dp);
+                return 1;
+            }
+        }
+    }
+    closedir(dp);
+    return 0;
+}
+
+int bb_fingerprint_resolve_user_dir(const char *data_dir,
+                                    const char *hint_user_dir,
+                                    char *out_dir,
+                                    size_t out_cap) {
+    if (!data_dir || !*data_dir || !out_dir || out_cap == 0) return -1;
+    out_dir[0] = '\0';
+
+    char real_root[PATH_MAX];
+    if (!realpath(data_dir, real_root) || !is_dir_path(real_root)) return -1;
+
+    if (hint_user_dir && *hint_user_dir) {
+        char real_hint[PATH_MAX], sdir[2048];
+        if (path_is_within_root(hint_user_dir, real_root, real_hint, sizeof(real_hint)) &&
+            path_join2(sdir, sizeof(sdir), real_hint, "savedata") == 0 &&
+            is_dir_path(sdir)) {
+            if ((size_t)snprintf(out_dir, out_cap, "%s", real_hint) < out_cap) {
+                return 1;
+            }
+        }
+    }
+
+    if (find_user_dir_depth3(real_root, real_root, 0, out_dir, out_cap)) {
+        return 1;
+    }
+
+    if (path_join2(out_dir, out_cap, real_root, "user") != 0) {
+        out_dir[0] = '\0';
+        return -1;
+    }
+    return 0;
 }

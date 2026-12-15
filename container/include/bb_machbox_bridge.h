@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define BB_MACHBOX_ABI_VERSION 2u
+#define BB_MACHBOX_ABI_VERSION 3u
 
 #define BB_MACHBOX_OK               0
 #define BB_MACHBOX_ERR_INVALID_ARG -1
@@ -69,6 +69,9 @@ struct bb_machbox_launch_config {
     int32_t show_native_fps;       /* 0 -> hidden under MachBox HUD (default), >0 -> show */
     uint32_t initial_effects_valid;/* 1 -> apply initial_effects_mask to bbport.ini at boot */
     uint32_t initial_effects_mask; /* bitmask of BB_MACHBOX_FX_* */
+
+    /* ABI v3 extension */
+    uint32_t cpu_jit_mode;         /* 0 -> pure static (BB_CPU_JIT=0), 1 -> hybrid JIT when CS_DEBUGGED */
 };
 
 struct bb_machbox_telemetry {
@@ -84,6 +87,12 @@ struct bb_machbox_telemetry {
     uint32_t output_height;
     int32_t thermal_state; /* 0 nominal, 1 fair, 2 serious, 3 critical, -1 unknown */
     float die_temp_c;
+
+    /* ABI v3 telemetry extensions */
+    int32_t cpu_jit_active;          /* 1 if bbcpu arm64 JIT active, 0 if pure static/interp */
+    uint32_t jit_blocks;             /* translated arm64 JIT blocks */
+    uint32_t jit_pool_used_kb;       /* committed JIT pool KiB */
+    uint32_t translator_calls_per_sec; /* recomp -> translator calls/s */
 };
 
 struct bb_machbox_effects_config {
@@ -112,6 +121,9 @@ int bb_machbox_get_telemetry(struct bb_machbox_telemetry *out);
 int bb_machbox_set_live_effects(const struct bb_machbox_effects_config *fx);
 int bb_machbox_send_action(int action);
 
+/* ABI v3: Pre-allocate & validate iOS TXM dual-mapped JIT pool (clamped [4, 32] MiB). */
+int bb_machbox_prepare_jit_pool(uint32_t pool_mb, uint64_t *out_rx, uint64_t *out_rw, uint64_t *out_size);
+
 typedef uint32_t (*bb_machbox_abi_version_fn)(void);
 typedef int (*bb_machbox_check_early_va_fn)(uint64_t *out_base, uint64_t *out_size);
 typedef int (*bb_machbox_preload_recomp_fn)(const char *recomp_dylib_realpath, char *err_buf, size_t err_len);
@@ -119,6 +131,7 @@ typedef int (*bb_machbox_start_game_fn)(const struct bb_machbox_launch_config *c
 typedef int (*bb_machbox_get_telemetry_fn)(struct bb_machbox_telemetry *out);
 typedef int (*bb_machbox_set_live_effects_fn)(const struct bb_machbox_effects_config *fx);
 typedef int (*bb_machbox_send_action_fn)(int action);
+typedef int (*bb_machbox_prepare_jit_pool_fn)(uint32_t pool_mb, uint64_t *out_rx, uint64_t *out_rw, uint64_t *out_size);
 
 #ifdef __cplusplus
 }

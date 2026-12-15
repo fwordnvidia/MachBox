@@ -49,6 +49,14 @@ int bb_fingerprint_parse_param_sfo(const char *sfo_path,
                                    char *title, size_t title_cap,
                                    char *app_ver, size_t app_ver_cap);
 
+/* Resolve and realpath-confine the PS4 'user' directory inside data_dir.
+ * Returns 1 if an existing user/savedata directory was found inside data_dir,
+ * 0 if falling back to <realpath(data_dir)>/user, or -1 if data_dir is invalid. */
+int bb_fingerprint_resolve_user_dir(const char *data_dir,
+                                    const char *hint_user_dir,
+                                    char *out_dir,
+                                    size_t out_cap);
+
 #ifdef __cplusplus
 }
 #endif

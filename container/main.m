@@ -73,6 +73,7 @@ static bb_machbox_start_game_fn gBBStartGameFn = NULL;
 static bb_machbox_get_telemetry_fn gBBTelemetryFn = NULL;
 static bb_machbox_set_live_effects_fn gBBSetEffectsFn = NULL;
 static bb_machbox_send_action_fn gBBSendActionFn = NULL;
+static bb_machbox_prepare_jit_pool_fn gBBPrepareJitPoolFn = NULL;
 static struct bb_machbox_launch_config gBBLaunchConfig;
 static BBMachBoxProfile gBBActiveProfile;
 static BOOL gBBHighMemAvailable = NO;
@@ -5438,6 +5439,41 @@ static void MCFinishMadeiraLaunchAfterJitReady(UIViewController *presenter) {
 
     (void)options;
 }
+- (void)launchResolvedBBGameOnScene:(nullable UIWindowScene *)ws {
+    int rc = gBBStartGameFn(&gBBLaunchConfig);
+    fprintf(stderr, "[BOOT_MODE_BB] bb_machbox_start_game returned %d (cpu_jit_mode=%u)\n",
+            rc, (unsigned)gBBLaunchConfig.cpu_jit_mode);
+    fflush(stderr);
+    if (rc != BB_MACHBOX_OK) {
+        const char *home = getenv("HOME");
+        MCRecordBlackboxWithTicket(home ? home : ".",
+                                   MB_STAGE_04_ENGINE_DLOPEN_OK,
+                                   &gBootTicket, 0, 0, false,
+                                   "bb_machbox_start_game failed");
+        return;
+    }
+    if (!ws) return;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [[BBMachBoxHUDController shared] attachToWindowScene:ws
+                                                     dataDir:@(gBBDataDirBuf)
+                                         highMemoryAvailable:gBBHighMemAvailable
+                                               activeProfile:&gBBActiveProfile
+                                                 telemetryFn:gBBTelemetryFn
+                                                setEffectsFn:gBBSetEffectsFn
+                                                sendActionFn:gBBSendActionFn
+                                              restartHandler:^{
+            MCBBLifecycleCallback(BB_MACHBOX_EVENT_RESTART, 0, NULL);
+            fflush(NULL);
+            _exit(0);
+        }
+                                                 exitHandler:^{
+            MCBBLifecycleCallback(BB_MACHBOX_EVENT_EXIT, 0, NULL);
+            fflush(NULL);
+            _exit(0);
+        }];
+    });
+}
+
 - (void)sceneDidBecomeActive:(UIScene *)scene {
     if (gBootMode == BOOT_MODE_BB) {
         static bool sBBGameLaunched = false;
@@ -5445,36 +5481,71 @@ static void MCFinishMadeiraLaunchAfterJitReady(UIViewController *presenter) {
             sBBGameLaunched = true;
             UIWindowScene *ws = [scene isKindOfClass:UIWindowScene.class] ? (UIWindowScene *)scene : nil;
             dispatch_async(dispatch_get_main_queue(), ^{
-                int rc = gBBStartGameFn(&gBBLaunchConfig);
-                fprintf(stderr, "[BOOT_MODE_BB] bb_machbox_start_game returned %d\n", rc);
-                fflush(stderr);
-                if (rc != BB_MACHBOX_OK) {
-                    const char *home = getenv("HOME");
-                    MCRecordBlackboxWithTicket(home ? home : ".",
-                                               MB_STAGE_04_ENGINE_DLOPEN_OK,
-                                               &gBootTicket, 0, 0, false,
-                                               "bb_machbox_start_game failed");
-                } else if (ws) {
-                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                        [[BBMachBoxHUDController shared] attachToWindowScene:ws
-                                                                     dataDir:@(gBBDataDirBuf)
-                                                         highMemoryAvailable:gBBHighMemAvailable
-                                                               activeProfile:&gBBActiveProfile
-                                                                 telemetryFn:gBBTelemetryFn
-                                                                setEffectsFn:gBBSetEffectsFn
-                                                                sendActionFn:gBBSendActionFn
-                                                              restartHandler:^{
-                            MCBBLifecycleCallback(BB_MACHBOX_EVENT_RESTART, 0, NULL);
-                            fflush(NULL);
-                            _exit(0);
-                        }
-                                                                 exitHandler:^{
-                            MCBBLifecycleCallback(BB_MACHBOX_EVENT_EXIT, 0, NULL);
-                            fflush(NULL);
-                            _exit(0);
-                        }];
-                    });
+                const char *envCpuJit = getenv("BB_CPU_JIT");
+                BOOL forceStatic = (envCpuJit && envCpuJit[0] == '0') ||
+                                   (gBBActiveProfile.cpu_mode == BBProfileCpuModePureStatic &&
+                                    !(envCpuJit && envCpuJit[0] == '1'));
+                if (forceStatic) {
+                    gBBLaunchConfig.cpu_jit_mode = 0;
+                    fprintf(stderr, "[BOOT_MODE_BB] CPU mode=STATIC (forced/profile)\n");
+                    fflush(stderr);
+                    [self launchResolvedBBGameOnScene:ws];
+                    return;
                 }
+
+                if (machbox_is_jit_enabled()) {
+                    uint64_t rx = 0, rw = 0, psz = 0;
+                    int prc = gBBPrepareJitPoolFn ? gBBPrepareJitPoolFn(16u, &rx, &rw, &psz) : -1;
+                    gBBLaunchConfig.cpu_jit_mode = (prc == 0) ? 1u : 0u;
+                    fprintf(stderr,
+                            "[BOOT_MODE_BB] CS_DEBUGGED=1 jit_pool rc=%d rx=0x%llx rw=0x%llx size=%lluMiB cpu_jit_mode=%u\n",
+                            prc, (unsigned long long)rx, (unsigned long long)rw,
+                            (unsigned long long)(psz >> 20), (unsigned)gBBLaunchConfig.cpu_jit_mode);
+                    fflush(stderr);
+                    [self launchResolvedBBGameOnScene:ws];
+                    return;
+                }
+
+                BOOL canTryBuiltin = MCBuiltinJITHelperIsEmbedded() && (MCKeychainLoadJitPairingData().length > 0);
+                if (!canTryBuiltin) {
+                    gBBLaunchConfig.cpu_jit_mode = 0;
+                    fprintf(stderr, "[BOOT_MODE_BB] auto_jit: no pairing/helper, silent fallback to STATIC\n");
+                    fflush(stderr);
+                    [self launchResolvedBBGameOnScene:ws];
+                    return;
+                }
+
+                const char *timeoutEnv = getenv("BB_JIT_HANDSHAKE_TIMEOUT_MS");
+                int timeoutMs = (timeoutEnv && atoi(timeoutEnv) > 0) ? atoi(timeoutEnv) : 1800;
+                if (timeoutMs > 5000) timeoutMs = 5000;
+                __block BOOL started = NO;
+                void (^finishHandshake)(const char *reason) = ^(const char *reason) {
+                    if (started) return;
+                    started = YES;
+                    if (machbox_is_jit_enabled()) {
+                        uint64_t rx = 0, rw = 0, psz = 0;
+                        int prc = gBBPrepareJitPoolFn ? gBBPrepareJitPoolFn(16u, &rx, &rw, &psz) : -1;
+                        gBBLaunchConfig.cpu_jit_mode = (prc == 0) ? 1u : 0u;
+                        fprintf(stderr,
+                                "[BOOT_MODE_BB] auto_jit handshake OK (%s) pool_rc=%d rx=0x%llx size=%lluMiB\n",
+                                reason, prc, (unsigned long long)rx, (unsigned long long)(psz >> 20));
+                    } else {
+                        gBBLaunchConfig.cpu_jit_mode = 0;
+                        fprintf(stderr, "[BOOT_MODE_BB] auto_jit silent fallback to STATIC (%s)\n", reason);
+                    }
+                    fflush(stderr);
+                    [self launchResolvedBBGameOnScene:ws];
+                };
+
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeoutMs * NSEC_PER_MSEC),
+                               dispatch_get_main_queue(), ^{
+                    finishHandshake("timeout");
+                });
+                [[MCBuiltinJITManager shared] enableJITForCurrentProcessWithStatus:nil
+                                                                        completion:^(BOOL ok, NSString *msg) {
+                    (void)ok;
+                    finishHandshake(msg ? msg.UTF8String : "done");
+                }];
             });
         } else if (sBBGameLaunched && gBootGameActive) {
             const char *home = getenv("HOME");
@@ -5717,6 +5788,7 @@ int main(int argc, char *argv[]) {
                 gBBTelemetryFn = (bb_machbox_get_telemetry_fn)dlsym(gBBEngineHandle, "bb_machbox_get_telemetry");
                 gBBSetEffectsFn = (bb_machbox_set_live_effects_fn)dlsym(gBBEngineHandle, "bb_machbox_set_live_effects");
                 gBBSendActionFn = (bb_machbox_send_action_fn)dlsym(gBBEngineHandle, "bb_machbox_send_action");
+                gBBPrepareJitPoolFn = (bb_machbox_prepare_jit_pool_fn)dlsym(gBBEngineHandle, "bb_machbox_prepare_jit_pool");
 
                 uint32_t abiVer = abiFn ? abiFn() : 0;
                 uint64_t vaBase = 0, vaSize = 0;
@@ -5737,7 +5809,7 @@ int main(int argc, char *argv[]) {
                                  (unsigned long long)vaBase, (unsigned long long)(vaSize >> 20),
                                  availBytes >> 20);
 
-                if ((abiVer != BB_MACHBOX_ABI_VERSION && abiVer != 1u) || vaRc != BB_MACHBOX_OK || !preloadFn || !gBBStartGameFn) {
+                if (abiVer < 1u || abiVer > BB_MACHBOX_ABI_VERSION || vaRc != BB_MACHBOX_OK || !preloadFn || !gBBStartGameFn) {
                     snprintf(gBBEarlyBootErr, sizeof(gBBEarlyBootErr),
                              "BB early VA/ABI check failed (abi=%u vaRc=%d vaBase=0x%llx vaSize=%lluMiB)",
                              (unsigned)abiVer, vaRc, (unsigned long long)vaBase, (unsigned long long)(vaSize >> 20));
@@ -5900,15 +5972,8 @@ int main(int argc, char *argv[]) {
                     snprintf(gBBGameDirBuf, sizeof(gBBGameDirBuf), "%s", gBBDataDirBuf);
                 }
             }
-            snprintf(gBBUserDirBuf, sizeof(gBBUserDirBuf), "%s/user", gBBDataDirBuf);
-            char rootSave[PATH_MAX];
-            snprintf(rootSave, sizeof(rootSave), "%s/savedata", gBBUserDirBuf);
-            if (access(rootSave, F_OK) != 0) {
-                char altUser[PATH_MAX];
-                snprintf(altUser, sizeof(altUser), "%s/../user/savedata", gBBGameDirBuf);
-                if (access(altUser, F_OK) == 0) {
-                    snprintf(gBBUserDirBuf, sizeof(gBBUserDirBuf), "%s/../user", gBBGameDirBuf);
-                }
+            if (bb_fingerprint_resolve_user_dir(gBBDataDirBuf, NULL, gBBUserDirBuf, sizeof(gBBUserDirBuf)) < 0) {
+                snprintf(gBBUserDirBuf, sizeof(gBBUserDirBuf), "%s/user", gBBDataDirBuf);
             }
             char xmlCand[PATH_MAX];
             snprintf(xmlCand, sizeof(xmlCand), "%s/Documents/Runners/Bloodborne/Bloodborne.xml", home);
@@ -5949,6 +6014,7 @@ int main(int argc, char *argv[]) {
             gBBLaunchConfig.show_native_fps = 0;
             gBBLaunchConfig.initial_effects_valid = 1;
             gBBLaunchConfig.initial_effects_mask = gBBActiveProfile.effects_mask;
+            gBBLaunchConfig.cpu_jit_mode = (gBBActiveProfile.cpu_mode == BBProfileCpuModeAutoJIT) ? 1u : 0u;
 
             gBootGameActive = true;
             MCSaveMarkGameSessionStarted(@(gBootTicket.game_id));
