@@ -2355,3 +2355,219 @@ fn download_rejects_symlink_traversal_resumes_readonly_and_drains_rapid_cancel_r
         assert_eq!(&fs::read(td.path.join(rel)).unwrap(), payload);
     }
 }
+
+#[test]
+fn via_qr_and_via_credentials_exact_protobuf_tags() {
+    use machbox_core::steam::proto::{
+        encode_begin_auth_credentials_req, encode_begin_auth_qr_req, ProtoReader,
+    };
+
+    let qr_bytes = encode_begin_auth_qr_req("MachBox iOS");
+    let mut qr_r = ProtoReader::new(&qr_bytes);
+    let mut qr_fields = Vec::new();
+    let mut qr_details = Vec::new();
+    while let Some((num, val)) = qr_r.next_field().unwrap() {
+        qr_fields.push(num);
+        match num {
+            1 => assert_eq!(val.as_str().unwrap(), "MachBox iOS"),
+            2 => assert_eq!(val.as_u32().unwrap(), 1),
+            3 => {
+                let mut dr = ProtoReader::new(val.as_bytes().unwrap());
+                while let Some((dn, dv)) = dr.next_field().unwrap() {
+                    qr_details.push((dn, dv.as_u64(), dv.as_str()));
+                }
+            }
+            4 => assert_eq!(val.as_str().unwrap(), "Client"),
+            other => panic!("unexpected ViaQR field {other}"),
+        }
+    }
+    assert_eq!(qr_fields, vec![1, 2, 3, 4]);
+    assert_eq!(qr_details.len(), 4);
+    assert_eq!(qr_details[0].0, 1);
+    assert_eq!(qr_details[0].2.as_deref(), Some("MachBox iOS"));
+    assert_eq!((qr_details[1].0, qr_details[1].1), (2, Some(1)));
+    assert_eq!((qr_details[2].0, qr_details[2].1), (3, Some(16)));
+    assert_eq!((qr_details[3].0, qr_details[3].1), (4, Some(1)));
+
+    let cred_bytes = encode_begin_auth_credentials_req("MachBox iOS", "alice", "encpw", 123456);
+    let mut cr = ProtoReader::new(&cred_bytes);
+    let mut cred_fields = Vec::new();
+    let mut cred_details = Vec::new();
+    while let Some((num, val)) = cr.next_field().unwrap() {
+        cred_fields.push(num);
+        match num {
+            1 => assert_eq!(val.as_str().unwrap(), "MachBox iOS"),
+            2 => assert_eq!(val.as_str().unwrap(), "alice"),
+            3 => assert_eq!(val.as_str().unwrap(), "encpw"),
+            4 => assert_eq!(val.as_u64().unwrap(), 123456),
+            5 => assert_eq!(val.as_u64().unwrap(), 1),
+            6 => assert_eq!(val.as_u32().unwrap(), 1),
+            7 => assert_eq!(val.as_u32().unwrap(), 1),
+            8 => assert_eq!(val.as_str().unwrap(), "Client"),
+            9 => {
+                let mut dr = ProtoReader::new(val.as_bytes().unwrap());
+                while let Some((dn, dv)) = dr.next_field().unwrap() {
+                    cred_details.push((dn, dv.as_u64()));
+                }
+            }
+            other => panic!("unexpected ViaCredentials field {other}"),
+        }
+    }
+    assert_eq!(cred_fields, vec![1, 2, 3, 4, 5, 6, 7, 8, 9]);
+    assert_eq!(cred_details.iter().map(|d| (d.0, d.1)).collect::<Vec<_>>(), vec![
+        (1, None),
+        (2, Some(1)),
+        (3, Some(16)),
+        (4, Some(1)),
+    ]);
+}
+
+#[test]
+fn filter_international_cm_hosts_and_reject_steamchina_qr_url() {
+    use machbox_core::steam::auth::start_qr_login;
+    use machbox_core::steam::cm::filter_international_cm_hosts;
+    use machbox_core::steam::proto::BeginAuthViaQrResponse;
+
+    let filtered = filter_international_cm_hosts(vec![
+        "cmp1-sha2.steamchina.com:443".to_string(),
+        "ext1-pvg1.steamserver.net:443".to_string(),
+        "cmp2-sha1.steamserver.net:443".to_string(),
+        "cmp1-tyo1.steamserver.net:443".to_string(),
+        "cmp1-sea1.steamserver.net:443".to_string(),
+    ]);
+    assert_eq!(
+        filtered,
+        vec![
+            "cmp1-tyo1.steamserver.net:443".to_string(),
+            "cmp1-sea1.steamserver.net:443".to_string(),
+        ]
+    );
+
+    struct SingleQrMockAuth(Vec<u8>);
+    impl AuthApiTransport for SingleQrMockAuth {
+        fn call_service<'a>(
+            &'a self,
+            _interface_method: &'a str,
+            _use_post: bool,
+            _input_protobuf: &'a [u8],
+        ) -> AuthBoxFuture<'a, Result<Vec<u8>, SteamError>> {
+            let bytes = self.0.clone();
+            Box::pin(async move { Ok(bytes) })
+        }
+    }
+
+    let china_qr = BeginAuthViaQrResponse {
+        client_id: 2727004476507452432,
+        challenge_url: "https://store.steamchina.com/login/qr/abc".to_string(),
+        request_id: vec![1, 2, 3, 4],
+        interval: 5.0,
+        allowed_confirmations: Vec::new(),
+    };
+    let mock = SingleQrMockAuth(china_qr.encode());
+    let rt = shared_runtime().unwrap();
+    let err = rt.block_on(start_qr_login(&mock)).unwrap_err();
+    assert!(err.to_string().contains("Steam China"), "got {err}");
+}
+
+#[test]
+fn consecutive_poll_new_client_id_above_2_pow_53_rotates_losslessly() {
+    use machbox_core::steam::auth::{poll_qr_login, start_qr_login, CredentialsLoginRequest};
+    use machbox_core::steam::proto::{BeginAuthViaQrResponse, PollAuthStatusResponse};
+    use std::sync::{Arc, Mutex as StdMutex};
+
+    struct CheckingPollAuth {
+        seen_client_ids: Arc<StdMutex<Vec<u64>>>,
+        step: Arc<StdMutex<usize>>,
+    }
+    impl AuthApiTransport for CheckingPollAuth {
+        fn call_service<'a>(
+            &'a self,
+            interface_method: &'a str,
+            _use_post: bool,
+            input_protobuf: &'a [u8],
+        ) -> AuthBoxFuture<'a, Result<Vec<u8>, SteamError>> {
+            Box::pin(async move {
+                if interface_method.contains("BeginAuthSessionViaQR") {
+                    return Ok(BeginAuthViaQrResponse {
+                        client_id: 9_007_199_254_740_995, // > 2^53
+                        challenge_url: "https://s.team/q/1/9007199254740995".to_string(),
+                        request_id: vec![9, 8, 7],
+                        interval: 2.5,
+                        allowed_confirmations: Vec::new(),
+                    }
+                    .encode());
+                }
+                let mut r = ProtoReader::new(input_protobuf);
+                let mut req_cid = 0u64;
+                while let Some((n, v)) = r.next_field()? {
+                    if n == 1 {
+                        req_cid = v.as_u64().unwrap_or(0);
+                    }
+                }
+                self.seen_client_ids.lock().unwrap().push(req_cid);
+                let mut st = self.step.lock().unwrap();
+                *st += 1;
+                let (new_cid, new_url) = if *st == 1 {
+                    (9_007_199_254_741_2345u64, "https://s.team/q/1/rot1")
+                } else {
+                    (9_007_199_254_749_9999u64, "https://s.team/q/1/rot2")
+                };
+                Ok(PollAuthStatusResponse {
+                    new_client_id: new_cid,
+                    new_challenge_url: new_url.to_string(),
+                    had_remote_interaction: *st >= 2,
+                    ..Default::default()
+                }
+                .encode())
+            })
+        }
+    }
+
+    let seen = Arc::new(StdMutex::new(Vec::new()));
+    let mock = CheckingPollAuth {
+        seen_client_ids: seen.clone(),
+        step: Arc::new(StdMutex::new(0)),
+    };
+    let rt = shared_runtime().unwrap();
+    let ch = rt.block_on(start_qr_login(&mock)).unwrap();
+    assert_eq!(ch.client_id, 9_007_199_254_740_995);
+
+    let p1 = rt
+        .block_on(poll_qr_login(&mock, ch.client_id, &ch.request_id))
+        .unwrap();
+    assert_eq!(p1.new_client_id, Some(9_007_199_254_741_2345));
+    let p2 = rt
+        .block_on(poll_qr_login(&mock, p1.new_client_id.unwrap(), &ch.request_id))
+        .unwrap();
+    assert_eq!(p2.new_client_id, Some(9_007_199_254_749_9999));
+    assert!(p2.had_remote_interaction);
+    assert_eq!(
+        *seen.lock().unwrap(),
+        vec![9_007_199_254_740_995, 9_007_199_254_741_2345]
+    );
+
+    let cred_json = r#"{"account_name":"a","password":"b","client_id":"90071992547412345","steam_id":"76561198012345679"}"#;
+    let parsed: CredentialsLoginRequest = serde_json::from_str(cred_json).unwrap();
+    assert_eq!(parsed.client_id, Some(9_007_199_254_741_2345));
+    assert_eq!(parsed.steam_id, Some(76561198012345679));
+}
+
+#[test]
+#[ignore]
+fn live_international_qr_start_and_poll_probe() {
+    use machbox_core::steam::cm::probe_live_international_qr_and_poll;
+
+    let rt = shared_runtime().unwrap();
+    let report = rt.block_on(probe_live_international_qr_and_poll()).unwrap();
+    println!(
+        "[LIVE_INTL_QR] endpoint={} client_id={} challenge_url={} poll_status={} poll_eresult=1 rotated_cid={:?}",
+        report.endpoint,
+        report.client_id,
+        report.challenge_url,
+        report.poll_status,
+        report.poll_rotated_client_id
+    );
+    assert!(report.challenge_url.starts_with("https://s.team/q/1/"));
+    assert!(!report.challenge_url.contains("steamchina.com"));
+    assert_eq!(report.poll_status, "pending");
+}

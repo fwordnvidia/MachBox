@@ -1176,7 +1176,7 @@ __attribute__((visibility("default"))) int NSApplicationMain(int argc, const cha
 
 // MARK: UIKit side
 
-@interface ShimViewController : UIViewController
+@interface ShimViewController : GCEventViewController
 @end
 // USB HID keyboard usage -> macOS virtual key code (kVK_*).
 static int ShimMacKeyCode(long hid) {
@@ -1229,7 +1229,15 @@ static NSUInteger ShimMacModifiers(UIKeyModifierFlags f) {
 - (BOOL)prefersStatusBarHidden { return YES; }
 - (BOOL)prefersHomeIndicatorAutoHidden { return YES; }
 - (BOOL)canBecomeFirstResponder { return YES; }
-- (void)viewDidAppear:(BOOL)animated { [super viewDidAppear:animated]; [self becomeFirstResponder]; }
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.controllerUserInteractionEnabled = NO;
+}
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    self.controllerUserInteractionEnabled = NO;
+    [self becomeFirstResponder];
+}
 - (void)sendPresses:(NSSet<UIPress *> *)presses down:(BOOL)down {
     for (UIPress *press in presses) {
         UIKey *key = press.key;

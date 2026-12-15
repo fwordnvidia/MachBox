@@ -605,10 +605,34 @@ impl BeginAuthViaCredentialsResponse {
     }
 }
 
+pub fn is_steam_china_endpoint(endpoint: &str) -> bool {
+    let host_port = endpoint.trim().to_ascii_lowercase();
+    let host = host_port.split(':').next().unwrap_or("");
+    if host.is_empty() {
+        return false;
+    }
+    if host.contains("steamchina") {
+        return true;
+    }
+    let prefixes = [
+        "cmp1-sha", "cmp2-sha", "ext1-sha", "ext2-sha",
+        "cmp1-pvg", "cmp2-pvg", "ext1-pvg", "ext2-pvg",
+        "ext1-can", "ext2-can", "cmp1-can", "cmp2-can",
+        "ext1-tsn", "ext2-tsn", "cmp1-tsn", "cmp2-tsn",
+        "ext1-bjs", "ext2-bjs", "cmp1-bjs", "cmp2-bjs",
+    ];
+    prefixes.iter().any(|p| host.starts_with(p))
+}
+
+pub fn is_steam_china_challenge_url(url: &str) -> bool {
+    url.trim().to_ascii_lowercase().contains("steamchina.com")
+}
+
 pub fn encode_begin_auth_qr_req(device_name: &str) -> Vec<u8> {
     let mut details = ProtoWriter::new();
     details.write_string(1, device_name); // device_friendly_name
     details.write_uint32_always(2, 1); // platform_type: SteamClient
+    details.write_int32_always(3, 16); // os_type: Win10 (positive EOSType)
     details.write_uint32(4, 1); // gaming_device_type
 
     let mut w = ProtoWriter::new();
@@ -641,6 +665,7 @@ pub fn encode_begin_auth_credentials_req(
     let mut details = ProtoWriter::new();
     details.write_string(1, device_name); // device_friendly_name
     details.write_uint32_always(2, 1); // platform_type: k_EAuthTokenPlatformType_SteamClient
+    details.write_int32_always(3, 16); // os_type: Win10 (positive EOSType)
     details.write_uint32(4, 1); // gaming_device_type
 
     let mut w = ProtoWriter::new();

@@ -489,21 +489,21 @@ class RealDeviceFixesV040Test(unittest.TestCase):
         self.assertNotIn("MCGameKeyboardField", hud_m)
         self.assertIn("MCGameKeyboardField *kf", main_m)
 
-    def test_jit_autostop_vpn_and_zero_exit_deadlock(self) -> None:
+    def test_jit_autostop_vpn_removed_and_zero_exit_deadlock(self) -> None:
+        jit_h = _read("container/builtin_jit.h")
         jit_m = _read("container/builtin_jit.m")
-        hud_m = _read("container/unified_hud.m")
 
-        self.assertIn("stopLoopbackVPNAfterJITActivationWithCompletion:", jit_m)
-        self.assertIn("NETunnelProviderManager", jit_m)
-        self.assertIn("NEVPNManager", jit_m)
-        self.assertIn("stopVPNTunnel", jit_m)
-        self.assertIn("MCBuiltinJITVerifyCSDebuggedPersistsAfterVpnStop", jit_m)
-        self.assertIn("MCStopVPNManagerDisablingOnDemand", jit_m)
-        self.assertIn("MCPrepareVPNManagerForJITActivation", jit_m)
-        self.assertIn("mgr.onDemandEnabled = NO;", jit_m)
-        self.assertIn("mc_saveToPreferencesWithCompletionHandler:", jit_m)
-        self.assertIn("mc_stopVPNTunnel", jit_m)
-        self.assertIn("ensureLoopbackVPNReadyForJITActivationWithCompletion:", jit_m)
+        for removed_tok in (
+            "stopLoopbackVPNAfterJITActivationWithCompletion:",
+            "ensureLoopbackVPNReadyForJITActivationWithCompletion:",
+            "MCStopVPNManagerDisablingOnDemand",
+            "MCPrepareVPNManagerForJITActivation",
+            "MCBuiltinJITVerifyCSDebuggedPersistsAfterVpnStop",
+            "stopVPNTunnel",
+            "mgr.onDemandEnabled = NO;",
+        ):
+            self.assertNotIn(removed_tok, jit_h)
+            self.assertNotIn(removed_tok, jit_m)
 
         # Steam errors on preflight/download must NOT call logoutTapped or wipe Keychain
         steam_ui = _read("container/steam_store_ui.m")

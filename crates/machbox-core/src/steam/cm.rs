@@ -17,22 +17,47 @@ use tokio::sync::Mutex;
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::Message;
 
-use super::auth::{parse_jwt_claims, resolve_session_steam_id, SteamSession};
+use super::auth::{parse_jwt_claims, resolve_session_steam_id, AuthApiTransport, SteamSession};
 use super::manifest::{parse_depot_manifest, parse_pics_appinfo_vdf, DepotManifest, PicsAppInfo};
 use super::proto::{
     decode_client_logon_resp, decode_get_cdn_auth_token_resp, decode_get_depot_key_resp,
     decode_get_manifest_request_code_resp, decode_pics_access_token_resp,
     decode_pics_product_info_vdf, encode_client_logon, encode_client_logon_with_options,
     encode_get_cdn_auth_token_req, encode_get_depot_key_req, encode_get_manifest_request_code_req,
-    encode_pics_access_token_req, encode_pics_product_info_req, unpack_cmsg_multi,
-    BeginAuthViaQrResponse, ClientLogonOptions, CMsgProtoBufHeader, ProtoPacket, ANON_STEAM_ID,
-    EMSG_CLIENT_GET_DEPOT_KEY, EMSG_CLIENT_GET_DEPOT_KEY_RESP, EMSG_CLIENT_LOGON,
-    EMSG_CLIENT_LOGON_RESPONSE, EMSG_CLIENT_PICS_ACCESS_TOKEN_REQ,
+    encode_pics_access_token_req, encode_pics_product_info_req, is_steam_china_endpoint,
+    unpack_cmsg_multi, BeginAuthViaQrResponse, ClientLogonOptions, CMsgProtoBufHeader,
+    ProtoPacket, ANON_STEAM_ID, EMSG_CLIENT_GET_DEPOT_KEY, EMSG_CLIENT_GET_DEPOT_KEY_RESP,
+    EMSG_CLIENT_LOGON, EMSG_CLIENT_LOGON_RESPONSE, EMSG_CLIENT_PICS_ACCESS_TOKEN_REQ,
     EMSG_CLIENT_PICS_ACCESS_TOKEN_RESP, EMSG_CLIENT_PICS_PRODUCT_INFO_REQ,
     EMSG_CLIENT_PICS_PRODUCT_INFO_RESP, EMSG_MULTI, EMSG_SERVICE_METHOD_CALL_FROM_CLIENT,
     EMSG_SERVICE_METHOD_RESPONSE,
 };
 use super::SteamError;
+
+const FALLBACK_INTERNATIONAL_CM_HOSTS: &[&str] = &[
+    "cmp1-tyo1.steamserver.net:443",
+    "cmp2-tyo1.steamserver.net:443",
+    "cmp1-sea1.steamserver.net:443",
+    "cmp1-iad1.steamserver.net:443",
+    "cmp1-fra1.steamserver.net:443",
+    "cmp1-sin1.steamserver.net:443",
+];
+
+/// Filters out Steam China (`steamchina` / CN mainland) CM hosts so auth & PICS
+/// always route through international Steam WebSocket endpoints.
+pub fn filter_international_cm_hosts(hosts: Vec<String>) -> Vec<String> {
+    let mut out = Vec::new();
+    for h in hosts {
+        let trimmed = h.trim().to_string();
+        if trimmed.is_empty() || is_steam_china_endpoint(&trimmed) {
+            continue;
+        }
+        if !out.iter().any(|x: &String| x.eq_ignore_ascii_case(&trimmed)) {
+            out.push(trimmed);
+        }
+    }
+    out
+}
 
 const CM_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 const CM_POOL_TTL: Duration = Duration::from_secs(300);
@@ -485,50 +510,58 @@ impl LiveSteamCmBackend {
         }
     }
 
+    async fn http_get_bytes_with_clients(&self, cand_url: &str, label: &str) -> Result<Vec<u8>, SteamError> {
+        let mut last_err = format!("{label} failed: no HTTP client");
+        let prefer_proxy = super::has_env_proxy() && cand_url.contains("api.steampowered.com");
+        let ordered: Vec<&(&'static str, reqwest::Client)> = if prefer_proxy {
+            let mut v: Vec<_> = self.http_clients.iter().filter(|(m, _)| *m == "env_proxy").collect();
+            v.extend(self.http_clients.iter().filter(|(m, _)| *m != "env_proxy"));
+            v
+        } else {
+            self.http_clients.iter().collect()
+        };
+        for (mode, client) in ordered {
+            match client.get(cand_url).send().await {
+                Ok(resp) => {
+                    let status = resp.status();
+                    if !status.is_success() {
+                        if status.is_server_error() || status.as_u16() == 429 {
+                            last_err = format!("{label} ({mode}) HTTP {status}");
+                            continue;
+                        }
+                        return Err(SteamError::Network(format!("{label} HTTP {status}")));
+                    }
+                    match resp.bytes().await {
+                        Ok(b) => return Ok(b.to_vec()),
+                        Err(e) => {
+                            last_err = format!(
+                                "{label} ({mode}) body read failed: {}",
+                                super::format_reqwest_error(&e)
+                            );
+                        }
+                    }
+                }
+                Err(e) => {
+                    last_err = format!(
+                        "{label} ({mode}) failed: {}",
+                        super::format_reqwest_error(&e)
+                    );
+                }
+            }
+        }
+        Err(SteamError::Network(last_err))
+    }
+
     async fn http_get_bytes(&self, url: &str, label: &str) -> Result<Vec<u8>, SteamError> {
         let candidate_urls: Vec<String> = match super::steam_api_fallback_url(url) {
             Some(alt) => vec![url.to_string(), alt],
             None => vec![url.to_string()],
         };
-
-        let mut last_err = format!("{label} failed: no HTTP client");
+        let mut last_err = format!("{label} failed: no URL candidates");
         for cand_url in &candidate_urls {
-            let prefer_proxy = super::has_env_proxy() && cand_url.contains("api.steampowered.com");
-            let ordered: Vec<&(&'static str, reqwest::Client)> = if prefer_proxy {
-                let mut v: Vec<_> = self.http_clients.iter().filter(|(m, _)| *m == "env_proxy").collect();
-                v.extend(self.http_clients.iter().filter(|(m, _)| *m != "env_proxy"));
-                v
-            } else {
-                self.http_clients.iter().collect()
-            };
-            for (mode, client) in ordered {
-                match client.get(cand_url).send().await {
-                    Ok(resp) => {
-                        let status = resp.status();
-                        if !status.is_success() {
-                            if status.is_server_error() || status.as_u16() == 429 {
-                                last_err = format!("{label} ({mode}) HTTP {status}");
-                                continue;
-                            }
-                            return Err(SteamError::Network(format!("{label} HTTP {status}")));
-                        }
-                        match resp.bytes().await {
-                            Ok(b) => return Ok(b.to_vec()),
-                            Err(e) => {
-                                last_err = format!(
-                                    "{label} ({mode}) body read failed: {}",
-                                    super::format_reqwest_error(&e)
-                                );
-                            }
-                        }
-                    }
-                    Err(e) => {
-                        last_err = format!(
-                            "{label} ({mode}) failed: {}",
-                            super::format_reqwest_error(&e)
-                        );
-                    }
-                }
+            match self.http_get_bytes_with_clients(cand_url, label).await {
+                Ok(bytes) => return Ok(bytes),
+                Err(e) => last_err = e.to_string(),
             }
         }
         Err(SteamError::Network(last_err))
@@ -541,23 +574,29 @@ impl LiveSteamCmBackend {
     }
 
     async fn get_cm_hosts(&self) -> Result<Vec<String>, SteamError> {
-        let url = "https://api.steampowered.com/ISteamDirectory/GetCMListForConnect/v1/?cmtype=websockets&maxcount=5";
-        let val = self.http_get_json(url, "GetCMListForConnect").await?;
-
-        let list = val
-            .get("response")
-            .and_then(|r| r.get("serverlist"))
-            .and_then(|s| s.as_array())
-            .ok_or_else(|| SteamError::Protocol("GetCMListForConnect missing serverlist".to_string()))?;
-
-        let hosts: Vec<String> = list
-            .iter()
-            .filter_map(|item| item.get("endpoint").and_then(|e| e.as_str()).map(|s| s.to_string()))
-            .collect();
-        if hosts.is_empty() {
-            return Err(SteamError::Network("no Steam CM websocket servers returned".to_string()));
+        let url = "https://api.steampowered.com/ISteamDirectory/GetCMListForConnect/v1/?cmtype=websockets&maxcount=12";
+        let mut filtered = Vec::new();
+        if let Ok(bytes) = self.http_get_bytes_with_clients(url, "GetCMListForConnect").await {
+            if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
+                if let Some(list) = val
+                    .get("response")
+                    .and_then(|r| r.get("serverlist"))
+                    .and_then(|s| s.as_array())
+                {
+                    let raw: Vec<String> = list
+                        .iter()
+                        .filter_map(|item| item.get("endpoint").and_then(|e| e.as_str()).map(|s| s.to_string()))
+                        .collect();
+                    filtered = filter_international_cm_hosts(raw);
+                }
+            }
         }
-        Ok(hosts)
+        for &fb in FALLBACK_INTERNATIONAL_CM_HOSTS {
+            if !filtered.iter().any(|h| h.eq_ignore_ascii_case(fb)) {
+                filtered.push(fb.to_string());
+            }
+        }
+        Ok(filtered)
     }
 
     /// Public read-only CM WebSocket directory query.
@@ -1317,4 +1356,293 @@ impl SteamBackend for LiveSteamCmBackend {
             Ok(out)
         })
     }
+}
+
+fn interface_method_to_cm_job_name(interface_method: &str) -> String {
+    let mut parts = interface_method.split('/');
+    let iface = parts.next().unwrap_or("");
+    let method = parts.next().unwrap_or("");
+    let ver = parts.next().unwrap_or("v1").strip_prefix('v').unwrap_or("1");
+    let short_iface = iface
+        .strip_prefix('I')
+        .unwrap_or(iface)
+        .strip_suffix("Service")
+        .unwrap_or_else(|| iface.strip_prefix('I').unwrap_or(iface));
+    format!("{short_iface}.{method}#{ver}")
+}
+
+struct CmAnonConn {
+    ws: WsStream,
+    endpoint: String,
+    steam_id: u64,
+    client_session_id: i32,
+    job_seq: u64,
+    last_used: Instant,
+}
+
+/// Persistent anonymous international CM WebSocket transport for `IAuthenticationService`
+/// RPCs (`BeginAuthSessionViaQR#1`, `PollAuthSessionStatus#1`, credentials & 2FA).
+/// Keeps QR start and all subsequent polls pinned to the same international CM session
+/// without routing through Steam China WebAPI (`store.steamchina.com`).
+pub struct CmAuthTransport {
+    backend_helper: LiveSteamCmBackend,
+    conn: Mutex<Option<CmAnonConn>>,
+    rotate_offset: AtomicU32,
+}
+
+static SHARED_CM_AUTH_TRANSPORT: OnceLock<Arc<CmAuthTransport>> = OnceLock::new();
+
+impl CmAuthTransport {
+    pub fn new() -> Result<Self, SteamError> {
+        Ok(Self {
+            backend_helper: LiveSteamCmBackend::new(SteamSession::default())?,
+            conn: Mutex::new(None),
+            rotate_offset: AtomicU32::new(0),
+        })
+    }
+
+    pub fn shared() -> Result<Arc<Self>, SteamError> {
+        if let Some(existing) = SHARED_CM_AUTH_TRANSPORT.get() {
+            return Ok(Arc::clone(existing));
+        }
+        let created = Arc::new(Self::new()?);
+        let _ = SHARED_CM_AUTH_TRANSPORT.set(Arc::clone(&created));
+        Ok(Arc::clone(SHARED_CM_AUTH_TRANSPORT.get().expect("cm auth transport")))
+    }
+
+    pub async fn reset_connection(&self) {
+        self.rotate_offset.fetch_add(1, Ordering::Relaxed);
+        let mut guard = self.conn.lock().await;
+        if let Some(mut c) = guard.take() {
+            let _ = c.ws.close(None).await;
+        }
+    }
+
+    pub async fn current_endpoint(&self) -> Option<String> {
+        let guard = self.conn.lock().await;
+        guard.as_ref().map(|c| c.endpoint.clone())
+    }
+
+    async fn connect_anon(&self) -> Result<CmAnonConn, SteamError> {
+        let mut hosts = self.backend_helper.get_cm_hosts().await?;
+        if !hosts.is_empty() {
+            let off = (self.rotate_offset.load(Ordering::Relaxed) as usize) % hosts.len();
+            hosts.rotate_left(off);
+        }
+        let connector = LiveSteamCmBackend::build_rustls_connector()?;
+        let mut last_err = "no international CM hosts reachable".to_string();
+
+        for endpoint in &hosts {
+            let (host, port) = if let Some((h, p)) = endpoint.split_once(':') {
+                (h.to_string(), p.parse::<u16>().unwrap_or(443))
+            } else {
+                (endpoint.clone(), 443)
+            };
+
+            let Ok(Ok(tcp)) =
+                tokio::time::timeout(Duration::from_secs(6), TcpStream::connect((host.as_str(), port)))
+                    .await
+            else {
+                last_err = format!("TCP connect failed to {endpoint}");
+                continue;
+            };
+            let Ok(server_name) = rustls::pki_types::ServerName::try_from(host.clone()) else {
+                continue;
+            };
+            let Ok(Ok(tls)) =
+                tokio::time::timeout(Duration::from_secs(6), connector.connect(server_name, tcp)).await
+            else {
+                last_err = format!("TLS handshake failed to {endpoint}");
+                continue;
+            };
+            let ws_url = format!("wss://{endpoint}/cmsocket/");
+            let Ok(Ok((mut ws, _))) =
+                tokio::time::timeout(Duration::from_secs(6), tokio_tungstenite::client_async(ws_url, tls))
+                    .await
+            else {
+                last_err = format!("WebSocket upgrade failed to {endpoint}");
+                continue;
+            };
+
+            let logon_pkt = ProtoPacket {
+                emsg: EMSG_CLIENT_LOGON,
+                header: CMsgProtoBufHeader {
+                    steamid: ANON_STEAM_ID,
+                    client_sessionid: 0,
+                    ..Default::default()
+                },
+                body: encode_client_logon("", ""),
+            };
+            if ws.send(Message::Binary(logon_pkt.encode().into())).await.is_err() {
+                last_err = format!("anonymous ClientLogon send failed on {endpoint}");
+                continue;
+            }
+
+            let Ok(Ok(logon_resp)) = tokio::time::timeout(
+                Duration::from_secs(10),
+                LiveSteamCmBackend::wait_for_emsg(&mut ws, EMSG_CLIENT_LOGON_RESPONSE, None),
+            )
+            .await
+            else {
+                last_err = format!("anonymous ClientLogon timed out on {endpoint}");
+                continue;
+            };
+
+            let Ok((eresult, _hb, assigned_id)) = decode_client_logon_resp(&logon_resp.body) else {
+                last_err = format!("anonymous ClientLogon decode error on {endpoint}");
+                continue;
+            };
+            if eresult != 1 {
+                let _ = ws.close(None).await;
+                last_err = format!("anonymous ClientLogon rejected on {endpoint} (EResult={eresult})");
+                continue;
+            }
+
+            let steam_id = if assigned_id != 0 {
+                assigned_id
+            } else {
+                logon_resp.header.steamid
+            };
+            return Ok(CmAnonConn {
+                ws,
+                endpoint: endpoint.clone(),
+                steam_id,
+                client_session_id: logon_resp.header.client_sessionid,
+                job_seq: 1,
+                last_used: Instant::now(),
+            });
+        }
+
+        Err(SteamError::Network(last_err))
+    }
+}
+
+impl AuthApiTransport for CmAuthTransport {
+    fn call_service<'a>(
+        &'a self,
+        interface_method: &'a str,
+        _use_post: bool,
+        input_protobuf: &'a [u8],
+    ) -> BoxFuture<'a, Result<Vec<u8>, SteamError>> {
+        Box::pin(async move {
+            let job_name = interface_method_to_cm_job_name(interface_method);
+            let mut guard = self.conn.lock().await;
+            for attempt in 0..2 {
+                if let Some(ref mut existing) = *guard {
+                    if existing.last_used.elapsed() >= CM_IDLE_TIMEOUT {
+                        let _ = existing.ws.close(None).await;
+                        *guard = None;
+                    }
+                }
+                if guard.is_none() {
+                    *guard = Some(self.connect_anon().await?);
+                }
+                let state = guard.as_mut().expect("anon CM state");
+                state.last_used = Instant::now();
+                let job_id = state.job_seq;
+                state.job_seq += 1;
+
+                let pkt = ProtoPacket {
+                    emsg: EMSG_SERVICE_METHOD_CALL_FROM_CLIENT,
+                    header: CMsgProtoBufHeader {
+                        steamid: state.steam_id,
+                        client_sessionid: state.client_session_id,
+                        jobid_source: job_id,
+                        target_job_name: job_name.clone(),
+                        ..Default::default()
+                    },
+                    body: input_protobuf.to_vec(),
+                };
+                if let Err(e) = state.ws.send(Message::Binary(pkt.encode().into())).await {
+                    *guard = None;
+                    self.rotate_offset.fetch_add(1, Ordering::Relaxed);
+                    if attempt == 0 {
+                        continue;
+                    }
+                    return Err(SteamError::Network(format!("Steam CM auth send failed: {e}")));
+                }
+
+                match tokio::time::timeout(
+                    Duration::from_secs(12),
+                    LiveSteamCmBackend::wait_for_emsg(
+                        &mut state.ws,
+                        EMSG_SERVICE_METHOD_RESPONSE,
+                        Some(job_id),
+                    ),
+                )
+                .await
+                {
+                    Ok(Ok(resp)) => {
+                        state.last_used = Instant::now();
+                        let eresult = resp.header.eresult;
+                        if eresult != 0 && eresult != 1 {
+                            return match eresult {
+                                5 => Err(SteamError::AuthRequired(
+                                    "invalid account credentials or guard code (EResult=5)".to_string(),
+                                )),
+                                18 => Err(SteamError::AuthRequired(
+                                    "account not found on selected region (EResult=18)".to_string(),
+                                )),
+                                27 | 42 => Err(SteamError::AuthRequired(format!(
+                                    "auth session expired (EResult={eresult})"
+                                ))),
+                                84 => Err(SteamError::Network(
+                                    "Steam auth rate limited (EResult=84)".to_string(),
+                                )),
+                                _ => Err(SteamError::AuthRequired(format!(
+                                    "Steam CM {job_name} rejected (EResult={eresult})"
+                                ))),
+                            };
+                        }
+                        return Ok(resp.body);
+                    }
+                    Ok(Err(e)) => {
+                        *guard = None;
+                        self.rotate_offset.fetch_add(1, Ordering::Relaxed);
+                        if attempt == 0 && matches!(e, SteamError::Network(_)) {
+                            continue;
+                        }
+                        return Err(e);
+                    }
+                    Err(_) => {
+                        *guard = None;
+                        self.rotate_offset.fetch_add(1, Ordering::Relaxed);
+                        if attempt == 0 {
+                            continue;
+                        }
+                        return Err(SteamError::Network(format!(
+                            "Steam CM auth {job_name} timed out"
+                        )));
+                    }
+                }
+            }
+            Err(SteamError::Network(format!(
+                "Steam CM auth {job_name} retries exhausted"
+            )))
+        })
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveInternationalQrReport {
+    pub endpoint: String,
+    pub client_id: u64,
+    pub challenge_url: String,
+    pub poll_status: String,
+    pub poll_rotated_client_id: Option<u64>,
+}
+
+/// Read-only live international QR challenge + first poll probe over `CmAuthTransport`.
+pub async fn probe_live_international_qr_and_poll() -> Result<LiveInternationalQrReport, SteamError> {
+    let cm = CmAuthTransport::new()?;
+    let qr = super::auth::start_qr_login(&cm).await?;
+    let endpoint = cm.current_endpoint().await.unwrap_or_default();
+    let poll = super::auth::poll_qr_login(&cm, qr.client_id, &qr.request_id).await?;
+    Ok(LiveInternationalQrReport {
+        endpoint,
+        client_id: qr.client_id,
+        challenge_url: qr.challenge_url,
+        poll_status: poll.status,
+        poll_rotated_client_id: poll.new_client_id,
+    })
 }

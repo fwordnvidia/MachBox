@@ -4,6 +4,7 @@
 #import "cloud_saves.h"
 #import "crash_blackbox.h"
 #import "diag_ring.h"
+#import "gamepad_bus.h"
 #import "include/machbox_core.h"
 #import "mc_i18n.h"
 #import "runtime_doctor.h"
@@ -14,6 +15,7 @@
 
 #import <GameController/GameController.h>
 #import <QuartzCore/QuartzCore.h>
+#import <dlfcn.h>
 #include <fcntl.h>
 #include <mach/mach.h>
 #include <pthread.h>
@@ -45,6 +47,7 @@ typedef NS_ENUM(NSInteger, MCArmTouchMode) {
 @property (nonatomic, weak, nullable) UIView *touchStripView;
 @property (nonatomic, weak, nullable) UIView *edgeHandleView;
 @property (nonatomic, weak, nullable) UIView *builtinKeyboardView;
+@property (nonatomic, weak, nullable) UIView *x86VirtualPadView;
 @property (nonatomic) BOOL hudExpanded;
 @property (nonatomic) BOOL fullHidden;
 @property (nonatomic) BOOL modalPresented;
@@ -74,7 +77,24 @@ typedef NS_ENUM(NSInteger, MCArmTouchMode) {
         return [super hitTest:point withEvent:event];
     }
     if (self.fullHidden && (!self.builtinKeyboardView || self.builtinKeyboardView.hidden)) {
+        if (self.x86VirtualPadView && !self.x86VirtualPadView.hidden) {
+            UIView *vpadHit = [self.x86VirtualPadView hitTest:[self convertPoint:point toView:self.x86VirtualPadView] withEvent:event];
+            if (vpadHit) return vpadHit;
+        }
         return nil;
+    }
+    if (!self.hudExpanded && self.x86VirtualPadView && !self.x86VirtualPadView.hidden) {
+        // Check capsule/strip/kbd/edge first, then active virtual pad buttons/sticks.
+        MachBoxOverlayRect rects[4] = {
+            [self overlayRectForView:self.edgeHandleView],
+            [self overlayRectForView:self.touchStripView],
+            [self overlayRectForView:self.touchPillView],
+            [self overlayRectForView:self.builtinKeyboardView],
+        };
+        if (!machbox_hud_passthrough_should_intercept(false, (float)point.x, (float)point.y, rects, 4)) {
+            UIView *vpadHit = [self.x86VirtualPadView hitTest:[self convertPoint:point toView:self.x86VirtualPadView] withEvent:event];
+            return vpadHit;
+        }
     }
     MachBoxOverlayRect rects[4] = {
         [self overlayRectForView:self.edgeHandleView],
@@ -108,6 +128,279 @@ typedef NS_ENUM(NSInteger, MCArmTouchMode) {
         return hit;
     }
     return nil;
+}
+@end
+
+@interface MCX86StickPadView : UIView
+@property (nonatomic, strong) UIView *knobView;
+@property (nonatomic, assign) float normX;
+@property (nonatomic, assign) float normY;
+@property (nonatomic, strong, nullable) UITouch *trackingTouch;
+@property (nonatomic, copy, nullable) void (^onAxisChanged)(float x, float y);
+@end
+
+@implementation MCX86StickPadView
+- (instancetype)initWithLabel:(NSString *)label {
+    self = [super initWithFrame:CGRectMake(0, 0, 108, 108)];
+    if (self) {
+        self.multipleTouchEnabled = YES;
+        self.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.42];
+        self.layer.cornerRadius = 54;
+        self.layer.borderWidth = 1.25;
+        self.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.28].CGColor;
+        UIView *knob = [[UIView alloc] initWithFrame:CGRectMake(33, 33, 42, 42)];
+        knob.userInteractionEnabled = NO;
+        knob.backgroundColor = [UIColor colorWithRed:0.35 green:0.85 blue:1.0 alpha:0.55];
+        knob.layer.cornerRadius = 21;
+        knob.layer.borderWidth = 1.0;
+        knob.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.65].CGColor;
+        UILabel *l = [[UILabel alloc] initWithFrame:knob.bounds];
+        l.text = label;
+        l.textAlignment = NSTextAlignmentCenter;
+        l.font = [UIFont systemFontOfSize:11 weight:UIFontWeightBold];
+        l.textColor = UIColor.whiteColor;
+        [knob addSubview:l];
+        [self addSubview:knob];
+        _knobView = knob;
+    }
+    return self;
+}
+- (void)updateForPoint:(CGPoint)pt {
+    CGFloat cx = self.bounds.size.width * 0.5;
+    CGFloat cy = self.bounds.size.height * 0.5;
+    CGFloat r = MAX(20.0, MIN(cx, cy) - 21.0);
+    CGFloat dx = pt.x - cx;
+    CGFloat dy = pt.y - cy;
+    CGFloat dist = hypot(dx, dy);
+    if (dist > r && dist > 0.001) {
+        dx = dx * r / dist;
+        dy = dy * r / dist;
+    }
+    self.knobView.center = CGPointMake(cx + dx, cy + dy);
+    self.normX = (float)(dx / r);
+    self.normY = (float)(-dy / r);
+    if (self.onAxisChanged) self.onAxisChanged(self.normX, self.normY);
+}
+- (void)resetStick {
+    self.trackingTouch = nil;
+    self.normX = 0.0f;
+    self.normY = 0.0f;
+    self.knobView.center = CGPointMake(self.bounds.size.width * 0.5, self.bounds.size.height * 0.5);
+    if (self.onAxisChanged) self.onAxisChanged(0.0f, 0.0f);
+}
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    (void)event;
+    if (!self.trackingTouch) {
+        self.trackingTouch = touches.anyObject;
+        [self updateForPoint:[self.trackingTouch locationInView:self]];
+    }
+}
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    (void)event;
+    if (self.trackingTouch && [touches containsObject:self.trackingTouch]) {
+        [self updateForPoint:[self.trackingTouch locationInView:self]];
+    }
+}
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    (void)event;
+    if (self.trackingTouch && [touches containsObject:self.trackingTouch]) [self resetStick];
+}
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    (void)event;
+    if (self.trackingTouch && [touches containsObject:self.trackingTouch]) [self resetStick];
+}
+@end
+
+@interface MCX86VirtualPadView : UIView
+@property (nonatomic, assign) uint16_t buttonMask;
+@property (nonatomic, assign) BOOL ltDown;
+@property (nonatomic, assign) BOOL rtDown;
+@property (nonatomic, strong) MCX86StickPadView *leftStick;
+@property (nonatomic, strong) MCX86StickPadView *rightStick;
+@property (nonatomic, strong) UIButton *btnA;
+@property (nonatomic, strong) UIButton *btnB;
+@property (nonatomic, strong) UIButton *btnX;
+@property (nonatomic, strong) UIButton *btnY;
+- (void)reloadLabelsForLayout:(NSString *)layout;
+@end
+
+@implementation MCX86VirtualPadView
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.multipleTouchEnabled = YES;
+        self.backgroundColor = UIColor.clearColor;
+        [self buildControls];
+    }
+    return self;
+}
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    UIView *v = [super hitTest:point withEvent:event];
+    return (v == self) ? nil : v;
+}
+- (void)emitCurrentState {
+    if (self.hidden) {
+        MachBoxGamepadState empty = {0};
+        [[MCGamepadBus shared] setVirtualPadState:empty connected:NO];
+        return;
+    }
+    MachBoxGamepadState st;
+    memset(&st, 0, sizeof(st));
+    st.buttons = self.buttonMask;
+    st.left_trigger = self.ltDown ? 255 : 0;
+    st.right_trigger = self.rtDown ? 255 : 0;
+    st.lx = (int16_t)lroundf(fmaxf(-1.0f, fminf(1.0f, self.leftStick.normX)) * 32767.0f);
+    st.ly = (int16_t)lroundf(fmaxf(-1.0f, fminf(1.0f, self.leftStick.normY)) * 32767.0f);
+    st.rx = (int16_t)lroundf(fmaxf(-1.0f, fminf(1.0f, self.rightStick.normX)) * 32767.0f);
+    st.ry = (int16_t)lroundf(fmaxf(-1.0f, fminf(1.0f, self.rightStick.normY)) * 32767.0f);
+    st.connected = 1;
+    [[MCGamepadBus shared] setVirtualPadState:st connected:YES];
+}
+- (void)setHidden:(BOOL)hidden {
+    [super setHidden:hidden];
+    if (hidden) {
+        self.buttonMask = 0;
+        self.ltDown = NO;
+        self.rtDown = NO;
+        [self.leftStick resetStick];
+        [self.rightStick resetStick];
+    }
+    [self emitCurrentState];
+}
+- (UIButton *)makePadButton:(NSString *)title size:(CGSize)sz tag:(NSInteger)tag {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
+    b.translatesAutoresizingMaskIntoConstraints = NO;
+    b.tag = tag;
+    b.backgroundColor = [UIColor colorWithRed:0.08 green:0.12 blue:0.18 alpha:0.58];
+    b.layer.cornerRadius = MIN(sz.width, sz.height) * 0.5;
+    b.layer.borderWidth = 1.2;
+    b.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.32].CGColor;
+    [b setTitle:title forState:UIControlStateNormal];
+    [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    b.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
+    b.titleLabel.numberOfLines = 1;
+    b.titleLabel.lineBreakMode = NSLineBreakByClipping;
+    [b.widthAnchor constraintEqualToConstant:sz.width].active = YES;
+    [b.heightAnchor constraintEqualToConstant:sz.height].active = YES;
+    [b addTarget:self action:@selector(padBtnDown:) forControlEvents:UIControlEventTouchDown];
+    [b addTarget:self action:@selector(padBtnUp:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
+    return b;
+}
+- (void)padBtnDown:(UIButton *)b {
+    b.backgroundColor = [UIColor colorWithRed:0.20 green:0.65 blue:0.85 alpha:0.78];
+    if (b.tag == -2) self.ltDown = YES;
+    else if (b.tag == -3) self.rtDown = YES;
+    else self.buttonMask |= (uint16_t)b.tag;
+    [self emitCurrentState];
+}
+- (void)padBtnUp:(UIButton *)b {
+    b.backgroundColor = [UIColor colorWithRed:0.08 green:0.12 blue:0.18 alpha:0.58];
+    if (b.tag == -2) self.ltDown = NO;
+    else if (b.tag == -3) self.rtDown = NO;
+    else self.buttonMask &= (uint16_t)(~((uint16_t)b.tag));
+    [self emitCurrentState];
+}
+- (void)buildControls {
+    __weak typeof(self) weakSelf = self;
+    MCX86StickPadView *ls = [[MCX86StickPadView alloc] initWithLabel:@"LS"];
+    ls.translatesAutoresizingMaskIntoConstraints = NO;
+    ls.onAxisChanged = ^(__unused float x, __unused float y) { [weakSelf emitCurrentState]; };
+    [self addSubview:ls];
+    self.leftStick = ls;
+
+    MCX86StickPadView *rs = [[MCX86StickPadView alloc] initWithLabel:@"RS"];
+    rs.translatesAutoresizingMaskIntoConstraints = NO;
+    rs.onAxisChanged = ^(__unused float x, __unused float y) { [weakSelf emitCurrentState]; };
+    [self addSubview:rs];
+    self.rightStick = rs;
+
+    UIButton *l2 = [self makePadButton:@"L2" size:CGSizeMake(48, 32) tag:-2];
+    UIButton *l1 = [self makePadButton:@"L1" size:CGSizeMake(48, 32) tag:0x0100];
+    UIButton *r1 = [self makePadButton:@"R1" size:CGSizeMake(48, 32) tag:0x0200];
+    UIButton *r2 = [self makePadButton:@"R2" size:CGSizeMake(48, 32) tag:-3];
+    UIButton *sel = [self makePadButton:@"Select" size:CGSizeMake(62, 28) tag:0x0020];
+    UIButton *sta = [self makePadButton:@"Start" size:CGSizeMake(62, 28) tag:0x0010];
+
+    UIButton *du = [self makePadButton:@"▲" size:CGSizeMake(38, 38) tag:0x0001];
+    UIButton *dd = [self makePadButton:@"▼" size:CGSizeMake(38, 38) tag:0x0002];
+    UIButton *dl = [self makePadButton:@"◀" size:CGSizeMake(38, 38) tag:0x0004];
+    UIButton *dr = [self makePadButton:@"▶" size:CGSizeMake(38, 38) tag:0x0008];
+
+    UIButton *ba = [self makePadButton:@"A" size:CGSizeMake(44, 44) tag:0x1000];
+    UIButton *bb = [self makePadButton:@"B" size:CGSizeMake(44, 44) tag:0x2000];
+    UIButton *bx = [self makePadButton:@"X" size:CGSizeMake(44, 44) tag:0x4000];
+    UIButton *by = [self makePadButton:@"Y" size:CGSizeMake(44, 44) tag:0x8000];
+    self.btnA = ba; self.btnB = bb; self.btnX = bx; self.btnY = by;
+
+    for (UIView *v in @[l2, l1, r1, r2, sel, sta, du, dd, dl, dr, ba, bb, bx, by]) {
+        [self addSubview:v];
+    }
+
+    UILayoutGuide *sg = self.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [l2.leadingAnchor constraintEqualToAnchor:sg.leadingAnchor constant:16],
+        [l2.bottomAnchor constraintEqualToAnchor:du.topAnchor constant:-18],
+        [l1.leadingAnchor constraintEqualToAnchor:l2.trailingAnchor constant:10],
+        [l1.centerYAnchor constraintEqualToAnchor:l2.centerYAnchor],
+
+        [r2.trailingAnchor constraintEqualToAnchor:sg.trailingAnchor constant:-16],
+        [r2.bottomAnchor constraintEqualToAnchor:by.topAnchor constant:-18],
+        [r1.trailingAnchor constraintEqualToAnchor:r2.leadingAnchor constant:-10],
+        [r1.centerYAnchor constraintEqualToAnchor:r2.centerYAnchor],
+
+        [ls.widthAnchor constraintEqualToConstant:108],
+        [ls.heightAnchor constraintEqualToConstant:108],
+        [ls.leadingAnchor constraintEqualToAnchor:sg.leadingAnchor constant:140],
+        [ls.bottomAnchor constraintEqualToAnchor:sg.bottomAnchor constant:-16],
+
+        [rs.widthAnchor constraintEqualToConstant:108],
+        [rs.heightAnchor constraintEqualToConstant:108],
+        [rs.trailingAnchor constraintEqualToAnchor:sg.trailingAnchor constant:-148],
+        [rs.bottomAnchor constraintEqualToAnchor:sg.bottomAnchor constant:-16],
+
+        [dl.leadingAnchor constraintEqualToAnchor:sg.leadingAnchor constant:16],
+        [dl.bottomAnchor constraintEqualToAnchor:dd.topAnchor constant:-2],
+        [du.leadingAnchor constraintEqualToAnchor:dl.trailingAnchor constant:2],
+        [du.bottomAnchor constraintEqualToAnchor:dl.topAnchor constant:-2],
+        [dd.leadingAnchor constraintEqualToAnchor:du.leadingAnchor],
+        [dd.bottomAnchor constraintEqualToAnchor:sg.bottomAnchor constant:-20],
+        [dr.leadingAnchor constraintEqualToAnchor:du.trailingAnchor constant:2],
+        [dr.centerYAnchor constraintEqualToAnchor:dl.centerYAnchor],
+
+        [bb.trailingAnchor constraintEqualToAnchor:sg.trailingAnchor constant:-16],
+        [bb.bottomAnchor constraintEqualToAnchor:ba.topAnchor constant:-2],
+        [by.trailingAnchor constraintEqualToAnchor:bb.leadingAnchor constant:-2],
+        [by.bottomAnchor constraintEqualToAnchor:bb.topAnchor constant:-2],
+        [ba.centerXAnchor constraintEqualToAnchor:by.centerXAnchor],
+        [ba.bottomAnchor constraintEqualToAnchor:sg.bottomAnchor constant:-20],
+        [bx.trailingAnchor constraintEqualToAnchor:by.leadingAnchor constant:-2],
+        [bx.centerYAnchor constraintEqualToAnchor:bb.centerYAnchor],
+
+        [sel.centerXAnchor constraintEqualToAnchor:sg.centerXAnchor constant:-42],
+        [sel.bottomAnchor constraintEqualToAnchor:sg.bottomAnchor constant:-14],
+        [sta.centerXAnchor constraintEqualToAnchor:sg.centerXAnchor constant:42],
+        [sta.bottomAnchor constraintEqualToAnchor:sg.bottomAnchor constant:-14],
+    ]];
+    [self reloadLabelsForLayout:ShimVirtualPadGetGlobalLayout()];
+}
+- (void)reloadLabelsForLayout:(NSString *)layout {
+    NSString *low = layout.lowercaseString;
+    if ([low isEqualToString:@"ps"] || [low isEqualToString:@"playstation"]) {
+        [self.btnA setTitle:@"✕" forState:UIControlStateNormal];
+        [self.btnB setTitle:@"○" forState:UIControlStateNormal];
+        [self.btnX setTitle:@"□" forState:UIControlStateNormal];
+        [self.btnY setTitle:@"△" forState:UIControlStateNormal];
+    } else if ([low isEqualToString:@"ns"] || [low isEqualToString:@"switch"]) {
+        [self.btnA setTitle:@"B" forState:UIControlStateNormal];
+        [self.btnB setTitle:@"A" forState:UIControlStateNormal];
+        [self.btnX setTitle:@"Y" forState:UIControlStateNormal];
+        [self.btnY setTitle:@"X" forState:UIControlStateNormal];
+    } else {
+        [self.btnA setTitle:@"A" forState:UIControlStateNormal];
+        [self.btnB setTitle:@"B" forState:UIControlStateNormal];
+        [self.btnX setTitle:@"X" forState:UIControlStateNormal];
+        [self.btnY setTitle:@"Y" forState:UIControlStateNormal];
+    }
 }
 @end
 
@@ -161,6 +454,16 @@ typedef NS_ENUM(NSInteger, MCArmTouchMode) {
 @property (nonatomic, strong) UIButton *hudTopKbdBtn;
 @property (nonatomic, strong) UIButton *hudVirtualPadBtn;
 @property (nonatomic, strong) UILabel *touchMouseHintLabel;
+@property (nonatomic, strong) UISwitch *gamepadControlSwitch;
+@property (nonatomic, strong) UISegmentedControl *gamepadModeSeg;
+@property (nonatomic, strong) UILabel *connectedPadLabel;
+@property (nonatomic, strong) UISwitch *ns2Switch;
+@property (nonatomic, strong) UIButton *ns2ScanBtn;
+@property (nonatomic, strong) UILabel *ns2StatusLabel;
+@property (nonatomic, strong) UISwitch *ns2MouseSwitch;
+@property (nonatomic, strong) UISwitch *ns2SwapSwitch;
+@property (nonatomic, strong) UISegmentedControl *vpadLayoutSeg;
+@property (nonatomic, strong) UIButton *vpadEditBtn;
 @property (nonatomic, strong) UIView *x86TouchTogglesContainer;
 @property (nonatomic, strong) UISwitch *showTouchPillSwitch;
 @property (nonatomic, strong) UISwitch *crosshairSwitch;
@@ -169,7 +472,9 @@ typedef NS_ENUM(NSInteger, MCArmTouchMode) {
 @property (nonatomic, strong) UIView *armGraphicsContainer;
 @property (nonatomic, strong) UIView *x86GraphicsContainer;
 @property (nonatomic, strong) UILabel *x86GraphicsLabel;
-@property (nonatomic, strong) UISwitch *hdrSwitch;
+@property (nonatomic, strong) UISegmentedControl *armUpscaleSeg;
+@property (nonatomic, strong) UISegmentedControl *hdrModeSeg;
+@property (nonatomic, strong) UISegmentedControl *debandSeg;
 @property (nonatomic, strong) UISegmentedControl *rcasSeg;
 @property (nonatomic, strong) UISwitch *frameGenSwitch;
 @property (nonatomic, strong) UISwitch *hapticsSwitch;
@@ -178,6 +483,10 @@ typedef NS_ENUM(NSInteger, MCArmTouchMode) {
 @property (nonatomic, strong) UIButton *exitBtn;
 @property (nonatomic, strong) UIButton *doctorBtn;
 @property (nonatomic, strong) MCBuiltinFloatingKeyboardView *builtinKbdView;
+@property (nonatomic, strong, nullable) MCX86VirtualPadView *x86VirtualPadView;
+@property (nonatomic, assign) uint64_t x86PrevFrames;
+@property (nonatomic, assign) CFTimeInterval x86PrevTime;
+@property (nonatomic, assign) float x86SmoothedFps;
 @property (nonatomic, strong) UILabel *toastLabel;
 @property (nonatomic, strong) NSTimer *perfTimer;
 @property (nonatomic) NSInteger focusRow;
@@ -257,6 +566,10 @@ typedef NS_ENUM(NSInteger, MCArmTouchMode) {
     [NSNotificationCenter.defaultCenter addObserver:self
                                            selector:@selector(onBuiltinKeyboardSetVisibleNotification:)
                                                name:MCBuiltinKeyboardSetVisibleNotification
+                                             object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self
+                                           selector:@selector(onGamepadBusChangedNotification:)
+                                               name:MCGamepadBusDidChangeNotification
                                              object:nil];
 
     BOOL isX86 = [self isX86Engine];
@@ -354,7 +667,7 @@ typedef NS_ENUM(NSInteger, MCArmTouchMode) {
     vSepPad.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.22];
     [vSepPad.widthAnchor constraintEqualToConstant:1.0].active = YES;
     [vSepPad.heightAnchor constraintEqualToConstant:16.0].active = YES;
-    vSepPad.hidden = isX86;
+    vSepPad.hidden = NO;
     self.padSepView = vSepPad;
 
     UIButton *padCapsuleBtn = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -370,7 +683,7 @@ typedef NS_ENUM(NSInteger, MCArmTouchMode) {
     padCapsuleBtn.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
     [padCapsuleBtn.widthAnchor constraintEqualToConstant:34.0].active = YES;
     [padCapsuleBtn.heightAnchor constraintEqualToConstant:30.0].active = YES;
-    padCapsuleBtn.hidden = isX86;
+    padCapsuleBtn.hidden = NO;
     [padCapsuleBtn addTarget:self action:@selector(onTapVirtualPadToggle) forControlEvents:UIControlEventTouchUpInside];
     self.virtualPadCapsuleBtn = padCapsuleBtn;
 
@@ -642,12 +955,110 @@ typedef NS_ENUM(NSInteger, MCArmTouchMode) {
     [padPanelBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
     padPanelBtn.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
     [padPanelBtn addTarget:self action:@selector(onTapVirtualPadToggle) forControlEvents:UIControlEventTouchUpInside];
-    padPanelBtn.hidden = isX86;
+    padPanelBtn.hidden = NO;
     self.hudVirtualPadBtn = padPanelBtn;
-    if (!isX86) {
-        [quickToolsRow addArrangedSubview:padPanelBtn];
-    }
+    [quickToolsRow addArrangedSubview:padPanelBtn];
     [rootStack addArrangedSubview:quickToolsRow];
+
+    UISwitch *gpCtrlSw = [UISwitch new];
+    self.gamepadControlSwitch = gpCtrlSw;
+    [gpCtrlSw addTarget:self action:@selector(onGamepadControlChanged:) forControlEvents:UIControlEventValueChanged];
+    [rootStack addArrangedSubview:[self rowLabeled:MCLoc(@"手柄控制模式 (物理 / 虚拟)", @"Gamepad Control Mode") control:gpCtrlSw]];
+
+    UISegmentedControl *gpModeSeg = [[UISegmentedControl alloc] initWithItems:@[
+        MCLoc(@"原生手柄 (XInput+DInput)", @"Native (XInput+DInput)"),
+        MCLoc(@"手柄映射键鼠", @"Map to KBM"),
+    ]];
+    [gpModeSeg setTitleTextAttributes:@{NSFontAttributeName: [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold]}
+                             forState:UIControlStateNormal];
+    self.gamepadModeSeg = gpModeSeg;
+    [gpModeSeg addTarget:self action:@selector(onGamepadModeChanged:) forControlEvents:UIControlEventValueChanged];
+    [rootStack addArrangedSubview:gpModeSeg];
+
+    UILabel *padStatLbl = [UILabel new];
+    padStatLbl.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightMedium];
+    padStatLbl.textColor = [UIColor colorWithRed:0.65 green:0.92 blue:0.78 alpha:0.95];
+    padStatLbl.numberOfLines = 0;
+    self.connectedPadLabel = padStatLbl;
+    [rootStack addArrangedSubview:padStatLbl];
+
+    UIView *ns2Card = [UIView new];
+    ns2Card.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.05];
+    ns2Card.layer.cornerRadius = 10;
+    UIStackView *ns2Col = [UIStackView new];
+    ns2Col.translatesAutoresizingMaskIntoConstraints = NO;
+    ns2Col.axis = UILayoutConstraintAxisVertical;
+    ns2Col.spacing = 6;
+    [ns2Card addSubview:ns2Col];
+    [NSLayoutConstraint activateConstraints:@[
+        [ns2Col.topAnchor constraintEqualToAnchor:ns2Card.topAnchor constant:8],
+        [ns2Col.bottomAnchor constraintEqualToAnchor:ns2Card.bottomAnchor constant:-8],
+        [ns2Col.leadingAnchor constraintEqualToAnchor:ns2Card.leadingAnchor constant:10],
+        [ns2Col.trailingAnchor constraintEqualToAnchor:ns2Card.trailingAnchor constant:-10],
+    ]];
+
+    UISwitch *ns2Sw = [UISwitch new];
+    self.ns2Switch = ns2Sw;
+    [ns2Sw addTarget:self action:@selector(onNs2SwitchChanged:) forControlEvents:UIControlEventValueChanged];
+    [ns2Col addArrangedSubview:[self rowLabeled:MCLoc(@"Switch 2 手柄直连 (BLE)", @"Switch 2 BLE (Joy-Con 2)") control:ns2Sw]];
+
+    UIStackView *ns2ActRow = [UIStackView new];
+    ns2ActRow.axis = UILayoutConstraintAxisHorizontal;
+    ns2ActRow.spacing = 8;
+    ns2ActRow.alignment = UIStackViewAlignmentCenter;
+    UILabel *ns2Stat = [UILabel new];
+    ns2Stat.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
+    ns2Stat.textColor = [UIColor colorWithWhite:0.78 alpha:1.0];
+    ns2Stat.numberOfLines = 0;
+    [ns2Stat setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    self.ns2StatusLabel = ns2Stat;
+    UIButton *ns2Scan = [UIButton buttonWithType:UIButtonTypeSystem];
+    ns2Scan.backgroundColor = [UIColor colorWithRed:0.16 green:0.36 blue:0.52 alpha:1.0];
+    ns2Scan.layer.cornerRadius = 8;
+    if (@available(iOS 15.0, *)) {
+        UIButtonConfiguration *scfg = [UIButtonConfiguration plainButtonConfiguration];
+        scfg.contentInsets = NSDirectionalEdgeInsetsMake(5, 10, 5, 10);
+        scfg.baseForegroundColor = UIColor.whiteColor;
+        scfg.titleLineBreakMode = NSLineBreakByClipping;
+        ns2Scan.configuration = scfg;
+    }
+    [ns2Scan setTitle:MCLoc(@"扫描配对", @"Pair BLE") forState:UIControlStateNormal];
+    [ns2Scan setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    ns2Scan.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+    [ns2Scan addTarget:self action:@selector(onTapNs2Scan) forControlEvents:UIControlEventTouchUpInside];
+    self.ns2ScanBtn = ns2Scan;
+    [ns2ActRow addArrangedSubview:ns2Stat];
+    [ns2ActRow addArrangedSubview:ns2Scan];
+    [ns2Col addArrangedSubview:ns2ActRow];
+
+    UISwitch *ns2MouseSw = [UISwitch new];
+    self.ns2MouseSwitch = ns2MouseSw;
+    [ns2MouseSw addTarget:self action:@selector(onNs2MouseChanged:) forControlEvents:UIControlEventValueChanged];
+    [ns2Col addArrangedSubview:[self rowLabeled:MCLoc(@"JC2 光学桌面鼠标", @"JC2 Optical Mouse") control:ns2MouseSw]];
+
+    UISwitch *ns2SwapSw = [UISwitch new];
+    self.ns2SwapSwitch = ns2SwapSw;
+    [ns2SwapSw addTarget:self action:@selector(onNs2SwapChanged:) forControlEvents:UIControlEventValueChanged];
+    [ns2Col addArrangedSubview:[self rowLabeled:MCLoc(@"任天堂 ABXY 转 Xbox 键位", @"Swap Nintendo ABXY -> Xbox") control:ns2SwapSw]];
+    [rootStack addArrangedSubview:ns2Card];
+
+    UISegmentedControl *vpSeg = [[UISegmentedControl alloc] initWithItems:@[@"Xbox", @"PS", @"Switch"]];
+    self.vpadLayoutSeg = vpSeg;
+    [vpSeg addTarget:self action:@selector(onVPadLayoutChanged:) forControlEvents:UIControlEventValueChanged];
+    [rootStack addArrangedSubview:[self rowLabeled:MCLoc(@"虚拟手柄按键布局", @"Virtual Pad Layout") control:vpSeg]];
+
+    if (!isX86) {
+        UIButton *vpEditBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+        vpEditBtn.backgroundColor = [UIColor colorWithRed:0.18 green:0.28 blue:0.42 alpha:1.0];
+        vpEditBtn.layer.cornerRadius = 10;
+        [vpEditBtn.heightAnchor constraintEqualToConstant:34].active = YES;
+        [vpEditBtn setTitle:MCLoc(@"🎛 编辑虚拟手柄按键布局与透明度", @"🎛 Edit Virtual Pad Layout") forState:UIControlStateNormal];
+        [vpEditBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+        vpEditBtn.titleLabel.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold];
+        [vpEditBtn addTarget:self action:@selector(onTapEditVPadLayout) forControlEvents:UIControlEventTouchUpInside];
+        self.vpadEditBtn = vpEditBtn;
+        [rootStack addArrangedSubview:vpEditBtn];
+    }
 
     UIStackView *x86TouchStack = [UIStackView new];
     x86TouchStack.axis = UILayoutConstraintAxisVertical;
@@ -685,10 +1096,26 @@ typedef NS_ENUM(NSInteger, MCArmTouchMode) {
     armGfx.hidden = isX86;
     self.armGraphicsContainer = armGfx;
 
-    UISwitch *hdrSw = [UISwitch new];
-    self.hdrSwitch = hdrSw;
-    [hdrSw addTarget:self action:@selector(onHdrSwitchChanged:) forControlEvents:UIControlEventValueChanged];
-    [armGfx addArrangedSubview:[self rowLabeled:MCLoc(@"NHDR / 10-bit Auto HDR", @"NHDR / 10-bit Auto HDR") control:hdrSw]];
+    UISegmentedControl *upSeg = [[UISegmentedControl alloc] initWithItems:@[
+        MCLoc(@"自动", @"Auto"), MCLoc(@"原生", @"Nat"), @"75%", @"67%", @"50%"
+    ]];
+    self.armUpscaleSeg = upSeg;
+    [upSeg addTarget:self action:@selector(onArmUpscaleChanged:) forControlEvents:UIControlEventValueChanged];
+    [armGfx addArrangedSubview:[self rowLabeled:MCLoc(@"MetalFX 超分", @"MetalFX Scale") control:upSeg]];
+
+    UISegmentedControl *hdrSeg = [[UISegmentedControl alloc] initWithItems:@[
+        MCLoc(@"关", @"Off"), @"NHDR", @"Pumbo", @"BT2446A"
+    ]];
+    self.hdrModeSeg = hdrSeg;
+    [hdrSeg addTarget:self action:@selector(onHdrModeSegChanged:) forControlEvents:UIControlEventValueChanged];
+    [armGfx addArrangedSubview:[self rowLabeled:MCLoc(@"Auto HDR", @"Auto HDR") control:hdrSeg]];
+
+    UISegmentedControl *debSeg = [[UISegmentedControl alloc] initWithItems:@[
+        MCLoc(@"关", @"Off"), MCLoc(@"低", @"Low"), MCLoc(@"中", @"Med")
+    ]];
+    self.debandSeg = debSeg;
+    [debSeg addTarget:self action:@selector(onDebandChanged:) forControlEvents:UIControlEventValueChanged];
+    [armGfx addArrangedSubview:[self rowLabeled:MCLoc(@"暗场去色带", @"Debanding") control:debSeg]];
 
     UISegmentedControl *rcasSeg = [[UISegmentedControl alloc] initWithItems:@[@"Off", @"Med", @"High"]];
     self.rcasSeg = rcasSeg;
@@ -791,18 +1218,28 @@ typedef NS_ENUM(NSInteger, MCArmTouchMode) {
     [rootStack addArrangedSubview:btnRow2];
 
     NSMutableArray *focusList = [NSMutableArray arrayWithObjects:
-        miniSw, touchSeg, topKbdBtn, nil];
+        miniSw, touchSeg, topKbdBtn, padPanelBtn, gpCtrlSw, gpModeSeg, ns2Sw, vpSeg, nil];
     if (!isX86) {
-        [focusList addObject:padPanelBtn];
+        [focusList addObjectsFromArray:@[upSeg, hdrSeg, debSeg, rcasSeg, fgSw, hapSw]];
     } else {
         [focusList addObjectsFromArray:@[showPillSw, crosshairSw]];
     }
-    [focusList addObjectsFromArray:@[fpsSeg, thSw]];
-    if (!isX86) {
-        [focusList addObjectsFromArray:@[hdrSw, rcasSeg, fgSw, hapSw]];
-    }
-    [focusList addObjectsFromArray:@[hideHudBtn, snapBtn, exitBtn, doctorBtn]];
+    [focusList addObjectsFromArray:@[fpsSeg, thSw, hideHudBtn, snapBtn, exitBtn, doctorBtn]];
     self.focusableRows = focusList;
+
+    if (isX86) {
+        MCX86VirtualPadView *xpad = [[MCX86VirtualPadView alloc] initWithFrame:self.view.bounds];
+        xpad.translatesAutoresizingMaskIntoConstraints = NO;
+        xpad.hidden = YES;
+        [self.view insertSubview:xpad belowSubview:backdrop];
+        [NSLayoutConstraint activateConstraints:@[
+            [xpad.topAnchor constraintEqualToAnchor:self.view.topAnchor],
+            [xpad.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
+            [xpad.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
+            [xpad.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
+        ]];
+        self.x86VirtualPadView = xpad;
+    }
 
     MCBuiltinFloatingKeyboardView *bkbd = [[MCBuiltinFloatingKeyboardView alloc] initWithFrame:CGRectZero];
     bkbd.hidden = YES;
@@ -1029,6 +1466,18 @@ typedef NS_ENUM(NSInteger, MCArmTouchMode) {
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
     self.miniPerfSwitch.on = [ud boolForKey:kMCShowMiniPerfBarKey];
 
+    MCGamepadBus *gpb = [MCGamepadBus shared];
+    self.gamepadControlSwitch.on = gpb.isControlEnabled;
+    self.gamepadModeSeg.selectedSegmentIndex = (gpb.workMode == MCGamepadWorkModeKBM) ? 1 : 0;
+    self.connectedPadLabel.text = [gpb connectedControllersSummary];
+    self.ns2Switch.on = [gpb ns2Enabled];
+    self.ns2MouseSwitch.on = [gpb ns2OpticalMouseEnabled];
+    self.ns2SwapSwitch.on = [gpb ns2SwapABXY];
+    self.ns2StatusLabel.text = [NSString stringWithFormat:@"NS2 BLE: %@", [gpb ns2StatusSummary]];
+
+    NSString *vpCur = [[ShimVirtualPadGetLayout() ?: @"xbox" lowercaseString] copy];
+    self.vpadLayoutSeg.selectedSegmentIndex = [vpCur isEqualToString:@"ps"] ? 1 : ([vpCur isEqualToString:@"ns"] ? 2 : 0);
+
     NSString *rawCapStr = nil;
     if (self.gameId.length) {
         NSDictionary *perGame = [ud dictionaryForKey:@"MCPerGameFrameCaps"];
@@ -1055,8 +1504,16 @@ typedef NS_ENUM(NSInteger, MCArmTouchMode) {
         char pipe[192] = "";
         ShimQueryTelemetrySummary(&fps, &ms, &thr, &cap, &hdr, &rcas, &fg, pipe, sizeof(pipe));
 
+        NSString *upStr = ([ud stringForKey:@"MCUpscaleMode"] ?: @"auto").lowercaseString;
+        NSInteger upIdx = [upStr isEqualToString:@"off"] ? 1 : ([upStr isEqualToString:@"quality"] ? 2 : ([upStr isEqualToString:@"balanced"] ? 3 : ([upStr isEqualToString:@"performance"] ? 4 : 0)));
+        self.armUpscaleSeg.selectedSegmentIndex = upIdx;
+
         NSString *hdrStr = ([ud stringForKey:@"MCAutoHDRMode"] ?: @"pumbo").lowercaseString;
-        self.hdrSwitch.on = !([hdrStr isEqualToString:@"off"] || [hdrStr isEqualToString:@"0"]);
+        NSInteger hdrIdx = ([hdrStr isEqualToString:@"off"] || [hdrStr isEqualToString:@"0"]) ? 0 : ([hdrStr isEqualToString:@"nhdr"] ? 1 : ([hdrStr isEqualToString:@"bt2446a"] ? 3 : 2));
+        self.hdrModeSeg.selectedSegmentIndex = hdrIdx;
+
+        NSString *dbStr = ([ud stringForKey:@"MCDebandMode"] ?: @"low").lowercaseString;
+        self.debandSeg.selectedSegmentIndex = [dbStr isEqualToString:@"off"] ? 0 : ([dbStr isEqualToString:@"medium"] ? 2 : 1);
 
         NSString *sharp = ([ud stringForKey:@"MCSharpnessMode"] ?: @"medium").lowercaseString;
         self.rcasSeg.selectedSegmentIndex = [sharp isEqualToString:@"off"] ? 0 : ([sharp isEqualToString:@"high"] ? 2 : 1);
@@ -1066,6 +1523,9 @@ typedef NS_ENUM(NSInteger, MCArmTouchMode) {
 
         NSString *hap = ([ud stringForKey:@"MCHapticsMode"] ?: @"auto").lowercaseString;
         self.hapticsSwitch.on = !([hap isEqualToString:@"off"] || [hap isEqualToString:@"0"]);
+    } else {
+        BOOL xpadOn = (self.x86VirtualPadView != nil && !self.x86VirtualPadView.hidden);
+        [self refreshVirtualPadIndicators:xpadOn];
     }
     [self refreshLiveMetrics];
 }
@@ -1292,11 +1752,85 @@ typedef NS_ENUM(NSInteger, MCArmTouchMode) {
 }
 
 - (void)onTapVirtualPadToggle {
-    if ([self isX86Engine]) return;
+    if ([self isX86Engine]) {
+        BOOL nextShow = (self.x86VirtualPadView != nil && self.x86VirtualPadView.hidden);
+        self.x86VirtualPadView.hidden = !nextShow;
+        if (nextShow) {
+            [self.x86VirtualPadView reloadLabelsForLayout:ShimVirtualPadGetGlobalLayout()];
+            if (![MCGamepadBus shared].isControlEnabled) {
+                [MCGamepadBus shared].controlEnabled = YES;
+                self.gamepadControlSwitch.on = YES;
+            }
+        }
+        [self refreshVirtualPadIndicators:nextShow];
+        [self scheduleTouchPillIdleFade];
+        return;
+    }
     ShimOverlayToggleVirtualPad();
     BOOL padOn = ShimOverlayIsVirtualPadEnabled();
     [self refreshVirtualPadIndicators:padOn];
     [self scheduleTouchPillIdleFade];
+}
+
+- (void)onGamepadBusChangedNotification:(NSNotification *)n {
+    (void)n;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        MCGamepadBus *gpb = [MCGamepadBus shared];
+        self.gamepadControlSwitch.on = gpb.isControlEnabled;
+        self.gamepadModeSeg.selectedSegmentIndex = (gpb.workMode == MCGamepadWorkModeKBM) ? 1 : 0;
+        self.connectedPadLabel.text = [gpb connectedControllersSummary];
+        self.ns2StatusLabel.text = [NSString stringWithFormat:@"NS2 BLE: %@", [gpb ns2StatusSummary]];
+    });
+}
+
+- (void)onGamepadControlChanged:(UISwitch *)sw {
+    [MCGamepadBus shared].controlEnabled = sw.on;
+    self.connectedPadLabel.text = [[MCGamepadBus shared] connectedControllersSummary];
+}
+
+- (void)onGamepadModeChanged:(UISegmentedControl *)seg {
+    MCGamepadWorkMode mode = (seg.selectedSegmentIndex == 1) ? MCGamepadWorkModeKBM : MCGamepadWorkModeNative;
+    [MCGamepadBus shared].workMode = mode;
+    [self showToast:(mode == MCGamepadWorkModeKBM)
+        ? MCLoc(@"已切换：手柄映射键盘鼠标", @"Gamepad -> Keyboard & Mouse")
+        : MCLoc(@"已切换：原生手柄 (XInput + DirectInput)", @"Native Gamepad (XInput + DirectInput)")];
+    [self refreshLiveMetrics];
+}
+
+- (void)onNs2SwitchChanged:(UISwitch *)sw {
+    [[MCGamepadBus shared] setNs2Enabled:sw.on];
+    self.ns2StatusLabel.text = [NSString stringWithFormat:@"NS2 BLE: %@", [[MCGamepadBus shared] ns2StatusSummary]];
+}
+
+- (void)onTapNs2Scan {
+    [[MCGamepadBus shared] ns2ScanNow];
+    self.ns2Switch.on = YES;
+    self.ns2StatusLabel.text = [NSString stringWithFormat:@"NS2 BLE: %@", [[MCGamepadBus shared] ns2StatusSummary]];
+    [self showToast:MCLoc(@"正在扫描 Joy-Con 2 / Pro 2（请长按手柄 SYNC 键）", @"Scanning for Switch 2 controller (hold SYNC)...")];
+}
+
+- (void)onNs2MouseChanged:(UISwitch *)sw {
+    [[MCGamepadBus shared] setNs2OpticalMouseEnabled:sw.on];
+}
+
+- (void)onNs2SwapChanged:(UISwitch *)sw {
+    [[MCGamepadBus shared] setNs2SwapABXY:sw.on];
+}
+
+- (void)onVPadLayoutChanged:(UISegmentedControl *)seg {
+    static NSString *const keys[] = {@"xbox", @"ps", @"ns"};
+    NSInteger idx = MAX(0, MIN(2, seg.selectedSegmentIndex));
+    NSString *layout = keys[(NSUInteger)idx];
+    ShimVirtualPadSetGlobalLayout(layout);
+    if (self.x86VirtualPadView) {
+        [self.x86VirtualPadView reloadLabelsForLayout:layout];
+    }
+}
+
+- (void)onTapEditVPadLayout {
+    if ([self isX86Engine]) return;
+    [self collapseHUD];
+    ShimOverlayEnterPadEditMode();
 }
 
 - (void)onShowTouchPillChanged:(UISwitch *)sw {
@@ -1313,6 +1847,7 @@ typedef NS_ENUM(NSInteger, MCArmTouchMode) {
 - (void)onMiniPerfChanged:(UISwitch *)sw {
     [NSUserDefaults.standardUserDefaults setBool:sw.on forKey:kMCShowMiniPerfBarKey];
     [NSUserDefaults.standardUserDefaults synchronize];
+    ShimPerfHUDSetEnabled(sw.on);
     [self refreshOverlayVisibilityState];
     [self refreshLiveMetrics];
 }
@@ -1327,13 +1862,64 @@ typedef NS_ENUM(NSInteger, MCArmTouchMode) {
         ShimQueryTelemetrySummary(&fps, &ms, &threads, &effCap, &hdrMode, &rcasMode, &fgMode, pipe, sizeof(pipe));
         [self refreshVirtualPadIndicators:ShimOverlayIsVirtualPadEnabled()];
     } else {
+        typedef void (*madeira_perf_fn_t)(float *, float *);
+        typedef uint64_t (*madeira_fc_fn_t)(void);
+        typedef void (*madeira_size_fn_t)(int32_t *, int32_t *);
+        static madeira_perf_fn_t perfFn = NULL;
+        static madeira_fc_fn_t fcFn = NULL;
+        static madeira_size_fn_t sizeFn = NULL;
+        static dispatch_once_t symOnce;
+        dispatch_once(&symOnce, ^{
+            perfFn = (madeira_perf_fn_t)dlsym(RTLD_DEFAULT, "machbox_madeira_get_live_perf");
+            fcFn = (madeira_fc_fn_t)dlsym(RTLD_DEFAULT, "machbox_madeira_frame_count");
+            sizeFn = (madeira_size_fn_t)dlsym(RTLD_DEFAULT, "machbox_madeira_get_guest_size");
+        });
+        if (perfFn) {
+            perfFn(&fps, &ms);
+        } else if (fcFn) {
+            uint64_t cur = fcFn();
+            CFTimeInterval now = CACurrentMediaTime();
+            if (self.x86PrevTime > 0.0 && (now - self.x86PrevTime) >= 0.20) {
+                uint64_t df = (cur >= self.x86PrevFrames) ? (cur - self.x86PrevFrames) : cur;
+                if (df > 0) {
+                    float inst = (float)((double)df / (now - self.x86PrevTime));
+                    self.x86SmoothedFps = (self.x86SmoothedFps > 0.5f)
+                        ? (0.65f * inst + 0.35f * self.x86SmoothedFps)
+                        : inst;
+                }
+                self.x86PrevFrames = cur;
+                self.x86PrevTime = now;
+            } else if (self.x86PrevTime <= 0.0) {
+                self.x86PrevFrames = cur;
+                self.x86PrevTime = now;
+            }
+            fps = self.x86SmoothedFps;
+            ms = (fps > 0.5f) ? (1000.0f / fps) : 0.0f;
+        }
+        int32_t gw = 1280, gh = 720;
+        if (sizeFn) sizeFn(&gw, &gh);
         thread_act_array_t list = NULL;
         mach_msg_type_number_t count = 0;
         if (task_threads(mach_task_self(), &list, &count) == KERN_SUCCESS) {
             threads = (uint32_t)count;
             vm_deallocate(mach_task_self(), (vm_address_t)list, (vm_size_t)count * sizeof(thread_t));
         }
-        snprintf(pipe, sizeof(pipe), "DXMT/Wine · Cap %u Hz", effCap);
+        MCGamepadBus *gpb = [MCGamepadBus shared];
+        NSString *padModeTxt = !gpb.isControlEnabled
+            ? @"Pad Off"
+            : (gpb.workMode == MCGamepadWorkModeKBM ? @"Pad->KBM" : @"XInput+DInput");
+        snprintf(pipe, sizeof(pipe), "DXMT %dx%d · %s · Cap %u Hz", gw, gh, padModeTxt.UTF8String ?: "XInput+DInput", effCap);
+        self.x86GraphicsLabel.text = [NSString stringWithFormat:
+            MCLoc(@"DXMT / Wine 渲染 (%dx%d) · 手柄桥接：%@ · Win32 客户区触控对齐",
+                  @"DXMT / Wine (%dx%d) · Controller: %@ · Win32 client-rect touch"),
+            gw, gh, padModeTxt];
+        [self refreshVirtualPadIndicators:(self.x86VirtualPadView != nil && !self.x86VirtualPadView.hidden)];
+    }
+
+    if (self.expanded) {
+        MCGamepadBus *gpb = [MCGamepadBus shared];
+        self.connectedPadLabel.text = [gpb connectedControllersSummary];
+        self.ns2StatusLabel.text = [NSString stringWithFormat:@"NS2 BLE: %@", [gpb ns2StatusSummary]];
     }
 
     uint64_t availMB = 0;
@@ -1445,10 +2031,38 @@ typedef NS_ENUM(NSInteger, MCArmTouchMode) {
     [self refreshLiveMetrics];
 }
 
-- (void)onHdrSwitchChanged:(UISwitch *)sw {
+- (void)onArmUpscaleChanged:(UISegmentedControl *)seg {
     if ([self isX86Engine]) return;
-    ShimSetGraphicsControls(-1, sw.on ? 2 : 0, -1, -1);
+    static NSString *const keys[] = {@"auto", @"off", @"quality", @"balanced", @"performance"};
+    NSInteger idx = MAX(0, MIN(4, seg.selectedSegmentIndex));
+    unsetenv("SHIM_UPSCALE_MODE");
+    [NSUserDefaults.standardUserDefaults setObject:keys[(NSUInteger)idx] forKey:@"MCUpscaleMode"];
+    [NSUserDefaults.standardUserDefaults synchronize];
+    ShimEnhancerReloadSettings();
+    [self refreshLiveMetrics];
+}
+
+- (void)onHdrModeSegChanged:(UISegmentedControl *)seg {
+    if ([self isX86Engine]) return;
+    static NSString *const keys[] = {@"off", @"nhdr", @"pumbo", @"bt2446a"};
+    NSInteger idx = MAX(0, MIN(3, seg.selectedSegmentIndex));
+    unsetenv("SHIM_AUTO_HDR");
+    [NSUserDefaults.standardUserDefaults setObject:keys[(NSUInteger)idx] forKey:@"MCAutoHDRMode"];
+    [NSUserDefaults.standardUserDefaults synchronize];
+    ShimSetGraphicsControls(-1, (int)idx, -1, -1);
+    ShimEnhancerReloadSettings();
     [MCThermalGuard.shared syncControlBlockNow];
+    [self refreshLiveMetrics];
+}
+
+- (void)onDebandChanged:(UISegmentedControl *)seg {
+    if ([self isX86Engine]) return;
+    static NSString *const keys[] = {@"off", @"low", @"medium"};
+    NSInteger idx = MAX(0, MIN(2, seg.selectedSegmentIndex));
+    unsetenv("SHIM_DEBAND_MODE");
+    [NSUserDefaults.standardUserDefaults setObject:keys[(NSUInteger)idx] forKey:@"MCDebandMode"];
+    [NSUserDefaults.standardUserDefaults synchronize];
+    ShimEnhancerReloadSettings();
     [self refreshLiveMetrics];
 }
 
@@ -1659,6 +2273,13 @@ typedef NS_ENUM(NSInteger, MCArmTouchMode) {
 @property (nonatomic, strong, nullable) NSTimer *comboPollTimer;
 @property (nonatomic) NSTimeInterval bothSticksHeldStart;
 @property (nonatomic) BOOL comboTriggered;
+@property (nonatomic) BOOL prevHomePressed;
+@property (nonatomic) BOOL prevUpPressed;
+@property (nonatomic) BOOL prevDownPressed;
+@property (nonatomic) BOOL prevLeftPressed;
+@property (nonatomic) BOOL prevRightPressed;
+@property (nonatomic) BOOL prevAPressed;
+@property (nonatomic) BOOL prevBPressed;
 @property (nonatomic, readwrite) CFTimeInterval lastFullHideRevealMediaTime;
 @end
 
@@ -1713,79 +2334,79 @@ typedef NS_ENUM(NSInteger, MCArmTouchMode) {
 }
 
 - (void)onControllerConnected:(NSNotification *)n {
-    GCController *ctrl = (GCController *)n.object;
-    if ([ctrl isKindOfClass:GCController.class]) {
-        [self wireGamepad:ctrl];
-    }
+    (void)n;
+    // Never overwrite GCController element pressedChangedHandlers; comboPollTimer reads passively.
 }
 
-- (void)wireGamepad:(GCController *)ctrl {
-    GCExtendedGamepad *gp = ctrl.extendedGamepad;
-    if (!gp) return;
-    __weak typeof(self) weakSelf = self;
-    if (@available(iOS 14.0, *)) {
-        if (gp.buttonHome) {
-            gp.buttonHome.pressedChangedHandler = ^(__unused GCControllerButtonInput *b, __unused float val, BOOL pressed) {
-                if (pressed) {
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        [weakSelf revealFromFullHideIfNeeded];
-                        [weakSelf toggleHUD];
-                    });
-                }
-            };
+- (void)pollGamepadMenuAndComboTick {
+    BOOL bothHeld = NO;
+    BOOL homeNow = NO;
+    BOOL upNow = NO, downNow = NO, leftNow = NO, rightNow = NO, aNow = NO, bNow = NO;
+
+    for (GCController *c in GCController.controllers) {
+        GCExtendedGamepad *gp = c.extendedGamepad;
+        if (gp) {
+            if (gp.leftThumbstickButton.isPressed && gp.rightThumbstickButton.isPressed) {
+                bothHeld = YES;
+            }
+            if (@available(iOS 14.0, *)) {
+                if (gp.buttonHome && gp.buttonHome.isPressed) homeNow = YES;
+            }
+            if (self.hudVC.expanded) {
+                upNow = upNow || gp.dpad.up.isPressed || (gp.leftThumbstick.yAxis.value > 0.65f);
+                downNow = downNow || gp.dpad.down.isPressed || (gp.leftThumbstick.yAxis.value < -0.65f);
+                leftNow = leftNow || gp.dpad.left.isPressed || (gp.leftThumbstick.xAxis.value < -0.65f);
+                rightNow = rightNow || gp.dpad.right.isPressed || (gp.leftThumbstick.xAxis.value > 0.65f);
+                aNow = aNow || gp.buttonA.isPressed;
+                bNow = bNow || gp.buttonB.isPressed;
+            }
         }
     }
-    gp.dpad.up.pressedChangedHandler = ^(__unused GCControllerButtonInput *b, __unused float v, BOOL pressed) {
-        if (pressed && weakSelf.hudVC.expanded) dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf.hudVC handleHudPadUp]; });
-    };
-    gp.dpad.down.pressedChangedHandler = ^(__unused GCControllerButtonInput *b, __unused float v, BOOL pressed) {
-        if (pressed && weakSelf.hudVC.expanded) dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf.hudVC handleHudPadDown]; });
-    };
-    gp.dpad.left.pressedChangedHandler = ^(__unused GCControllerButtonInput *b, __unused float v, BOOL pressed) {
-        if (pressed && weakSelf.hudVC.expanded) dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf.hudVC handleHudPadStep:-1]; });
-    };
-    gp.dpad.right.pressedChangedHandler = ^(__unused GCControllerButtonInput *b, __unused float v, BOOL pressed) {
-        if (pressed && weakSelf.hudVC.expanded) dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf.hudVC handleHudPadStep:1]; });
-    };
-    gp.buttonA.pressedChangedHandler = ^(__unused GCControllerButtonInput *b, __unused float v, BOOL pressed) {
-        if (pressed && weakSelf.hudVC.expanded) dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf.hudVC handleHudPadConfirm]; });
-    };
-    gp.buttonB.pressedChangedHandler = ^(__unused GCControllerButtonInput *b, __unused float v, BOOL pressed) {
-        if (pressed && weakSelf.hudVC.expanded) dispatch_async(dispatch_get_main_queue(), ^{ [weakSelf hideHUD]; });
-    };
+
+    if (homeNow && !self.prevHomePressed) {
+        [self revealFromFullHideIfNeeded];
+        [self toggleHUD];
+    }
+    self.prevHomePressed = homeNow;
+
+    NSTimeInterval now = CACurrentMediaTime();
+    if (bothHeld) {
+        if (self.bothSticksHeldStart == 0) {
+            self.bothSticksHeldStart = now;
+        } else if (!self.comboTriggered && (now - self.bothSticksHeldStart) >= 0.35) {
+            self.comboTriggered = YES;
+            if (self.hudVC.fullHidden) {
+                [self revealFromFullHideIfNeeded];
+            } else {
+                [self toggleHUD];
+            }
+        }
+    } else {
+        self.bothSticksHeldStart = 0;
+        self.comboTriggered = NO;
+    }
+
+    if (self.hudVC.expanded) {
+        if (upNow && !self.prevUpPressed) [self.hudVC handleHudPadUp];
+        if (downNow && !self.prevDownPressed) [self.hudVC handleHudPadDown];
+        if (leftNow && !self.prevLeftPressed) [self.hudVC handleHudPadStep:-1];
+        if (rightNow && !self.prevRightPressed) [self.hudVC handleHudPadStep:1];
+        if (aNow && !self.prevAPressed) [self.hudVC handleHudPadConfirm];
+        if (bNow && !self.prevBPressed) [self hideHUD];
+    }
+    self.prevUpPressed = upNow;
+    self.prevDownPressed = downNow;
+    self.prevLeftPressed = leftNow;
+    self.prevRightPressed = rightNow;
+    self.prevAPressed = aNow;
+    self.prevBPressed = bNow;
 }
 
 - (void)startComboMonitor {
-    for (GCController *ctrl in GCController.controllers) {
-        [self wireGamepad:ctrl];
-    }
     [self.comboPollTimer invalidate];
     __weak typeof(self) weakSelf = self;
-    self.comboPollTimer = [NSTimer scheduledTimerWithTimeInterval:0.06 repeats:YES block:^(__unused NSTimer *t) {
-        BOOL bothHeld = NO;
-        for (GCController *c in GCController.controllers) {
-            GCExtendedGamepad *gp = c.extendedGamepad;
-            if (gp && gp.leftThumbstickButton.isPressed && gp.rightThumbstickButton.isPressed) {
-                bothHeld = YES;
-                break;
-            }
-        }
-        NSTimeInterval now = CACurrentMediaTime();
-        if (bothHeld) {
-            if (weakSelf.bothSticksHeldStart == 0) {
-                weakSelf.bothSticksHeldStart = now;
-            } else if (!weakSelf.comboTriggered && (now - weakSelf.bothSticksHeldStart) >= 0.35) {
-                weakSelf.comboTriggered = YES;
-                if (weakSelf.hudVC.fullHidden) {
-                    [weakSelf revealFromFullHideIfNeeded];
-                } else {
-                    [weakSelf toggleHUD];
-                }
-            }
-        } else {
-            weakSelf.bothSticksHeldStart = 0;
-            weakSelf.comboTriggered = NO;
-        }
+    self.comboPollTimer = [NSTimer scheduledTimerWithTimeInterval:0.05 repeats:YES block:^(__unused NSTimer *t) {
+        [weakSelf pollGamepadMenuAndComboTick];
     }];
 }
 
@@ -1848,6 +2469,7 @@ typedef NS_ENUM(NSInteger, MCArmTouchMode) {
         win.touchStripView = vc.touchStripView;
         win.edgeHandleView = vc.edgeHandleView;
         win.builtinKeyboardView = vc.builtinKbdView;
+        win.x86VirtualPadView = vc.x86VirtualPadView;
 
         self.window = win;
         self.hudVC = vc;
@@ -1895,6 +2517,8 @@ typedef NS_ENUM(NSInteger, MCArmTouchMode) {
 
 - (void)detachHUD {
     dispatch_async(dispatch_get_main_queue(), ^{
+        MachBoxGamepadState empty = {0};
+        [[MCGamepadBus shared] setVirtualPadState:empty connected:NO];
         [self.comboPollTimer invalidate];
         self.comboPollTimer = nil;
         [self.hudVC.perfTimer invalidate];

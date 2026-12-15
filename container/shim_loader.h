@@ -11,6 +11,7 @@ NS_ASSUME_NONNULL_BEGIN
 /// Must ONLY be called when entering `BOOT_MODE_ARM`. Never called in Launcher or Madeira x86 modes.
 BOOL MCShimEnsureLoaded(NSString * _Nullable * _Nullable outError);
 BOOL MCShimIsLoaded(void);
+NSUInteger MCSyncGameLocalShimsIfNeeded(NSString *gameDir, NSString * _Nullable * _Nullable outSummary);
 
 // Dynamic dispatchers wrapping all MachBox Shim exports (zero hard link from MacContainer).
 void ShimLibSystemConfigureGame(const char *macRoot, const char *exeName,
@@ -65,6 +66,8 @@ void ShimSetGraphicsControls(int32_t fpsCap, int hdrMode, int rcasMode, int fram
 BOOL ShimOverlayIsVirtualPadEnabled(void);
 void ShimOverlaySetVirtualPadEnabled(BOOL enabled);
 void ShimOverlayToggleVirtualPad(void);
+void ShimOverlayEnterPadEditMode(void);
+BOOL ShimOverlayIsPadEditMode(void);
 
 NSString *ShimVirtualPadGetLayout(void);
 void ShimVirtualPadSetLayout(NSString *layout);

@@ -19,7 +19,7 @@ use crate::repack::{self, LocalRunnerPaths};
 use crate::save_vault;
 use crate::stage;
 use crate::steam;
-use crate::steam::auth::{self, CredentialsLoginRequest, HttpAuthApiTransport, SteamSession};
+use crate::steam::auth::{self, CredentialsLoginRequest, HybridAuthTransport, SteamSession};
 use crate::steam::cm::{acquire_shared_cm_backend, HttpCdnTransport, SteamBackend};
 use crate::steam::downloader::{download_depot_manifest, DownloadConfig};
 use crate::steam::planner::{self, InstallPlan};
@@ -356,25 +356,59 @@ struct SteamDownloadRequest {
     depot_from_app: Option<u32>,
 }
 
-/// Initiates a Steam QR code authentication session and returns JSON (`{ ok, client_id, request_id, challenge_url, interval_secs }`).
+fn attach_session_u64_strings(val: &mut serde_json::Value) {
+    let Some(obj) = val.as_object_mut() else {
+        return;
+    };
+    if let Some(sid) = obj.get("steam_id").and_then(|v| v.as_u64()) {
+        obj.insert("steam_id_str".to_string(), serde_json::Value::String(sid.to_string()));
+    }
+    if let Some(cid) = obj.get("client_id").and_then(|v| v.as_u64()) {
+        obj.insert("client_id_str".to_string(), serde_json::Value::String(cid.to_string()));
+    }
+}
+
+/// Initiates a Steam QR code authentication session and returns JSON (`{ ok, client_id, client_id_str, request_id, challenge_url, interval_secs }`).
 /// Ownership: Heap-allocated C string — caller MUST free with `machbox_free_string`.
 #[no_mangle]
 pub unsafe extern "C" fn machbox_steam_qr_start_json() -> *mut c_char {
     ffi_guard_json(|| {
         let rt = steam::shared_runtime().map_err(|e| e.to_string())?;
-        let transport = HttpAuthApiTransport::new().map_err(|e| e.to_string())?;
+        let transport = HybridAuthTransport::shared().map_err(|e| e.to_string())?;
         let challenge = rt
-            .block_on(auth::start_qr_login(&transport))
+            .block_on(auth::start_international_qr_login(&transport))
             .map_err(|e| e.to_string())?;
+        let cid_str = challenge.client_id.to_string();
         let mut val = serde_json::to_value(&challenge).map_err(|e| e.to_string())?;
         if let Some(obj) = val.as_object_mut() {
             obj.insert("ok".to_string(), serde_json::Value::Bool(true));
+            obj.insert("client_id_str".to_string(), serde_json::Value::String(cid_str));
         }
         Ok(val)
     })
 }
 
-/// Polls an active Steam QR / guard authentication session and returns JSON (`{ ok, status, new_challenge_url, session }`).
+fn qr_poll_impl(client_id: u64, req_id: &str) -> Result<serde_json::Value, String> {
+    let rt = steam::shared_runtime().map_err(|e| e.to_string())?;
+    let transport = HybridAuthTransport::shared().map_err(|e| e.to_string())?;
+    let poll = rt
+        .block_on(auth::poll_qr_login(transport.as_ref(), client_id, req_id))
+        .map_err(|e| e.to_string())?;
+    let new_cid_str = poll.new_client_id.map(|cid| cid.to_string());
+    let mut val = serde_json::to_value(&poll).map_err(|e| e.to_string())?;
+    if let Some(obj) = val.as_object_mut() {
+        obj.insert("ok".to_string(), serde_json::Value::Bool(true));
+        if let Some(nc) = new_cid_str {
+            obj.insert("new_client_id_str".to_string(), serde_json::Value::String(nc));
+        }
+        if let Some(sess_val) = obj.get_mut("session") {
+            attach_session_u64_strings(sess_val);
+        }
+    }
+    Ok(val)
+}
+
+/// Polls an active Steam QR / guard authentication session and returns JSON (`{ ok, status, new_challenge_url, new_client_id_str, session }`).
 /// Ownership: Heap-allocated C string — caller MUST free with `machbox_free_string`.
 #[no_mangle]
 pub unsafe extern "C" fn machbox_steam_qr_poll_json(
@@ -383,16 +417,25 @@ pub unsafe extern "C" fn machbox_steam_qr_poll_json(
 ) -> *mut c_char {
     ffi_guard_json(|| {
         let req_id = read_required_str(request_id_b64, "request_id_b64").map_err(|(_, m)| m)?;
-        let rt = steam::shared_runtime().map_err(|e| e.to_string())?;
-        let transport = HttpAuthApiTransport::new().map_err(|e| e.to_string())?;
-        let poll = rt
-            .block_on(auth::poll_qr_login(&transport, client_id, &req_id))
-            .map_err(|e| e.to_string())?;
-        let mut val = serde_json::to_value(&poll).map_err(|e| e.to_string())?;
-        if let Some(obj) = val.as_object_mut() {
-            obj.insert("ok".to_string(), serde_json::Value::Bool(true));
-        }
-        Ok(val)
+        qr_poll_impl(client_id, &req_id)
+    })
+}
+
+/// Lossless 64-bit decimal-string variant of `machbox_steam_qr_poll_json`.
+/// Ownership: Heap-allocated C string — caller MUST free with `machbox_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn machbox_steam_qr_poll_str_json(
+    client_id_str: *const c_char,
+    request_id_b64: *const c_char,
+) -> *mut c_char {
+    ffi_guard_json(|| {
+        let cid_raw = read_required_str(client_id_str, "client_id_str").map_err(|(_, m)| m)?;
+        let client_id = cid_raw
+            .trim()
+            .parse::<u64>()
+            .map_err(|e| format!("invalid client_id_str: {e}"))?;
+        let req_id = read_required_str(request_id_b64, "request_id_b64").map_err(|(_, m)| m)?;
+        qr_poll_impl(client_id, &req_id)
     })
 }
 
@@ -407,13 +450,24 @@ pub unsafe extern "C" fn machbox_steam_login_credentials_json(
         let req: CredentialsLoginRequest =
             serde_json::from_str(&raw).map_err(|e| format!("invalid credentials request JSON: {e}"))?;
         let rt = steam::shared_runtime().map_err(|e| e.to_string())?;
-        let transport = HttpAuthApiTransport::new().map_err(|e| e.to_string())?;
+        let transport = HybridAuthTransport::shared().map_err(|e| e.to_string())?;
         let res = rt
-            .block_on(auth::login_with_credentials(&transport, &req))
+            .block_on(auth::login_with_credentials(transport.as_ref(), &req))
             .map_err(|e| e.to_string())?;
+        let cid_str = res.client_id.map(|c| c.to_string());
+        let sid_str = res.steam_id.map(|s| s.to_string());
         let mut val = serde_json::to_value(&res).map_err(|e| e.to_string())?;
         if let Some(obj) = val.as_object_mut() {
             obj.insert("ok".to_string(), serde_json::Value::Bool(true));
+            if let Some(cs) = cid_str {
+                obj.insert("client_id_str".to_string(), serde_json::Value::String(cs));
+            }
+            if let Some(ss) = sid_str {
+                obj.insert("steam_id_str".to_string(), serde_json::Value::String(ss));
+            }
+            if let Some(sess_val) = obj.get_mut("session") {
+                attach_session_u64_strings(sess_val);
+            }
         }
         Ok(val)
     })
@@ -428,15 +482,19 @@ pub unsafe extern "C" fn machbox_steam_restore_session_json(
     ffi_guard_json(|| {
         let tok = read_required_str(refresh_token, "refresh_token").map_err(|(_, m)| m)?;
         let rt = steam::shared_runtime().map_err(|e| e.to_string())?;
-        let transport = HttpAuthApiTransport::new().map_err(|e| e.to_string())?;
+        let transport = HybridAuthTransport::shared().map_err(|e| e.to_string())?;
         let sess = rt
             .block_on(auth::restore_session_from_refresh_token(
-                &transport, &tok, None,
+                transport.as_ref(),
+                &tok,
+                None,
             ))
             .map_err(|e| e.to_string())?;
+        let mut sess_val = serde_json::to_value(&sess).map_err(|e| e.to_string())?;
+        attach_session_u64_strings(&mut sess_val);
         Ok(serde_json::json!({
             "ok": true,
-            "session": sess,
+            "session": sess_val,
         }))
     })
 }

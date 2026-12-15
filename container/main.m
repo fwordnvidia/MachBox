@@ -27,6 +27,7 @@
 #import "cloud_saves.h"
 #import "lan_import.h"
 #import "gamepad_nav.h"
+#import "gamepad_bus.h"
 #import "game_artwork.h"
 #import "ui_components.h"
 #import "mc_i18n.h"
@@ -266,6 +267,8 @@ static MCGuestMainFn MCLoadAndResolveGuest(NSString *gameDir, NSDictionary *mani
     }
 
     ShimAudioPrepareSessionForGuestLaunch();
+
+    MCSyncGameLocalShimsIfNeeded(gameDir, NULL);
 
     void *handle = dlopen(dylibPath.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
     if (!handle) {
@@ -4212,7 +4215,7 @@ static int32_t MCExecuteMadeiraLaunchWithCurrentTicket(const MCPreflightMemorySt
 
 @end
 
-@interface MCMadeiraHostViewController : UIViewController {
+@interface MCMadeiraHostViewController : GCEventViewController {
     MachBoxKbdFallbackState _kbdFallbackState;
 }
 @property (nonatomic) MCPreflightMemoryStatus memStatus;
@@ -4254,6 +4257,7 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
         _observingDrawableSize = NO;
     }
     [[MCTouchMouseController shared] detachSession];
+    [[MCGamepadBus shared] stopSession];
     if (gMadeiraHandle) {
         typedef void (*set_ti_cb_t)(MachBoxMadeiraTextInputCallback, void *);
         set_ti_cb_t setCb = (set_ti_cb_t)dlsym(gMadeiraHandle, "machbox_madeira_set_text_input_callback");
@@ -4266,6 +4270,7 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
     [[MCTouchMouseController shared] detachSession];
+    [[MCGamepadBus shared] stopSession];
     if (gMadeiraHandle) {
         typedef void (*set_ti_cb_t)(MachBoxMadeiraTextInputCallback, void *);
         set_ti_cb_t setCb = (set_ti_cb_t)dlsym(gMadeiraHandle, "machbox_madeira_set_text_input_callback");
@@ -4278,6 +4283,7 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
 
 - (void)returnToLibrary {
     [[MCTouchMouseController shared] detachSession];
+    [[MCGamepadBus shared] stopSession];
     if (gMadeiraHandle) {
         typedef void (*set_ti_cb_t)(MachBoxMadeiraTextInputCallback, void *);
         set_ti_cb_t setCb = (set_ti_cb_t)dlsym(gMadeiraHandle, "machbox_madeira_set_text_input_callback");
@@ -4416,6 +4422,7 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
 - (void)viewDidLoad {
     [super viewDidLoad];
     gActiveMadeiraHostVC = self;
+    self.controllerUserInteractionEnabled = NO;
     machbox_kbd_fallback_init(&_kbdFallbackState, 250);
     self.view.backgroundColor = UIColor.blackColor;
     self.view.multipleTouchEnabled = YES;
@@ -4891,9 +4898,12 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
     gActiveMadeiraHostVC = self;
+    self.controllerUserInteractionEnabled = NO;
     [self layoutMetalViewForCurrentSurface];
     if (self.launchStarted) return;
     self.launchStarted = YES;
+
+    [[MCGamepadBus shared] startForMadeiraHandle:gMadeiraHandle];
 
     NSString *x86Work = @(gBootTicket.working_dir);
     if (x86Work.length && ![x86Work hasPrefix:@"/"]) {

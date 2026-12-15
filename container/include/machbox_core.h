@@ -111,11 +111,18 @@ char *machbox_save_vault_snapshot_json(const char *vault_root,
 char *machbox_steam_qr_start_json(void);
 
 /**
- * Polls an active Steam QR / guard authentication session and returns JSON (`{ ok, status, new_challenge_url, session }`).
+ * Polls an active Steam QR / guard authentication session and returns JSON (`{ ok, status, new_challenge_url, new_client_id_str, session }`).
  * Ownership: Heap-allocated C string — caller MUST free with `machbox_free_string`.
  */
 char *machbox_steam_qr_poll_json(uint64_t client_id,
                                  const char *request_id_b64);
+
+/**
+ * Lossless 64-bit decimal-string variant of `machbox_steam_qr_poll_json`.
+ * Ownership: Heap-allocated C string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_steam_qr_poll_str_json(const char *client_id_str,
+                                     const char *request_id_b64);
 
 /**
  * Logs in with Steam credentials + optional Steam Guard code (`request_json` matches `CredentialsLoginRequest`).

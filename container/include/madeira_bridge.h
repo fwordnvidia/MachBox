@@ -25,6 +25,16 @@ extern "C" {
 #define MACHBOX_MOUSE_EV_WHEEL      6u
 
 typedef struct {
+    uint16_t buttons;      /* XINPUT_GAMEPAD_* bitmask */
+    uint8_t left_trigger;  /* 0..255 */
+    uint8_t right_trigger; /* 0..255 */
+    int16_t lx, ly;        /* -32768..32767, +y is up */
+    int16_t rx, ry;        /* -32768..32767, +y is up */
+    uint8_t connected;     /* 1 = connected, 0 = disconnected */
+    uint8_t reserved[3];
+} MachBoxGamepadState;
+
+typedef struct {
     uint32_t struct_size;
     const char *exe_path;
     const char *working_dir;
@@ -76,6 +86,10 @@ void machbox_madeira_key_event(int32_t vk, bool down);
 void machbox_madeira_text_event(const char *utf8_text);
 void machbox_madeira_set_text_input_callback(MachBoxMadeiraTextInputCallback cb, void *ctx);
 bool machbox_madeira_is_running(void);
+uint64_t machbox_madeira_frame_count(void);
+void machbox_madeira_get_live_perf(float *fps_out, float *frame_ms_out);
+void machbox_madeira_set_gamepad_state(int32_t slot, const MachBoxGamepadState *state);
+void machbox_madeira_set_gamepad_enabled(bool enabled, bool dinput_enabled);
 
 #ifdef __cplusplus
 }

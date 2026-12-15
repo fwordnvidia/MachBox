@@ -33,6 +33,7 @@ extern "C" {
 #endif
 
 #import "Winios/WiniosCursor.h"
+#import "Winios/WiniosGamepad.h"
 
 typedef struct {
     uint32_t cbSize;
@@ -65,6 +66,74 @@ uint64_t madeira_frame_count(void);
 
 extern "C" uint64_t machbox_madeira_frame_count(void) {
     return madeira_frame_count();
+}
+
+static pthread_mutex_t g_perf_sample_lock = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_perf_last_frames = 0;
+static double g_perf_last_time = 0.0;
+static double g_perf_last_advance_time = 0.0;
+static float g_perf_smoothed_fps = 0.0f;
+
+extern "C" void machbox_madeira_get_live_perf(float *fps_out, float *frame_ms_out) {
+    uint64_t frames = madeira_frame_count();
+    double now = CACurrentMediaTime();
+    float outFps = 0.0f;
+    pthread_mutex_lock(&g_perf_sample_lock);
+    if (g_perf_last_time <= 0.0) {
+        g_perf_last_time = now;
+        g_perf_last_advance_time = now;
+        g_perf_last_frames = frames;
+    } else {
+        double dt = now - g_perf_last_time;
+        if (dt >= 0.20) {
+            uint64_t delta = (frames >= g_perf_last_frames) ? (frames - g_perf_last_frames) : frames;
+            if (delta > 0) {
+                float inst = (float)((double)delta / dt);
+                if (inst > 240.0f) inst = 240.0f;
+                g_perf_smoothed_fps = (g_perf_smoothed_fps > 0.5f)
+                    ? (0.65f * inst + 0.35f * g_perf_smoothed_fps)
+                    : inst;
+                g_perf_last_advance_time = now;
+            } else if ((now - g_perf_last_advance_time) > 1.8) {
+                g_perf_smoothed_fps = 0.0f;
+            }
+            g_perf_last_frames = frames;
+            g_perf_last_time = now;
+        }
+        outFps = g_perf_smoothed_fps;
+    }
+    pthread_mutex_unlock(&g_perf_sample_lock);
+    if (fps_out) *fps_out = outFps;
+    if (frame_ms_out) *frame_ms_out = (outFps > 0.5f) ? (1000.0f / outFps) : 0.0f;
+}
+
+extern "C" void machbox_madeira_set_gamepad_state(int32_t slot, const MachBoxGamepadState *state) {
+    if (slot < 0 || slot >= WINIOS_GAMEPAD_MAX) return;
+    if (!state || !state->connected) {
+        winios_gamepad_set_state(slot, NULL);
+        return;
+    }
+    struct winios_gamepad gp;
+    memset(&gp, 0, sizeof(gp));
+    gp.buttons = state->buttons;
+    gp.left_trigger = state->left_trigger;
+    gp.right_trigger = state->right_trigger;
+    gp.lx = state->lx;
+    gp.ly = state->ly;
+    gp.rx = state->rx;
+    gp.ry = state->ry;
+    gp.connected = 1;
+    winios_gamepad_set_state(slot, &gp);
+}
+
+extern "C" void machbox_madeira_set_gamepad_enabled(bool enabled, bool dinput_enabled) {
+    setenv("MADEIRA_XINPUT", enabled ? "1" : "0", 1);
+    setenv("MADEIRA_DINPUT_PAD", (enabled && dinput_enabled) ? "1" : "0", 1);
+    if (!enabled) {
+        for (int i = 0; i < WINIOS_GAMEPAD_MAX; i++) {
+            winios_gamepad_set_state(i, NULL);
+        }
+    }
 }
 
 int winios_mouse_routing_enabled(void) {
@@ -1051,6 +1120,29 @@ int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
 
         winios_session_reset();
         wine_exit_status_reset();
+        pthread_mutex_lock(&g_perf_sample_lock);
+        g_perf_last_frames = 0;
+        g_perf_last_time = 0.0;
+        g_perf_last_advance_time = 0.0;
+        g_perf_smoothed_fps = 0.0f;
+        pthread_mutex_unlock(&g_perf_sample_lock);
+        if (!getenv("MADEIRA_XINPUT")) {
+            setenv("MADEIRA_XINPUT", "1", 0);
+        }
+        if (!getenv("MADEIRA_DINPUT_PAD")) {
+            setenv("MADEIRA_DINPUT_PAD", "1", 0);
+        }
+        const char *xinputEnv = getenv("MADEIRA_XINPUT");
+        if (!xinputEnv || strcmp(xinputEnv, "0") != 0) {
+            struct winios_gamepad curPad;
+            memset(&curPad, 0, sizeof(curPad));
+            if (winios_gamepad_get_state(0, &curPad) == 0 || !curPad.connected) {
+                struct winios_gamepad restPad;
+                memset(&restPad, 0, sizeof(restPad));
+                restPad.connected = 1;
+                winios_gamepad_set_state(0, &restPad);
+            }
+        }
         g_last_cursor_serial = 0;
         g_cursor_is_ibeam = false;
         g_last_text_active = false;

@@ -13,15 +13,42 @@ use rand::rngs::OsRng;
 use rsa::BigUint;
 use rsa::Pkcs1v15Encrypt;
 use rsa::RsaPublicKey;
+use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
 
 use super::proto::{
     decode_generate_access_token_resp, encode_begin_auth_credentials_req,
     encode_begin_auth_qr_req, encode_generate_access_token_req, encode_get_rsa_key_req,
-    encode_poll_auth_req, encode_update_steam_guard_code_req, BeginAuthViaCredentialsResponse,
-    BeginAuthViaQrResponse, PasswordRsaPublicKey, PollAuthStatusResponse,
+    encode_poll_auth_req, encode_update_steam_guard_code_req, is_steam_china_challenge_url,
+    BeginAuthViaCredentialsResponse, BeginAuthViaQrResponse, PasswordRsaPublicKey,
+    PollAuthStatusResponse,
 };
 use super::{redact_secret, SteamError};
+
+fn deserialize_opt_u64_from_str_or_num<'de, D>(deserializer: D) -> Result<Option<u64>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let val: Option<serde_json::Value> = Option::deserialize(deserializer)?;
+    match val {
+        None | Some(serde_json::Value::Null) => Ok(None),
+        Some(serde_json::Value::Number(n)) => n
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| serde::de::Error::custom("invalid u64 number")),
+        Some(serde_json::Value::String(s)) => {
+            let t = s.trim();
+            if t.is_empty() {
+                Ok(None)
+            } else {
+                t.parse::<u64>()
+                    .map(Some)
+                    .map_err(|_| serde::de::Error::custom("invalid u64 decimal string"))
+            }
+        }
+        Some(_) => Err(serde::de::Error::custom("expected string or u64")),
+    }
+}
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -85,11 +112,11 @@ pub struct CredentialsLoginRequest {
     #[serde(default)]
     pub guard_type: Option<String>,
     /// Optional existing challenge `client_id` / `request_id` when submitting a follow-up guard code.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_u64_from_str_or_num")]
     pub client_id: Option<u64>,
     #[serde(default)]
     pub request_id: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_opt_u64_from_str_or_num")]
     pub steam_id: Option<u64>,
 }
 
@@ -246,6 +273,25 @@ impl HttpAuthApiTransport {
     }
 }
 
+fn percent_encode_base64_param(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len() + 16);
+    for b in raw.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            _ => {
+                out.push('%');
+                let hi = (b >> 4) & 0xF;
+                let lo = b & 0xF;
+                out.push(char::from_digit(hi as u32, 16).unwrap_or('0').to_ascii_uppercase());
+                out.push(char::from_digit(lo as u32, 16).unwrap_or('0').to_ascii_uppercase());
+            }
+        }
+    }
+    out
+}
+
 impl AuthApiTransport for HttpAuthApiTransport {
     fn call_service<'a>(
         &'a self,
@@ -255,101 +301,155 @@ impl AuthApiTransport for HttpAuthApiTransport {
     ) -> BoxFuture<'a, Result<Vec<u8>, SteamError>> {
         Box::pin(async move {
             let encoded = base64::engine::general_purpose::STANDARD.encode(input_protobuf);
-            let base_url = format!("{}/{}/", self.base_url.trim_end_matches('/'), interface_method);
-            let candidate_urls: Vec<String> = match super::steam_api_fallback_url(&base_url) {
-                Some(alt) => vec![base_url, alt],
-                None => vec![base_url],
-            };
+            let encoded_pct = percent_encode_base64_param(&encoded);
+            let url = format!("{}/{}/", self.base_url.trim_end_matches('/'), interface_method);
 
             let mut last_err: Option<SteamError> = None;
 
-            for url in &candidate_urls {
-                let tiers = if super::has_env_proxy() && !url.contains("api.steamchina.com") {
-                    [
-                        (0u64, &self.proxy_client),
-                        (100u64, &self.direct_v4_client),
-                        (200u64, &self.direct_dual_client),
-                    ]
+            let tiers = if super::has_env_proxy() {
+                [
+                    (0u64, &self.proxy_client),
+                    (100u64, &self.direct_v4_client),
+                    (200u64, &self.direct_dual_client),
+                ]
+            } else {
+                [
+                    (0u64, &self.direct_v4_client),
+                    (100u64, &self.direct_dual_client),
+                    (200u64, &self.proxy_client),
+                ]
+            };
+            for (delay_ms, active_client) in tiers {
+                if delay_ms > 0 {
+                    tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                }
+
+                let send_res = if use_post {
+                    let body = format!("input_protobuf_encoded={encoded_pct}");
+                    active_client
+                        .post(&url)
+                        .header("Content-Type", "application/x-www-form-urlencoded")
+                        .body(body)
+                        .send()
+                        .await
                 } else {
-                    [
-                        (0u64, &self.direct_v4_client),
-                        (100u64, &self.direct_dual_client),
-                        (200u64, &self.proxy_client),
-                    ]
+                    let full_url = format!("{url}?input_protobuf_encoded={encoded_pct}");
+                    active_client.get(&full_url).send().await
                 };
-                for (delay_ms, active_client) in tiers {
-                    if delay_ms > 0 {
-                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
-                    }
 
-                    let send_res = if use_post {
-                        active_client
-                            .post(url)
-                            .form(&[("input_protobuf_encoded", encoded.as_str())])
-                            .send()
-                            .await
-                    } else {
-                        active_client
-                            .get(url)
-                            .query(&[("input_protobuf_encoded", encoded.as_str())])
-                            .send()
-                            .await
+                let resp = match send_res {
+                    Ok(r) => r,
+                    Err(e) => {
+                        last_err = Some(SteamError::Network(format!(
+                            "Steam auth request failed: {}",
+                            super::format_reqwest_error(&e)
+                        )));
+                        continue;
+                    }
+                };
+
+                let eresult = resp
+                    .headers()
+                    .get("x-eresult")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(|s| s.parse::<i32>().ok())
+                    .unwrap_or(1);
+
+                if !resp.status().is_success() {
+                    let st = resp.status();
+                    if st.is_server_error() || st.as_u16() == 429 {
+                        last_err = Some(SteamError::Network(format!("Steam auth HTTP status {st}")));
+                        continue;
+                    }
+                    return Err(SteamError::Network(format!("Steam auth HTTP status {st}")));
+                }
+
+                if eresult != 1 {
+                    return match eresult {
+                        5 => Err(SteamError::AuthRequired(
+                            "invalid account credentials or guard code (EResult=5)".to_string(),
+                        )),
+                        18 => Err(SteamError::AuthRequired(
+                            "account not found on selected region (EResult=18)".to_string(),
+                        )),
+                        20 => Err(SteamError::Network("Steam auth service unavailable".to_string())),
+                        27 | 42 => Err(SteamError::AuthRequired(format!(
+                            "auth session expired (EResult={eresult})"
+                        ))),
+                        84 => Err(SteamError::Network("Steam auth rate limited (try later)".to_string())),
+                        _ => Err(SteamError::AuthRequired(format!(
+                            "Steam authentication rejected (EResult={eresult})"
+                        ))),
                     };
+                }
 
-                    let resp = match send_res {
-                        Ok(r) => r,
-                        Err(e) => {
-                            last_err = Some(SteamError::Network(format!(
-                                "Steam auth request failed: {}",
-                                super::format_reqwest_error(&e)
-                            )));
-                            continue;
-                        }
-                    };
-
-                    let eresult = resp
-                        .headers()
-                        .get("x-eresult")
-                        .and_then(|v| v.to_str().ok())
-                        .and_then(|s| s.parse::<i32>().ok())
-                        .unwrap_or(1);
-
-                    if !resp.status().is_success() {
-                        let st = resp.status();
-                        if st.is_server_error() || st.as_u16() == 429 {
-                            last_err = Some(SteamError::Network(format!("Steam auth HTTP status {st}")));
-                            continue;
-                        }
-                        return Err(SteamError::Network(format!("Steam auth HTTP status {st}")));
-                    }
-
-                    if eresult != 1 {
-                        return match eresult {
-                            5 => Err(SteamError::AuthRequired(
-                                "invalid account credentials or guard code (EResult=5)".to_string(),
-                            )),
-                            20 => Err(SteamError::Network("Steam auth service unavailable".to_string())),
-                            42 => Err(SteamError::AuthRequired("auth session expired".to_string())),
-                            84 => Err(SteamError::Network("Steam auth rate limited (try later)".to_string())),
-                            _ => Err(SteamError::AuthRequired(format!(
-                                "Steam authentication rejected (EResult={eresult})"
-                            ))),
-                        };
-                    }
-
-                    match resp.bytes().await {
-                        Ok(bytes) => return Ok(bytes.to_vec()),
-                        Err(e) => {
-                            last_err = Some(SteamError::Network(format!(
-                                "Steam auth body read failed: {}",
-                                super::format_reqwest_error(&e)
-                            )));
-                        }
+                match resp.bytes().await {
+                    Ok(bytes) => return Ok(bytes.to_vec()),
+                    Err(e) => {
+                        last_err = Some(SteamError::Network(format!(
+                            "Steam auth body read failed: {}",
+                            super::format_reqwest_error(&e)
+                        )));
                     }
                 }
             }
 
             Err(last_err.unwrap_or_else(|| SteamError::Network("Steam auth request failed".to_string())))
+        })
+    }
+}
+
+/// Hybrid international transport: prefers Valve international CM WebSockets
+/// (`CmAuthTransport`) so auth is never GeoIP-routed to Steam China (`store.steamchina.com`),
+/// and falls back to `api.steampowered.com` HTTPS only if CM endpoints are unreachable.
+pub struct HybridAuthTransport {
+    cm: std::sync::Arc<super::cm::CmAuthTransport>,
+    http: HttpAuthApiTransport,
+}
+
+static SHARED_HYBRID_AUTH_TRANSPORT: std::sync::OnceLock<std::sync::Arc<HybridAuthTransport>> =
+    std::sync::OnceLock::new();
+
+impl HybridAuthTransport {
+    pub fn shared() -> Result<std::sync::Arc<Self>, SteamError> {
+        if let Some(existing) = SHARED_HYBRID_AUTH_TRANSPORT.get() {
+            return Ok(std::sync::Arc::clone(existing));
+        }
+        let cm = super::cm::CmAuthTransport::shared()?;
+        let http = HttpAuthApiTransport::new()?;
+        let created = std::sync::Arc::new(Self { cm, http });
+        let _ = SHARED_HYBRID_AUTH_TRANSPORT.set(std::sync::Arc::clone(&created));
+        Ok(std::sync::Arc::clone(
+            SHARED_HYBRID_AUTH_TRANSPORT.get().expect("hybrid auth transport"),
+        ))
+    }
+
+    pub async fn reset_cm_connection(&self) {
+        self.cm.reset_connection().await;
+    }
+}
+
+impl AuthApiTransport for HybridAuthTransport {
+    fn call_service<'a>(
+        &'a self,
+        interface_method: &'a str,
+        use_post: bool,
+        input_protobuf: &'a [u8],
+    ) -> BoxFuture<'a, Result<Vec<u8>, SteamError>> {
+        Box::pin(async move {
+            match self
+                .cm
+                .call_service(interface_method, use_post, input_protobuf)
+                .await
+            {
+                Ok(bytes) => Ok(bytes),
+                Err(SteamError::Network(_)) => {
+                    self.http
+                        .call_service(interface_method, use_post, input_protobuf)
+                        .await
+                }
+                Err(e) => Err(e),
+            }
         })
     }
 }
@@ -419,12 +519,36 @@ pub async fn start_qr_login(transport: &dyn AuthApiTransport) -> Result<QrChalle
             "Steam BeginAuthSessionViaQR returned empty challenge".to_string(),
         ));
     }
+    if is_steam_china_challenge_url(&resp.challenge_url) {
+        return Err(SteamError::Protocol(format!(
+            "region-polluted Steam China QR challenge rejected ({})",
+            resp.challenge_url
+        )));
+    }
     Ok(QrChallenge {
         client_id: resp.client_id,
         request_id: base64::engine::general_purpose::STANDARD.encode(&resp.request_id),
         challenge_url: resp.challenge_url,
         interval_secs: if resp.interval > 0.0 { resp.interval } else { 5.0 },
     })
+}
+
+/// Initiates an international QR code login challenge, rotating international CM nodes if
+/// a node ever returns a `steamchina.com` URL.
+pub async fn start_international_qr_login(
+    transport: &HybridAuthTransport,
+) -> Result<QrChallenge, SteamError> {
+    let mut last_err = None;
+    for _ in 0..3 {
+        match start_qr_login(transport).await {
+            Ok(ch) => return Ok(ch),
+            Err(e) => {
+                transport.reset_cm_connection().await;
+                last_err = Some(e);
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| SteamError::Network("failed starting international QR login".to_string())))
 }
 
 /// Polls an active QR or Steam Guard authentication session.
@@ -448,9 +572,11 @@ pub async fn poll_qr_login(
         .await?;
     let resp = PollAuthStatusResponse::decode(&resp_bytes)?;
 
-    if !resp.refresh_token.is_empty() && !resp.access_token.is_empty() {
+    if !resp.refresh_token.is_empty() {
         let steam_id = parse_jwt_claims(&resp.refresh_token)
             .map(|c| c.steam_id)
+            .ok()
+            .or_else(|| parse_jwt_claims(&resp.access_token).map(|c| c.steam_id).ok())
             .unwrap_or(0);
         return Ok(QrPollResult {
             status: "authenticated".to_string(),

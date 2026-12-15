@@ -867,7 +867,10 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
                 ss.qrStatusLabel.text = res[@"error"] ?: MCLoc(@"二维码申请失败，请点击重试", @"QR request failed, tap to retry");
                 return;
             }
-            ss.qrClientId = [res[@"client_id"] description];
+            NSString *cidStr = [res[@"client_id_str"] isKindOfClass:NSString.class]
+                ? res[@"client_id_str"]
+                : [res[@"client_id"] description];
+            ss.qrClientId = cidStr;
             ss.qrRequestId = [res[@"request_id"] description];
             NSString *url = [res[@"challenge_url"] description];
             ss.qrImageView.image = [ss renderQRCodeImage:url size:352.0];
@@ -888,11 +891,11 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     if (!self.qrClientId.length || !self.qrRequestId.length) return;
     mc_sync_system_proxy_env();
     self.isPollingQr = YES;
-    uint64_t cid = (uint64_t)strtoull(self.qrClientId.UTF8String, NULL, 10);
+    NSString *cidStr = [self.qrClientId copy];
     NSString *reqId = [self.qrRequestId copy];
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        NSDictionary *res = mc_parse_rust_json(machbox_steam_qr_poll_json(cid, reqId.UTF8String));
+        NSDictionary *res = mc_parse_rust_json(machbox_steam_qr_poll_str_json(cidStr.UTF8String, reqId.UTF8String));
         dispatch_async(dispatch_get_main_queue(), ^{
             __strong typeof(weakSelf) ss = weakSelf;
             if (!ss) return;
@@ -906,6 +909,7 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
                 ss.qrPollConsecutiveErrors += 1;
                 NSString *errStr = [res[@"error"] isKindOfClass:NSString.class] ? res[@"error"] : @"";
                 if ([errStr rangeOfString:@"expired" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                    [errStr rangeOfString:@"EResult=27" options:NSCaseInsensitiveSearch].location != NSNotFound ||
                     [errStr rangeOfString:@"EResult=42" options:NSCaseInsensitiveSearch].location != NSNotFound) {
                     [ss.qrPollTimer invalidate];
                     ss.qrPollTimer = nil;
@@ -922,7 +926,10 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
                 [ss activateSession:res[@"session"]];
                 return;
             }
-            if ([res[@"new_client_id"] respondsToSelector:@selector(unsignedLongLongValue)]) {
+            NSString *newCidStr = [res[@"new_client_id_str"] isKindOfClass:NSString.class] ? res[@"new_client_id_str"] : nil;
+            if (newCidStr.length && ![newCidStr isEqualToString:@"0"]) {
+                ss.qrClientId = newCidStr;
+            } else if ([res[@"new_client_id"] respondsToSelector:@selector(unsignedLongLongValue)]) {
                 uint64_t newCid = [res[@"new_client_id"] unsignedLongLongValue];
                 if (newCid != 0) {
                     ss.qrClientId = [NSString stringWithFormat:@"%llu", newCid];
@@ -948,9 +955,9 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
         payload[@"guard_code"] = self.guardField.text;
     }
     if (self.credClientId.length && self.credRequestId.length && self.credSteamId.length) {
-        payload[@"client_id"] = @((uint64_t)strtoull(self.credClientId.UTF8String, NULL, 10));
+        payload[@"client_id"] = self.credClientId;
         payload[@"request_id"] = self.credRequestId;
-        payload[@"steam_id"] = @((uint64_t)strtoull(self.credSteamId.UTF8String, NULL, 10));
+        payload[@"steam_id"] = self.credSteamId;
     }
     NSData *d = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
     NSString *reqJSON = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
@@ -975,9 +982,13 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
                 [ss activateSession:res[@"session"]];
                 return;
             }
-            ss.credClientId = [res[@"client_id"] description];
+            ss.credClientId = [res[@"client_id_str"] isKindOfClass:NSString.class]
+                ? res[@"client_id_str"]
+                : [res[@"client_id"] description];
             ss.credRequestId = [res[@"request_id"] description];
-            ss.credSteamId = [res[@"steam_id"] description];
+            ss.credSteamId = [res[@"steam_id_str"] isKindOfClass:NSString.class]
+                ? res[@"steam_id_str"]
+                : [res[@"steam_id"] description];
             NSString *gt = [res[@"guard_type"] description] ?: @"2FA";
             [ss showAlert:MCLoc(@"需要 Steam Guard 验证", @"Steam Guard Verification Required")
                   message:[NSString stringWithFormat:MCLoc(@"请在输入框填入 %@ 验证码后再次点击登录。", @"Enter your %@ verification code and tap Sign In again."), gt]];

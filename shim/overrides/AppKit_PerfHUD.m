@@ -348,8 +348,23 @@ enum { kSparkCapacity = 36 };
     }
 }
 
+static inline BOOL ShimPerfHUDIsUnifiedHosted(void) {
+    const char *uh = getenv("MACHBOX_UNIFIED_HUD");
+    if (uh && uh[0] && strcmp(uh, "0") == 0) {
+        return NO;
+    }
+    return YES;
+}
+
 - (void)attachToContainer:(UIView *)container {
     if (!container) return;
+    if (ShimPerfHUDIsUnifiedHosted()) {
+        [self removeFromSuperview];
+        self.hidden = YES;
+        [self.timer invalidate];
+        self.timer = nil;
+        return;
+    }
     if (self.superview != container) {
         [self removeFromSuperview];
         [container addSubview:self];
@@ -364,6 +379,13 @@ enum { kSparkCapacity = 36 };
 }
 
 - (void)syncVisibilityAndTimer {
+    if (ShimPerfHUDIsUnifiedHosted()) {
+        [self removeFromSuperview];
+        self.hidden = YES;
+        [self.timer invalidate];
+        self.timer = nil;
+        return;
+    }
     BOOL on = ShimPerfHUDIsEnabled();
     self.hidden = !on;
     if (on && self.superview) {
@@ -729,8 +751,7 @@ void ShimPerfHUDToggle(void) {
 __attribute__((visibility("default")))
 void ShimPerfHUDAttachToContainer(UIView *container) {
     if (!container) return;
-    const char *uh = getenv("MACHBOX_UNIFIED_HUD");
-    if (uh && uh[0] && strcmp(uh, "0") != 0) {
+    if (ShimPerfHUDIsUnifiedHosted()) {
         return;
     }
     [[ShimPerfHUDView shared] attachToContainer:container];

@@ -190,6 +190,10 @@ def main():
         "_machbox_madeira_set_screen_size",
         "_machbox_madeira_touch_event",
         "_machbox_madeira_is_running",
+        "_machbox_madeira_frame_count",
+        "_machbox_madeira_get_live_perf",
+        "_machbox_madeira_set_gamepad_state",
+        "_machbox_madeira_set_gamepad_enabled",
         "_macdrv_functions",
     ):
         if sym not in exports:

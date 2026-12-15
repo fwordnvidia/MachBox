@@ -1943,12 +1943,43 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
 
 static inline BOOL ShimIsUnifiedHUDHosted(void) {
     const char *uh = getenv("MACHBOX_UNIFIED_HUD");
-    return (uh && uh[0] && strcmp(uh, "0") != 0) ? YES : NO;
+    if (uh && uh[0] && strcmp(uh, "0") == 0) {
+        return NO;
+    }
+    return YES;
+}
+
+- (void)removeLegacyOverlayControlsIfAny {
+    if (self.pillButton) {
+        self.pillButton.hidden = YES;
+        [self.pillButton removeFromSuperview];
+        self.pillButton = nil;
+    }
+    if (self.perfPillButton) {
+        self.perfPillButton.hidden = YES;
+        [self.perfPillButton removeFromSuperview];
+        self.perfPillButton = nil;
+    }
+    if (self.panel) {
+        self.panel.hidden = YES;
+        [self.panel removeFromSuperview];
+        self.panel = nil;
+    }
+    if (self.kbmBar) {
+        self.kbmBar.hidden = YES;
+        [self.kbmBar removeFromSuperview];
+        self.kbmBar = nil;
+    }
+    self.panelOpen = NO;
+    atomic_store(&gShimGuestInputGated, 0);
 }
 
 - (void)attachToHostView:(UIView *)hostView {
     if (!hostView) return;
     BOOL unifiedHosted = ShimIsUnifiedHUDHosted();
+    if (unifiedHosted) {
+        [self removeLegacyOverlayControlsIfAny];
+    }
     if (self.container && self.container.superview == hostView) {
         [hostView bringSubviewToFront:self.container];
         if (!unifiedHosted) {
@@ -2450,10 +2481,18 @@ static inline BOOL ShimIsUnifiedHUDHosted(void) {
 }
 
 - (void)togglePanel {
+    if (ShimIsUnifiedHUDHosted()) {
+        [self removeLegacyOverlayControlsIfAny];
+        return;
+    }
     [self setPanelOpenState:!self.panelOpen fromGamepad:NO];
 }
 
 - (void)setPanelOpenState:(BOOL)open fromGamepad:(BOOL)fromPad {
+    if (ShimIsUnifiedHUDHosted()) {
+        [self removeLegacyOverlayControlsIfAny];
+        return;
+    }
     if (open && self.editModeOn) return;
     self.panelOpen = open;
     self.panel.hidden = !open;
@@ -2529,6 +2568,7 @@ static inline BOOL ShimIsUnifiedHUDHosted(void) {
 }
 
 - (void)startGamepadPollIfNeeded {
+    if (ShimIsUnifiedHUDHosted()) return;
     if (self.gamepadPollTimer) return;
     __weak typeof(self) weakSelf = self;
     self.gamepadPollTimer = [NSTimer scheduledTimerWithTimeInterval:(1.0 / 30.0) repeats:YES block:^(__unused NSTimer *t) {
@@ -3349,6 +3389,25 @@ void ShimOverlayToggleVirtualPad(void) {
     } else {
         dispatch_async(dispatch_get_main_queue(), blk);
     }
+}
+
+__attribute__((visibility("default")))
+void ShimOverlayEnterPadEditMode(void) {
+    dispatch_block_t blk = ^{
+        ShimInputOverlayController *ctrl = [ShimInputOverlayController shared];
+        [ctrl attachIfReady];
+        [ctrl enterPadEditMode];
+    };
+    if (NSThread.isMainThread) {
+        blk();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), blk);
+    }
+}
+
+__attribute__((visibility("default")))
+BOOL ShimOverlayIsPadEditMode(void) {
+    return [ShimInputOverlayController shared].editModeOn;
 }
 
 __attribute__((visibility("default")))

@@ -206,3 +206,22 @@ void machbox_madeira_set_text_input_callback(MachBoxMadeiraTextInputCallback cb,
 bool machbox_madeira_is_running(void) {
     return false;
 }
+
+uint64_t machbox_madeira_frame_count(void) {
+    return 0;
+}
+
+void machbox_madeira_get_live_perf(float *fps_out, float *frame_ms_out) {
+    if (fps_out) *fps_out = 0.0f;
+    if (frame_ms_out) *frame_ms_out = 0.0f;
+}
+
+void machbox_madeira_set_gamepad_state(int32_t slot, const MachBoxGamepadState *state) {
+    (void)slot;
+    (void)state;
+}
+
+void machbox_madeira_set_gamepad_enabled(bool enabled, bool dinput_enabled) {
+    (void)enabled;
+    (void)dinput_enabled;
+}

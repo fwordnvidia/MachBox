@@ -279,6 +279,19 @@ def main():
     run(
         "xcrun", "-sdk", sdk_name, "clang", "-fobjc-arc", "-target", target_triple,
         "-dynamiclib", "-O2", "-Wall", "-Werror",
+        "-install_name", "@rpath/libMachBoxNS2.dylib",
+        "-I", CONTAINER_DIR,
+        "-I", os.path.join(CONTAINER_DIR, "include"),
+        "-I", os.path.join(SHIM_DIR, "ns2ble"),
+        "-framework", "Foundation", "-framework", "CoreBluetooth",
+        os.path.join(CONTAINER_DIR, "ns2_x86_bridge.m"),
+        *sorted(glob.glob(os.path.join(SHIM_DIR, "ns2ble", "*.m"))),
+        *sorted(glob.glob(os.path.join(SHIM_DIR, "ns2ble", "*.c"))),
+        "-o", os.path.join(fw_dir, "libMachBoxNS2.dylib"),
+    )
+    run(
+        "xcrun", "-sdk", sdk_name, "clang", "-fobjc-arc", "-target", target_triple,
+        "-dynamiclib", "-O2", "-Wall", "-Werror",
         "-install_name", "@rpath/libMachBoxShim.dylib",
         "-Wl,-reexport_library," + os.path.join(fw_dir, "libShim_AppKit.dylib"),
         "-Wl,-reexport_library," + os.path.join(fw_dir, "libShim_AudioUnit.dylib"),
@@ -485,6 +498,7 @@ def main():
         os.path.join(CONTAINER_DIR, "cloud_saves.m"),
         os.path.join(CONTAINER_DIR, "lan_import.m"),
         os.path.join(CONTAINER_DIR, "gamepad_nav.m"),
+        os.path.join(CONTAINER_DIR, "gamepad_bus.m"),
         os.path.join(CONTAINER_DIR, "game_artwork.m"),
         os.path.join(CONTAINER_DIR, "ui_components.m"),
         os.path.join(CONTAINER_DIR, "keychain_vault.m"),

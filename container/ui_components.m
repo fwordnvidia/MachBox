@@ -1,5 +1,6 @@
 #import "ui_components.h"
 #import "cloud_saves.h"
+#import "gamepad_bus.h"
 #import "lan_import.h"
 #import "mc_i18n.h"
 #import "shim_loader.h"
@@ -1557,6 +1558,8 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
 @property (nonatomic, strong) UILabel *spatialAudioDescLabel;
 @property (nonatomic, strong) UISwitch *headTrackingSwitch;
 @property (nonatomic, strong) UILabel *headTrackingDescLabel;
+@property (nonatomic, strong) UISwitch *gamepadControlSwitch;
+@property (nonatomic, strong) UISegmentedControl *gamepadWorkModeSeg;
 @property (nonatomic, strong) UISwitch *ns2BleSwitch;
 @property (nonatomic, strong) UILabel *ns2StatusLabel;
 @property (nonatomic, strong) MCGlassButton *ns2ScanBtn;
@@ -2156,6 +2159,45 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
     [page1 addArrangedSubview:htRow];
 
     // === TAB 2: 震动与系统 ===
+    // Unified Controller Mode (ARM + x86 XInput+DInput / KBM)
+    UILabel *gpTitle = [UILabel new];
+    gpTitle.text = MCLoc(@"手柄控制模式 (物理手柄 / 虚拟手柄)", @"Gamepad Control Mode (Physical & Virtual)");
+    gpTitle.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    gpTitle.textColor = UIColor.whiteColor;
+    gpTitle.numberOfLines = 0;
+    UISwitch *gpSw = [UISwitch new];
+    gpSw.on = [MCGamepadBus shared].isControlEnabled;
+    gpSw.onTintColor = [self effectiveAccent];
+    [gpSw addTarget:self action:@selector(settingsChanged) forControlEvents:UIControlEventValueChanged];
+    self.gamepadControlSwitch = gpSw;
+    UIStackView *gpTop = [[UIStackView alloc] initWithArrangedSubviews:@[gpTitle, gpSw]];
+    gpTop.axis = UILayoutConstraintAxisHorizontal;
+    gpTop.alignment = UIStackViewAlignmentCenter;
+    gpTop.spacing = 8;
+
+    UISegmentedControl *gpModeSeg = [[UISegmentedControl alloc] initWithItems:@[
+        MCLoc(@"原生手柄 (XInput+DInput)", @"Native (XInput+DInput)"),
+        MCLoc(@"手柄映射键鼠", @"Map to KBM"),
+    ]];
+    gpModeSeg.selectedSegmentTintColor = [self effectiveAccent];
+    [gpModeSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:0.86 alpha:1.0]} forState:UIControlStateNormal];
+    [gpModeSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: UIColor.blackColor} forState:UIControlStateSelected];
+    gpModeSeg.selectedSegmentIndex = ([MCGamepadBus shared].workMode == MCGamepadWorkModeKBM) ? 1 : 0;
+    [gpModeSeg addTarget:self action:@selector(settingsChanged) forControlEvents:UIControlEventValueChanged];
+    self.gamepadWorkModeSeg = gpModeSeg;
+
+    UILabel *gpDesc = [UILabel new];
+    gpDesc.text = MCLoc(@"支持初代 Joy-Con 单/双握、DualSense、Xbox、Pro 及 Switch 2 BLE；游戏内悬浮 HUD 胶囊可随时热切换模式，并与本页双向同步。",
+                        @"Supports Joy-Con (single/paired), DualSense, Xbox, Pro, and Switch 2 BLE; also hot-switchable inside the in-game HUD capsule.");
+    gpDesc.font = [UIFont systemFontOfSize:11.5];
+    gpDesc.textColor = [UIColor colorWithWhite:0.70 alpha:1.0];
+    gpDesc.numberOfLines = 0;
+    UIStackView *gpStack = [[UIStackView alloc] initWithArrangedSubviews:@[gpTop, gpModeSeg, gpDesc]];
+    gpStack.axis = UILayoutConstraintAxisVertical;
+    gpStack.spacing = 7;
+    UIView *gpRow = [self wrapGlassRow:gpStack];
+    [page2 addArrangedSubview:gpRow];
+
     // Switch 2 Controller Direct BLE (Joy-Con 2 / Pro 2)
     UILabel *ns2Title = [UILabel new];
     ns2Title.text = MCLoc(@"Switch 2 手柄直连 (Joy-Con 2 / Pro 2 BLE)", @"Switch 2 Controller BLE (Joy-Con 2 / Pro 2)");
@@ -2471,6 +2513,8 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
             [MCFocusRow switchRowWithId:@"head_tracking" card:htRow toggle:htSw firstInCard:YES],
         ],
         @[
+            [MCFocusRow switchRowWithId:@"gamepad_control" card:gpRow toggle:gpSw firstInCard:YES],
+            [MCFocusRow segmentRowWithId:@"gamepad_work_mode" card:gpRow segment:gpModeSeg firstInCard:NO],
             [MCFocusRow switchRowWithId:@"ns2_ble" card:ns2Row toggle:ns2Sw firstInCard:YES],
             [MCFocusRow buttonsRowWithId:@"ns2_scan" card:ns2Row buttons:@[ns2Scan] firstInCard:NO defaultSub:nil],
             [MCFocusRow buttonsRowWithId:@"ns2_bond" card:ns2Row buttons:@[ns2Bond] firstInCard:NO defaultSub:nil],
@@ -3338,6 +3382,10 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
     [ud setObject:hapKeys[(NSUInteger)hmi] forKey:@"MCHapticsMode"];
     [ud setObject:hsKeys[(NSUInteger)hsi] forKey:@"MCHapticsStrength"];
     [ud synchronize];
+    [MCGamepadBus shared].controlEnabled = self.gamepadControlSwitch.isOn;
+    [MCGamepadBus shared].workMode = (self.gamepadWorkModeSeg.selectedSegmentIndex == 1)
+        ? MCGamepadWorkModeKBM
+        : MCGamepadWorkModeNative;
     ShimVirtualPadSetGlobalLayout(vKeys[(NSUInteger)vi]);
     ShimEnhancerReloadSettings();
     ShimAudioReloadSettings();

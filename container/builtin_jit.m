@@ -5,7 +5,6 @@
 #import "keychain_vault.h"
 #import "mc_i18n.h"
 
-#import <NetworkExtension/NetworkExtension.h>
 #import <UIKit/UIKit.h>
 #import <arpa/inet.h>
 #import <dlfcn.h>
@@ -130,16 +129,6 @@ BOOL MCBuiltinJITHelperIsEmbedded(void) {
     return mc_helper_bundle_identifier().length > 0;
 }
 
-BOOL MCBuiltinJITVerifyCSDebuggedPersistsAfterVpnStop(BOOL (*jitProbeFn)(void), void (*stopVpnFn)(void)) {
-    if (!jitProbeFn || !jitProbeFn()) {
-        return NO;
-    }
-    if (stopVpnFn) {
-        stopVpnFn();
-    }
-    return jitProbeFn() ? YES : NO;
-}
-
 BOOL MCBuiltinJITOnDevicePairingSupported(void) {
 #if MC_RPPAIRING_ACTIVE
     NSOperatingSystemVersion v = NSProcessInfo.processInfo.operatingSystemVersion;
@@ -182,117 +171,6 @@ BOOL MCBuiltinJITOnDevicePairingSupported(void) {
 @property (nonatomic, copy, nullable) NSString *rpSavePeerId;
 #endif
 @end
-
-NSString * const MCBuiltinJITDisabledOnDemandVPNsKey = @"MCBuiltinJITDisabledOnDemandVPNs";
-
-@interface NEVPNManager (MCVPNAdapter) <MCVPNManagerLike>
-@end
-
-@implementation NEVPNManager (MCVPNAdapter)
-- (NSInteger)vpnConnectionStatus {
-    return (NSInteger)self.connection.status;
-}
-- (void)mc_loadFromPreferencesWithCompletionHandler:(void (^)(NSError * _Nullable))completionHandler {
-    [self loadFromPreferencesWithCompletionHandler:completionHandler];
-}
-- (void)mc_saveToPreferencesWithCompletionHandler:(void (^)(NSError * _Nullable))completionHandler {
-    [self saveToPreferencesWithCompletionHandler:completionHandler];
-}
-- (void)mc_stopVPNTunnel {
-    [self.connection stopVPNTunnel];
-}
-- (BOOL)mc_startVPNTunnelAndReturnError:(NSError * _Nullable * _Nullable)error {
-    return [self.connection startVPNTunnelAndReturnError:error];
-}
-@end
-
-static void mc_record_disabled_on_demand_vpn(NSString *mgrKey, BOOL disabled) {
-    if (!mgrKey.length) return;
-    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
-    NSMutableArray<NSString *> *keys = [[ud stringArrayForKey:MCBuiltinJITDisabledOnDemandVPNsKey] mutableCopy]
-        ?: [NSMutableArray array];
-    if (disabled) {
-        if (![keys containsObject:mgrKey]) {
-            [keys addObject:mgrKey];
-        }
-    } else {
-        [keys removeObject:mgrKey];
-    }
-    [ud setObject:keys forKey:MCBuiltinJITDisabledOnDemandVPNsKey];
-    [ud synchronize];
-}
-
-void MCStopVPNManagerDisablingOnDemand(id<MCVPNManagerLike> mgr,
-                                       NSString *mgrKey,
-                                       void (^ _Nullable completion)(BOOL stopped, BOOL disabledOnDemand)) {
-    if (!mgr) {
-        if (completion) completion(NO, NO);
-        return;
-    }
-    [mgr mc_loadFromPreferencesWithCompletionHandler:^(NSError * _Nullable loadErr) {
-        (void)loadErr;
-        BOOL hadOnDemand = mgr.isOnDemandEnabled;
-        NSInteger st = mgr.vpnConnectionStatus;
-        BOOL needsStop = hadOnDemand ||
-            (st == NEVPNStatusConnected || st == NEVPNStatusConnecting || st == NEVPNStatusReasserting);
-        if (hadOnDemand) {
-            mc_record_disabled_on_demand_vpn(mgrKey, YES);
-            mgr.onDemandEnabled = NO;
-            [mgr mc_saveToPreferencesWithCompletionHandler:^(NSError * _Nullable saveErr) {
-                (void)saveErr;
-                [mgr mc_stopVPNTunnel];
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    if (completion) completion(YES, YES);
-                });
-            }];
-        } else {
-            if (needsStop) {
-                [mgr mc_stopVPNTunnel];
-            }
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (completion) completion(needsStop, NO);
-            });
-        }
-    }];
-}
-
-void MCPrepareVPNManagerForJITActivation(id<MCVPNManagerLike> mgr,
-                                         NSString *mgrKey,
-                                         void (^ _Nullable completion)(BOOL prepared)) {
-    if (!mgr) {
-        if (completion) completion(NO);
-        return;
-    }
-    [mgr mc_loadFromPreferencesWithCompletionHandler:^(NSError * _Nullable loadErr) {
-        (void)loadErr;
-        NSArray<NSString *> *savedKeys = [NSUserDefaults.standardUserDefaults stringArrayForKey:MCBuiltinJITDisabledOnDemandVPNsKey] ?: @[];
-        BOOL shouldRestoreOnDemand = [savedKeys containsObject:mgrKey] || (mgr.onDemandRules.count > 0 && !mgr.isOnDemandEnabled);
-        NSInteger st = mgr.vpnConnectionStatus;
-        BOOL needsStart = (st == NEVPNStatusDisconnected || st == NEVPNStatusInvalid);
-        if (shouldRestoreOnDemand && !mgr.isOnDemandEnabled) {
-            mgr.onDemandEnabled = YES;
-            [mgr mc_saveToPreferencesWithCompletionHandler:^(NSError * _Nullable saveErr) {
-                (void)saveErr;
-                mc_record_disabled_on_demand_vpn(mgrKey, NO);
-                if (needsStart) {
-                    NSError *startErr = nil;
-                    [mgr mc_startVPNTunnelAndReturnError:&startErr];
-                }
-                dispatch_async(dispatch_get_main_queue(), ^{
-                    if (completion) completion(YES);
-                });
-            }];
-        } else {
-            if (needsStart && mgr.isOnDemandEnabled) {
-                NSError *startErr = nil;
-                [mgr mc_startVPNTunnelAndReturnError:&startErr];
-            }
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if (completion) completion(NO);
-            });
-        }
-    }];
-}
 
 @implementation MCBuiltinJITManager
 
@@ -412,11 +290,7 @@ void MCPrepareVPNManagerForJITActivation(id<MCVPNManagerLike> mgr,
             NSString *msg = [resp[@"message"] isKindOfClass:NSString.class] ? resp[@"message"] : (ok ? @"OK" : @"Failed");
             dispatch_async(dispatch_get_main_queue(), ^{
                 MCActiveHelperCall *sc = weakCall;
-                MCBuiltinJITManager *ss = weakSelf;
                 if (sc) sc.detached = ok;
-                if (ok && [operation isEqualToString:@"enable"] && machbox_is_jit_enabled() && ss) {
-                    [ss stopLoopbackVPNAfterJITActivationWithCompletion:nil];
-                }
             });
             finishCall(ok, msg, YES);
         }];
@@ -450,11 +324,8 @@ void MCPrepareVPNManagerForJITActivation(id<MCVPNManagerLike> mgr,
                                    dispatch_get_main_queue(), ^{
                         MCBuiltinJITManager *ss = weakSelf;
                         MCActiveHelperCall *callRef = weakCall;
-                        if (ss && machbox_is_jit_enabled()) {
-                            [ss stopLoopbackVPNAfterJITActivationWithCompletion:nil];
-                            if (callRef) {
-                                [ss.activeCalls removeObject:callRef];
-                            }
+                        if (ss && callRef) {
+                            [ss.activeCalls removeObject:callRef];
                         }
                     });
                     finishCall(YES, MCLoc(@"内置 StikJIT 已成功激活 (CS_DEBUGGED=1)！",
@@ -526,7 +397,6 @@ void MCPrepareVPNManagerForJITActivation(id<MCVPNManagerLike> mgr,
                                withStatus:(void (^ _Nullable)(NSString *status))onStatus
                                completion:(void (^)(BOOL ok, NSString *message))completion {
     if (machbox_is_jit_enabled()) {
-        [self stopLoopbackVPNAfterJITActivationWithCompletion:nil];
         if (completion) {
             completion(YES, MCLoc(@"当前进程已处于 JIT 就绪状态 (CS_DEBUGGED=1)。",
                                   @"JIT is already active on this process (CS_DEBUGGED=1)."));
@@ -562,34 +432,27 @@ void MCPrepareVPNManagerForJITActivation(id<MCVPNManagerLike> mgr,
             (long)attempt, (long)maxAttempts]);
     }
     __weak typeof(self) weakSelf = self;
-    [self ensureLoopbackVPNReadyForJITActivationWithCompletion:^{
-        MCBuiltinJITManager *ss = weakSelf;
-        if (!ss) return;
-        [ss sendHelperRequestDict:req operation:@"enable" onStatus:onStatus watchJitBecome1:YES completion:^(BOOL ok, NSString *message) {
-            if (ok || machbox_is_jit_enabled()) {
-                if (machbox_is_jit_enabled()) {
-                    [weakSelf stopLoopbackVPNAfterJITActivationWithCompletion:nil];
-                }
-                if (completion) completion(YES, message);
-                return;
+    [self sendHelperRequestDict:req operation:@"enable" onStatus:onStatus watchJitBecome1:YES completion:^(BOOL ok, NSString *message) {
+        if (ok || machbox_is_jit_enabled()) {
+            if (completion) completion(YES, message);
+            return;
+        }
+        if (attempt < maxAttempts) {
+            double delaySec = 0.6 * (double)(1 << (attempt - 1));
+            if (onStatus) {
+                onStatus([NSString stringWithFormat:
+                    MCLoc(@"内置 JIT 隧道重试中 (%.1fs 后第 %ld/%ld 次)...", @"Retrying JIT tunnel in %.1fs (attempt %ld/%ld)..."),
+                    delaySec, (long)(attempt + 1), (long)maxAttempts]);
             }
-            if (attempt < maxAttempts) {
-                double delaySec = 0.6 * (double)(1 << (attempt - 1));
-                if (onStatus) {
-                    onStatus([NSString stringWithFormat:
-                        MCLoc(@"内置 JIT 隧道重试中 (%.1fs 后第 %ld/%ld 次)...", @"Retrying JIT tunnel in %.1fs (attempt %ld/%ld)..."),
-                        delaySec, (long)(attempt + 1), (long)maxAttempts]);
-                }
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySec * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    [weakSelf enableJITForCurrentProcessAttempt:(attempt + 1)
-                                                    maxAttempts:maxAttempts
-                                                     withStatus:onStatus
-                                                     completion:completion];
-                });
-                return;
-            }
-            if (completion) completion(NO, message);
-        }];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySec * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [weakSelf enableJITForCurrentProcessAttempt:(attempt + 1)
+                                                maxAttempts:maxAttempts
+                                                 withStatus:onStatus
+                                                 completion:completion];
+            });
+            return;
+        }
+        if (completion) completion(NO, message);
     }];
 }
 
@@ -1397,129 +1260,6 @@ static NSString * _Nullable mc_ifname_for_ipv4(in_addr_t ip) {
             if (completion) completion(outStatus, outDetail);
         });
     });
-}
-
-- (void)ensureLoopbackVPNReadyForJITActivationWithCompletion:(void (^)(void))completion {
-    NSArray<NSString *> *savedKeys = [NSUserDefaults.standardUserDefaults stringArrayForKey:MCBuiltinJITDisabledOnDemandVPNsKey] ?: @[];
-    if (savedKeys.count == 0) {
-        if (completion) completion();
-        return;
-    }
-    dispatch_group_t grp = dispatch_group_create();
-    dispatch_group_enter(grp);
-    [NETunnelProviderManager loadAllFromPreferencesWithCompletionHandler:^(NSArray<NETunnelProviderManager *> * _Nullable managers,
-                                                                           NSError * _Nullable error) {
-        (void)error;
-        dispatch_group_t inner = dispatch_group_create();
-        for (NSUInteger i = 0; i < managers.count; i++) {
-            NETunnelProviderManager *mgr = managers[i];
-            NSString *desc = mgr.localizedDescription ?: @"";
-            NSString *k = [NSString stringWithFormat:@"tunnel:%lu:%@", (unsigned long)i, desc];
-            if ([savedKeys containsObject:k] || (mgr.onDemandRules.count > 0 && !mgr.isOnDemandEnabled)) {
-                dispatch_group_enter(inner);
-                MCPrepareVPNManagerForJITActivation(mgr, k, ^(__unused BOOL prepared) {
-                    dispatch_group_leave(inner);
-                });
-            }
-        }
-        dispatch_group_notify(inner, dispatch_get_main_queue(), ^{
-            dispatch_group_leave(grp);
-        });
-    }];
-
-    if ([savedKeys containsObject:@"shared"]) {
-        dispatch_group_enter(grp);
-        MCPrepareVPNManagerForJITActivation([NEVPNManager sharedManager], @"shared", ^(__unused BOOL prepared) {
-            dispatch_group_leave(grp);
-        });
-    }
-
-    dispatch_group_notify(grp, dispatch_get_main_queue(), ^{
-        if (completion) completion();
-    });
-}
-
-- (void)stopLoopbackVPNAfterJITActivationWithCompletion:(void (^ _Nullable)(BOOL vpnStopped,
-                                                                           BOOL jitStillActive,
-                                                                           NSString *detail))completion {
-    if (!machbox_is_jit_enabled()) {
-        if (completion) {
-            dispatch_async(dispatch_get_main_queue(), ^{
-                completion(NO, NO, @"JIT not active (CS_DEBUGGED == 0)");
-            });
-        }
-        return;
-    }
-
-    // Cancel any residual RPPairing / Bonjour socket and release finished helper calls so helper exits cleanly.
-    dispatch_block_t work = ^{
-        if (self.isPairingActive) {
-            [self cancelOnDevicePairing];
-        }
-        NSMutableArray<MCActiveHelperCall *> *toRemove = [NSMutableArray array];
-        for (MCActiveHelperCall *c in self.activeCalls) {
-            if (c.finished || c.detached) {
-                [c.jitPollTimer invalidate];
-                c.jitPollTimer = nil;
-                [toRemove addObject:c];
-            }
-        }
-        if (toRemove.count) {
-            [self.activeCalls removeObjectsInArray:toRemove];
-        }
-
-        __block BOOL stoppedAny = NO;
-        __block BOOL disabledAnyOnDemand = NO;
-        dispatch_group_t grp = dispatch_group_create();
-
-        dispatch_group_enter(grp);
-        [NETunnelProviderManager loadAllFromPreferencesWithCompletionHandler:^(NSArray<NETunnelProviderManager *> * _Nullable managers,
-                                                                               NSError * _Nullable error) {
-            (void)error;
-            dispatch_group_t inner = dispatch_group_create();
-            for (NSUInteger i = 0; i < managers.count; i++) {
-                NETunnelProviderManager *mgr = managers[i];
-                NSString *k = [NSString stringWithFormat:@"tunnel:%lu:%@",
-                    (unsigned long)i, mgr.localizedDescription ?: @""];
-                dispatch_group_enter(inner);
-                MCStopVPNManagerDisablingOnDemand(mgr, k, ^(BOOL stopped, BOOL disabledOD) {
-                    if (stopped) stoppedAny = YES;
-                    if (disabledOD) disabledAnyOnDemand = YES;
-                    dispatch_group_leave(inner);
-                });
-            }
-            dispatch_group_notify(inner, dispatch_get_main_queue(), ^{
-                dispatch_group_leave(grp);
-            });
-        }];
-
-        dispatch_group_enter(grp);
-        MCStopVPNManagerDisablingOnDemand([NEVPNManager sharedManager], @"shared", ^(BOOL stopped, BOOL disabledOD) {
-            if (stopped) stoppedAny = YES;
-            if (disabledOD) disabledAnyOnDemand = YES;
-            dispatch_group_leave(grp);
-        });
-
-        dispatch_group_notify(grp, dispatch_get_main_queue(), ^{
-            BOOL jitPersisted = machbox_is_jit_enabled();
-            NSString *msg = [NSString stringWithFormat:
-                @"vpn_stopped=%d on_demand_disabled=%d cs_debugged_persisted=%d",
-                (int)stoppedAny, (int)disabledAnyOnDemand, (int)jitPersisted];
-            machbox_diag_log(jitPersisted ? MB_DIAG_INFO : MB_DIAG_WARN,
-                             "JIT",
-                             "auto-stop loopback VPN (%s)",
-                             msg.UTF8String);
-            if (completion) {
-                completion(stoppedAny, jitPersisted, msg);
-            }
-        });
-    };
-
-    if (NSThread.isMainThread) {
-        work();
-    } else {
-        dispatch_async(dispatch_get_main_queue(), work);
-    }
 }
 
 @end
