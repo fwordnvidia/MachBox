@@ -11,9 +11,16 @@ static int32_t clamp_i32(int32_t v, int32_t lo, int32_t hi) {
 }
 
 static float clamp01(float v) {
-    if (v < 0.0f) return 0.0f;
+    if (!(v > 0.0f)) return 0.0f;
     if (v > 1.0f) return 1.0f;
     return v;
+}
+
+static int32_t clamp_double_to_i32(double v, int32_t lo, int32_t hi) {
+    if (!isfinite(v)) return lo;
+    if (v <= (double)lo) return lo;
+    if (v >= (double)hi) return hi;
+    return (int32_t)llround(v);
 }
 
 static void push_ev(MachBoxTouchMouseOut *out, uint32_t kind, int32_t x, int32_t y) {
@@ -101,15 +108,17 @@ void machbox_touch_map_to_norm65535(const MachBoxViewportRect *vp,
                                     int32_t *out_y65535,
                                     int32_t *out_px_x,
                                     int32_t *out_px_y) {
-    float vpx = vp ? vp->x : 0.0f;
-    float vpy = vp ? vp->y : 0.0f;
-    float vpw = (vp && vp->w > 0.0f) ? vp->w : 1.0f;
-    float vph = (vp && vp->h > 0.0f) ? vp->h : 1.0f;
-    float gw = (vp && vp->game_w > 0.0f) ? vp->game_w : 1280.0f;
-    float gh = (vp && vp->game_h > 0.0f) ? vp->game_h : 720.0f;
+    float vpx = (vp && isfinite(vp->x)) ? vp->x : 0.0f;
+    float vpy = (vp && isfinite(vp->y)) ? vp->y : 0.0f;
+    float vpw = (vp && isfinite(vp->w) && vp->w > 0.0f) ? vp->w : 1.0f;
+    float vph = (vp && isfinite(vp->h) && vp->h > 0.0f) ? vp->h : 1.0f;
+    float gw = (vp && isfinite(vp->game_w) && vp->game_w > 0.0f) ? vp->game_w : 1280.0f;
+    float gh = (vp && isfinite(vp->game_h) && vp->game_h > 0.0f) ? vp->game_h : 720.0f;
+    float tx = isfinite(touch_x) ? touch_x : vpx;
+    float ty = isfinite(touch_y) ? touch_y : vpy;
 
-    float ux = clamp01((touch_x - vpx) / vpw);
-    float uy = clamp01((touch_y - vpy) / vph);
+    float ux = clamp01((tx - vpx) / vpw);
+    float uy = clamp01((ty - vpy) / vph);
 
     int32_t nx = clamp_i32((int32_t)llround((double)ux * 65535.0), 0, 65535);
     int32_t ny = clamp_i32((int32_t)llround((double)uy * 65535.0), 0, 65535);
@@ -117,8 +126,8 @@ void machbox_touch_map_to_norm65535(const MachBoxViewportRect *vp,
     if (out_x65535) *out_x65535 = nx;
     if (out_y65535) *out_y65535 = ny;
 
-    int32_t max_px_x = (gw > 1.0f) ? (int32_t)llround((double)gw) - 1 : 0;
-    int32_t max_px_y = (gh > 1.0f) ? (int32_t)llround((double)gh) - 1 : 0;
+    int32_t max_px_x = (gw > 1.0f) ? clamp_double_to_i32((double)gw - 1.0, 0, 1000000) : 0;
+    int32_t max_px_y = (gh > 1.0f) ? clamp_double_to_i32((double)gh - 1.0, 0, 1000000) : 0;
     if (out_px_x) *out_px_x = clamp_i32((int32_t)llround((double)ux * (double)max_px_x), 0, max_px_x);
     if (out_px_y) *out_px_y = clamp_i32((int32_t)llround((double)uy * (double)max_px_y), 0, max_px_y);
 }
@@ -324,12 +333,14 @@ void machbox_touch_mouse_touch_moved(MachBoxTouchMouseState *st,
     st->last_pt_y = y;
 
     if (mode == MB_TOUCH_MOUSE_TRACKPAD_DRAG) {
+        if (!isfinite(dx)) dx = 0.0f;
+        if (!isfinite(dy)) dy = 0.0f;
         float step = hypotf(dx, dy);
         float gain = 1.25f + fminf(1.0f, step / 24.0f) * 0.45f;
-        float vpw = (vp && vp->w > 0.0f) ? vp->w : 800.0f;
-        float vph = (vp && vp->h > 0.0f) ? vp->h : 600.0f;
-        int32_t delta_x = (int32_t)llround(((double)dx * (double)gain * 65535.0) / (double)vpw);
-        int32_t delta_y = (int32_t)llround(((double)dy * (double)gain * 65535.0) / (double)vph);
+        float vpw = (vp && isfinite(vp->w) && vp->w > 0.0f) ? vp->w : 800.0f;
+        float vph = (vp && isfinite(vp->h) && vp->h > 0.0f) ? vp->h : 600.0f;
+        int32_t delta_x = clamp_double_to_i32(((double)dx * (double)gain * 65535.0) / (double)vpw, -65535, 65535);
+        int32_t delta_y = clamp_double_to_i32(((double)dy * (double)gain * 65535.0) / (double)vph, -65535, 65535);
         st->cursor_x_norm = clamp_i32(st->cursor_x_norm + delta_x, 0, 65535);
         st->cursor_y_norm = clamp_i32(st->cursor_y_norm + delta_y, 0, 65535);
         st->last_norm_x = st->cursor_x_norm;
@@ -339,8 +350,10 @@ void machbox_touch_mouse_touch_moved(MachBoxTouchMouseState *st,
     }
 
     // MB_TOUCH_MOUSE_CAMERA_3D
-    int32_t rel_x = (int32_t)llround((double)dx * 1.6);
-    int32_t rel_y = (int32_t)llround((double)dy * 1.6);
+    if (!isfinite(dx)) dx = 0.0f;
+    if (!isfinite(dy)) dy = 0.0f;
+    int32_t rel_x = clamp_double_to_i32((double)dx * 1.6, -32768, 32768);
+    int32_t rel_y = clamp_double_to_i32((double)dy * 1.6, -32768, 32768);
     if (rel_x != 0 || rel_y != 0) {
         push_ev(out, MACHBOX_MOUSE_EV_MOVE_REL, rel_x, rel_y);
     }
@@ -376,7 +389,9 @@ void machbox_touch_mouse_touch_ended(MachBoxTouchMouseState *st,
             push_ev(out, MACHBOX_MOUSE_EV_LEFT_DOWN, nx, ny);
             st->left_is_down = true;
             st->fast_tap_pending_up = true;
-            st->fast_tap_up_ms = now_ms + MB_TOUCH_FAST_TAP_HOLD_MS;
+            st->fast_tap_up_ms = (now_ms <= UINT64_MAX - MB_TOUCH_FAST_TAP_HOLD_MS)
+                ? (now_ms + MB_TOUCH_FAST_TAP_HOLD_MS)
+                : UINT64_MAX;
             st->finger_down = false;
             return;
         }
@@ -390,6 +405,12 @@ void machbox_touch_mouse_touch_ended(MachBoxTouchMouseState *st,
         return;
     }
 
+    // If Auto mode switched to 3D Camera mid-touch while left button was held, release it cleanly.
+    if (st->left_is_down || st->pending_left_down) {
+        release_single_finger_if_needed(st, out);
+        return;
+    }
+
     // Trackpad / 3D Camera mode: short tap -> left click at virtual cursor position
     bool is_short_tap = !st->moved_past_slop && now_ms >= st->down_ms &&
         (now_ms - st->down_ms) <= MB_TOUCH_TRACKPAD_TAP_MS;
@@ -400,7 +421,9 @@ void machbox_touch_mouse_touch_ended(MachBoxTouchMouseState *st,
         st->last_norm_x = st->cursor_x_norm;
         st->last_norm_y = st->cursor_y_norm;
         st->fast_tap_pending_up = true;
-        st->fast_tap_up_ms = now_ms + MB_TOUCH_FAST_TAP_HOLD_MS;
+        st->fast_tap_up_ms = (now_ms <= UINT64_MAX - MB_TOUCH_FAST_TAP_HOLD_MS)
+            ? (now_ms + MB_TOUCH_FAST_TAP_HOLD_MS)
+            : UINT64_MAX;
     }
 }
 
@@ -453,19 +476,30 @@ void machbox_touch_mouse_two_finger_moved(MachBoxTouchMouseState *st,
     float dy = my - st->two_mid_last_y;
     st->two_mid_last_x = mx;
     st->two_mid_last_y = my;
+    if (!isfinite(dy)) return;
 
     // Swipe down (+dy) -> wheel up (+120); swipe up (-dy) -> wheel down (-120).
     st->wheel_accum += dy;
+    if (!isfinite(st->wheel_accum)) {
+        st->wheel_accum = 0.0f;
+        return;
+    }
     const float kStepPt = 16.0f;
-    while (st->wheel_accum >= kStepPt) {
+    uint32_t steps = 0;
+    while (st->wheel_accum >= kStepPt && steps < MB_TOUCH_MAX_OUT_EVENTS) {
         st->wheel_accum -= kStepPt;
         st->two_finger_scrolled = true;
         push_ev(out, MACHBOX_MOUSE_EV_WHEEL, 0, 120);
+        steps++;
     }
-    while (st->wheel_accum <= -kStepPt) {
+    while (st->wheel_accum <= -kStepPt && steps < MB_TOUCH_MAX_OUT_EVENTS) {
         st->wheel_accum += kStepPt;
         st->two_finger_scrolled = true;
         push_ev(out, MACHBOX_MOUSE_EV_WHEEL, 0, -120);
+        steps++;
+    }
+    if (steps == MB_TOUCH_MAX_OUT_EVENTS) {
+        st->wheel_accum = 0.0f;
     }
 }
 

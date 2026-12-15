@@ -40,25 +40,59 @@ int machbox_blackbox_path(const char *home_dir, char *out, size_t out_len) {
 static void json_escape(const char *src, char *dst, size_t cap) {
     if (!dst || cap == 0) return;
     if (!src) { dst[0] = '\0'; return; }
-    size_t j = 0;
-    for (size_t i = 0; src[i] && j + 2 < cap; i++) {
+    size_t i = 0, j = 0;
+    while (src[i] && j + 1 < cap) {
         unsigned char c = (unsigned char)src[i];
         if (c == '"' || c == '\\') {
-            if (j + 3 >= cap) break;
+            if (j + 2 >= cap) break;
             dst[j++] = '\\';
             dst[j++] = (char)c;
+            i++;
         } else if (c == '\n') {
-            if (j + 3 >= cap) break;
+            if (j + 2 >= cap) break;
             dst[j++] = '\\';
             dst[j++] = 'n';
+            i++;
         } else if (c == '\r') {
-            if (j + 3 >= cap) break;
+            if (j + 2 >= cap) break;
             dst[j++] = '\\';
             dst[j++] = 'r';
-        } else if (c < 0x20) {
+            i++;
+        } else if (c < 0x20 || c == 0x7F) {
             dst[j++] = ' ';
-        } else {
+            i++;
+        } else if (c < 0x80) {
             dst[j++] = (char)c;
+            i++;
+        } else {
+            size_t seq_len = 0;
+            if ((c & 0xE0) == 0xC0 && c >= 0xC2 &&
+                ((unsigned char)src[i + 1] & 0xC0) == 0x80) {
+                seq_len = 2;
+            } else if ((c & 0xF0) == 0xE0 &&
+                       ((unsigned char)src[i + 1] & 0xC0) == 0x80 &&
+                       ((unsigned char)src[i + 2] & 0xC0) == 0x80) {
+                unsigned char c1 = (unsigned char)src[i + 1];
+                if (!(c == 0xE0 && c1 < 0xA0) && !(c == 0xED && c1 >= 0xA0)) {
+                    seq_len = 3;
+                }
+            } else if ((c & 0xF8) == 0xF0 && c <= 0xF4 &&
+                       ((unsigned char)src[i + 1] & 0xC0) == 0x80 &&
+                       ((unsigned char)src[i + 2] & 0xC0) == 0x80 &&
+                       ((unsigned char)src[i + 3] & 0xC0) == 0x80) {
+                unsigned char c1 = (unsigned char)src[i + 1];
+                if (!(c == 0xF0 && c1 < 0x90) && !(c == 0xF4 && c1 >= 0x90)) {
+                    seq_len = 4;
+                }
+            }
+            if (seq_len > 0) {
+                if (j + seq_len >= cap) break;
+                for (size_t k = 0; k < seq_len; k++) dst[j++] = src[i + k];
+                i += seq_len;
+            } else {
+                dst[j++] = '?';
+                i++;
+            }
         }
     }
     dst[j] = '\0';
@@ -187,12 +221,24 @@ int machbox_blackbox_read(const char *home_dir, MachBoxBlackboxRecord *out_rec) 
     int fd = open(path, O_RDONLY);
     if (fd < 0) return -1;
     char buf[2048];
-    ssize_t r = read(fd, buf, sizeof(buf) - 1);
+    ssize_t total = 0;
+    while (total < (ssize_t)(sizeof(buf) - 1)) {
+        ssize_t r = read(fd, buf + total, (size_t)(sizeof(buf) - 1 - (size_t)total));
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (r == 0) break;
+        total += r;
+    }
     close(fd);
-    if (r <= 0) return -1;
-    buf[r] = '\0';
+    if (total <= 0) return -1;
+    buf[total] = '\0';
 
-    out_rec->stage = (MachBoxBlackboxStage)parse_json_u64(buf, "stage", 0);
+    uint64_t raw_stage = parse_json_u64(buf, "stage", 0);
+    out_rec->stage = (raw_stage <= (uint64_t)MB_STAGE_06_CLEAN_EXIT)
+        ? (MachBoxBlackboxStage)raw_stage
+        : MB_STAGE_NONE;
     parse_json_str(buf, "stage_name", out_rec->stage_name, sizeof(out_rec->stage_name));
     parse_json_str(buf, "game_id", out_rec->game_id, sizeof(out_rec->game_id));
     parse_json_str(buf, "game_title", out_rec->game_title, sizeof(out_rec->game_title));

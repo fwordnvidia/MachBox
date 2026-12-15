@@ -83,6 +83,47 @@ void machbox_diag_set_log_path(const char *path) {
     pthread_mutex_unlock(&g_diag_lock);
 }
 
+static void diag_sanitize_utf8_in_place(char *buf) {
+    if (!buf) return;
+    size_t i = 0;
+    while (buf[i] != '\0') {
+        unsigned char c = (unsigned char)buf[i];
+        if (c < 0x20 || c == 0x7F) {
+            buf[i++] = ' ';
+            continue;
+        }
+        if (c < 0x80) {
+            i++;
+            continue;
+        }
+        size_t seq_len = 0;
+        if ((c & 0xE0) == 0xC0 && c >= 0xC2 &&
+            ((unsigned char)buf[i + 1] & 0xC0) == 0x80) {
+            seq_len = 2;
+        } else if ((c & 0xF0) == 0xE0 &&
+                   ((unsigned char)buf[i + 1] & 0xC0) == 0x80 &&
+                   ((unsigned char)buf[i + 2] & 0xC0) == 0x80) {
+            unsigned char c1 = (unsigned char)buf[i + 1];
+            if (!(c == 0xE0 && c1 < 0xA0) && !(c == 0xED && c1 >= 0xA0)) {
+                seq_len = 3;
+            }
+        } else if ((c & 0xF8) == 0xF0 && c <= 0xF4 &&
+                   ((unsigned char)buf[i + 1] & 0xC0) == 0x80 &&
+                   ((unsigned char)buf[i + 2] & 0xC0) == 0x80 &&
+                   ((unsigned char)buf[i + 3] & 0xC0) == 0x80) {
+            unsigned char c1 = (unsigned char)buf[i + 1];
+            if (!(c == 0xF0 && c1 < 0x90) && !(c == 0xF4 && c1 >= 0x90)) {
+                seq_len = 4;
+            }
+        }
+        if (seq_len > 0) {
+            i += seq_len;
+        } else {
+            buf[i++] = '?';
+        }
+    }
+}
+
 void machbox_diag_log(MachBoxDiagLevel level, const char *category, const char *fmt, ...) {
     if (!fmt) return;
 
@@ -92,11 +133,7 @@ void machbox_diag_log(MachBoxDiagLevel level, const char *category, const char *
     vsnprintf(msg_buf, sizeof(msg_buf), fmt, ap);
     va_end(ap);
 
-    for (size_t i = 0; msg_buf[i] != '\0'; i++) {
-        if (msg_buf[i] == '\n' || msg_buf[i] == '\r') {
-            msg_buf[i] = ' ';
-        }
-    }
+    diag_sanitize_utf8_in_place(msg_buf);
 
     pthread_mutex_lock(&g_diag_lock);
     uint64_t idx = g_diag_total % MACHBOX_DIAG_RING_CAP;

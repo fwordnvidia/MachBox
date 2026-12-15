@@ -117,6 +117,10 @@ static int parse_str_field(const char *json, const char *key, char *out, size_t 
             out[j++] = *q++;
         }
     }
+    if (*q != '"') {
+        out[0] = '\0';
+        return -1;
+    }
     out[j] = '\0';
     return 0;
 }
@@ -181,6 +185,7 @@ int machbox_boot_write_ticket(const char *home_dir,
     uint64_t created = ticket->created_at_unix ? ticket->created_at_unix : (uint64_t)time(NULL);
     uint32_t ver = ticket->schema_version ? ticket->schema_version : MACHBOX_BOOT_TICKET_SCHEMA_VERSION;
 
+    uint32_t sanitized_tm = (ticket->touch_mouse_mode <= 3u) ? ticket->touch_mouse_mode : 0u;
     char buf[4096];
     int n = snprintf(
         buf, sizeof(buf),
@@ -201,7 +206,7 @@ int machbox_boot_write_ticket(const char *home_dir,
         (unsigned)ver, etid, egid, etitle, emode, eentry, ework, erunner,
         ticket->requires_jit ? "true" : "false",
         ticket->bypass_mem_guard ? "true" : "false",
-        (unsigned)ticket->touch_mouse_mode,
+        (unsigned)sanitized_tm,
         (unsigned long long)created
     );
     if (n <= 0 || (size_t)n >= sizeof(buf)) {
@@ -259,7 +264,11 @@ MachBoxBootMode machbox_boot_consume_ticket(const char *home_dir,
     ssize_t total = 0;
     while (total < (ssize_t)(sizeof(buf) - 1)) {
         ssize_t r = read(fd, buf + total, (size_t)(sizeof(buf) - 1 - (size_t)total));
-        if (r <= 0) break;
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            break;
+        }
+        if (r == 0) break;
         total += r;
     }
     close(fd);
@@ -273,20 +282,33 @@ MachBoxBootMode machbox_boot_consume_ticket(const char *home_dir,
     }
     buf[total] = '\0';
 
+    const char *start = buf;
+    while (*start == ' ' || *start == '\t' || *start == '\r' || *start == '\n') start++;
+    ssize_t end = total - 1;
+    while (end >= 0 && (buf[end] == ' ' || buf[end] == '\t' || buf[end] == '\r' || buf[end] == '\n')) {
+        buf[end--] = '\0';
+    }
+    if (*start != '{' || end < 0 || buf[end] != '}') {
+        return BOOT_MODE_LAUNCHER;
+    }
+
     MachBoxBootTicket t;
     memset(&t, 0, sizeof(t));
-    t.schema_version = (uint32_t)parse_u64_field(buf, "schema_version", 0);
-    parse_str_field(buf, "ticket_id", t.ticket_id, sizeof(t.ticket_id));
-    parse_str_field(buf, "game_id", t.game_id, sizeof(t.game_id));
-    parse_str_field(buf, "game_title", t.game_title, sizeof(t.game_title));
-    parse_str_field(buf, "mode", t.mode_str, sizeof(t.mode_str));
-    parse_str_field(buf, "entry_path", t.entry_path, sizeof(t.entry_path));
-    parse_str_field(buf, "working_dir", t.working_dir, sizeof(t.working_dir));
-    parse_str_field(buf, "runner_dylib", t.runner_dylib, sizeof(t.runner_dylib));
-    t.requires_jit = parse_bool_field(buf, "requires_jit", false);
-    t.bypass_mem_guard = parse_bool_field(buf, "bypass_mem_guard", false);
-    t.touch_mouse_mode = (uint32_t)parse_u64_field(buf, "touch_mouse_mode", 0);
-    t.created_at_unix = parse_u64_field(buf, "created_at_unix", 0);
+    t.schema_version = (uint32_t)parse_u64_field(start, "schema_version", 0);
+    parse_str_field(start, "ticket_id", t.ticket_id, sizeof(t.ticket_id));
+    parse_str_field(start, "game_id", t.game_id, sizeof(t.game_id));
+    parse_str_field(start, "game_title", t.game_title, sizeof(t.game_title));
+    if (parse_str_field(start, "mode", t.mode_str, sizeof(t.mode_str)) != 0) {
+        return BOOT_MODE_LAUNCHER;
+    }
+    parse_str_field(start, "entry_path", t.entry_path, sizeof(t.entry_path));
+    parse_str_field(start, "working_dir", t.working_dir, sizeof(t.working_dir));
+    parse_str_field(start, "runner_dylib", t.runner_dylib, sizeof(t.runner_dylib));
+    t.requires_jit = parse_bool_field(start, "requires_jit", false);
+    t.bypass_mem_guard = parse_bool_field(start, "bypass_mem_guard", false);
+    uint64_t raw_tm = parse_u64_field(start, "touch_mouse_mode", 0);
+    t.touch_mouse_mode = (raw_tm <= 3ULL) ? (uint32_t)raw_tm : 0u;
+    t.created_at_unix = parse_u64_field(start, "created_at_unix", 0);
 
     uint64_t now = now_unix ? now_unix : (uint64_t)time(NULL);
     if (t.schema_version != MACHBOX_BOOT_TICKET_SCHEMA_VERSION ||

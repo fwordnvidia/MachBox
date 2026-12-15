@@ -96,17 +96,28 @@ typedef struct {
 } mc_buf;
 
 static int bput(mc_buf *b, const void *d, size_t n) {
-    if (b->n + n > b->cap) {
-        size_t c = b->cap ? b->cap * 2 : 256;
-        while (c < b->n + n) c *= 2;
+    if (!b) return -1;
+    if (n > SIZE_MAX - b->n) return -1;
+    size_t need = b->n + n;
+    if (need > b->cap || !b->p) {
+        size_t c = b->cap ? b->cap : 256;
+        while (c < need) {
+            if (c > SIZE_MAX / 2) {
+                c = need;
+                break;
+            }
+            c *= 2;
+        }
         uint8_t *q = realloc(b->p, c);
         if (!q) return -1;
         b->p = q;
         b->cap = c;
     }
-    if (d) memcpy(b->p + b->n, d, n);
-    else memset(b->p + b->n, 0, n);
-    b->n += n;
+    if (n > 0) {
+        if (d) memcpy(b->p + b->n, d, n);
+        else memset(b->p + b->n, 0, n);
+        b->n += n;
+    }
     return 0;
 }
 
@@ -908,8 +919,19 @@ int mc_read_macho_team(const char *path, char *team_out, size_t team_n) {
     if (!path || !team_out || !team_n) return -1;
     FILE *f = fopen(path, "rb");
     if (!f) return -1;
+    struct stat st;
+    if (fstat(fileno(f), &st) != 0 || st.st_size < (off_t)sizeof(struct mc_mach_header_64)) {
+        fclose(f);
+        return -1;
+    }
+    uint64_t file_size = (uint64_t)st.st_size;
     struct mc_mach_header_64 mh;
     if (fread(&mh, sizeof mh, 1, f) != 1 || mh.magic != MC_MH_MAGIC_64 || mh.cputype != MC_CPU_TYPE_ARM64) {
+        fclose(f);
+        return -1;
+    }
+    if (mh.sizeofcmds == 0 || mh.sizeofcmds > (64u * 1024u * 1024u) ||
+        (uint64_t)mh.sizeofcmds > file_size - sizeof(mh)) {
         fclose(f);
         return -1;
     }
@@ -922,37 +944,45 @@ int mc_read_macho_team(const char *path, char *team_out, size_t team_n) {
     }
     uint32_t sig_off = 0, sig_size = 0;
     size_t off = 0;
-    for (uint32_t i = 0; i < mh.ncmds && off + sizeof(struct mc_load_command) <= mh.sizeofcmds; i++) {
-        const struct mc_load_command *lc = (const void *)(cmds + off);
-        if (lc->cmdsize < 8 || off + lc->cmdsize > mh.sizeofcmds) break;
-        if (lc->cmd == MC_LC_CODE_SIGNATURE && lc->cmdsize >= sizeof(struct mc_linkedit_data_command)) {
-            const struct mc_linkedit_data_command *sc = (const void *)lc;
-            sig_off = sc->dataoff;
-            sig_size = sc->datasize;
+    for (uint32_t i = 0; i < mh.ncmds && off <= (size_t)mh.sizeofcmds &&
+                         (size_t)mh.sizeofcmds - off >= sizeof(struct mc_load_command); i++) {
+        struct mc_load_command lc;
+        memcpy(&lc, cmds + off, sizeof lc);
+        if (lc.cmdsize < 8 || (lc.cmdsize % 4u) != 0 || lc.cmdsize > (size_t)mh.sizeofcmds - off) break;
+        if (lc.cmd == MC_LC_CODE_SIGNATURE && lc.cmdsize >= sizeof(struct mc_linkedit_data_command)) {
+            struct mc_linkedit_data_command sc;
+            memcpy(&sc, cmds + off, sizeof sc);
+            sig_off = sc.dataoff;
+            sig_size = sc.datasize;
             break;
         }
-        off += lc->cmdsize;
+        off += lc.cmdsize;
     }
     free(cmds);
-    if (!sig_off || sig_size < 12) { fclose(f); return -1; }
+    if (!sig_off || sig_size < 12 || (uint64_t)sig_off >= file_size ||
+        (uint64_t)sig_size > file_size - (uint64_t)sig_off) {
+        fclose(f);
+        return -1;
+    }
 
     uint8_t *sb = malloc(sig_size);
     if (!sb) { fclose(f); return -1; }
     int rc = -1;
-    if (fseek(f, (long)sig_off, SEEK_SET) == 0 && fread(sb, 1, sig_size, f) == sig_size) {
+    if (fseeko(f, (off_t)sig_off, SEEK_SET) == 0 && fread(sb, 1, sig_size, f) == sig_size) {
         if (rd32be(sb) == 0xfade0cc0) {
             uint32_t cnt = rd32be(sb + 8);
-            for (uint32_t i = 0; i < cnt && 12 + (i + 1) * 8 <= sig_size; i++) {
-                uint32_t type = rd32be(sb + 12 + i * 8);
-                uint32_t boff = rd32be(sb + 16 + i * 8);
-                if (type == 0 && boff + 52 <= sig_size && rd32be(sb + boff) == 0xfade0c02) {
+            size_t max_entries = ((size_t)sig_size - 12u) / 8u;
+            for (uint32_t i = 0; i < cnt && (size_t)i < max_entries; i++) {
+                uint32_t type = rd32be(sb + 12 + (size_t)i * 8u);
+                uint32_t boff = rd32be(sb + 16 + (size_t)i * 8u);
+                if (type == 0 && sig_size >= 52u && boff <= sig_size - 52u && rd32be(sb + boff) == 0xfade0c02) {
                     uint32_t toff = rd32be(sb + boff + 48);
-                    if (toff > 0 && boff + toff < sig_size) {
-                        size_t maxl = sig_size - (boff + toff);
+                    if (toff > 0 && toff < sig_size - boff) {
+                        size_t maxl = (size_t)sig_size - (size_t)boff - (size_t)toff;
                         const char *tstr = (const char *)(sb + boff + toff);
                         size_t sl = strnlen(tstr, maxl);
                         if (sl > 0 && sl < maxl) {
-                            snprintf(team_out, team_n, "%s", tstr);
+                            snprintf(team_out, team_n, "%.*s", (int)sl, tstr);
                             rc = 0;
                         }
                     }
@@ -1250,11 +1280,13 @@ int mc_resign_macho_file(const char *path,
     in = slurp_file(path, &n);
     if (!in || n < sizeof(struct mc_mach_header_64)) FAIL("Cannot read Mach-O %s", path);
 
-    const struct mc_mach_header_64 *mh = (const void *)in;
+    struct mc_mach_header_64 mh_val;
+    memcpy(&mh_val, in, sizeof mh_val);
+    const struct mc_mach_header_64 *mh = &mh_val;
     if (mh->magic != MC_MH_MAGIC_64 || mh->cputype != MC_CPU_TYPE_ARM64) {
         FAIL("Not a thin arm64 Mach-O");
     }
-    if (sizeof *mh + mh->sizeofcmds > n) FAIL("Truncated Mach-O load commands");
+    if ((uint64_t)mh->sizeofcmds > (uint64_t)(n - sizeof *mh)) FAIL("Truncated Mach-O load commands");
 
     const uint8_t *lc = in + sizeof *mh;
     const uint8_t *lc_end = lc + mh->sizeofcmds;
@@ -1264,34 +1296,39 @@ int mc_resign_macho_file(const char *path,
     uint64_t min_data_off = n;
     uint32_t existing_limit = 0, existing_sig_size = 0;
 
-    for (uint32_t i = 0; i < mh->ncmds && lc + sizeof(struct mc_load_command) <= lc_end; i++) {
-        const struct mc_load_command *c = (const void *)lc;
-        if (c->cmdsize < 8 || lc + c->cmdsize > lc_end) FAIL("Bad load command size");
-        if (c->cmd == MC_LC_CODE_SIGNATURE && c->cmdsize >= sizeof(struct mc_linkedit_data_command)) {
+    for (uint32_t i = 0; i < mh->ncmds && (size_t)(lc_end - lc) >= sizeof(struct mc_load_command); i++) {
+        struct mc_load_command c;
+        memcpy(&c, lc, sizeof c);
+        if (c.cmdsize < 8 || (c.cmdsize % 4u) != 0 || c.cmdsize > (size_t)(lc_end - lc)) FAIL("Bad load command size");
+        if (c.cmd == MC_LC_CODE_SIGNATURE && c.cmdsize >= sizeof(struct mc_linkedit_data_command)) {
             sig_off_in_hdr = lc - in;
-            const struct mc_linkedit_data_command *sc = (const void *)lc;
-            existing_limit = sc->dataoff;
-            existing_sig_size = sc->datasize;
-        } else if (c->cmd == MC_LC_SEGMENT_64 && c->cmdsize >= sizeof(struct mc_segment_command_64)) {
-            const struct mc_segment_command_64 *s = (const void *)lc;
-            if (strcmp(s->segname, "__LINKEDIT") == 0) {
+            struct mc_linkedit_data_command sc;
+            memcpy(&sc, lc, sizeof sc);
+            existing_limit = sc.dataoff;
+            existing_sig_size = sc.datasize;
+        } else if (c.cmd == MC_LC_SEGMENT_64 && c.cmdsize >= sizeof(struct mc_segment_command_64)) {
+            struct mc_segment_command_64 s;
+            memcpy(&s, lc, sizeof s);
+            if (strncmp(s.segname, "__LINKEDIT", 16) == 0) {
                 le_off_in_hdr = lc - in;
-                le_fileoff = s->fileoff;
-            } else if (strcmp(s->segname, "__TEXT") == 0) {
-                text_off = s->fileoff;
-                text_size = s->filesize;
+                le_fileoff = s.fileoff;
+            } else if (strncmp(s.segname, "__TEXT", 16) == 0) {
+                text_off = s.fileoff;
+                text_size = s.filesize;
             }
-            if (strcmp(s->segname, "__PAGEZERO") != 0 && s->fileoff > 0 && s->filesize > 0 && s->fileoff < min_data_off) {
-                min_data_off = s->fileoff;
+            if (strncmp(s.segname, "__PAGEZERO", 16) != 0 && s.fileoff > 0 && s.filesize > 0 && s.fileoff < min_data_off) {
+                min_data_off = s.fileoff;
             }
             const uint8_t *sp = lc + sizeof(struct mc_segment_command_64);
-            for (uint32_t j = 0; j < s->nsects && sp + sizeof(struct mc_section_64) <= lc + c->cmdsize; j++) {
-                const struct mc_section_64 *sec = (const void *)sp;
-                if (sec->offset > 0 && sec->offset < min_data_off) min_data_off = sec->offset;
+            const uint8_t *cmd_end = lc + c.cmdsize;
+            for (uint32_t j = 0; j < s.nsects && (size_t)(cmd_end - sp) >= sizeof(struct mc_section_64); j++) {
+                struct mc_section_64 sec;
+                memcpy(&sec, sp, sizeof sec);
+                if (sec.offset > 0 && sec.offset < min_data_off) min_data_off = sec.offset;
                 sp += sizeof(struct mc_section_64);
             }
         }
-        lc += c->cmdsize;
+        lc += c.cmdsize;
     }
     if (le_off_in_hdr < 0) FAIL("Missing __LINKEDIT segment");
 
@@ -1302,15 +1339,23 @@ int mc_resign_macho_file(const char *path,
 
     char ident_buf[512] = "";
     if (!ident || !ident[0]) {
-        if (sig_off_in_hdr >= 0 && existing_limit + existing_sig_size <= n && existing_sig_size >= 12) {
+        if (sig_off_in_hdr >= 0 && existing_limit <= n && existing_sig_size <= n - existing_limit && existing_sig_size >= 12) {
             const uint8_t *sbp = in + existing_limit;
             uint32_t cnt = rd32be(sbp) == 0xfade0cc0 ? rd32be(sbp + 8) : 0;
-            for (uint32_t i = 0; i < cnt && 12 + (i + 1) * 8 <= existing_sig_size; i++) {
-                uint32_t type = rd32be(sbp + 12 + i * 8);
-                uint32_t boff = rd32be(sbp + 16 + i * 8);
-                if (type == 0 && boff + 24 <= existing_sig_size && rd32be(sbp + boff) == 0xfade0c02) {
+            size_t max_entries = ((size_t)existing_sig_size - 12u) / 8u;
+            for (uint32_t i = 0; i < cnt && (size_t)i < max_entries; i++) {
+                uint32_t type = rd32be(sbp + 12 + (size_t)i * 8u);
+                uint32_t boff = rd32be(sbp + 16 + (size_t)i * 8u);
+                if (type == 0 && boff <= existing_sig_size - 24u && rd32be(sbp + boff) == 0xfade0c02) {
                     uint32_t io = rd32be(sbp + boff + 20);
-                    if (boff + io < existing_sig_size) snprintf(ident_buf, sizeof ident_buf, "%s", (const char *)(sbp + boff + io));
+                    if (io < existing_sig_size - boff) {
+                        size_t maxl = (size_t)existing_sig_size - (size_t)boff - (size_t)io;
+                        const char *istr = (const char *)(sbp + boff + io);
+                        size_t sl = strnlen(istr, maxl);
+                        if (sl > 0 && sl < maxl) {
+                            snprintf(ident_buf, sizeof ident_buf, "%.*s", (int)sl, istr);
+                        }
+                    }
                     break;
                 }
             }
@@ -1326,13 +1371,18 @@ int mc_resign_macho_file(const char *path,
     int appended_lc = 0;
     if (sig_off_in_hdr >= 0) {
         limit = existing_limit;
-        if (limit > n || le_fileoff > limit) FAIL("Invalid LC_CODE_SIGNATURE offset");
+        if (limit < sizeof *mh + mh->sizeofcmds || limit > n || le_fileoff > limit) FAIL("Invalid LC_CODE_SIGNATURE offset");
         code = malloc(limit);
         if (!code) FAIL("Out of memory");
         memcpy(code, in, limit);
     } else {
-        size_t need_hdr = sizeof *mh + mh->sizeofcmds + sizeof(struct mc_linkedit_data_command);
-        if (need_hdr > min_data_off) FAIL("Insufficient header padding to insert LC_CODE_SIGNATURE");
+        if (mh->ncmds == UINT32_MAX ||
+            mh->sizeofcmds > UINT32_MAX - (uint32_t)sizeof(struct mc_linkedit_data_command) ||
+            n > (size_t)UINT32_MAX - 15u) {
+            FAIL("Mach-O header size overflow");
+        }
+        size_t need_hdr = sizeof *mh + (size_t)mh->sizeofcmds + sizeof(struct mc_linkedit_data_command);
+        if (need_hdr > min_data_off || need_hdr > n) FAIL("Insufficient header padding to insert LC_CODE_SIGNATURE");
         limit = (uint32_t)((n + 15) & ~(size_t)15);
         if (le_fileoff > limit) FAIL("Invalid __LINKEDIT offset");
         code = calloc(1, limit);
@@ -1576,6 +1626,10 @@ int mc_sign_new_inode_atomic(const char *tmp_unsigned_path,
 
     if (!tmp_unsigned_path || !tmp_unsigned_path[0] || !final_target_path || !final_target_path[0]) {
         if (why && why_n) snprintf(why, why_n, "Missing tmp_unsigned_path or final_target_path");
+        return -1;
+    }
+    if (strcmp(tmp_unsigned_path, final_target_path) == 0) {
+        if (why && why_n) snprintf(why, why_n, "In-place overwrite forbidden (src == dst)");
         return -1;
     }
 
