@@ -56,6 +56,7 @@ int32_t machbox_madeira_inject_mouse_event(uint32_t event_kind,
                                            uint32_t flags);
 bool machbox_madeira_is_cursor_locked_for_3d(void);
 void machbox_madeira_get_guest_size(int32_t *w_out, int32_t *h_out);
+bool machbox_madeira_get_cursor_pos(int32_t *x_out, int32_t *y_out, int32_t *w_out, int32_t *h_out);
 void machbox_madeira_key_event(int32_t vk, bool down);
 void machbox_madeira_text_event(const char *utf8_text);
 void machbox_madeira_set_text_input_callback(MachBoxMadeiraTextInputCallback cb, void *ctx);

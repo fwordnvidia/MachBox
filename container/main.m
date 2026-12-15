@@ -3680,16 +3680,16 @@ static int32_t MCExecuteMadeiraLaunchWithCurrentTicket(const MCPreflightMemorySt
     ]];
 
     NSArray<NSDictionary *> *items = @[
-        @{@"t": MCLoc(@"粘贴", @"Paste"), @"k": @(-1)},
-        @{@"t": MCLoc(@"回车", @"Enter"), @"k": @(0x0D)},
-        @{@"t": MCLoc(@"退格", @"Back"),  @"k": @(0x08)},
-        @{@"t": @"Esc",                     @"k": @(0x1B)},
-        @{@"t": @"Tab",                     @"k": @(0x09)},
-        @{@"t": @"←",                       @"k": @(0x25)},
-        @{@"t": @"↑",                       @"k": @(0x26)},
-        @{@"t": @"↓",                       @"k": @(0x28)},
-        @{@"t": @"→",                       @"k": @(0x27)},
-        @{@"t": MCLoc(@"完成", @"Done"),   @"k": @(-2)},
+        @{@"t": @"ESC",                              @"k": @(0x1B)},
+        @{@"t": @"Tab",                              @"k": @(0x09)},
+        @{@"t": MCLoc(@"回车 Enter", @"Enter"),      @"k": @(0x0D)},
+        @{@"t": MCLoc(@"退格 Backspace", @"Backspace"), @"k": @(0x08)},
+        @{@"t": MCLoc(@"粘贴", @"Paste"),            @"k": @(-1)},
+        @{@"t": @"←",                                @"k": @(0x25)},
+        @{@"t": @"↑",                                @"k": @(0x26)},
+        @{@"t": @"↓",                                @"k": @(0x28)},
+        @{@"t": @"→",                                @"k": @(0x27)},
+        @{@"t": MCLoc(@"收起键盘", @"Hide Keyboard"), @"k": @(-2)},
     ];
 
     for (NSDictionary *item in items) {
@@ -3742,6 +3742,8 @@ static int32_t MCExecuteMadeiraLaunchWithCurrentTicket(const MCPreflightMemorySt
 @property (nonatomic, assign) BOOL keyboardOpenedAutomatically;
 @property (nonatomic, assign) CGSize guestSize;
 @property (nonatomic, assign) BOOL launchStarted;
+@property (nonatomic, assign) BOOL surfaceSeeded;
+@property (nonatomic, assign) BOOL observingDrawableSize;
 @property (nonatomic, strong) NSTimer *exitMonitorTimer;
 @property (nonatomic, assign) BOOL exitAlertShown;
 @property (nonatomic, assign) BOOL firstFrameLogged;
@@ -3753,6 +3755,13 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
 
 - (void)dealloc {
     [NSNotificationCenter.defaultCenter removeObserver:self];
+    if (_observingDrawableSize && _metalView.metalLayer) {
+        @try {
+            [_metalView.metalLayer removeObserver:self forKeyPath:@"drawableSize" context:nil];
+        } @catch (__unused NSException *ex) {
+        }
+        _observingDrawableSize = NO;
+    }
     [[MCTouchMouseController shared] detachSession];
     if (gMadeiraHandle) {
         typedef void (*set_ti_cb_t)(MachBoxMadeiraTextInputCallback, void *);
@@ -3916,11 +3925,13 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
     self.view.multipleTouchEnabled = YES;
 
     MCMadeiraMetalView *mv = [[MCMadeiraMetalView alloc] initWithFrame:self.view.bounds];
-    mv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    mv.autoresizingMask = UIViewAutoresizingNone;
     mv.backgroundColor = UIColor.blackColor;
     mv.userInteractionEnabled = NO;
     [self.view addSubview:mv];
     self.metalView = mv;
+    [mv.metalLayer addObserver:self forKeyPath:@"drawableSize" options:NSKeyValueObservingOptionNew context:nil];
+    self.observingDrawableSize = YES;
 
     UIView *pill = [UIView new];
     pill.translatesAutoresizingMaskIntoConstraints = NO;
@@ -3950,7 +3961,12 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
         [lbl.trailingAnchor constraintEqualToAnchor:pill.trailingAnchor constant:-16],
     ]];
 
-    MCGameKeyboardField *kf = [[MCGameKeyboardField alloc] initWithFrame:CGRectMake(-100, -100, 1, 1)];
+    MCGameKeyboardField *kf = [[MCGameKeyboardField alloc] initWithFrame:CGRectMake(4, 4, 2, 2)];
+    kf.alpha = 0.02;
+    kf.userInteractionEnabled = NO;
+    kf.backgroundColor = UIColor.clearColor;
+    kf.textColor = UIColor.clearColor;
+    kf.tintColor = UIColor.clearColor;
     __weak typeof(self) weakSelf = self;
     kf.onCommitText = ^(NSString *text) {
         if (!text.length || !gMadeiraHandle) return;
@@ -3988,26 +4004,52 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
     [nc addObserver:self selector:@selector(onKeyboardToggleNotification:) name:MCGameKeyboardToggleNotification object:nil];
     [nc addObserver:self selector:@selector(onKeyboardSetVisibleNotification:) name:MCGameKeyboardSetVisibleNotification object:nil];
+    [nc addObserver:self selector:@selector(onMadeiraDisplayModeChangedNotification:) name:@"MadeiraDisplayModeChanged" object:nil];
     [nc addObserver:self selector:@selector(onSystemKeyboardWillShow:) name:UIKeyboardWillShowNotification object:nil];
     [nc addObserver:self selector:@selector(onSystemKeyboardWillHide:) name:UIKeyboardWillHideNotification object:nil];
 }
 
-- (void)showSoftKeyboardAuto:(BOOL)isAuto {
-    if (isAuto && GCKeyboard.coalescedKeyboard != nil) {
+- (void)observeValueForKeyPath:(NSString *)keyPath
+                      ofObject:(id)object
+                        change:(NSDictionary<NSKeyValueChangeKey, id> *)change
+                       context:(void *)context {
+    if ([keyPath isEqualToString:@"drawableSize"] && object == self.metalView.metalLayer) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self layoutMetalViewForCurrentSurface];
+        });
         return;
     }
-    if (!self.keyboardField) return;
-    if (isAuto) {
-        if (!self.keyboardVisible && ![self.keyboardField isFirstResponder]) {
-            self.keyboardOpenedAutomatically = YES;
+    [super observeValueForKeyPath:keyPath ofObject:object change:change context:context];
+}
+
+- (void)onMadeiraDisplayModeChangedNotification:(NSNotification *)n {
+    (void)n;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self layoutMetalViewForCurrentSurface];
+    });
+}
+
+- (void)showSoftKeyboardAuto:(BOOL)isAuto {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (isAuto && GCKeyboard.coalescedKeyboard != nil) {
+            return;
         }
-    } else {
-        self.keyboardOpenedAutomatically = NO;
-    }
-    if (![self.keyboardField isFirstResponder]) {
-        [self.keyboardField resetSentinel];
-        [self.keyboardField becomeFirstResponder];
-    }
+        if (!self.keyboardField) return;
+        if (isAuto) {
+            if (!self.keyboardVisible && ![self.keyboardField isFirstResponder]) {
+                self.keyboardOpenedAutomatically = YES;
+            }
+        } else {
+            self.keyboardOpenedAutomatically = NO;
+        }
+        if (self.view.window && !self.view.window.isKeyWindow) {
+            [self.view.window makeKeyWindow];
+        }
+        if (![self.keyboardField isFirstResponder]) {
+            [self.keyboardField resetSentinel];
+            [self.keyboardField becomeFirstResponder];
+        }
+    });
 }
 
 - (void)hideSoftKeyboardFromAuto:(BOOL)isAuto {
@@ -4061,32 +4103,70 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
     self.keyboardOpenedAutomatically = NO;
 }
 
-- (void)viewDidLayoutSubviews {
-    [super viewDidLayoutSubviews];
+- (void)layoutMetalViewForCurrentSurface {
     CGSize pts = self.view.bounds.size;
-    if (pts.width <= 0 || pts.height <= 0) return;
+    if (pts.width <= 0 || pts.height <= 0 || !self.metalView) return;
 
-    CGFloat aspect = pts.width / pts.height;
-    int32_t gw = 1280;
-    int32_t gh = (int32_t)llround(gw / MAX(aspect, 0.5));
-    if (gh % 2 != 0) gh += 1;
-    if (gh < 480) gh = 720;
+    int32_t gw = 0, gh = 0;
+    if (gMadeiraHandle) {
+        typedef void (*get_guest_fn_t)(int32_t *, int32_t *);
+        get_guest_fn_t getGuest = (get_guest_fn_t)dlsym(gMadeiraHandle, "machbox_madeira_get_guest_size");
+        if (getGuest) {
+            getGuest(&gw, &gh);
+        }
+    }
+    if (gw <= 0 || gh <= 0) {
+        if (self.guestSize.width > 0 && self.guestSize.height > 0) {
+            gw = (int32_t)llround(self.guestSize.width);
+            gh = (int32_t)llround(self.guestSize.height);
+        } else {
+            CGFloat aspect = pts.width / pts.height;
+            gw = (aspect < 1.6) ? 1152 : 1280;
+            gh = (aspect < 1.6) ? 864 : 720;
+        }
+    }
     self.guestSize = CGSizeMake(gw, gh);
 
     CAMetalLayer *ml = self.metalView.metalLayer;
-    CGFloat scale = self.view.window.screen.scale ?: UIScreen.mainScreen.scale;
-    ml.frame = self.metalView.bounds;
-    ml.contentsScale = scale;
-    ml.drawableSize = CGSizeMake(pts.width * scale, pts.height * scale);
-
+    CGFloat shapeW = (CGFloat)gw;
+    CGFloat shapeH = (CGFloat)gh;
     if (gMadeiraHandle) {
-        typedef void (*set_layer_fn_t)(void *);
-        typedef void (*set_size_fn_t)(int32_t, int32_t);
-        set_layer_fn_t setLayer = (set_layer_fn_t)dlsym(gMadeiraHandle, "machbox_madeira_set_metal_layer");
-        set_size_fn_t setSize = (set_size_fn_t)dlsym(gMadeiraHandle, "machbox_madeira_set_screen_size");
-        if (setLayer) setLayer((__bridge void *)ml);
-        if (setSize) setSize(gw, gh);
+        typedef uint64_t (*frame_count_fn_t)(void);
+        frame_count_fn_t fcFn = (frame_count_fn_t)dlsym(gMadeiraHandle, "machbox_madeira_frame_count");
+        if (fcFn && fcFn() > 0 && ml.drawableSize.width > 64.0 && ml.drawableSize.height > 64.0) {
+            shapeW = ml.drawableSize.width;
+            shapeH = ml.drawableSize.height;
+        }
     }
+
+    MachBoxViewportRect fitRect;
+    machbox_touch_compute_aspect_fit_rect((float)pts.width, (float)pts.height,
+                                          (float)shapeW, (float)shapeH, &fitRect);
+    CGRect targetFrame = CGRectMake(fitRect.x, fitRect.y, MAX(1.0, fitRect.w), MAX(1.0, fitRect.h));
+    if (!CGRectEqualToRect(self.metalView.frame, targetFrame)) {
+        self.metalView.frame = targetFrame;
+    }
+    ml.frame = self.metalView.bounds;
+
+    if (!self.surfaceSeeded) {
+        self.surfaceSeeded = YES;
+        CGFloat scale = self.view.window.screen.scale ?: UIScreen.mainScreen.scale;
+        ml.contentsScale = scale;
+        ml.drawableSize = CGSizeMake(gw, gh);
+        if (gMadeiraHandle) {
+            typedef void (*set_layer_fn_t)(void *);
+            typedef void (*set_size_fn_t)(int32_t, int32_t);
+            set_layer_fn_t setLayer = (set_layer_fn_t)dlsym(gMadeiraHandle, "machbox_madeira_set_metal_layer");
+            set_size_fn_t setSize = (set_size_fn_t)dlsym(gMadeiraHandle, "machbox_madeira_set_screen_size");
+            if (setLayer) setLayer((__bridge void *)ml);
+            if (setSize) setSize(gw, gh);
+        }
+    }
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    [self layoutMetalViewForCurrentSurface];
 }
 
 - (void)viewDidAppear:(BOOL)animated {
@@ -4160,26 +4240,10 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
     });
 }
 
-- (void)forwardTouch:(UITouch *)touch kind:(int32_t)kind {
-    if (!touch || !gMadeiraHandle) return;
-    typedef void (*touch_fn_t)(int32_t, int32_t, int32_t);
-    static touch_fn_t touchFn = NULL;
-    if (!touchFn) {
-        touchFn = (touch_fn_t)dlsym(gMadeiraHandle, "machbox_madeira_touch_event");
-    }
-    if (!touchFn) return;
-    CGSize b = self.view.bounds.size;
-    if (b.width <= 0 || b.height <= 0 || self.guestSize.width <= 0 || self.guestSize.height <= 0) return;
-    CGPoint pt = [touch locationInView:self.view];
-    int32_t gx = (int32_t)llround(MAX(0.0, MIN(1.0, pt.x / b.width)) * self.guestSize.width);
-    int32_t gy = (int32_t)llround(MAX(0.0, MIN(1.0, pt.y / b.height)) * self.guestSize.height);
-    touchFn(kind, gx, gy);
-}
-
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     (void)event;
     [[MCTouchMouseController shared] handleTouchesBegan:touches
-                                                 inView:self.view
+                                                 inView:self.metalView
                                               guestSize:self.guestSize
                                           madeiraHandle:gMadeiraHandle];
 }
@@ -4187,7 +4251,7 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     (void)event;
     [[MCTouchMouseController shared] handleTouchesMoved:touches
-                                                 inView:self.view
+                                                 inView:self.metalView
                                               guestSize:self.guestSize
                                           madeiraHandle:gMadeiraHandle];
 }
@@ -4195,7 +4259,7 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     (void)event;
     [[MCTouchMouseController shared] handleTouchesEnded:touches
-                                                 inView:self.view
+                                                 inView:self.metalView
                                               guestSize:self.guestSize
                                           madeiraHandle:gMadeiraHandle];
 }
@@ -4203,7 +4267,7 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     (void)event;
     [[MCTouchMouseController shared] handleTouchesCancelled:touches
-                                                     inView:self.view
+                                                     inView:self.metalView
                                                   guestSize:self.guestSize
                                               madeiraHandle:gMadeiraHandle];
 }

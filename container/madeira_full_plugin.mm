@@ -55,6 +55,7 @@ typedef struct {
 int32_t NtUserGetGUIThreadInfo(uint32_t id, MBWineGuiThreadInfo *info);
 int32_t NtUserGetClassName(void *hwnd, int32_t real, MBWineUnicodeString *name);
 int32_t NtUserGetClipCursor(int32_t *rect4);
+int32_t NtUserGetCaretPos(int32_t *pt2);
 void winios_screen_size(int *w, int *h);
 
 void wine_log_set_file(const char *path);
@@ -104,7 +105,55 @@ static int32_t g_prev_cursor_px = -1;
 static int32_t g_prev_cursor_py = -1;
 static uint32_t g_center_snap_count = 0;
 static double g_center_snap_window_start = 0.0;
+static int32_t g_last_caret_x = -1;
+static int32_t g_last_caret_y = -1;
 static uint32_t g_cursor_bgra_buf[WINIOS_CURSOR_MAX * WINIOS_CURSOR_MAX];
+static pthread_mutex_t g_client_rect_lock = PTHREAD_MUTEX_INITIALIZER;
+static int g_cached_cx = 0, g_cached_cy = 0, g_cached_cw = 0, g_cached_ch = 0;
+static bool g_has_cached_client = false;
+
+static bool mc_query_game_rect(int *cx_out, int *cy_out, int *cw_out, int *ch_out) {
+    int cx = 0, cy = 0, cw = 0, ch = 0;
+    bool gotClient = false;
+    if ([NSThread isMainThread]) {
+        if (winios_game_client_rect(&cx, &cy, &cw, &ch) != 0 && cw > 0 && ch > 0) {
+            gotClient = true;
+            pthread_mutex_lock(&g_client_rect_lock);
+            g_cached_cx = cx;
+            g_cached_cy = cy;
+            g_cached_cw = cw;
+            g_cached_ch = ch;
+            g_has_cached_client = true;
+            pthread_mutex_unlock(&g_client_rect_lock);
+        } else {
+            pthread_mutex_lock(&g_client_rect_lock);
+            g_has_cached_client = false;
+            pthread_mutex_unlock(&g_client_rect_lock);
+        }
+    } else {
+        pthread_mutex_lock(&g_client_rect_lock);
+        if (g_has_cached_client && g_cached_cw > 0 && g_cached_ch > 0) {
+            cx = g_cached_cx;
+            cy = g_cached_cy;
+            cw = g_cached_cw;
+            ch = g_cached_ch;
+            gotClient = true;
+        }
+        pthread_mutex_unlock(&g_client_rect_lock);
+    }
+    if (!gotClient) {
+        cx = 0;
+        cy = 0;
+        winios_screen_size(&cw, &ch);
+        if (cw <= 0) cw = 1280;
+        if (ch <= 0) ch = 720;
+    }
+    if (cx_out) *cx_out = cx;
+    if (cy_out) *cy_out = cy;
+    if (cw_out) *cw_out = cw;
+    if (ch_out) *ch_out = ch;
+    return gotClient;
+}
 
 static void mc_madeira_cursor_notify(void) {
     if (__atomic_exchange_n(&g_in_text_probe, 1, __ATOMIC_ACQ_REL) != 0) {
@@ -162,7 +211,7 @@ static void mc_madeira_cursor_notify(void) {
     double touchTime = g_last_touch_up_time;
     double dtTap = now - touchTime;
     bool serialChanged = (st.image_serial != 0 && st.image_serial != g_last_cursor_serial);
-    if (!serialChanged && !(dtTap >= 0.0 && dtTap < 0.45) && (now - g_last_probe_time) < 0.08) {
+    if (!serialChanged && !(dtTap >= 0.0 && dtTap < 1.2) && (now - g_last_probe_time) < 0.08) {
         __atomic_store_n(&g_in_text_probe, 0, __ATOMIC_RELEASE);
         return;
     }
@@ -183,6 +232,15 @@ static void mc_madeira_cursor_notify(void) {
     gui.cbSize = sizeof(gui);
     bool haveGui = (NtUserGetGUIThreadInfo(0, &gui) != 0);
     bool hasCaret = haveGui && ((gui.hwndCaret != NULL) || ((gui.flags & 0x1u) != 0));
+    int32_t caretPt[2] = {0, 0};
+    if (NtUserGetCaretPos(caretPt) != 0) {
+        bool caretMoved = (caretPt[0] != g_last_caret_x || caretPt[1] != g_last_caret_y);
+        if ((caretPt[0] > 0 || caretPt[1] > 0) && dtTap >= 0.0 && dtTap < 1.2 && caretMoved) {
+            hasCaret = true;
+            g_last_caret_x = caretPt[0];
+            g_last_caret_y = caretPt[1];
+        }
+    }
     bool isEditClass = false;
 
     if (haveGui && gui.hwndFocus != NULL) {
@@ -205,10 +263,10 @@ static void mc_madeira_cursor_notify(void) {
         }
     }
 
-    bool active = hasCaret || isEditClass || (g_cursor_is_ibeam && dtTap >= 0.0 && dtTap < 0.9);
+    bool active = hasCaret || isEditClass || (g_cursor_is_ibeam && dtTap >= 0.0 && dtTap < 1.2);
     const char *reason = hasCaret ? "win32_caret" : (isEditClass ? "win32_edit" : (active ? "ibeam_cursor" : "none"));
     bool changed = (active != g_last_text_active);
-    bool retrigger = (active && dtTap >= 0.0 && dtTap < 0.45 && (now - g_last_retrigger_time) > 0.6);
+    bool retrigger = (active && dtTap >= 0.0 && dtTap < 0.8 && (now - g_last_retrigger_time) > 0.5);
 
     if (changed || retrigger) {
         g_last_text_active = active;
@@ -574,12 +632,15 @@ void machbox_madeira_set_screen_size(int32_t width, int32_t height) {
 
 static void mc_schedule_post_tap_probe(int32_t tapX, int32_t tapY) {
     g_last_touch_up_time = CACurrentMediaTime();
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.14 * NSEC_PER_SEC)),
-                   dispatch_get_main_queue(), ^{
-        if (wine_process_is_running() != 0) {
-            winios_pointer(tapX, tapY, 0x8001u /* MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE */, 0);
-        }
-    });
+    static const double delays[3] = {0.08, 0.22, 0.42};
+    for (int i = 0; i < 3; i++) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delays[i] * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (wine_process_is_running() != 0) {
+                winios_pointer(tapX, tapY, 0x8001u /* MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE */, 0);
+            }
+        });
+    }
 }
 
 void machbox_madeira_touch_event(int32_t kind, int32_t x, int32_t y) {
@@ -597,15 +658,33 @@ void machbox_madeira_touch_event(int32_t kind, int32_t x, int32_t y) {
 
 void machbox_madeira_get_guest_size(int32_t *w_out, int32_t *h_out) {
     int cx = 0, cy = 0, cw = 0, ch = 0;
-    if (winios_game_client_rect(&cx, &cy, &cw, &ch) != 0 && cw > 0 && ch > 0) {
-        if (w_out) *w_out = cw;
-        if (h_out) *h_out = ch;
-        return;
+    mc_query_game_rect(&cx, &cy, &cw, &ch);
+    if (w_out) *w_out = cw;
+    if (h_out) *h_out = ch;
+}
+
+bool machbox_madeira_get_cursor_pos(int32_t *x_out, int32_t *y_out, int32_t *w_out, int32_t *h_out) {
+    struct winios_direct_cursor_state st;
+    memset(&st, 0, sizeof(st));
+    winios_direct_cursor_get(&st);
+    int cx = 0, cy = 0, cw = 0, ch = 0;
+    mc_query_game_rect(&cx, &cy, &cw, &ch);
+    if (st.reports > 0) {
+        int32_t lx = st.x - cx;
+        int32_t ly = st.y - cy;
+        if (lx < 0) lx = 0;
+        if (ly < 0) ly = 0;
+        if (lx >= cw) lx = cw - 1;
+        if (ly >= ch) ly = ch - 1;
+        if (x_out) *x_out = lx;
+        if (y_out) *y_out = ly;
+    } else {
+        if (x_out) *x_out = g_last_touch_x - cx;
+        if (y_out) *y_out = g_last_touch_y - cy;
     }
-    int sw = 0, sh = 0;
-    winios_screen_size(&sw, &sh);
-    if (w_out) *w_out = (sw > 0) ? sw : 1280;
-    if (h_out) *h_out = (sh > 0) ? sh : 720;
+    if (w_out) *w_out = cw;
+    if (h_out) *h_out = ch;
+    return st.reports > 0;
 }
 
 int32_t machbox_madeira_set_touch_mouse_mode(uint32_t mode) {
@@ -639,13 +718,7 @@ int32_t machbox_madeira_inject_mouse_event(uint32_t event_kind,
     int32_t ny = y_norm_65535 < 0 ? 0 : (y_norm_65535 > 65535 ? 65535 : y_norm_65535);
 
     int cx = 0, cy = 0, cw = 0, ch = 0;
-    if (winios_game_client_rect(&cx, &cy, &cw, &ch) == 0 || cw <= 0 || ch <= 0) {
-        cx = 0;
-        cy = 0;
-        winios_screen_size(&cw, &ch);
-        if (cw <= 0) cw = 1280;
-        if (ch <= 0) ch = 720;
-    }
+    mc_query_game_rect(&cx, &cy, &cw, &ch);
 
     int px = cx + (int)llround(((double)nx * (double)(cw > 1 ? cw - 1 : 1)) / 65535.0);
     int py = cy + (int)llround(((double)ny * (double)(ch > 1 ? ch - 1 : 1)) / 65535.0);

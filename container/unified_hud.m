@@ -22,13 +22,16 @@ NSString *const MCGameKeyboardSetVisibleNotification = @"MCGameKeyboardSetVisibl
 
 @interface MCHudPassthroughWindow : UIWindow
 @property (nonatomic, weak, nullable) UIView *pillView;
-@property (nonatomic, weak, nullable) UIView *kbdPillView;
 @property (nonatomic, weak, nullable) UIView *touchPillView;
 @property (nonatomic, weak, nullable) UIView *touchStripView;
 @property (nonatomic) BOOL hudExpanded;
 @end
 
 @implementation MCHudPassthroughWindow
+- (BOOL)canBecomeKeyWindow {
+    return NO;
+}
+
 - (MachBoxOverlayRect)overlayRectForView:(nullable UIView *)v {
     MachBoxOverlayRect r = {0.0f, 0.0f, 0.0f, 0.0f, false};
     if (!v || v.hidden || v.alpha <= 0.01 || !v.userInteractionEnabled) {
@@ -44,17 +47,16 @@ NSString *const MCGameKeyboardSetVisibleNotification = @"MCGameKeyboardSetVisibl
 }
 
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    MachBoxOverlayRect rects[4] = {
+    MachBoxOverlayRect rects[3] = {
         [self overlayRectForView:self.touchStripView],
         [self overlayRectForView:self.touchPillView],
         [self overlayRectForView:self.pillView],
-        [self overlayRectForView:self.kbdPillView],
     };
     if (!machbox_hud_passthrough_should_intercept(self.hudExpanded ? true : false,
                                                   (float)point.x,
                                                   (float)point.y,
                                                   rects,
-                                                  4)) {
+                                                  3)) {
         return nil;
     }
     UIView *hit = [super hitTest:point withEvent:event];
@@ -71,10 +73,6 @@ NSString *const MCGameKeyboardSetVisibleNotification = @"MCGameKeyboardSetVisibl
         ([hit isEqual:self.pillView] || [hit isDescendantOfView:self.pillView])) {
         return hit;
     }
-    if (self.kbdPillView && !self.kbdPillView.hidden && hit &&
-        ([hit isEqual:self.kbdPillView] || [hit isDescendantOfView:self.kbdPillView])) {
-        return hit;
-    }
     return nil;
 }
 @end
@@ -88,8 +86,9 @@ NSString *const MCGameKeyboardSetVisibleNotification = @"MCGameKeyboardSetVisibl
 @property (nonatomic, copy) void (^onVisibilityChanged)(BOOL expanded);
 
 @property (nonatomic, strong) UIButton *pillButton;
-@property (nonatomic, strong) UIButton *kbdPillButton;
+@property (nonatomic, strong) UIView *touchCapsuleView;
 @property (nonatomic, strong) UIButton *touchPillButton;
+@property (nonatomic, strong) UIButton *touchKbdButton;
 @property (nonatomic, strong) UIView *touchStripView;
 @property (nonatomic, strong) NSArray<UIButton *> *touchStripButtons;
 @property (nonatomic, strong) NSLayoutConstraint *touchPillCenterXConstraint;
@@ -102,8 +101,10 @@ NSString *const MCGameKeyboardSetVisibleNotification = @"MCGameKeyboardSetVisibl
 @property (nonatomic, strong) UILabel *metricsLabel;
 @property (nonatomic, strong) UILabel *thermalBadge;
 @property (nonatomic, strong) UISegmentedControl *touchMouseSeg;
+@property (nonatomic, strong) UIButton *hudTopKbdBtn;
 @property (nonatomic, strong) UILabel *touchMouseHintLabel;
 @property (nonatomic, strong) UISwitch *showTouchPillSwitch;
+@property (nonatomic, strong) UISwitch *crosshairSwitch;
 @property (nonatomic, strong) UISegmentedControl *fpsSeg;
 @property (nonatomic, strong) UISwitch *thermalSwitch;
 @property (nonatomic, strong) UISwitch *hdrSwitch;
@@ -134,6 +135,10 @@ NSString *const MCGameKeyboardSetVisibleNotification = @"MCGameKeyboardSetVisibl
                                            selector:@selector(onTouchMouseModeChangedNotification:)
                                                name:MCTouchMouseModeDidChangeNotification
                                              object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self
+                                           selector:@selector(onTouchCrosshairNotification:)
+                                               name:MCTouchMouseCrosshairNotification
+                                             object:nil];
 
     // Subtle top-right capsule pill for touch trigger when controller absent
     UIButton *pill = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -149,39 +154,67 @@ NSString *const MCGameKeyboardSetVisibleNotification = @"MCGameKeyboardSetVisibl
     [self.view addSubview:pill];
     self.pillButton = pill;
 
-    UIButton *kbdPill = [UIButton buttonWithType:UIButtonTypeSystem];
-    kbdPill.translatesAutoresizingMaskIntoConstraints = NO;
-    kbdPill.backgroundColor = [UIColor colorWithRed:0.06 green:0.08 blue:0.12 alpha:0.65];
-    kbdPill.layer.cornerRadius = 14;
-    kbdPill.layer.borderWidth = 1.0;
-    kbdPill.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.16].CGColor;
-    UIImageSymbolConfiguration *kbdCfg = [UIImageSymbolConfiguration configurationWithPointSize:12 weight:UIImageSymbolWeightSemibold];
-    [kbdPill setImage:[UIImage systemImageNamed:@"keyboard" withConfiguration:kbdCfg] forState:UIControlStateNormal];
-    kbdPill.tintColor = [UIColor colorWithWhite:0.95 alpha:0.92];
-    [kbdPill addTarget:self action:@selector(onTapKeyboardPill) forControlEvents:UIControlEventTouchUpInside];
-    [self.view addSubview:kbdPill];
-    self.kbdPillButton = kbdPill;
+    // Top floating quick capsule [ 👆 点哪点哪 ▾ | ⌨️ ] (draggable, 3s idle fade to 0.22)
+    UIView *capsule = [UIView new];
+    capsule.translatesAutoresizingMaskIntoConstraints = NO;
+    capsule.backgroundColor = [UIColor colorWithRed:0.06 green:0.10 blue:0.16 alpha:0.84];
+    capsule.layer.cornerRadius = 15;
+    capsule.layer.cornerCurve = kCACornerCurveContinuous;
+    capsule.layer.borderWidth = 1.0;
+    capsule.layer.borderColor = [UIColor colorWithRed:0.35 green:0.85 blue:1.0 alpha:0.42].CGColor;
+    UIPanGestureRecognizer *pillPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPanTouchPill:)];
+    [capsule addGestureRecognizer:pillPan];
+    [self.view addSubview:capsule];
+    self.touchCapsuleView = capsule;
 
-    // Top floating quick capsule for touch mouse mode (x86 Madeira mode, draggable, 3s idle fade to 0.22)
     UIButton *tPill = [UIButton buttonWithType:UIButtonTypeSystem];
     tPill.translatesAutoresizingMaskIntoConstraints = NO;
-    tPill.backgroundColor = [UIColor colorWithRed:0.06 green:0.10 blue:0.16 alpha:0.84];
-    tPill.layer.cornerRadius = 15;
-    tPill.layer.borderWidth = 1.0;
-    tPill.layer.borderColor = [UIColor colorWithRed:0.35 green:0.85 blue:1.0 alpha:0.42].CGColor;
     if (@available(iOS 15.0, *)) {
         UIButtonConfiguration *tcfg = [UIButtonConfiguration plainButtonConfiguration];
-        tcfg.contentInsets = NSDirectionalEdgeInsetsMake(5, 11, 5, 11);
+        tcfg.contentInsets = NSDirectionalEdgeInsetsMake(4, 10, 4, 8);
         tcfg.baseForegroundColor = UIColor.whiteColor;
         tPill.configuration = tcfg;
     }
     tPill.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
     [tPill setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
     [tPill addTarget:self action:@selector(onTapTouchPill) forControlEvents:UIControlEventTouchUpInside];
-    UIPanGestureRecognizer *pillPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPanTouchPill:)];
-    [tPill addGestureRecognizer:pillPan];
-    [self.view addSubview:tPill];
     self.touchPillButton = tPill;
+
+    UIView *vSep = [UIView new];
+    vSep.translatesAutoresizingMaskIntoConstraints = NO;
+    vSep.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.22];
+
+    UIButton *tKbd = [UIButton buttonWithType:UIButtonTypeSystem];
+    tKbd.translatesAutoresizingMaskIntoConstraints = NO;
+    if (@available(iOS 15.0, *)) {
+        UIButtonConfiguration *kcfg = [UIButtonConfiguration plainButtonConfiguration];
+        kcfg.contentInsets = NSDirectionalEdgeInsetsMake(4, 7, 4, 9);
+        kcfg.baseForegroundColor = UIColor.whiteColor;
+        tKbd.configuration = kcfg;
+    }
+    [tKbd setTitle:@"⌨️" forState:UIControlStateNormal];
+    tKbd.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+    [tKbd addTarget:self action:@selector(onTapKeyboardPill) forControlEvents:UIControlEventTouchUpInside];
+    self.touchKbdButton = tKbd;
+
+    [capsule addSubview:tPill];
+    [capsule addSubview:vSep];
+    [capsule addSubview:tKbd];
+    [NSLayoutConstraint activateConstraints:@[
+        [tPill.topAnchor constraintEqualToAnchor:capsule.topAnchor],
+        [tPill.bottomAnchor constraintEqualToAnchor:capsule.bottomAnchor],
+        [tPill.leadingAnchor constraintEqualToAnchor:capsule.leadingAnchor],
+
+        [vSep.leadingAnchor constraintEqualToAnchor:tPill.trailingAnchor],
+        [vSep.centerYAnchor constraintEqualToAnchor:capsule.centerYAnchor],
+        [vSep.widthAnchor constraintEqualToConstant:1.0],
+        [vSep.heightAnchor constraintEqualToConstant:16.0],
+
+        [tKbd.topAnchor constraintEqualToAnchor:capsule.topAnchor],
+        [tKbd.bottomAnchor constraintEqualToAnchor:capsule.bottomAnchor],
+        [tKbd.leadingAnchor constraintEqualToAnchor:vSep.trailingAnchor],
+        [tKbd.trailingAnchor constraintEqualToAnchor:capsule.trailingAnchor],
+    ]];
 
     UIView *strip = [UIView new];
     strip.translatesAutoresizingMaskIntoConstraints = NO;
@@ -299,13 +332,39 @@ NSString *const MCGameKeyboardSetVisibleNotification = @"MCGameKeyboardSetVisibl
     self.metricsLabel = metLbl;
     [rootStack addArrangedSubview:metLbl];
 
-    // Row 1 (Top Priority): 触屏鼠标 (4 modes) + live 1-line hint + top capsule visibility toggle
+    // Row 1 (Top Priority): 触屏鼠标 + 弹出键盘快捷按钮 + 4 档开关 + 一句话提示 + 胶囊/准星调试开关
+    UIStackView *touchHdr = [UIStackView new];
+    touchHdr.axis = UILayoutConstraintAxisHorizontal;
+    touchHdr.spacing = 10;
+    touchHdr.alignment = UIStackViewAlignmentCenter;
+    UILabel *touchTitleLbl = [UILabel new];
+    touchTitleLbl.text = @"触屏鼠标";
+    touchTitleLbl.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+    touchTitleLbl.textColor = [UIColor colorWithWhite:0.95 alpha:1.0];
+    UIButton *topKbdBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    topKbdBtn.backgroundColor = [UIColor colorWithRed:0.14 green:0.30 blue:0.46 alpha:1.0];
+    topKbdBtn.layer.cornerRadius = 8;
+    if (@available(iOS 15.0, *)) {
+        UIButtonConfiguration *tkcfg = [UIButtonConfiguration plainButtonConfiguration];
+        tkcfg.contentInsets = NSDirectionalEdgeInsetsMake(4, 10, 4, 10);
+        tkcfg.baseForegroundColor = UIColor.whiteColor;
+        topKbdBtn.configuration = tkcfg;
+    }
+    [topKbdBtn setTitle:@"⌨️ 弹出键盘" forState:UIControlStateNormal];
+    topKbdBtn.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+    [topKbdBtn addTarget:self action:@selector(onTapKeyboardFromPanel) forControlEvents:UIControlEventTouchUpInside];
+    self.hudTopKbdBtn = topKbdBtn;
+    [touchHdr addArrangedSubview:touchTitleLbl];
+    [touchHdr addArrangedSubview:[UIView new]];
+    [touchHdr addArrangedSubview:topKbdBtn];
+    [rootStack addArrangedSubview:touchHdr];
+
     UISegmentedControl *touchSeg = [[UISegmentedControl alloc] initWithItems:@[@"点哪点哪", @"拖动光标", @"3D转视角", @"自动"]];
     [touchSeg setTitleTextAttributes:@{NSFontAttributeName: [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold]}
                             forState:UIControlStateNormal];
     self.touchMouseSeg = touchSeg;
     [touchSeg addTarget:self action:@selector(onTouchMouseSegChanged:) forControlEvents:UIControlEventValueChanged];
-    [rootStack addArrangedSubview:[self rowLabeled:@"触屏鼠标" control:touchSeg]];
+    [rootStack addArrangedSubview:touchSeg];
 
     UILabel *touchHintLbl = [UILabel new];
     touchHintLbl.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightRegular];
@@ -319,6 +378,11 @@ NSString *const MCGameKeyboardSetVisibleNotification = @"MCGameKeyboardSetVisibl
     self.showTouchPillSwitch = showPillSw;
     [showPillSw addTarget:self action:@selector(onShowTouchPillChanged:) forControlEvents:UIControlEventValueChanged];
     [rootStack addArrangedSubview:[self rowLabeled:@"显示顶部触屏快捷胶囊" control:showPillSw]];
+
+    UISwitch *crosshairSw = [UISwitch new];
+    self.crosshairSwitch = crosshairSw;
+    [crosshairSw addTarget:self action:@selector(onCrosshairChanged:) forControlEvents:UIControlEventValueChanged];
+    [rootStack addArrangedSubview:[self rowLabeled:@"显示触点准星" control:crosshairSw]];
 
     // Row 2: FPS cap
     UISegmentedControl *fpsSeg = [[UISegmentedControl alloc] initWithItems:@[@"30 Hz", @"60 Hz", @"80 Hz", @"120 Hz"]];
@@ -400,7 +464,7 @@ NSString *const MCGameKeyboardSetVisibleNotification = @"MCGameKeyboardSetVisibl
     [btnRow addArrangedSubview:exitBtn];
     [rootStack addArrangedSubview:btnRow];
 
-    self.focusableRows = @[touchSeg, showPillSw, fpsSeg, thSw, hdrSw, rcasSeg, hapSw, kbdPanelBtn, snapBtn, exitBtn];
+    self.focusableRows = @[touchSeg, topKbdBtn, showPillSw, crosshairSw, fpsSeg, thSw, hdrSw, rcasSeg, hapSw, kbdPanelBtn, snapBtn, exitBtn];
 
     UILabel *toast = [UILabel new];
     toast.translatesAutoresizingMaskIntoConstraints = NO;
@@ -414,8 +478,8 @@ NSString *const MCGameKeyboardSetVisibleNotification = @"MCGameKeyboardSetVisibl
     [self.view addSubview:toast];
     self.toastLabel = toast;
 
-    self.touchPillCenterXConstraint = [tPill.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor constant:44];
-    self.touchPillTopConstraint = [tPill.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:8];
+    self.touchPillCenterXConstraint = [capsule.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor constant:24];
+    self.touchPillTopConstraint = [capsule.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:8];
     NSLayoutConstraint *panelHeightFit = [panel.heightAnchor constraintEqualToAnchor:panelScroll.contentLayoutGuide.heightAnchor constant:32];
     panelHeightFit.priority = UILayoutPriorityDefaultHigh;
 
@@ -425,17 +489,12 @@ NSString *const MCGameKeyboardSetVisibleNotification = @"MCGameKeyboardSetVisibl
         [pill.widthAnchor constraintGreaterThanOrEqualToConstant:68],
         [pill.heightAnchor constraintEqualToConstant:28],
 
-        [kbdPill.centerYAnchor constraintEqualToAnchor:pill.centerYAnchor],
-        [kbdPill.trailingAnchor constraintEqualToAnchor:pill.leadingAnchor constant:-8],
-        [kbdPill.widthAnchor constraintEqualToConstant:36],
-        [kbdPill.heightAnchor constraintEqualToConstant:28],
-
         self.touchPillCenterXConstraint,
         self.touchPillTopConstraint,
-        [tPill.heightAnchor constraintEqualToConstant:30],
+        [capsule.heightAnchor constraintEqualToConstant:30],
 
-        [strip.topAnchor constraintEqualToAnchor:tPill.bottomAnchor constant:6],
-        [strip.centerXAnchor constraintEqualToAnchor:tPill.centerXAnchor],
+        [strip.topAnchor constraintEqualToAnchor:capsule.bottomAnchor constant:6],
+        [strip.centerXAnchor constraintEqualToAnchor:capsule.centerXAnchor],
 
         [backdrop.topAnchor constraintEqualToAnchor:self.view.topAnchor],
         [backdrop.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
@@ -515,12 +574,13 @@ NSString *const MCGameKeyboardSetVisibleNotification = @"MCGameKeyboardSetVisibl
     self.touchMouseHintLabel.text = [MCTouchMouseController hintForMode:mode];
     BOOL showPillSetting = [MCTouchMouseController shared].showTouchPill;
     self.showTouchPillSwitch.on = showPillSetting;
+    self.crosshairSwitch.on = [MCTouchMouseController shared].showTouchCrosshair;
 
     NSString *pillTitle = [NSString stringWithFormat:@"👆 %@ ▾", [MCTouchMouseController titleForMode:mode]];
     [self.touchPillButton setTitle:pillTitle forState:UIControlStateNormal];
 
     BOOL visible = (self.engineKind == MB_ENGINE_X86_MADEIRA) && showPillSetting && !self.expanded;
-    self.touchPillButton.hidden = !visible;
+    self.touchCapsuleView.hidden = !visible;
     if (!visible) {
         self.touchStripExpanded = NO;
         self.touchStripView.hidden = YES;
@@ -536,17 +596,17 @@ NSString *const MCGameKeyboardSetVisibleNotification = @"MCGameKeyboardSetVisibl
 - (void)scheduleTouchPillIdleFade {
     [self.touchPillIdleTimer invalidate];
     self.touchPillIdleTimer = nil;
-    if (self.touchPillButton.hidden || self.touchStripExpanded) {
-        self.touchPillButton.alpha = 1.0;
+    if (self.touchCapsuleView.hidden || self.touchStripExpanded) {
+        self.touchCapsuleView.alpha = 1.0;
         return;
     }
-    self.touchPillButton.alpha = 1.0;
+    self.touchCapsuleView.alpha = 1.0;
     __weak typeof(self) weakSelf = self;
     self.touchPillIdleTimer = [NSTimer scheduledTimerWithTimeInterval:3.0 repeats:NO block:^(__unused NSTimer *t) {
         __strong typeof(weakSelf) s = weakSelf;
-        if (!s || s.touchPillButton.hidden || s.touchStripExpanded) return;
+        if (!s || s.touchCapsuleView.hidden || s.touchStripExpanded) return;
         [UIView animateWithDuration:0.35 animations:^{
-            s.touchPillButton.alpha = 0.22;
+            s.touchCapsuleView.alpha = 0.22;
         }];
     }];
 }
@@ -555,6 +615,45 @@ NSString *const MCGameKeyboardSetVisibleNotification = @"MCGameKeyboardSetVisibl
     (void)n;
     dispatch_async(dispatch_get_main_queue(), ^{
         [self refreshTouchMouseControls];
+    });
+}
+
+- (void)onTouchCrosshairNotification:(NSNotification *)n {
+    NSDictionary *info = n.userInfo;
+    NSValue *tVal = info[@"touchWindowPoint"];
+    NSValue *gVal = info[@"targetWindowPoint"];
+    if (!tVal || !gVal) return;
+    CGPoint touchWinPt = tVal.CGPointValue;
+    CGPoint targetWinPt = gVal.CGPointValue;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        CGPoint tp = [self.view convertPoint:touchWinPt fromView:nil];
+        CGPoint gp = [self.view convertPoint:targetWinPt fromView:nil];
+
+        UIView *redDot = [[UIView alloc] initWithFrame:CGRectMake(tp.x - 7.0, tp.y - 7.0, 14.0, 14.0)];
+        redDot.layer.cornerRadius = 7.0;
+        redDot.layer.borderWidth = 2.0;
+        redDot.layer.borderColor = UIColor.systemRedColor.CGColor;
+        redDot.backgroundColor = [UIColor colorWithRed:1.0 green:0.2 blue:0.2 alpha:0.25];
+        redDot.userInteractionEnabled = NO;
+        [self.view addSubview:redDot];
+
+        UIView *greenCross = [[UIView alloc] initWithFrame:CGRectMake(gp.x - 9.0, gp.y - 9.0, 18.0, 18.0)];
+        greenCross.userInteractionEnabled = NO;
+        UIView *hLine = [[UIView alloc] initWithFrame:CGRectMake(0.0, 8.0, 18.0, 2.0)];
+        hLine.backgroundColor = UIColor.systemGreenColor;
+        UIView *vLine = [[UIView alloc] initWithFrame:CGRectMake(8.0, 0.0, 2.0, 18.0)];
+        vLine.backgroundColor = UIColor.systemGreenColor;
+        [greenCross addSubview:hLine];
+        [greenCross addSubview:vLine];
+        [self.view addSubview:greenCross];
+
+        [UIView animateWithDuration:0.60 animations:^{
+            redDot.alpha = 0.0;
+            greenCross.alpha = 0.0;
+        } completion:^(__unused BOOL finished) {
+            [redDot removeFromSuperview];
+            [greenCross removeFromSuperview];
+        }];
     });
 }
 
@@ -568,12 +667,12 @@ NSString *const MCGameKeyboardSetVisibleNotification = @"MCGameKeyboardSetVisibl
     if (gr.state == UIGestureRecognizerStateBegan) {
         [self.touchPillIdleTimer invalidate];
         self.touchPillIdleTimer = nil;
-        self.touchPillButton.alpha = 1.0;
+        self.touchCapsuleView.alpha = 1.0;
     } else if (gr.state == UIGestureRecognizerStateChanged) {
         CGPoint tr = [gr translationInView:self.view];
         [gr setTranslation:CGPointZero inView:self.view];
         CGRect safe = self.view.safeAreaLayoutGuide.layoutFrame;
-        CGFloat halfW = MAX(40.0, self.touchPillButton.bounds.size.width * 0.5);
+        CGFloat halfW = MAX(60.0, self.touchCapsuleView.bounds.size.width * 0.5);
         CGFloat maxDX = MAX(0.0, safe.size.width * 0.5 - halfW - 10.0);
         CGFloat maxTop = MAX(8.0, safe.size.height - 64.0);
         self.touchPillCenterXConstraint.constant = MAX(-maxDX, MIN(maxDX, self.touchPillCenterXConstraint.constant + tr.x));
@@ -612,6 +711,10 @@ NSString *const MCGameKeyboardSetVisibleNotification = @"MCGameKeyboardSetVisibl
     [MCThermalGuard.shared syncControlBlockNow];
     [self refreshTouchMouseControls];
     [self scheduleTouchPillIdleFade];
+}
+
+- (void)onCrosshairChanged:(UISwitch *)sw {
+    [MCTouchMouseController shared].showTouchCrosshair = sw.on;
 }
 
 - (void)refreshLiveMetrics {
@@ -760,6 +863,7 @@ NSString *const MCGameKeyboardSetVisibleNotification = @"MCGameKeyboardSetVisibl
 }
 
 - (void)onTapKeyboardPill {
+    [self scheduleTouchPillIdleFade];
     [NSNotificationCenter.defaultCenter postNotificationName:MCGameKeyboardToggleNotification object:nil];
 }
 
@@ -992,16 +1096,10 @@ NSString *const MCGameKeyboardSetVisibleNotification = @"MCGameKeyboardSetVisibl
         __weak typeof(win) weakWin = win;
         vc.onVisibilityChanged = ^(BOOL expanded) {
             weakWin.hudExpanded = expanded;
-            if (expanded) {
-                [weakWin makeKeyWindow];
-            } else {
-                [weakWin resignKeyWindow];
-            }
         };
         [vc loadViewIfNeeded];
         win.pillView = vc.pillButton;
-        win.kbdPillView = vc.kbdPillButton;
-        win.touchPillView = vc.touchPillButton;
+        win.touchPillView = vc.touchCapsuleView;
         win.touchStripView = vc.touchStripView;
 
         self.window = win;
@@ -1023,7 +1121,6 @@ NSString *const MCGameKeyboardSetVisibleNotification = @"MCGameKeyboardSetVisibl
         [self.hudVC.touchPillIdleTimer invalidate];
         self.hudVC.touchPillIdleTimer = nil;
         self.window.hidden = YES;
-        [self.window resignKeyWindow];
         self.window = nil;
         self.hudVC = nil;
     });

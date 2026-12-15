@@ -6,14 +6,17 @@
 #import <time.h>
 
 NSString *const MCTouchMouseModeDidChangeNotification = @"MCTouchMouseModeDidChangeNotification";
+NSString *const MCTouchMouseCrosshairNotification = @"MCTouchMouseCrosshairNotification";
 
 static NSString *const kMCPerGameTouchModesKey = @"MCPerGameTouchMouseModes";
 static NSString *const kMCShowTouchPillKey = @"MCShowTouchMousePill";
+static NSString *const kMCShowTouchCrosshairKey = @"MCShowTouchCrosshair";
 
 typedef int32_t (*MBSetTouchMouseModeFn)(uint32_t mode);
 typedef int32_t (*MBInjectMouseEventFn)(uint32_t kind, int32_t x, int32_t y, uint32_t flags);
 typedef bool (*MBIsCursorLockedFn)(void);
 typedef void (*MBGetGuestSizeFn)(int32_t *w, int32_t *h);
+typedef bool (*MBGetCursorPosFn)(int32_t *x, int32_t *y, int32_t *w, int32_t *h);
 
 static uint64_t mc_touch_now_ms(void) {
     struct timespec ts = {0};
@@ -35,6 +38,7 @@ static MachBoxTouchMouseMode mc_sanitize_touch_mode(NSInteger raw) {
     MBInjectMouseEventFn _injectMouseFn;
     MBIsCursorLockedFn _isLockedFn;
     MBGetGuestSizeFn _guestSizeFn;
+    MBGetCursorPosFn _getCursorPosFn;
     uint64_t _lastAutoProbeMs;
 }
 @property (nonatomic, copy, nullable, readwrite) NSString *activeGameId;
@@ -92,6 +96,16 @@ static MachBoxTouchMouseMode mc_sanitize_touch_mode(NSInteger raw) {
     [NSNotificationCenter.defaultCenter postNotificationName:MCTouchMouseModeDidChangeNotification object:self];
 }
 
+- (BOOL)showTouchCrosshair {
+    return [NSUserDefaults.standardUserDefaults boolForKey:kMCShowTouchCrosshairKey];
+}
+
+- (void)setShowTouchCrosshair:(BOOL)showTouchCrosshair {
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    [ud setBool:showTouchCrosshair forKey:kMCShowTouchCrosshairKey];
+    [ud synchronize];
+}
+
 - (void)bindHandle:(nullable void *)handle {
     if (!handle || handle == _madeiraHandle) return;
     _madeiraHandle = handle;
@@ -99,6 +113,7 @@ static MachBoxTouchMouseMode mc_sanitize_touch_mode(NSInteger raw) {
     _injectMouseFn = (MBInjectMouseEventFn)dlsym(handle, "machbox_madeira_inject_mouse_event");
     _isLockedFn = (MBIsCursorLockedFn)dlsym(handle, "machbox_madeira_is_cursor_locked_for_3d");
     _guestSizeFn = (MBGetGuestSizeFn)dlsym(handle, "machbox_madeira_get_guest_size");
+    _getCursorPosFn = (MBGetCursorPosFn)dlsym(handle, "machbox_madeira_get_cursor_pos");
 }
 
 - (MachBoxTouchMouseMode)persistedModeForGameId:(nullable NSString *)gameId
@@ -218,6 +233,7 @@ static MachBoxTouchMouseMode mc_sanitize_touch_mode(NSInteger raw) {
     _injectMouseFn = NULL;
     _isLockedFn = NULL;
     _guestSizeFn = NULL;
+    _getCursorPosFn = NULL;
     self.activeGameId = nil;
     self.activeWorkingDir = nil;
 }
@@ -259,6 +275,13 @@ static MachBoxTouchMouseMode mc_sanitize_touch_mode(NSInteger raw) {
 
 - (MachBoxViewportRect)viewportForView:(UIView *)view guestSize:(CGSize)guestSize {
     CGSize b = view ? view.bounds.size : CGSizeMake(1280.0, 720.0);
+    CGRect cr = CGRectMake(0.0, 0.0, 1.0, 1.0);
+    if (view.layer) {
+        CGRect layerCR = view.layer.contentsRect;
+        if (layerCR.size.width > 0.01 && layerCR.size.height > 0.01) {
+            cr = layerCR;
+        }
+    }
     float gw = (float)(guestSize.width > 0 ? guestSize.width : 1280.0);
     float gh = (float)(guestSize.height > 0 ? guestSize.height : 720.0);
     if (_guestSizeFn) {
@@ -270,8 +293,33 @@ static MachBoxTouchMouseMode mc_sanitize_touch_mode(NSInteger raw) {
         }
     }
     MachBoxViewportRect vp;
-    machbox_touch_compute_aspect_fit_rect((float)b.width, (float)b.height, gw, gh, &vp);
+    machbox_touch_viewport_for_render_view((float)b.width, (float)b.height,
+                                           (float)cr.origin.x, (float)cr.origin.y,
+                                           (float)cr.size.width, (float)cr.size.height,
+                                           gw, gh, &vp);
     return vp;
+}
+
+- (void)emitCrosshairForTouchPoint:(CGPoint)viewPt inView:(UIView *)view viewport:(const MachBoxViewportRect *)vp {
+    if (!self.showTouchCrosshair || !view) return;
+    float vx = (float)viewPt.x, vy = (float)viewPt.y;
+    machbox_touch_norm65535_to_view_point(vp, _state.cursor_x_norm, _state.cursor_y_norm, &vx, &vy);
+    if (_getCursorPosFn) {
+        int32_t cx = 0, cy = 0, cw = 0, ch = 0;
+        if (_getCursorPosFn(&cx, &cy, &cw, &ch) && cw > 1 && ch > 1 && cx >= 0 && cy >= 0) {
+            int32_t gxNorm = (int32_t)llround(((double)cx / (double)(cw - 1)) * 65535.0);
+            int32_t gyNorm = (int32_t)llround(((double)cy / (double)(ch - 1)) * 65535.0);
+            machbox_touch_norm65535_to_view_point(vp, gxNorm, gyNorm, &vx, &vy);
+        }
+    }
+    CGPoint touchWinPt = [view convertPoint:viewPt toView:nil];
+    CGPoint targetWinPt = [view convertPoint:CGPointMake(vx, vy) toView:nil];
+    [NSNotificationCenter.defaultCenter postNotificationName:MCTouchMouseCrosshairNotification
+                                                        object:self
+                                                      userInfo:@{
+        @"touchWindowPoint": [NSValue valueWithCGPoint:touchWinPt],
+        @"targetWindowPoint": [NSValue valueWithCGPoint:targetWinPt],
+    }];
 }
 
 - (void)handleTouchesBegan:(NSSet<UITouch *> *)touches
@@ -297,6 +345,7 @@ static MachBoxTouchMouseMode mc_sanitize_touch_mode(NSInteger raw) {
         CGPoint pt = [self.activeTouches[0] locationInView:view];
         machbox_touch_mouse_touch_began(&_state, &vp, (float)pt.x, (float)pt.y, nowMs, &out);
         [self dispatchOut:&out handle:handle];
+        [self emitCrosshairForTouchPoint:pt inView:view viewport:&vp];
     } else if (self.activeTouches.count >= 2 && prevCount < 2) {
         CGPoint p0 = [self.activeTouches[0] locationInView:view];
         CGPoint p1 = [self.activeTouches[1] locationInView:view];
@@ -372,11 +421,21 @@ static MachBoxTouchMouseMode mc_sanitize_touch_mode(NSInteger raw) {
             CGPoint pt = t ? [t locationInView:view] : p0Before;
             machbox_touch_mouse_touch_ended(&_state, &vp, (float)pt.x, (float)pt.y, nowMs, &out);
             [self dispatchOut:&out handle:handle];
+            if (self.showTouchCrosshair) {
+                __weak typeof(self) weakSelf = self;
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    MachBoxViewportRect freshVp = [weakSelf viewportForView:view guestSize:guestSize];
+                    [weakSelf emitCrosshairForTouchPoint:pt inView:view viewport:&freshVp];
+                });
+            }
         } else {
-            _state.finger_down = false;
-            _state.pending_left_down = false;
-            _state.left_is_down = false;
+            machbox_touch_mouse_cancel_active(&_state, &out);
+            [self dispatchOut:&out handle:handle];
         }
+    } else if (cancelled) {
+        machbox_touch_mouse_cancel_active(&_state, &out);
+        [self dispatchOut:&out handle:handle];
     }
 }
 

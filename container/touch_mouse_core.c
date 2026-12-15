@@ -67,6 +67,33 @@ void machbox_touch_compute_aspect_fit_rect(float win_w,
     out_rect->game_h = gh;
 }
 
+void machbox_touch_viewport_for_render_view(float render_w,
+                                            float render_h,
+                                            float contents_x,
+                                            float contents_y,
+                                            float contents_w,
+                                            float contents_h,
+                                            float game_w,
+                                            float game_h,
+                                            MachBoxViewportRect *out_rect) {
+    if (!out_rect) return;
+    float rw = (render_w > 0.0f) ? render_w : 1.0f;
+    float rh = (render_h > 0.0f) ? render_h : 1.0f;
+    float cw = (contents_w > 0.0f && contents_w <= 1.0f) ? contents_w : 1.0f;
+    float ch = (contents_h > 0.0f && contents_h <= 1.0f) ? contents_h : 1.0f;
+    float cx = clamp01(contents_x);
+    float cy = clamp01(contents_y);
+    float gw = (game_w > 0.0f) ? game_w : rw;
+    float gh = (game_h > 0.0f) ? game_h : rh;
+
+    out_rect->x = cx * rw;
+    out_rect->y = cy * rh;
+    out_rect->w = cw * rw;
+    out_rect->h = ch * rh;
+    out_rect->game_w = gw;
+    out_rect->game_h = gh;
+}
+
 void machbox_touch_map_to_norm65535(const MachBoxViewportRect *vp,
                                     float touch_x,
                                     float touch_y,
@@ -94,6 +121,21 @@ void machbox_touch_map_to_norm65535(const MachBoxViewportRect *vp,
     int32_t max_px_y = (gh > 1.0f) ? (int32_t)llround((double)gh) - 1 : 0;
     if (out_px_x) *out_px_x = clamp_i32((int32_t)llround((double)ux * (double)max_px_x), 0, max_px_x);
     if (out_px_y) *out_px_y = clamp_i32((int32_t)llround((double)uy * (double)max_px_y), 0, max_px_y);
+}
+
+void machbox_touch_norm65535_to_view_point(const MachBoxViewportRect *vp,
+                                           int32_t x65535,
+                                           int32_t y65535,
+                                           float *out_x,
+                                           float *out_y) {
+    float vpx = vp ? vp->x : 0.0f;
+    float vpy = vp ? vp->y : 0.0f;
+    float vpw = (vp && vp->w > 0.0f) ? vp->w : 1.0f;
+    float vph = (vp && vp->h > 0.0f) ? vp->h : 1.0f;
+    float ux = (float)clamp_i32(x65535, 0, 65535) / 65535.0f;
+    float uy = (float)clamp_i32(y65535, 0, 65535) / 65535.0f;
+    if (out_x) *out_x = vpx + ux * vpw;
+    if (out_y) *out_y = vpy + uy * vph;
 }
 
 void machbox_touch_mouse_init(MachBoxTouchMouseState *st, MachBoxTouchMouseMode mode) {
@@ -143,6 +185,18 @@ static void release_single_finger_if_needed(MachBoxTouchMouseState *st, MachBoxT
     }
     st->fast_tap_pending_up = false;
     st->finger_down = false;
+}
+
+void machbox_touch_mouse_cancel_active(MachBoxTouchMouseState *st,
+                                       MachBoxTouchMouseOut *out) {
+    zero_out(out);
+    if (!st) return;
+    release_single_finger_if_needed(st, out);
+    st->long_press_fired = false;
+    st->moved_past_slop = false;
+    st->two_finger_active = false;
+    st->two_finger_scrolled = false;
+    st->wheel_accum = 0.0f;
 }
 
 void machbox_touch_mouse_tick(MachBoxTouchMouseState *st,

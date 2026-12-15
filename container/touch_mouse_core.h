@@ -87,6 +87,18 @@ void machbox_touch_compute_aspect_fit_rect(float win_w,
                                            float game_h,
                                            MachBoxViewportRect *out_rect);
 
+/// Builds a viewport rect directly in the coordinate space of the actual Metal render view
+/// using optional `CAMetalLayer.contentsRect` `(cx, cy, cw, ch)`, avoiding double-letterboxing.
+void machbox_touch_viewport_for_render_view(float render_w,
+                                            float render_h,
+                                            float contents_x,
+                                            float contents_y,
+                                            float contents_w,
+                                            float contents_h,
+                                            float game_w,
+                                            float game_h,
+                                            MachBoxViewportRect *out_rect);
+
 /// Maps a point in container view coordinates onto `[0, 65535]` Win32 normalized coordinates
 /// and optional game pixel coordinates `[0, game_w - 1] x [0, game_h - 1]`, clamping black-bar touches.
 void machbox_touch_map_to_norm65535(const MachBoxViewportRect *vp,
@@ -96,6 +108,13 @@ void machbox_touch_map_to_norm65535(const MachBoxViewportRect *vp,
                                     int32_t *out_y65535,
                                     int32_t *out_px_x,
                                     int32_t *out_px_y);
+
+/// Inverse-maps normalized `[0, 65535]` coordinates back into render-view coordinates.
+void machbox_touch_norm65535_to_view_point(const MachBoxViewportRect *vp,
+                                           int32_t x65535,
+                                           int32_t y65535,
+                                           float *out_x,
+                                           float *out_y);
 
 void machbox_touch_mouse_init(MachBoxTouchMouseState *st, MachBoxTouchMouseMode mode);
 void machbox_touch_mouse_set_mode(MachBoxTouchMouseState *st, MachBoxTouchMouseMode mode);
@@ -160,6 +179,9 @@ void machbox_touch_mouse_two_finger_ended(MachBoxTouchMouseState *st,
 void machbox_touch_mouse_tick(MachBoxTouchMouseState *st,
                               uint64_t now_ms,
                               MachBoxTouchMouseOut *out);
+
+void machbox_touch_mouse_cancel_active(MachBoxTouchMouseState *st,
+                                       MachBoxTouchMouseOut *out);
 
 typedef struct {
     float x;

@@ -9,6 +9,7 @@
 NS_ASSUME_NONNULL_BEGIN
 
 extern NSString *const MCTouchMouseModeDidChangeNotification;
+extern NSString *const MCTouchMouseCrosshairNotification;
 
 @interface MCTouchMouseController : NSObject
 
@@ -17,6 +18,7 @@ extern NSString *const MCTouchMouseModeDidChangeNotification;
 @property (nonatomic, readonly) MachBoxTouchMouseMode mode;
 @property (nonatomic, readonly) MachBoxTouchMouseMode effectiveMode;
 @property (nonatomic, assign) BOOL showTouchPill;
+@property (nonatomic, assign) BOOL showTouchCrosshair;
 @property (nonatomic, copy, nullable, readonly) NSString *activeGameId;
 @property (nonatomic, copy, nullable, readonly) NSString *activeWorkingDir;
 

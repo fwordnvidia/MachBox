@@ -15,7 +15,9 @@ CONTAINER = os.path.join(ROOT, "container")
 
 C_HARNESS = r'''
 #include <assert.h>
+#include <math.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "touch_mouse_core.h"
 
@@ -213,12 +215,64 @@ static void test_hud_passthrough_hit_rules(void) {
     assert(machbox_hud_passthrough_should_intercept(true, 120.0f, 200.0f, rects, 3) == true);
 }
 
+static void test_render_view_mapping_and_dynamic_resolutions(void) {
+    // When touches arrive in renderView's own local coordinate space (`locationInView:metalView`),
+    // safeAreaInsets / parent frame offsets are already handled by UIKit before mapping, so
+    // `render_w x render_h` maps cleanly 1:1 across 2x/3x scale and dynamic resolution switches.
+    MachBoxViewportRect rv;
+    const float resolutions[3][2] = {
+        { 1280.0f, 720.0f },
+        { 1920.0f, 1080.0f },
+        { 800.0f, 600.0f },
+    };
+    const float scales[2] = { 2.0f, 3.0f };
+    for (int s = 0; s < 2; s++) {
+        (void)scales[s];
+        for (int r = 0; r < 3; r++) {
+            float gw = resolutions[r][0];
+            float gh = resolutions[r][1];
+            float rw = (gw / gh >= 1.5f) ? 693.333f : 524.0f;
+            float rh = (gw / gh >= 1.5f) ? 390.0f : 393.0f;
+            machbox_touch_viewport_for_render_view(rw, rh, 0.0f, 0.0f, 1.0f, 1.0f, gw, gh, &rv);
+
+            int32_t nx = -1, ny = -1, px = -1, py = -1;
+            // Top-left corner
+            machbox_touch_map_to_norm65535(&rv, 0.0f, 0.0f, &nx, &ny, &px, &py);
+            assert(nx == 0 && ny == 0 && px == 0 && py == 0);
+            // Bottom-right corner
+            machbox_touch_map_to_norm65535(&rv, rw, rh, &nx, &ny, &px, &py);
+            assert(nx == 65535 && ny == 65535);
+            assert(abs(px - ((int32_t)gw - 1)) <= 1);
+            assert(abs(py - ((int32_t)gh - 1)) <= 1);
+            // Center round-trip accuracy <= 1px
+            machbox_touch_map_to_norm65535(&rv, rw * 0.5f, rh * 0.5f, &nx, &ny, &px, &py);
+            assert(abs(px - ((int32_t)gw / 2)) <= 1);
+            assert(abs(py - ((int32_t)gh / 2)) <= 1);
+            float bx = 0.0f, by = 0.0f;
+            machbox_touch_norm65535_to_view_point(&rv, nx, ny, &bx, &by);
+            assert(fabsf(bx - rw * 0.5f) <= 1.0f && fabsf(by - rh * 0.5f) <= 1.0f);
+        }
+    }
+
+    // Cancelling an active held touch (e.g. keyboard slide-up interruption) MUST emit LEFT_UP
+    MachBoxTouchMouseState st;
+    machbox_touch_mouse_init(&st, MB_TOUCH_MOUSE_DIRECT_TAP);
+    MachBoxTouchMouseOut out;
+    machbox_touch_mouse_touch_began(&st, &rv, 200.0f, 150.0f, 10000, &out);
+    machbox_touch_mouse_tick(&st, 10020, &out);
+    assert(out.count == 1 && out.events[0].kind == MACHBOX_MOUSE_EV_LEFT_DOWN);
+    machbox_touch_mouse_cancel_active(&st, &out);
+    assert(out.count == 1 && out.events[0].kind == MACHBOX_MOUSE_EV_LEFT_UP);
+    assert(st.left_is_down == false && st.finger_down == false);
+}
+
 int main(void) {
     test_aspect_fit_ultrawide_and_ipad();
     test_direct_tap_16ms_hover_and_fast_tap();
     test_long_press_right_click_vs_drag_and_two_finger();
     test_trackpad_and_auto_anti_custom_cursor();
     test_hud_passthrough_hit_rules();
+    test_render_view_mapping_and_dynamic_resolutions();
     printf("TOUCH_MOUSE_CORE_C_OK\n");
     return 0;
 }
@@ -288,6 +342,13 @@ class TouchMouseTests(unittest.TestCase):
             lib.machbox_madeira_inject_mouse_event.restype = ctypes.c_int32
             lib.machbox_madeira_is_cursor_locked_for_3d.argtypes = []
             lib.machbox_madeira_is_cursor_locked_for_3d.restype = ctypes.c_bool
+            lib.machbox_madeira_get_cursor_pos.argtypes = [
+                ctypes.POINTER(ctypes.c_int32),
+                ctypes.POINTER(ctypes.c_int32),
+                ctypes.POINTER(ctypes.c_int32),
+                ctypes.POINTER(ctypes.c_int32),
+            ]
+            lib.machbox_madeira_get_cursor_pos.restype = ctypes.c_bool
 
             self.assertEqual(lib.machbox_madeira_set_touch_mouse_mode(0), 0)
             self.assertEqual(lib.machbox_madeira_set_touch_mouse_mode(2), 0)
@@ -296,6 +357,15 @@ class TouchMouseTests(unittest.TestCase):
             self.assertEqual(lib.machbox_madeira_inject_mouse_event(2, 32768, 32768, 0), 0)
             self.assertEqual(lib.machbox_madeira_inject_mouse_event(3, 32768, 32768, 0), 0)
             self.assertFalse(lib.machbox_madeira_is_cursor_locked_for_3d())
+            cx = ctypes.c_int32()
+            cy = ctypes.c_int32()
+            cw = ctypes.c_int32()
+            ch = ctypes.c_int32()
+            self.assertTrue(lib.machbox_madeira_get_cursor_pos(
+                ctypes.byref(cx), ctypes.byref(cy), ctypes.byref(cw), ctypes.byref(ch)
+            ))
+            self.assertEqual((cw.value, ch.value), (1280, 720))
+            self.assertTrue(abs(cx.value - 640) <= 1 and abs(cy.value - 360) <= 1)
 
     def test_plain_chinese_ui_strings_present(self):
         required = [
@@ -305,6 +375,9 @@ class TouchMouseTests(unittest.TestCase):
             "3D转视角",
             "自动",
             "显示顶部触屏快捷胶囊",
+            "显示触点准星",
+            "弹出键盘",
+            "⌨️",
             "手指点哪里就点哪里 · 长按或双指轻点=右键",
             "像触控板一样滑动推着鼠标走 · 轻点=左键",
             "滑动屏幕转动 3D 镜头视角",
@@ -317,16 +390,29 @@ class TouchMouseTests(unittest.TestCase):
         for s in required:
             self.assertIn(s, blob, f"Missing required UI string: {s}")
 
-    def test_passthrough_window_contract(self):
+    def test_passthrough_window_and_single_touch_path_contract(self):
         with open(os.path.join(CONTAINER, "unified_hud.m"), "r", encoding="utf-8") as f:
             hud_src = f.read()
+        with open(os.path.join(CONTAINER, "main.m"), "r", encoding="utf-8") as f:
+            main_src = f.read()
+
         for tok in (
             "MCHudPassthroughWindow",
+            "- (BOOL)canBecomeKeyWindow",
+            "return NO;",
             "initWithWindowScene:",
             "hitTest:(CGPoint)point withEvent:(UIEvent *)event",
             "machbox_hud_passthrough_should_intercept",
+            "⌨️",
+            "显示触点准星",
         ):
             self.assertIn(tok, hud_src, f"Missing passthrough contract token: {tok}")
+
+        self.assertNotIn("makeKeyWindow", hud_src)
+        self.assertNotIn("makeKeyAndVisible", hud_src)
+        self.assertIn("inView:self.metalView", main_src)
+        self.assertNotIn("forwardTouch:", main_src)
+        self.assertIn("[self.view.window makeKeyWindow]", main_src)
 
 
 if __name__ == "__main__":

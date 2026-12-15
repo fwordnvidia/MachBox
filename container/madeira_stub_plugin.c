@@ -117,6 +117,8 @@ void machbox_madeira_touch_event(int32_t kind, int32_t x, int32_t y) {
 }
 
 static uint32_t g_stub_touch_mouse_mode = 0;
+static int32_t g_stub_cursor_x = 640;
+static int32_t g_stub_cursor_y = 360;
 
 int32_t machbox_madeira_set_touch_mouse_mode(uint32_t mode) {
     if (mode > 3u) return -1;
@@ -128,10 +130,14 @@ int32_t machbox_madeira_inject_mouse_event(uint32_t event_kind,
                                            int32_t x_norm_65535,
                                            int32_t y_norm_65535,
                                            uint32_t flags) {
-    (void)x_norm_65535;
-    (void)y_norm_65535;
     (void)flags;
     if (event_kind > MACHBOX_MOUSE_EV_WHEEL) return -1;
+    if (event_kind != MACHBOX_MOUSE_EV_MOVE_REL && event_kind != MACHBOX_MOUSE_EV_WHEEL) {
+        int32_t nx = x_norm_65535 < 0 ? 0 : (x_norm_65535 > 65535 ? 65535 : x_norm_65535);
+        int32_t ny = y_norm_65535 < 0 ? 0 : (y_norm_65535 > 65535 ? 65535 : y_norm_65535);
+        g_stub_cursor_x = (int32_t)((double)nx * 1279.0 / 65535.0 + 0.5);
+        g_stub_cursor_y = (int32_t)((double)ny * 719.0 / 65535.0 + 0.5);
+    }
     return MACHBOX_MADEIRA_OK;
 }
 
@@ -143,6 +149,14 @@ bool machbox_madeira_is_cursor_locked_for_3d(void) {
 void machbox_madeira_get_guest_size(int32_t *w_out, int32_t *h_out) {
     if (w_out) *w_out = 1280;
     if (h_out) *h_out = 720;
+}
+
+bool machbox_madeira_get_cursor_pos(int32_t *x_out, int32_t *y_out, int32_t *w_out, int32_t *h_out) {
+    if (x_out) *x_out = g_stub_cursor_x;
+    if (y_out) *y_out = g_stub_cursor_y;
+    if (w_out) *w_out = 1280;
+    if (h_out) *h_out = 720;
+    return true;
 }
 
 void machbox_madeira_key_event(int32_t vk, bool down) {
