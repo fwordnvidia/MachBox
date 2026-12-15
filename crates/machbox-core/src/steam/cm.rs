@@ -24,9 +24,9 @@ use super::proto::{
     decode_get_manifest_request_code_resp, decode_pics_access_token_resp,
     decode_pics_product_info_vdf, encode_client_logon, encode_get_cdn_auth_token_req,
     encode_get_depot_key_req, encode_get_manifest_request_code_req, encode_pics_access_token_req,
-    encode_pics_product_info_req, unpack_cmsg_multi, CMsgProtoBufHeader, ProtoPacket,
-    EMSG_CLIENT_GET_DEPOT_KEY, EMSG_CLIENT_GET_DEPOT_KEY_RESP, EMSG_CLIENT_LOGON,
-    EMSG_CLIENT_LOGON_RESPONSE, EMSG_CLIENT_PICS_ACCESS_TOKEN_REQ,
+    encode_pics_product_info_req, unpack_cmsg_multi, BeginAuthViaQrResponse, CMsgProtoBufHeader,
+    ProtoPacket, ANON_STEAM_ID, EMSG_CLIENT_GET_DEPOT_KEY, EMSG_CLIENT_GET_DEPOT_KEY_RESP,
+    EMSG_CLIENT_LOGON, EMSG_CLIENT_LOGON_RESPONSE, EMSG_CLIENT_PICS_ACCESS_TOKEN_REQ,
     EMSG_CLIENT_PICS_ACCESS_TOKEN_RESP, EMSG_CLIENT_PICS_PRODUCT_INFO_REQ,
     EMSG_CLIENT_PICS_PRODUCT_INFO_RESP, EMSG_MULTI, EMSG_SERVICE_METHOD_CALL_FROM_CLIENT,
     EMSG_SERVICE_METHOD_RESPONSE,
@@ -241,6 +241,22 @@ struct CmConnectionState {
     job_seq: u64,
 }
 
+/// Diagnostic summary returned by `LiveSteamCmBackend::probe_live_cm_anonymous`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveCmProbeReport {
+    pub directory_hosts: Vec<String>,
+    pub connected_endpoint: String,
+    pub logon_eresult: i32,
+    pub heartbeat_secs: i32,
+    pub assigned_steam_id: u64,
+    pub client_session_id: i32,
+    pub multi_envelopes_seen: usize,
+    pub multi_subpackets_seen: usize,
+    pub pics_app_name: Option<String>,
+    pub qr_challenge_url: Option<String>,
+    pub qr_client_id: u64,
+}
+
 /// Live Steam CM WebSocket + WebAPI client using pure-Rust `tokio-rustls` (`ring`).
 pub struct LiveSteamCmBackend {
     session: SteamSession,
@@ -348,6 +364,261 @@ impl LiveSteamCmBackend {
             return Err(SteamError::Network("no Steam CM websocket servers returned".to_string()));
         }
         Ok(hosts)
+    }
+
+    /// Public read-only CM WebSocket directory query.
+    pub async fn fetch_cm_websocket_hosts(&self) -> Result<Vec<String>, SteamError> {
+        self.get_cm_hosts().await
+    }
+
+    async fn wait_for_emsg_counted(
+        ws: &mut WsStream,
+        target_emsgs: &[u32],
+        target_job: Option<u64>,
+        multi_envelopes: &mut usize,
+        multi_subpackets: &mut usize,
+    ) -> Result<ProtoPacket, SteamError> {
+        loop {
+            let msg = ws
+                .next()
+                .await
+                .ok_or_else(|| SteamError::Network("Steam CM websocket closed".to_string()))?
+                .map_err(|e| SteamError::Network(format!("Steam CM websocket read: {e}")))?;
+
+            let data = match msg {
+                Message::Binary(b) => b.to_vec(),
+                Message::Ping(p) => {
+                    let _ = ws.send(Message::Pong(p)).await;
+                    continue;
+                }
+                Message::Close(_) => {
+                    return Err(SteamError::Network("Steam CM closed connection".to_string()));
+                }
+                _ => continue,
+            };
+
+            let pkt = ProtoPacket::decode(&data)?;
+            if pkt.emsg == EMSG_MULTI {
+                *multi_envelopes += 1;
+                let subs = unpack_cmsg_multi(&pkt.body)?;
+                *multi_subpackets += subs.len();
+                for sub_raw in subs {
+                    if sub_raw.len() < 8 {
+                        continue;
+                    }
+                    let sub_pkt = ProtoPacket::decode(&sub_raw)?;
+                    if target_emsgs.contains(&sub_pkt.emsg)
+                        && target_job.map_or(true, |j| {
+                            sub_pkt.header.jobid_target == j || sub_pkt.header.jobid_target == 0
+                        })
+                    {
+                        return Ok(sub_pkt);
+                    }
+                }
+            } else if target_emsgs.contains(&pkt.emsg)
+                && target_job.map_or(true, |j| pkt.header.jobid_target == j || pkt.header.jobid_target == 0)
+            {
+                return Ok(pkt);
+            }
+        }
+    }
+
+    /// Executes a read-only live protocol probe against Valve's CM directory, TLS WebSocket,
+    /// anonymous `ClientLogon`, `EMsg::Multi` unpacking, anonymous PICS query, and QR challenge RPC.
+    pub async fn probe_live_cm_anonymous(&self) -> Result<LiveCmProbeReport, SteamError> {
+        let hosts = self.get_cm_hosts().await?;
+        let connector = Self::build_rustls_connector()?;
+        let mut last_err = "no CM hosts reachable".to_string();
+
+        for endpoint in &hosts {
+            let (host, port) = if let Some((h, p)) = endpoint.split_once(':') {
+                (h.to_string(), p.parse::<u16>().unwrap_or(443))
+            } else {
+                (endpoint.clone(), 443)
+            };
+
+            let Ok(Ok(tcp)) =
+                tokio::time::timeout(Duration::from_secs(6), TcpStream::connect((host.as_str(), port)))
+                    .await
+            else {
+                last_err = format!("TCP connect failed to {endpoint}");
+                continue;
+            };
+            let Ok(server_name) = rustls::pki_types::ServerName::try_from(host.clone()) else {
+                continue;
+            };
+            let Ok(Ok(tls)) =
+                tokio::time::timeout(Duration::from_secs(6), connector.connect(server_name, tcp)).await
+            else {
+                last_err = format!("TLS handshake failed to {endpoint}");
+                continue;
+            };
+
+            let ws_url = format!("wss://{endpoint}/cmsocket/");
+            let Ok(Ok((mut ws, _))) =
+                tokio::time::timeout(Duration::from_secs(6), tokio_tungstenite::client_async(ws_url, tls))
+                    .await
+            else {
+                last_err = format!("WebSocket upgrade failed to {endpoint}");
+                continue;
+            };
+
+            let logon_pkt = ProtoPacket {
+                emsg: EMSG_CLIENT_LOGON,
+                header: CMsgProtoBufHeader {
+                    steamid: ANON_STEAM_ID,
+                    client_sessionid: 0,
+                    ..Default::default()
+                },
+                body: encode_client_logon("", ""),
+            };
+            if ws.send(Message::Binary(logon_pkt.encode().into())).await.is_err() {
+                last_err = format!("anonymous ClientLogon send failed on {endpoint}");
+                continue;
+            }
+
+            let mut multi_envelopes = 0usize;
+            let mut multi_subpackets = 0usize;
+            let logon_resp = tokio::time::timeout(
+                Duration::from_secs(12),
+                Self::wait_for_emsg_counted(
+                    &mut ws,
+                    &[EMSG_CLIENT_LOGON_RESPONSE],
+                    None,
+                    &mut multi_envelopes,
+                    &mut multi_subpackets,
+                ),
+            )
+            .await
+            .map_err(|_| SteamError::Network("anonymous ClientLogon timed out".to_string()))??;
+
+            let (eresult, hb, assigned_id) = decode_client_logon_resp(&logon_resp.body)?;
+            let session_id = logon_resp.header.client_sessionid;
+            let steam_id = if assigned_id != 0 {
+                assigned_id
+            } else {
+                logon_resp.header.steamid
+            };
+            if eresult != 1 {
+                return Err(SteamError::Protocol(format!(
+                    "anonymous CM logon rejected on {endpoint} (EResult={eresult})"
+                )));
+            }
+
+            // Query public PICS appinfo for Team Fortress 2 (440) to exercise real EMsg::Multi + Protobuf RPC
+            let mut pics_app_name = None;
+            let tok_pkt = ProtoPacket {
+                emsg: EMSG_CLIENT_PICS_ACCESS_TOKEN_REQ,
+                header: CMsgProtoBufHeader {
+                    steamid: steam_id,
+                    client_sessionid: session_id,
+                    jobid_source: 1,
+                    ..Default::default()
+                },
+                body: encode_pics_access_token_req(440),
+            };
+            if ws.send(Message::Binary(tok_pkt.encode().into())).await.is_ok() {
+                if let Ok(Ok(tok_resp)) = tokio::time::timeout(
+                    Duration::from_secs(8),
+                    Self::wait_for_emsg_counted(
+                        &mut ws,
+                        &[EMSG_CLIENT_PICS_ACCESS_TOKEN_RESP],
+                        Some(1),
+                        &mut multi_envelopes,
+                        &mut multi_subpackets,
+                    ),
+                )
+                .await
+                {
+                    let tok = decode_pics_access_token_resp(&tok_resp.body).ok().flatten();
+                    let info_pkt = ProtoPacket {
+                        emsg: EMSG_CLIENT_PICS_PRODUCT_INFO_REQ,
+                        header: CMsgProtoBufHeader {
+                            steamid: steam_id,
+                            client_sessionid: session_id,
+                            jobid_source: 2,
+                            ..Default::default()
+                        },
+                        body: encode_pics_product_info_req(440, tok),
+                    };
+                    if ws.send(Message::Binary(info_pkt.encode().into())).await.is_ok() {
+                        if let Ok(Ok(info_resp)) = tokio::time::timeout(
+                            Duration::from_secs(10),
+                            Self::wait_for_emsg_counted(
+                                &mut ws,
+                                &[EMSG_CLIENT_PICS_PRODUCT_INFO_RESP],
+                                Some(2),
+                                &mut multi_envelopes,
+                                &mut multi_subpackets,
+                            ),
+                        )
+                        .await
+                        {
+                            if let Ok(Some(vdf)) = decode_pics_product_info_vdf(&info_resp.body) {
+                                let app = parse_pics_appinfo_vdf(440, &vdf);
+                                if !app.name.is_empty() {
+                                    pics_app_name = Some(app.name);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            // Request QR login challenge over CM ServiceMethod using the active anonymous session
+            let mut qr_challenge_url = None;
+            let mut qr_client_id = 0u64;
+            let qr_pkt = ProtoPacket {
+                emsg: EMSG_SERVICE_METHOD_CALL_FROM_CLIENT,
+                header: CMsgProtoBufHeader {
+                    steamid: steam_id,
+                    client_sessionid: session_id,
+                    jobid_source: 3,
+                    target_job_name: "Authentication.BeginAuthSessionViaQR#1".to_string(),
+                    ..Default::default()
+                },
+                body: super::proto::encode_begin_auth_qr_req("MachBox Probe"),
+            };
+            if ws.send(Message::Binary(qr_pkt.encode().into())).await.is_ok() {
+                if let Ok(Ok(qr_resp)) = tokio::time::timeout(
+                    Duration::from_secs(8),
+                    Self::wait_for_emsg_counted(
+                        &mut ws,
+                        &[EMSG_SERVICE_METHOD_RESPONSE],
+                        Some(3),
+                        &mut multi_envelopes,
+                        &mut multi_subpackets,
+                    ),
+                )
+                .await
+                {
+                    if let Ok(decoded_qr) = BeginAuthViaQrResponse::decode(&qr_resp.body) {
+                        if !decoded_qr.challenge_url.is_empty() {
+                            qr_client_id = decoded_qr.client_id;
+                            qr_challenge_url = Some(decoded_qr.challenge_url);
+                        }
+                    }
+                }
+            }
+
+            let _ = ws.close(None).await;
+            let connected_endpoint = endpoint.clone();
+            return Ok(LiveCmProbeReport {
+                directory_hosts: hosts,
+                connected_endpoint,
+                logon_eresult: eresult,
+                heartbeat_secs: hb,
+                assigned_steam_id: steam_id,
+                client_session_id: session_id,
+                multi_envelopes_seen: multi_envelopes,
+                multi_subpackets_seen: multi_subpackets,
+                pics_app_name,
+                qr_challenge_url,
+                qr_client_id,
+            });
+        }
+
+        Err(SteamError::Network(last_err))
     }
 
     fn build_rustls_connector() -> Result<TlsConnector, SteamError> {
@@ -468,43 +739,9 @@ impl LiveSteamCmBackend {
         target_emsg: u32,
         target_job: Option<u64>,
     ) -> Result<ProtoPacket, SteamError> {
-        loop {
-            let msg = ws
-                .next()
-                .await
-                .ok_or_else(|| SteamError::Network("Steam CM websocket closed".to_string()))?
-                .map_err(|e| SteamError::Network(format!("Steam CM websocket read: {e}")))?;
-
-            let data = match msg {
-                Message::Binary(b) => b.to_vec(),
-                Message::Ping(p) => {
-                    let _ = ws.send(Message::Pong(p)).await;
-                    continue;
-                }
-                Message::Close(_) => {
-                    return Err(SteamError::Network("Steam CM closed connection".to_string()));
-                }
-                _ => continue,
-            };
-
-            let pkt = ProtoPacket::decode(&data)?;
-            if pkt.emsg == EMSG_MULTI {
-                for sub_raw in unpack_cmsg_multi(&pkt.body)? {
-                    let sub_pkt = ProtoPacket::decode(&sub_raw)?;
-                    if sub_pkt.emsg == target_emsg
-                        && target_job.map_or(true, |j| {
-                            sub_pkt.header.jobid_target == j || sub_pkt.header.jobid_target == 0
-                        })
-                    {
-                        return Ok(sub_pkt);
-                    }
-                }
-            } else if pkt.emsg == target_emsg
-                && target_job.map_or(true, |j| pkt.header.jobid_target == j || pkt.header.jobid_target == 0)
-            {
-                return Ok(pkt);
-            }
-        }
+        let mut dummy_env = 0usize;
+        let mut dummy_sub = 0usize;
+        Self::wait_for_emsg_counted(ws, &[target_emsg], target_job, &mut dummy_env, &mut dummy_sub).await
     }
 
     async fn rpc_packet_inner(

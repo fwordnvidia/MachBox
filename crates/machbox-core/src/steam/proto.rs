@@ -1,6 +1,6 @@
 //! Minimal pure-Rust Protobuf wire codec and Valve CM/Auth/Manifest message types.
 
-use std::io::Read;
+use std::io::{Cursor, Read};
 
 use flate2::read::GzDecoder;
 
@@ -249,6 +249,7 @@ impl<'a> ProtoReader<'a> {
 
 // ---------- Steam EMsg constants ----------
 pub const PROTO_MASK: u32 = 0x8000_0000;
+pub const ANON_STEAM_ID: u64 = (1u64 << 56) | (10u64 << 52);
 pub const EMSG_MULTI: u32 = 1;
 pub const EMSG_CLIENT_HEARTBEAT: u32 = 703;
 pub const EMSG_CLIENT_LOGON_RESPONSE: u32 = 751;
@@ -260,7 +261,9 @@ pub const EMSG_CLIENT_PICS_PRODUCT_INFO_RESP: u32 = 8904;
 pub const EMSG_CLIENT_GET_DEPOT_KEY: u32 = 5438;
 pub const EMSG_CLIENT_GET_DEPOT_KEY_RESP: u32 = 5439;
 pub const EMSG_SERVICE_METHOD_CALL_FROM_CLIENT: u32 = 151;
+pub const EMSG_SERVICE_METHOD_CALL_FROM_CLIENT_NON_AUTHED: u32 = 9804;
 pub const EMSG_SERVICE_METHOD_RESPONSE: u32 = 147;
+pub const EMSG_SERVICE_METHOD_RESPONSE_NON_AUTHED: u32 = 152;
 
 #[derive(Clone, Debug, Default)]
 pub struct CMsgProtoBufHeader {
@@ -350,7 +353,7 @@ impl ProtoPacket {
     }
 }
 
-/// Unpacks a `CMsgMulti` payload into individual CM packet byte slices.
+/// Unpacks a `CMsgMulti` payload into individual CM packet byte slices (supports gzip & zip payloads).
 pub fn unpack_cmsg_multi(body: &[u8]) -> Result<Vec<Vec<u8>>, SteamError> {
     let mut size_unzipped: u32 = 0;
     let mut payload: &[u8] = &[];
@@ -364,10 +367,25 @@ pub fn unpack_cmsg_multi(body: &[u8]) -> Result<Vec<Vec<u8>>, SteamError> {
     }
     let decoded_vec: Vec<u8>;
     let stream: &[u8] = if size_unzipped > 0 {
-        let mut gz = GzDecoder::new(payload);
-        let mut tmp = Vec::with_capacity(size_unzipped as usize);
-        gz.read_to_end(&mut tmp)
-            .map_err(|e| SteamError::Protocol(format!("CMsgMulti gzip error: {e}")))?;
+        let cap = (size_unzipped as usize).min(16 * 1024 * 1024);
+        let mut tmp = Vec::with_capacity(cap);
+        if payload.starts_with(b"PK\x03\x04") {
+            let mut archive = zip::ZipArchive::new(Cursor::new(payload))
+                .map_err(|e| SteamError::Protocol(format!("CMsgMulti zip error: {e}")))?;
+            if archive.len() == 0 {
+                return Err(SteamError::Protocol("CMsgMulti zip archive is empty".to_string()));
+            }
+            let mut entry = archive
+                .by_index(0)
+                .map_err(|e| SteamError::Protocol(format!("CMsgMulti zip entry error: {e}")))?;
+            entry
+                .read_to_end(&mut tmp)
+                .map_err(|e| SteamError::Protocol(format!("CMsgMulti zip read error: {e}")))?;
+        } else {
+            let mut gz = GzDecoder::new(payload);
+            gz.read_to_end(&mut tmp)
+                .map_err(|e| SteamError::Protocol(format!("CMsgMulti gzip error: {e}")))?;
+        }
         decoded_vec = tmp;
         &decoded_vec
     } else {
@@ -661,10 +679,10 @@ pub fn decode_generate_access_token_resp(data: &[u8]) -> Result<(String, String)
 pub fn encode_client_logon(account_name: &str, access_token: &str) -> Vec<u8> {
     let mut w = ProtoWriter::new();
     w.write_uint32(1, 65580); // protocol_version
-    w.write_uint32(4, 1771); // client_package_version
-    w.write_uint32(7, 16); // EOSType MacOS/Desktop compatible
-    w.write_string(9, "english");
-    w.write_uint32(12, 2);
+    w.write_uint32(5, 1771); // client_package_version
+    w.write_string(6, "english"); // client_language
+    w.write_uint32(7, 16); // client_os_type (MacOS/Desktop compatible)
+    w.write_bool(11, true); // supports_rate_limit_response
     w.write_string(50, account_name);
     w.write_string(108, access_token);
     w.into_bytes()

@@ -1772,3 +1772,148 @@ fn decrypt_manifest_filename_handles_mime_wrapped_base64() {
     let decoded = decrypt_manifest_filename(&wrapped, &key).unwrap();
     assert_eq!(decoded, long_name);
 }
+
+#[test]
+fn cmsg_multi_gzip_and_zip_unpack_with_sanitized_logon_and_qr_packets() {
+    use flate2::write::GzEncoder;
+    use flate2::Compression;
+    use machbox_core::steam::proto::{
+        decode_client_logon_resp, unpack_cmsg_multi, BeginAuthViaQrResponse, CMsgProtoBufHeader,
+        ProtoPacket, ProtoWriter, EMSG_CLIENT_LOGON_RESPONSE, EMSG_MULTI,
+        EMSG_SERVICE_METHOD_RESPONSE_NON_AUTHED,
+    };
+    use std::io::Write;
+
+    let mut logon_body = ProtoWriter::new();
+    logon_body.write_int32(1, 1); // EResult::OK
+    logon_body.write_int32(2, 30); // heartbeat
+    logon_body.write_uint64(20, 76561197960265728);
+    let logon_pkt = ProtoPacket {
+        emsg: EMSG_CLIENT_LOGON_RESPONSE,
+        header: CMsgProtoBufHeader {
+            steamid: 76561197960265728,
+            client_sessionid: 123456,
+            ..Default::default()
+        },
+        body: logon_body.into_bytes(),
+    }
+    .encode();
+
+    let qr_pkt = ProtoPacket {
+        emsg: EMSG_SERVICE_METHOD_RESPONSE_NON_AUTHED,
+        header: CMsgProtoBufHeader {
+            jobid_target: 3,
+            eresult: 1,
+            ..Default::default()
+        },
+        body: BeginAuthViaQrResponse {
+            client_id: 99887766,
+            challenge_url: "https://s.team/q/1/99887766".to_string(),
+            request_id: vec![1, 2, 3, 4],
+            interval: 5.0,
+            allowed_confirmations: vec![],
+        }
+        .encode(),
+    }
+    .encode();
+
+    let mut stream = Vec::new();
+    stream.extend_from_slice(&(logon_pkt.len() as u32).to_le_bytes());
+    stream.extend_from_slice(&logon_pkt);
+    stream.extend_from_slice(&(qr_pkt.len() as u32).to_le_bytes());
+    stream.extend_from_slice(&qr_pkt);
+
+    // 1. Gzip CMsgMulti
+    let mut gz = GzEncoder::new(Vec::new(), Compression::default());
+    gz.write_all(&stream).unwrap();
+    let gz_bytes = gz.finish().unwrap();
+
+    let mut multi_w = ProtoWriter::new();
+    multi_w.write_uint32(1, stream.len() as u32);
+    multi_w.write_bytes(2, &gz_bytes);
+    let multi_pkt = ProtoPacket {
+        emsg: EMSG_MULTI,
+        header: CMsgProtoBufHeader::default(),
+        body: multi_w.into_bytes(),
+    };
+    let decoded_multi = ProtoPacket::decode(&multi_pkt.encode()).unwrap();
+    assert_eq!(decoded_multi.emsg, EMSG_MULTI);
+    let subs = unpack_cmsg_multi(&decoded_multi.body).unwrap();
+    assert_eq!(subs.len(), 2);
+
+    let sub0 = ProtoPacket::decode(&subs[0]).unwrap();
+    assert_eq!(sub0.emsg, EMSG_CLIENT_LOGON_RESPONSE);
+    assert_eq!(sub0.header.client_sessionid, 123456);
+    assert_eq!(
+        decode_client_logon_resp(&sub0.body).unwrap(),
+        (1, 30, 76561197960265728)
+    );
+
+    let sub1 = ProtoPacket::decode(&subs[1]).unwrap();
+    assert_eq!(sub1.emsg, EMSG_SERVICE_METHOD_RESPONSE_NON_AUTHED);
+    let qr = BeginAuthViaQrResponse::decode(&sub1.body).unwrap();
+    assert_eq!(qr.client_id, 99887766);
+    assert_eq!(qr.challenge_url, "https://s.team/q/1/99887766");
+
+    // 2. Zip CMsgMulti fallback
+    let mut zip_buf = std::io::Cursor::new(Vec::new());
+    {
+        let mut zw = zip::ZipWriter::new(&mut zip_buf);
+        zw.start_file("multi.bin", zip::write::SimpleFileOptions::default())
+            .unwrap();
+        zw.write_all(&stream).unwrap();
+        zw.finish().unwrap();
+    }
+    let mut zip_multi = ProtoWriter::new();
+    zip_multi.write_uint32(1, stream.len() as u32);
+    zip_multi.write_bytes(2, &zip_buf.into_inner());
+    let zip_subs = unpack_cmsg_multi(&zip_multi.into_bytes()).unwrap();
+    assert_eq!(zip_subs.len(), 2);
+}
+
+#[test]
+#[ignore]
+fn live_valve_cm_directory_websocket_and_qr_probe() {
+    use machbox_core::steam::auth::{start_qr_login, HttpAuthApiTransport};
+    use machbox_core::steam::cm::LiveSteamCmBackend;
+
+    let rt = shared_runtime().unwrap();
+    let backend = LiveSteamCmBackend::new(SteamSession::default()).unwrap();
+    let report = rt.block_on(backend.probe_live_cm_anonymous()).unwrap();
+
+    println!(
+        "[LIVE_CM_PROBE] hosts={} connected={} eresult={} hb={}s session_id={} steam_id={} multi_env={} multi_sub={} pics_440={:?} cm_qr={:?}",
+        report.directory_hosts.len(),
+        report.connected_endpoint,
+        report.logon_eresult,
+        report.heartbeat_secs,
+        report.client_session_id,
+        report.assigned_steam_id,
+        report.multi_envelopes_seen,
+        report.multi_subpackets_seen,
+        report.pics_app_name,
+        report.qr_challenge_url,
+    );
+    assert!(!report.directory_hosts.is_empty());
+    assert_eq!(report.logon_eresult, 1);
+    assert_ne!(report.client_session_id, 0);
+    assert_ne!(report.assigned_steam_id, 0);
+    assert!(report.multi_envelopes_seen >= 1);
+    assert_eq!(report.pics_app_name.as_deref(), Some("Team Fortress 2"));
+    assert!(report
+        .qr_challenge_url
+        .as_deref()
+        .unwrap_or("")
+        .starts_with("https://s.team/"));
+
+    let auth_transport = HttpAuthApiTransport::new().unwrap();
+    let qr = rt.block_on(start_qr_login(&auth_transport)).unwrap();
+    println!(
+        "[LIVE_AUTH_QR] client_id={} url_prefix={} interval={}s",
+        qr.client_id,
+        &qr.challenge_url[..qr.challenge_url.len().min(22)],
+        qr.interval_secs
+    );
+    assert!(qr.client_id != 0);
+    assert!(qr.challenge_url.starts_with("https://s.team/"));
+}
