@@ -6,9 +6,9 @@
 use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex as StdMutex, OnceLock};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use futures_util::{SinkExt, StreamExt};
 use serde::{Deserialize, Serialize};
@@ -17,21 +17,114 @@ use tokio::sync::Mutex;
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::Message;
 
-use super::auth::SteamSession;
+use super::auth::{
+    parse_jwt_claims, resolve_session_steam_id, restore_session_from_refresh_token,
+    HttpAuthApiTransport, SteamSession,
+};
 use super::manifest::{parse_depot_manifest, parse_pics_appinfo_vdf, DepotManifest, PicsAppInfo};
 use super::proto::{
     decode_client_logon_resp, decode_get_cdn_auth_token_resp, decode_get_depot_key_resp,
     decode_get_manifest_request_code_resp, decode_pics_access_token_resp,
-    decode_pics_product_info_vdf, encode_client_logon, encode_get_cdn_auth_token_req,
-    encode_get_depot_key_req, encode_get_manifest_request_code_req, encode_pics_access_token_req,
-    encode_pics_product_info_req, unpack_cmsg_multi, BeginAuthViaQrResponse, CMsgProtoBufHeader,
-    ProtoPacket, ANON_STEAM_ID, EMSG_CLIENT_GET_DEPOT_KEY, EMSG_CLIENT_GET_DEPOT_KEY_RESP,
-    EMSG_CLIENT_LOGON, EMSG_CLIENT_LOGON_RESPONSE, EMSG_CLIENT_PICS_ACCESS_TOKEN_REQ,
+    decode_pics_product_info_vdf, encode_client_hello, encode_client_logon,
+    encode_client_logon_with_options, encode_get_cdn_auth_token_req, encode_get_depot_key_req,
+    encode_get_manifest_request_code_req, encode_pics_access_token_req,
+    encode_pics_product_info_req, unpack_cmsg_multi, BeginAuthViaQrResponse, ClientLogonOptions,
+    CMsgProtoBufHeader, ProtoPacket, ANON_STEAM_ID, EMSG_CLIENT_GET_DEPOT_KEY,
+    EMSG_CLIENT_GET_DEPOT_KEY_RESP, EMSG_CLIENT_HELLO, EMSG_CLIENT_LOGOFF, EMSG_CLIENT_LOGON,
+    EMSG_CLIENT_LOGON_RESPONSE, EMSG_CLIENT_PICS_ACCESS_TOKEN_REQ,
     EMSG_CLIENT_PICS_ACCESS_TOKEN_RESP, EMSG_CLIENT_PICS_PRODUCT_INFO_REQ,
     EMSG_CLIENT_PICS_PRODUCT_INFO_RESP, EMSG_MULTI, EMSG_SERVICE_METHOD_CALL_FROM_CLIENT,
     EMSG_SERVICE_METHOD_RESPONSE,
 };
 use super::SteamError;
+
+const CM_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
+const CM_POOL_TTL: Duration = Duration::from_secs(300);
+static LOGON_INSTANCE_SEQ: AtomicU32 = AtomicU32::new(1);
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CmTokenPlan {
+    pub steam_id: u64,
+    pub primary_token: String,
+    pub fallback_token: Option<String>,
+    pub needs_proactive_refresh: bool,
+}
+
+/// Evaluates `access_token` vs `refresh_token` claims (`sub`, `exp`, `aud`) to pick the best CM token.
+pub fn select_cm_logon_token(session: &SteamSession, now_unix: u64) -> Result<CmTokenPlan, SteamError> {
+    let steam_id = resolve_session_steam_id(session);
+    let access_trim = session.access_token.trim();
+    let refresh_trim = session.refresh_token.trim();
+    if access_trim.is_empty() && refresh_trim.is_empty() {
+        return Err(SteamError::AuthRequired(
+            "SteamSession has no access/refresh token".to_string(),
+        ));
+    }
+    if steam_id == 0 {
+        return Err(SteamError::AuthRequired(
+            "SteamSession missing valid 64-bit steam_id".to_string(),
+        ));
+    }
+
+    let access_claims = if !access_trim.is_empty() {
+        parse_jwt_claims(access_trim).ok()
+    } else {
+        None
+    };
+    let refresh_claims = if !refresh_trim.is_empty() {
+        parse_jwt_claims(refresh_trim).ok()
+    } else {
+        None
+    };
+
+    let access_expired = access_claims
+        .as_ref()
+        .map(|c| c.is_expired(now_unix, 60))
+        .unwrap_or(false);
+    let access_client_ok = access_claims
+        .as_ref()
+        .map(|c| c.aud.is_empty() || c.has_audience("client"))
+        .unwrap_or(!access_trim.is_empty());
+
+    let refresh_expired = refresh_claims
+        .as_ref()
+        .map(|c| c.is_expired(now_unix, 0))
+        .unwrap_or(false);
+
+    if refresh_expired && (access_trim.is_empty() || access_expired) {
+        return Err(SteamError::AuthRequired(
+            "stored refresh_token has expired; please sign in again".to_string(),
+        ));
+    }
+
+    if !access_trim.is_empty() && !access_expired && access_client_ok {
+        let fb = (!refresh_trim.is_empty() && !refresh_expired && refresh_trim != access_trim)
+            .then(|| refresh_trim.to_string());
+        return Ok(CmTokenPlan {
+            steam_id,
+            primary_token: access_trim.to_string(),
+            fallback_token: fb,
+            needs_proactive_refresh: false,
+        });
+    }
+
+    if !refresh_trim.is_empty() && !refresh_expired {
+        return Ok(CmTokenPlan {
+            steam_id,
+            primary_token: refresh_trim.to_string(),
+            fallback_token: (!access_trim.is_empty() && !access_expired && refresh_trim != access_trim)
+                .then(|| access_trim.to_string()),
+            needs_proactive_refresh: true,
+        });
+    }
+
+    Ok(CmTokenPlan {
+        steam_id,
+        primary_token: access_trim.to_string(),
+        fallback_token: None,
+        needs_proactive_refresh: false,
+    })
+}
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
 
@@ -239,6 +332,7 @@ struct CmConnectionState {
     steam_id: u64,
     client_session_id: i32,
     job_seq: u64,
+    last_used: Instant,
 }
 
 /// Diagnostic summary returned by `LiveSteamCmBackend::probe_live_cm_anonymous`.
@@ -257,9 +351,48 @@ pub struct LiveCmProbeReport {
     pub qr_client_id: u64,
 }
 
+struct PooledCmEntry {
+    backend: Arc<LiveSteamCmBackend>,
+    last_acquired: Instant,
+}
+
+static CM_SESSION_POOL: OnceLock<StdMutex<HashMap<u64, PooledCmEntry>>> = OnceLock::new();
+
+fn cm_pool() -> &'static StdMutex<HashMap<u64, PooledCmEntry>> {
+    CM_SESSION_POOL.get_or_init(|| StdMutex::new(HashMap::new()))
+}
+
+/// Returns a pooled `LiveSteamCmBackend` keyed by canonical `steam_id`, reusing open CM sockets
+/// when clicking across multiple owned/store games in the Steam UI.
+pub fn acquire_shared_cm_backend(session: SteamSession) -> Result<Arc<LiveSteamCmBackend>, SteamError> {
+    let key = resolve_session_steam_id(&session);
+    if key == 0 {
+        return LiveSteamCmBackend::new(session).map(Arc::new);
+    }
+    if let Ok(mut pool) = cm_pool().lock() {
+        pool.retain(|_, entry| entry.last_acquired.elapsed() < CM_POOL_TTL);
+        if let Some(entry) = pool.get_mut(&key) {
+            entry.last_acquired = Instant::now();
+            entry.backend.sync_session(session);
+            return Ok(Arc::clone(&entry.backend));
+        }
+        let backend = Arc::new(LiveSteamCmBackend::new(session)?);
+        pool.insert(
+            key,
+            PooledCmEntry {
+                backend: Arc::clone(&backend),
+                last_acquired: Instant::now(),
+            },
+        );
+        return Ok(backend);
+    }
+    LiveSteamCmBackend::new(session).map(Arc::new)
+}
+
 /// Live Steam CM WebSocket + WebAPI client using pure-Rust `tokio-rustls` (`ring`).
 pub struct LiveSteamCmBackend {
-    session: SteamSession,
+    session: StdMutex<SteamSession>,
+    session_refreshed: AtomicBool,
     http_clients: Vec<(&'static str, reqwest::Client)>,
     conn: Mutex<Option<CmConnectionState>>,
     cdn_tokens: StdMutex<HashMap<(u32, String), String>>,
@@ -283,12 +416,59 @@ impl LiveSteamCmBackend {
                 "cm http client init: all transport modes failed".to_string(),
             ));
         }
+        let mut normalized = session;
+        let resolved_id = resolve_session_steam_id(&normalized);
+        if normalized.steam_id == 0 && resolved_id != 0 {
+            normalized.steam_id = resolved_id;
+        }
         Ok(Self {
-            session,
+            session: StdMutex::new(normalized),
+            session_refreshed: AtomicBool::new(false),
             http_clients,
             conn: Mutex::new(None),
             cdn_tokens: StdMutex::new(HashMap::new()),
         })
+    }
+
+    pub fn current_session(&self) -> SteamSession {
+        self.session.lock().map(|g| g.clone()).unwrap_or_default()
+    }
+
+    pub fn take_refreshed_session(&self) -> Option<SteamSession> {
+        if self.session_refreshed.swap(false, Ordering::AcqRel) {
+            Some(self.current_session())
+        } else {
+            None
+        }
+    }
+
+    pub fn sync_session(&self, incoming: SteamSession) {
+        let mut normalized = incoming;
+        let resolved_id = resolve_session_steam_id(&normalized);
+        if normalized.steam_id == 0 && resolved_id != 0 {
+            normalized.steam_id = resolved_id;
+        }
+        let tokens_changed = if let Ok(mut guard) = self.session.lock() {
+            let changed = guard.refresh_token != normalized.refresh_token
+                || (guard.access_token != normalized.access_token && !normalized.access_token.is_empty());
+            if !guard.account_name.is_empty() && normalized.account_name.is_empty() {
+                normalized.account_name = guard.account_name.clone();
+            }
+            if !guard.refresh_token.is_empty() && normalized.refresh_token.is_empty() {
+                normalized.refresh_token = guard.refresh_token.clone();
+            }
+            if changed {
+                *guard = normalized;
+            }
+            changed
+        } else {
+            false
+        };
+        if tokens_changed {
+            if let Ok(mut c) = self.conn.try_lock() {
+                *c = None;
+            }
+        }
     }
 
     async fn http_get_bytes(&self, url: &str, label: &str) -> Result<Vec<u8>, SteamError> {
@@ -463,6 +643,17 @@ impl LiveSteamCmBackend {
                 continue;
             };
 
+            let hello_pkt = ProtoPacket {
+                emsg: EMSG_CLIENT_HELLO,
+                header: CMsgProtoBufHeader {
+                    steamid: ANON_STEAM_ID,
+                    client_sessionid: 0,
+                    ..Default::default()
+                },
+                body: encode_client_hello(65580),
+            };
+            let _ = ws.send(Message::Binary(hello_pkt.encode().into())).await;
+
             let logon_pkt = ProtoPacket {
                 emsg: EMSG_CLIENT_LOGON,
                 header: CMsgProtoBufHeader {
@@ -632,23 +823,39 @@ impl LiveSteamCmBackend {
         Ok(TlsConnector::from(Arc::new(cfg)))
     }
 
-    async fn ensure_connected<'a>(
-        &'a self,
-        guard: &'a mut Option<CmConnectionState>,
-    ) -> Result<&'a mut CmConnectionState, SteamError> {
-        if guard.is_some() {
-            return Ok(guard.as_mut().unwrap());
-        }
-        if self.session.refresh_token.is_empty() && self.session.access_token.is_empty() {
+    async fn try_refresh_session_tokens(&self) -> Result<SteamSession, SteamError> {
+        let cur = self.current_session();
+        let refresh = cur.refresh_token.trim().to_string();
+        if refresh.is_empty() {
             return Err(SteamError::AuthRequired(
-                "SteamSession has no access/refresh token".to_string(),
+                "stored refresh_token is empty; please sign in again".to_string(),
             ));
         }
+        let acct_hint = (!cur.account_name.is_empty()).then_some(cur.account_name.as_str());
+        let transport = HttpAuthApiTransport::new()?;
+        let mut refreshed = restore_session_from_refresh_token(&transport, &refresh, acct_hint).await?;
+        if refreshed.account_name.is_empty() && !cur.account_name.is_empty() {
+            refreshed.account_name = cur.account_name.clone();
+        }
+        if refreshed.steam_id == 0 {
+            refreshed.steam_id = resolve_session_steam_id(&cur);
+        }
+        if let Ok(mut guard) = self.session.lock() {
+            *guard = refreshed.clone();
+        }
+        self.session_refreshed.store(true, Ordering::Release);
+        Ok(refreshed)
+    }
 
-        let hosts = self.get_cm_hosts().await?;
-        let connector = Self::build_rustls_connector()?;
-        let mut last_err = "no CM hosts reachable".to_string();
-
+    async fn connect_once_with_token(
+        &self,
+        hosts: &[String],
+        connector: &TlsConnector,
+        steam_id: u64,
+        account_name: &str,
+        token: &str,
+    ) -> Result<(WsStream, i32, u64), (bool, SteamError)> {
+        let mut last_err = SteamError::Network("no CM hosts reachable".to_string());
         for endpoint in hosts {
             let (host, port) = if let Some((h, p)) = endpoint.split_once(':') {
                 (h.to_string(), p.parse::<u16>().unwrap_or(443))
@@ -660,7 +867,7 @@ impl LiveSteamCmBackend {
                 tokio::time::timeout(Duration::from_secs(6), TcpStream::connect((host.as_str(), port)))
                     .await
             else {
-                last_err = format!("TCP connect failed to {endpoint}");
+                last_err = SteamError::Network(format!("TCP connect failed to {endpoint}"));
                 continue;
             };
             let Ok(server_name) = rustls::pki_types::ServerName::try_from(host.clone()) else {
@@ -669,7 +876,7 @@ impl LiveSteamCmBackend {
             let Ok(Ok(tls)) =
                 tokio::time::timeout(Duration::from_secs(6), connector.connect(server_name, tcp)).await
             else {
-                last_err = format!("TLS handshake failed to {endpoint}");
+                last_err = SteamError::Network(format!("TLS handshake failed to {endpoint}"));
                 continue;
             };
 
@@ -678,60 +885,216 @@ impl LiveSteamCmBackend {
                 tokio::time::timeout(Duration::from_secs(6), tokio_tungstenite::client_async(ws_url, tls))
                     .await
             else {
-                last_err = format!("WebSocket upgrade failed to {endpoint}");
+                last_err = SteamError::Network(format!("WebSocket upgrade failed to {endpoint}"));
                 continue;
             };
 
-            // Send ClientLogon
-            let token = if !self.session.refresh_token.is_empty() {
-                &self.session.refresh_token
-            } else {
-                &self.session.access_token
-            };
-            let logon_pkt = ProtoPacket {
-                emsg: EMSG_CLIENT_LOGON,
+            // Unique logon instance tag per connection so concurrent/reconnected CMs don't collide.
+            let seq = LOGON_INSTANCE_SEQ.fetch_add(1, Ordering::Relaxed);
+            let now_salt = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.subsec_nanos())
+                .unwrap_or(seq);
+            let unique_ip = (0x0A00_0000u32 | ((seq ^ now_salt) & 0x00FF_FFFFu32).max(1)) ^ 0xBAAD_F00Du32;
+            let machine_id_bytes = format!("machbox-ios-{steam_id:x}-{seq}");
+
+            let hello_pkt = ProtoPacket {
+                emsg: EMSG_CLIENT_HELLO,
                 header: CMsgProtoBufHeader {
-                    steamid: self.session.steam_id,
+                    steamid: steam_id,
                     client_sessionid: 0,
                     ..Default::default()
                 },
-                body: encode_client_logon(&self.session.account_name, token),
+                body: encode_client_hello(65580),
+            };
+            let _ = ws.send(Message::Binary(hello_pkt.encode().into())).await;
+
+            let logon_pkt = ProtoPacket {
+                emsg: EMSG_CLIENT_LOGON,
+                header: CMsgProtoBufHeader {
+                    steamid: steam_id,
+                    client_sessionid: 0,
+                    ..Default::default()
+                },
+                body: encode_client_logon_with_options(&ClientLogonOptions {
+                    account_name,
+                    access_token: token,
+                    machine_name: "MachBox-iOS",
+                    machine_id: machine_id_bytes.as_bytes(),
+                    obfuscated_private_ip_v4: unique_ip,
+                    client_os_type: -102,
+                }),
             };
             if ws.send(Message::Binary(logon_pkt.encode().into())).await.is_err() {
-                last_err = format!("ClientLogon send failed on {endpoint}");
+                last_err = SteamError::Network(format!("ClientLogon send failed on {endpoint}"));
                 continue;
             }
 
-            let logon_resp = tokio::time::timeout(
+            let logon_resp = match tokio::time::timeout(
                 Duration::from_secs(12),
                 Self::wait_for_emsg(&mut ws, EMSG_CLIENT_LOGON_RESPONSE, None),
             )
             .await
-            .map_err(|_| SteamError::Network("ClientLogon timed out".to_string()))??;
+            {
+                Ok(Ok(pkt)) => pkt,
+                Ok(Err(e)) => {
+                    last_err = e;
+                    continue;
+                }
+                Err(_) => {
+                    last_err = SteamError::Network(format!("ClientLogon timed out on {endpoint}"));
+                    continue;
+                }
+            };
 
-            let (eresult, _hb, assigned_id) = decode_client_logon_resp(&logon_resp.body)?;
+            let (eresult, _hb, assigned_id) =
+                decode_client_logon_resp(&logon_resp.body).map_err(|e| (false, e))?;
+            if eresult == 48 {
+                // EResult::TryAnotherCM -> rotate to next CM server
+                last_err = SteamError::Network(format!("CM {endpoint} asked TryAnotherCM (48)"));
+                continue;
+            }
             if eresult != 1 {
-                return Err(SteamError::AuthRequired(format!(
-                    "Steam CM logon rejected (EResult={eresult})"
-                )));
+                let _ = ws.close(None).await;
+                let token_rejected = matches!(eresult, 5 | 15 | 63);
+                return Err((
+                    token_rejected,
+                    SteamError::AuthRequired(format!(
+                        "Steam CM logon rejected (EResult={eresult})"
+                    )),
+                ));
             }
 
             let session_id = logon_resp.header.client_sessionid;
-            let steam_id = if assigned_id != 0 {
-                assigned_id
-            } else {
-                self.session.steam_id
-            };
-            *guard = Some(CmConnectionState {
-                ws,
-                steam_id,
-                client_session_id: session_id,
-                job_seq: 1,
-            });
-            return Ok(guard.as_mut().unwrap());
+            let final_steam_id = if assigned_id != 0 { assigned_id } else { steam_id };
+            return Ok((ws, session_id, final_steam_id));
         }
 
-        Err(SteamError::Network(last_err))
+        Err((false, last_err))
+    }
+
+    async fn ensure_connected<'a>(
+        &'a self,
+        guard: &'a mut Option<CmConnectionState>,
+    ) -> Result<&'a mut CmConnectionState, SteamError> {
+        if let Some(ref mut existing) = guard {
+            if existing.last_used.elapsed() < CM_IDLE_TIMEOUT {
+                existing.last_used = Instant::now();
+                return Ok(guard.as_mut().expect("active CM state"));
+            }
+            let logoff_pkt = ProtoPacket {
+                emsg: EMSG_CLIENT_LOGOFF,
+                header: CMsgProtoBufHeader {
+                    steamid: existing.steam_id,
+                    client_sessionid: existing.client_session_id,
+                    ..Default::default()
+                },
+                body: Vec::new(),
+            };
+            let _ = existing.ws.send(Message::Binary(logoff_pkt.encode().into())).await;
+            let _ = existing.ws.close(None).await;
+            *guard = None;
+        }
+
+        let now_unix = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let cur_sess = self.current_session();
+        let mut plan = select_cm_logon_token(&cur_sess, now_unix)?;
+
+        if plan.needs_proactive_refresh && !cur_sess.refresh_token.trim().is_empty() {
+            match self.try_refresh_session_tokens().await {
+                Ok(refreshed) => {
+                    let next_now = SystemTime::now()
+                        .duration_since(UNIX_EPOCH)
+                        .map(|d| d.as_secs())
+                        .unwrap_or(now_unix);
+                    plan = select_cm_logon_token(&refreshed, next_now)?;
+                }
+                Err(SteamError::AuthRequired(msg)) => {
+                    return Err(SteamError::AuthRequired(format!(
+                        "refresh_token revoked or expired; please sign in again ({msg})"
+                    )));
+                }
+                Err(_) => {
+                    // Best-effort network issue during proactive refresh: still attempt CM logon
+                    // with remaining valid token below.
+                }
+            }
+        }
+
+        let hosts = self.get_cm_hosts().await?;
+        let connector = Self::build_rustls_connector()?;
+        let acct_name = self.current_session().account_name;
+
+        match self
+            .connect_once_with_token(&hosts, &connector, plan.steam_id, &acct_name, &plan.primary_token)
+            .await
+        {
+            Ok((ws, session_id, final_steam_id)) => {
+                *guard = Some(CmConnectionState {
+                    ws,
+                    steam_id: final_steam_id,
+                    client_session_id: session_id,
+                    job_seq: 1,
+                    last_used: Instant::now(),
+                });
+                Ok(guard.as_mut().expect("connected CM state"))
+            }
+            Err((true, first_auth_err)) => {
+                // Attempt 2: refresh access_token from refresh_token via GenerateAccessTokenForApp/v1
+                // and retry CM logon once with the freshly minted token (or fallback token).
+                let has_refresh = !self.current_session().refresh_token.trim().is_empty();
+                let mut retry_token = plan.fallback_token.clone();
+                let mut retry_steam_id = plan.steam_id;
+                let mut retry_acct = acct_name;
+
+                if has_refresh {
+                    match self.try_refresh_session_tokens().await {
+                        Ok(refreshed) => {
+                            retry_steam_id = resolve_session_steam_id(&refreshed).max(plan.steam_id);
+                            if !refreshed.account_name.is_empty() {
+                                retry_acct = refreshed.account_name.clone();
+                            }
+                            if !refreshed.access_token.is_empty() && refreshed.access_token != plan.primary_token {
+                                retry_token = Some(refreshed.access_token);
+                            } else if !refreshed.refresh_token.is_empty() && refreshed.refresh_token != plan.primary_token {
+                                retry_token = Some(refreshed.refresh_token);
+                            }
+                        }
+                        Err(SteamError::AuthRequired(msg)) => {
+                            return Err(SteamError::AuthRequired(format!(
+                                "refresh_token revoked or expired; please sign in again ({msg})"
+                            )));
+                        }
+                        Err(_) => {}
+                    }
+                }
+
+                let Some(tok2) = retry_token.filter(|t| !t.is_empty() && t != &plan.primary_token) else {
+                    return Err(first_auth_err);
+                };
+
+                match self
+                    .connect_once_with_token(&hosts, &connector, retry_steam_id, &retry_acct, &tok2)
+                    .await
+                {
+                    Ok((ws, session_id, final_steam_id)) => {
+                        *guard = Some(CmConnectionState {
+                            ws,
+                            steam_id: final_steam_id,
+                            client_session_id: session_id,
+                            job_seq: 1,
+                            last_used: Instant::now(),
+                        });
+                        Ok(guard.as_mut().expect("retried CM state"))
+                    }
+                    Err((_, retry_err)) => Err(retry_err),
+                }
+            }
+            Err((false, err)) => Err(err),
+        }
     }
 
     async fn wait_for_emsg(
@@ -752,42 +1115,55 @@ impl LiveSteamCmBackend {
         body: Vec<u8>,
     ) -> Result<ProtoPacket, SteamError> {
         let mut guard = self.conn.lock().await;
-        let state = self.ensure_connected(&mut guard).await?;
-        let job_id = state.job_seq;
-        state.job_seq += 1;
+        for attempt in 0..2 {
+            let state = self.ensure_connected(&mut guard).await?;
+            state.last_used = Instant::now();
+            let job_id = state.job_seq;
+            state.job_seq += 1;
 
-        let pkt = ProtoPacket {
-            emsg,
-            header: CMsgProtoBufHeader {
-                steamid: state.steam_id,
-                client_sessionid: state.client_session_id,
-                jobid_source: job_id,
-                target_job_name: target_job_name.unwrap_or_default().to_string(),
-                ..Default::default()
-            },
-            body,
-        };
-        if let Err(e) = state.ws.send(Message::Binary(pkt.encode().into())).await {
-            *guard = None;
-            return Err(SteamError::Network(format!("Steam CM send error: {e}")));
-        }
+            let pkt = ProtoPacket {
+                emsg,
+                header: CMsgProtoBufHeader {
+                    steamid: state.steam_id,
+                    client_sessionid: state.client_session_id,
+                    jobid_source: job_id,
+                    target_job_name: target_job_name.unwrap_or_default().to_string(),
+                    ..Default::default()
+                },
+                body: body.clone(),
+            };
+            if let Err(e) = state.ws.send(Message::Binary(pkt.encode().into())).await {
+                *guard = None;
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(SteamError::Network(format!("Steam CM send error: {e}")));
+            }
 
-        match tokio::time::timeout(
-            Duration::from_secs(15),
-            Self::wait_for_emsg(&mut state.ws, resp_emsg, Some(job_id)),
-        )
-        .await
-        {
-            Ok(Ok(p)) => Ok(p),
-            Ok(Err(e)) => {
-                *guard = None;
-                Err(e)
-            }
-            Err(_) => {
-                *guard = None;
-                Err(SteamError::Network(format!("Steam CM RPC timed out (emsg={emsg})")))
+            match tokio::time::timeout(
+                Duration::from_secs(15),
+                Self::wait_for_emsg(&mut state.ws, resp_emsg, Some(job_id)),
+            )
+            .await
+            {
+                Ok(Ok(p)) => {
+                    state.last_used = Instant::now();
+                    return Ok(p);
+                }
+                Ok(Err(e)) => {
+                    *guard = None;
+                    if attempt == 0 && matches!(e, SteamError::Network(_)) {
+                        continue;
+                    }
+                    return Err(e);
+                }
+                Err(_) => {
+                    *guard = None;
+                    return Err(SteamError::Network(format!("Steam CM RPC timed out (emsg={emsg})")));
+                }
             }
         }
+        Err(SteamError::Network(format!("Steam CM RPC retries exhausted (emsg={emsg})")))
     }
 
     async fn rpc_packet(&self, emsg: u32, resp_emsg: u32, body: Vec<u8>) -> Result<ProtoPacket, SteamError> {

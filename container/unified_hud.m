@@ -13,6 +13,12 @@
 
 #import <GameController/GameController.h>
 #import <QuartzCore/QuartzCore.h>
+#include <fcntl.h>
+#include <pthread.h>
+#include <stdatomic.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
 #if __has_include(<os/proc.h>)
 #import <os/proc.h>
 #endif
@@ -1021,13 +1027,11 @@ NSString *const MCGameKeyboardSetVisibleNotification = @"MCGameKeyboardSetVisibl
 }
 
 - (void)onTapCleanExit {
-    MCCloudTriggerActiveGamePushIfNeeded("hudCleanExit");
-    const char *home = getenv("HOME");
-    machbox_blackbox_mark_clean_exit(home ? home : ".",
-                                     self.gameId.UTF8String ?: "",
-                                     self.gameTitle.UTF8String ?: "",
-                                     self.modeStr.UTF8String ?: "");
-    exit(0);
+    if (self.exitBtn) {
+        self.exitBtn.enabled = NO;
+        self.exitBtn.alpha = 0.55;
+    }
+    MCHardExitWithCleanFlush(YES, self.gameId, self.gameTitle, self.modeStr);
 }
 
 - (void)highlightFocusRow {
@@ -1286,3 +1290,83 @@ NSString *const MCGameKeyboardSetVisibleNotification = @"MCGameKeyboardSetVisibl
 }
 
 @end
+
+static atomic_int gMCHardExitInitiated = 0;
+
+typedef struct {
+    BOOL clearBootTicket;
+    char home[1024];
+    char gameId[256];
+    char gameTitle[256];
+    char modeStr[64];
+    char saveVaultRoot[1024];
+} MCHardExitCtx;
+
+static void *mc_hard_exit_watchdog_thread(void *arg) {
+    (void)arg;
+    usleep(300000);
+    _exit(0);
+    return NULL;
+}
+
+static void *mc_hard_exit_worker_thread(void *arg) {
+    MCHardExitCtx *ctx = (MCHardExitCtx *)arg;
+    if (ctx) {
+        if (ctx->clearBootTicket) {
+            machbox_blackbox_mark_clean_exit(ctx->home[0] ? ctx->home : ".",
+                                             ctx->gameId,
+                                             ctx->gameTitle,
+                                             ctx->modeStr);
+        }
+        int svFd = open(ctx->saveVaultRoot, O_RDONLY);
+        if (svFd >= 0) {
+            (void)fsync(svFd);
+            close(svFd);
+        }
+        free(ctx);
+    }
+    _exit(0);
+    return NULL;
+}
+
+void MCHardExitWithCleanFlush(BOOL clearBootTicket,
+                                NSString * _Nullable gameId,
+                                NSString * _Nullable gameTitle,
+                                NSString * _Nullable modeStr) {
+    if (atomic_exchange(&gMCHardExitInitiated, 1) != 0) {
+        return;
+    }
+
+    if (clearBootTicket) {
+        MCSaveMarkGameSessionCleanExit(gameId);
+    } else {
+        [[NSUserDefaults standardUserDefaults] synchronize];
+    }
+
+    MCHardExitCtx *ctx = (MCHardExitCtx *)calloc(1, sizeof(MCHardExitCtx));
+    if (ctx) {
+        ctx->clearBootTicket = clearBootTicket;
+        const char *home = getenv("HOME");
+        snprintf(ctx->home, sizeof(ctx->home), "%s", (home && home[0]) ? home : ".");
+        snprintf(ctx->gameId, sizeof(ctx->gameId), "%s", gameId.UTF8String ?: "");
+        snprintf(ctx->gameTitle, sizeof(ctx->gameTitle), "%s", gameTitle.UTF8String ?: "");
+        snprintf(ctx->modeStr, sizeof(ctx->modeStr), "%s", modeStr.UTF8String ?: "");
+        snprintf(ctx->saveVaultRoot, sizeof(ctx->saveVaultRoot), "%s", MCSaveVaultRootPath().fileSystemRepresentation ?: "");
+    }
+
+    pthread_attr_t attr;
+    if (pthread_attr_init(&attr) == 0) {
+        pthread_attr_setdetachstate(&attr, PTHREAD_CREATE_DETACHED);
+        pthread_t watchdog = 0;
+        pthread_create(&watchdog, &attr, mc_hard_exit_watchdog_thread, NULL);
+        pthread_t worker = 0;
+        if (pthread_create(&worker, &attr, mc_hard_exit_worker_thread, ctx) != 0) {
+            free(ctx);
+            _exit(0);
+        }
+        pthread_attr_destroy(&attr);
+    } else {
+        free(ctx);
+        _exit(0);
+    }
+}

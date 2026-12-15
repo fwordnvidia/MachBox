@@ -4,6 +4,7 @@
 #import "mc_i18n.h"
 #import "shim_loader.h"
 #import <QuartzCore/QuartzCore.h>
+#import <objc/runtime.h>
 
 void MCApplyContinuousRadius(UIView *view, CGFloat radius) {
     view.layer.cornerRadius = radius;
@@ -215,6 +216,73 @@ void MCHapticSelection(void) {
 
 static UIColor *MCDefaultAccent(void) {
     return [UIColor colorWithRed:0.18 green:0.88 blue:0.81 alpha:1.0];
+}
+
+@interface MCKeyboardAccessoryHandler : NSObject
+@property (nonatomic, weak) UIResponder *responder;
+@end
+
+@implementation MCKeyboardAccessoryHandler
+- (void)onTapDismissKeyboard {
+    UIResponder *r = self.responder;
+    if (r) {
+        [r resignFirstResponder];
+    }
+    [UIApplication.sharedApplication sendAction:@selector(resignFirstResponder) to:nil from:nil forEvent:nil];
+}
+@end
+
+static const void *kMCKbdAccessoryHandlerKey = &kMCKbdAccessoryHandlerKey;
+
+UIView *MCBuildKeyboardDismissAccessoryBar(UIResponder * _Nullable targetResponder) {
+    UIView *bar = [[UIView alloc] initWithFrame:CGRectMake(0.0, 0.0, 320.0, 34.0)];
+    bar.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    bar.backgroundColor = [UIColor colorWithRed:0.07 green:0.10 blue:0.15 alpha:0.96];
+
+    UIView *topLine = [UIView new];
+    topLine.translatesAutoresizingMaskIntoConstraints = NO;
+    topLine.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.14];
+    [bar addSubview:topLine];
+
+    MCKeyboardAccessoryHandler *handler = [MCKeyboardAccessoryHandler new];
+    handler.responder = targetResponder;
+    objc_setAssociatedObject(bar, kMCKbdAccessoryHandlerKey, handler, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+
+    UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+    btn.translatesAutoresizingMaskIntoConstraints = NO;
+    UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
+    cfg.title = MCLoc(@"收起键盘 ▾", @"Hide Keyboard ▾");
+    cfg.baseForegroundColor = [UIColor colorWithRed:0.25 green:0.92 blue:0.84 alpha:1.0];
+    cfg.contentInsets = NSDirectionalEdgeInsetsMake(3.0, 12.0, 3.0, 12.0);
+    cfg.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *incoming) {
+        NSMutableDictionary *d = [incoming mutableCopy];
+        d[NSFontAttributeName] = [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold];
+        return d;
+    };
+    btn.configuration = cfg;
+    btn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.10];
+    btn.layer.cornerRadius = 8.0;
+    btn.layer.borderWidth = 0.75;
+    btn.layer.borderColor = [UIColor colorWithRed:0.25 green:0.92 blue:0.84 alpha:0.35].CGColor;
+    [btn addTarget:handler action:@selector(onTapDismissKeyboard) forControlEvents:UIControlEventTouchUpInside];
+    [bar addSubview:btn];
+
+    UILayoutGuide *sg = bar.safeAreaLayoutGuide;
+    [NSLayoutConstraint activateConstraints:@[
+        [topLine.topAnchor constraintEqualToAnchor:bar.topAnchor],
+        [topLine.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor],
+        [topLine.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor],
+        [topLine.heightAnchor constraintEqualToConstant:0.5],
+        [btn.trailingAnchor constraintEqualToAnchor:sg.trailingAnchor constant:-12.0],
+        [btn.centerYAnchor constraintEqualToAnchor:bar.centerYAnchor],
+        [btn.heightAnchor constraintEqualToConstant:26.0],
+    ]];
+    return bar;
+}
+
+void MCAttachKeyboardDismissAccessory(UITextField *textField) {
+    if (!textField) return;
+    textField.inputAccessoryView = MCBuildKeyboardDismissAccessoryBar(textField);
 }
 
 #pragma mark - MCGlassSurfaceView
@@ -2540,6 +2608,7 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
         tf.autocorrectionType = UITextAutocorrectionTypeNo;
         tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
         tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+        MCAttachKeyboardDismissAccessory(tf);
     }];
     __weak typeof(self) weakSelf = self;
     [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"保存并应用", @"Save") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
@@ -4210,21 +4279,25 @@ static NSString *MCSaveFormatByteCount(unsigned long long bytes) {
         tf.text = cur[@"url"];
         tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
         tf.autocorrectionType = UITextAutocorrectionTypeNo;
+        MCAttachKeyboardDismissAccessory(tf);
     }];
     [a addTextFieldWithConfigurationHandler:^(UITextField *tf) {
         tf.placeholder = MCLoc(@"远端目录 (默认 /MachBox_Saves)", @"Remote Folder (/MachBox_Saves)");
         tf.text = cur[@"remote_path"];
         tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        MCAttachKeyboardDismissAccessory(tf);
     }];
     [a addTextFieldWithConfigurationHandler:^(UITextField *tf) {
         tf.placeholder = MCLoc(@"账号 / 邮箱", @"Username / Email");
         tf.text = cur[@"username"];
         tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        MCAttachKeyboardDismissAccessory(tf);
     }];
     [a addTextFieldWithConfigurationHandler:^(UITextField *tf) {
         tf.placeholder = MCLoc(@"应用专用密码", @"App Password");
         tf.text = cur[@"password"];
         tf.secureTextEntry = YES;
+        MCAttachKeyboardDismissAccessory(tf);
     }];
     __weak typeof(self) weakSelf = self;
     [a addAction:[UIAlertAction actionWithTitle:MCLoc(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];

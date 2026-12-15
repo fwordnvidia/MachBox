@@ -123,9 +123,45 @@ pub struct CredentialsLoginResult {
 pub struct JwtClaims {
     pub steam_id: u64,
     pub exp: u64,
+    pub aud: Vec<String>,
 }
 
-/// Parses non-secret `sub` (steam_id) and `exp` fields from a Steam JWT.
+impl JwtClaims {
+    /// Returns `true` if `exp` is present and expires within `skew_secs` of `now_unix`.
+    pub fn is_expired(&self, now_unix: u64, skew_secs: u64) -> bool {
+        self.exp > 0 && self.exp <= now_unix.saturating_add(skew_secs)
+    }
+
+    /// Returns `true` if `aud` includes `needle` (case-insensitive).
+    pub fn has_audience(&self, needle: &str) -> bool {
+        self.aud.iter().any(|a| a.eq_ignore_ascii_case(needle))
+    }
+
+    /// Returns `true` when audiences include `"client"` or `"renew"` (or omitted in mock tokens).
+    pub fn is_cm_compatible(&self) -> bool {
+        self.aud.is_empty() || self.has_audience("client") || self.has_audience("renew")
+    }
+}
+
+/// Resolves the canonical 64-bit SteamID from `session`, falling back to JWT `sub`.
+pub fn resolve_session_steam_id(session: &SteamSession) -> u64 {
+    if session.steam_id != 0 {
+        return session.steam_id;
+    }
+    if let Ok(c) = parse_jwt_claims(&session.refresh_token) {
+        if c.steam_id != 0 {
+            return c.steam_id;
+        }
+    }
+    if let Ok(c) = parse_jwt_claims(&session.access_token) {
+        if c.steam_id != 0 {
+            return c.steam_id;
+        }
+    }
+    0
+}
+
+/// Parses non-secret `sub` (steam_id), `exp`, and `aud` fields from a Steam JWT.
 pub fn parse_jwt_claims(jwt: &str) -> Result<JwtClaims, SteamError> {
     let mut parts = jwt.split('.');
     let _hdr = parts
@@ -152,12 +188,30 @@ pub fn parse_jwt_claims(jwt: &str) -> Result<JwtClaims, SteamError> {
         .or_else(|| v.get("sub").and_then(|n| n.as_u64()))
         .unwrap_or(0);
     let exp = v.get("exp").and_then(|e| e.as_u64()).unwrap_or(0);
+    let mut aud = Vec::new();
+    match v.get("aud") {
+        Some(serde_json::Value::Array(arr)) => {
+            for item in arr {
+                if let Some(s) = item.as_str() {
+                    if !s.trim().is_empty() {
+                        aud.push(s.trim().to_string());
+                    }
+                }
+            }
+        }
+        Some(serde_json::Value::String(s)) => {
+            if !s.trim().is_empty() {
+                aud.push(s.trim().to_string());
+            }
+        }
+        _ => {}
+    }
     if steam_id == 0 {
         return Err(SteamError::AuthRequired(
             "token missing valid SteamID subject".to_string(),
         ));
     }
-    Ok(JwtClaims { steam_id, exp })
+    Ok(JwtClaims { steam_id, exp, aud })
 }
 
 /// Pluggable transport trait for `IAuthenticationService` WebAPI requests.

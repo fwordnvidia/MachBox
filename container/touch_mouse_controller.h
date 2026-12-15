@@ -36,6 +36,30 @@ extern NSString *const MCTouchMouseCrosshairNotification;
           workingDir:(nullable NSString *)workingDir;
 
 - (void)handleTouchesBegan:(NSSet<UITouch *> *)touches
+                 withEvent:(nullable UIEvent *)event
+                    inView:(UIView *)view
+                 guestSize:(CGSize)guestSize
+             madeiraHandle:(nullable void *)handle;
+
+- (void)handleTouchesMoved:(NSSet<UITouch *> *)touches
+                 withEvent:(nullable UIEvent *)event
+                    inView:(UIView *)view
+                 guestSize:(CGSize)guestSize
+             madeiraHandle:(nullable void *)handle;
+
+- (void)handleTouchesEnded:(NSSet<UITouch *> *)touches
+                 withEvent:(nullable UIEvent *)event
+                    inView:(UIView *)view
+                 guestSize:(CGSize)guestSize
+             madeiraHandle:(nullable void *)handle;
+
+- (void)handleTouchesCancelled:(NSSet<UITouch *> *)touches
+                     withEvent:(nullable UIEvent *)event
+                        inView:(UIView *)view
+                     guestSize:(CGSize)guestSize
+                 madeiraHandle:(nullable void *)handle;
+
+- (void)handleTouchesBegan:(NSSet<UITouch *> *)touches
                     inView:(UIView *)view
                  guestSize:(CGSize)guestSize
              madeiraHandle:(nullable void *)handle;

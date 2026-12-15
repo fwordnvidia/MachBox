@@ -252,8 +252,10 @@ pub const PROTO_MASK: u32 = 0x8000_0000;
 pub const ANON_STEAM_ID: u64 = (1u64 << 56) | (10u64 << 52);
 pub const EMSG_MULTI: u32 = 1;
 pub const EMSG_CLIENT_HEARTBEAT: u32 = 703;
+pub const EMSG_CLIENT_LOGOFF: u32 = 706;
 pub const EMSG_CLIENT_LOGON_RESPONSE: u32 = 751;
 pub const EMSG_CLIENT_LOGON: u32 = 5514;
+pub const EMSG_CLIENT_HELLO: u32 = 9805;
 pub const EMSG_CLIENT_PICS_ACCESS_TOKEN_REQ: u32 = 8901;
 pub const EMSG_CLIENT_PICS_ACCESS_TOKEN_RESP: u32 = 8902;
 pub const EMSG_CLIENT_PICS_PRODUCT_INFO_REQ: u32 = 8903;
@@ -676,16 +678,71 @@ pub fn decode_generate_access_token_resp(data: &[u8]) -> Result<(String, String)
 
 // ---------- CM Logon / PICS / Depot Key Messages ----------
 
-pub fn encode_client_logon(account_name: &str, access_token: &str) -> Vec<u8> {
+pub fn encode_client_hello(protocol_version: u32) -> Vec<u8> {
+    let mut w = ProtoWriter::new();
+    w.write_uint32(1, if protocol_version == 0 { 65580 } else { protocol_version });
+    w.into_bytes()
+}
+
+/// Optional parameters controlling `CMsgClientLogon` wire encoding.
+#[derive(Clone, Debug)]
+pub struct ClientLogonOptions<'a> {
+    pub account_name: &'a str,
+    pub access_token: &'a str,
+    pub machine_name: &'a str,
+    pub machine_id: &'a [u8],
+    pub obfuscated_private_ip_v4: u32,
+    pub client_os_type: i32,
+}
+
+impl<'a> Default for ClientLogonOptions<'a> {
+    fn default() -> Self {
+        Self {
+            account_name: "",
+            access_token: "",
+            machine_name: "MachBox-iOS",
+            machine_id: b"machbox-ios-device",
+            // Non-zero obfuscated IPv4 (10.0.0.1 ^ 0xBAADF00D) so CM does not drop field-11 check.
+            obfuscated_private_ip_v4: 0x0A00_0001u32 ^ 0xBAAD_F00Du32,
+            client_os_type: -102, // macOS-compatible client OS type
+        }
+    }
+}
+
+pub fn encode_client_logon_with_options(opts: &ClientLogonOptions<'_>) -> Vec<u8> {
     let mut w = ProtoWriter::new();
     w.write_uint32(1, 65580); // protocol_version
     w.write_uint32(5, 1771); // client_package_version
     w.write_string(6, "english"); // client_language
-    w.write_uint32(7, 16); // client_os_type (MacOS/Desktop compatible)
-    w.write_bool(11, true); // supports_rate_limit_response
-    w.write_string(50, account_name);
-    w.write_string(108, access_token);
+    w.write_uint32_always(7, opts.client_os_type as u32); // client_os_type
+    w.write_bool(8, true); // should_remember_password
+    // obfuscated_private_ip = 11 (CMsgIPAddress submessage with field 1 = fixed32 v4)
+    let obf = if opts.obfuscated_private_ip_v4 != 0 {
+        opts.obfuscated_private_ip_v4
+    } else {
+        0x0A00_0001u32 ^ 0xBAAD_F00Du32
+    };
+    let mut ip_w = ProtoWriter::new();
+    ip_w.write_fixed32(1, obf);
+    w.write_message(11, &ip_w.into_bytes());
+    if !opts.machine_id.is_empty() {
+        w.write_bytes(30, opts.machine_id);
+    }
+    w.write_string(50, opts.account_name);
+    if !opts.machine_name.is_empty() {
+        w.write_string(96, opts.machine_name);
+    }
+    w.write_bool(102, true); // supports_rate_limit_response
+    w.write_string(108, opts.access_token);
     w.into_bytes()
+}
+
+pub fn encode_client_logon(account_name: &str, access_token: &str) -> Vec<u8> {
+    encode_client_logon_with_options(&ClientLogonOptions {
+        account_name,
+        access_token,
+        ..Default::default()
+    })
 }
 
 pub fn decode_client_logon_resp(data: &[u8]) -> Result<(i32, i32, u64), SteamError> {
@@ -696,7 +753,7 @@ pub fn decode_client_logon_resp(data: &[u8]) -> Result<(i32, i32, u64), SteamErr
     while let Some((num, val)) = r.next_field()? {
         match num {
             1 => eresult = val.as_i32().unwrap_or(0),
-            2 => heartbeat = val.as_i32().unwrap_or(30),
+            2 | 3 => heartbeat = val.as_i32().unwrap_or(30),
             20 => steamid = val.as_u64().unwrap_or(0),
             _ => {}
         }

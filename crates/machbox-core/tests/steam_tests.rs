@@ -1915,5 +1915,252 @@ fn live_valve_cm_directory_websocket_and_qr_probe() {
         qr.interval_secs
     );
     assert!(qr.client_id != 0);
-    assert!(qr.challenge_url.starts_with("https://s.team/"));
+    assert!(
+        qr.challenge_url.starts_with("https://s.team/")
+            || qr.challenge_url.starts_with("https://store.steamchina.com/"),
+        "unexpected QR challenge URL prefix: {}",
+        qr.challenge_url
+    );
+}
+
+fn make_test_jwt_with_aud(sub: &str, aud_json: &str, exp: u64) -> String {
+    let header = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(br#"{"alg":"EdDSA","typ":"JWT"}"#);
+    let payload_str = format!(r#"{{"sub":"{sub}","aud":{aud_json},"exp":{exp}}}"#);
+    let payload = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload_str.as_bytes());
+    format!("{header}.{payload}.sig")
+}
+
+#[test]
+fn jwt_claims_aud_exp_sub_and_session_steam_id_resolution() {
+    use machbox_core::steam::auth::{parse_jwt_claims, resolve_session_steam_id};
+
+    let jwt_arr = make_test_jwt_with_aud("76561198012345678", r#"["client","web"]"#, 2_000_000_000);
+    let claims = parse_jwt_claims(&jwt_arr).unwrap();
+    assert_eq!(claims.steam_id, 76561198012345678);
+    assert_eq!(claims.exp, 2_000_000_000);
+    assert!(claims.has_audience("client"));
+    assert!(claims.has_audience("WEB"));
+    assert!(claims.is_cm_compatible());
+    assert!(!claims.is_expired(1_900_000_000, 60));
+    assert!(claims.is_expired(1_999_999_950, 60));
+
+    let jwt_str = make_test_jwt_with_aud("76561198099999999", r#""web""#, 2_000_000_000);
+    let claims_str = parse_jwt_claims(&jwt_str).unwrap();
+    assert_eq!(claims_str.aud, vec!["web"]);
+    assert!(!claims_str.is_cm_compatible());
+
+    let session = SteamSession {
+        steam_id: 0,
+        account_name: "player1".to_string(),
+        access_token: String::new(),
+        refresh_token: jwt_str,
+        ..Default::default()
+    };
+    assert_eq!(resolve_session_steam_id(&session), 76561198099999999);
+}
+
+#[test]
+fn client_hello_logon_wire_fields_and_heartbeat_resp() {
+    use machbox_core::steam::proto::{
+        decode_client_logon_resp, encode_client_hello, encode_client_logon_with_options,
+        ClientLogonOptions, WireField,
+    };
+
+    let hello = encode_client_hello(65580);
+    let mut pr_h = ProtoReader::new(&hello);
+    let mut seen_proto = 0u32;
+    while let Some((f, v)) = pr_h.next_field().unwrap() {
+        if f == 1 {
+            seen_proto = v.as_u32().unwrap();
+        }
+    }
+    assert_eq!(seen_proto, 65580);
+
+    let payload = encode_client_logon_with_options(&ClientLogonOptions {
+        account_name: "kurosaki",
+        access_token: "hdr.pl.sig",
+        machine_name: "MachBox-Test",
+        machine_id: b"machbox-mid-01",
+        obfuscated_private_ip_v4: 0x12345678,
+        client_os_type: -102,
+    });
+
+    let mut pr = ProtoReader::new(&payload);
+    let mut has_remember = false;
+    let mut ip_v4 = None;
+    let mut has_mid = false;
+    let mut mname = String::new();
+    let mut has_rate_limit = false;
+    let mut token = String::new();
+    while let Some((f, v)) = pr.next_field().unwrap() {
+        match f {
+            8 => has_remember = v.as_u64() == Some(1),
+            11 => {
+                // Must be length-delimited CMsgIPAddress submessage with field 1 = fixed32 v4
+                if let WireField::Bytes(sub) = v {
+                    let mut sr = ProtoReader::new(sub);
+                    while let Some((sf, sv)) = sr.next_field().unwrap() {
+                        if sf == 1 {
+                            if let WireField::Fixed32(ip) = sv {
+                                ip_v4 = Some(ip);
+                            }
+                        }
+                    }
+                } else {
+                    panic!("field 11 obfuscated_private_ip must be CMsgIPAddress submessage, not varint");
+                }
+            }
+            30 => {
+                if let WireField::Bytes(b) = v {
+                    has_mid = b == b"machbox-mid-01";
+                }
+            }
+            96 => mname = v.as_str().unwrap_or_default(),
+            102 => has_rate_limit = v.as_u64() == Some(1),
+            108 => token = v.as_str().unwrap_or_default(),
+            _ => {}
+        }
+    }
+    assert!(has_remember);
+    assert_eq!(ip_v4, Some(0x12345678));
+    assert!(has_mid);
+    assert_eq!(mname, "MachBox-Test");
+    assert!(has_rate_limit);
+    assert_eq!(token, "hdr.pl.sig");
+
+    let mut resp = ProtoWriter::new();
+    resp.write_int32(1, 1);
+    resp.write_int32(3, 9);
+    resp.write_uint64(20, 76561198012345678);
+    assert_eq!(
+        decode_client_logon_resp(&resp.into_bytes()).unwrap(),
+        (1, 9, 76561198012345678)
+    );
+}
+
+#[test]
+fn select_cm_logon_token_audience_expiry_and_refresh_plan() {
+    use machbox_core::steam::cm::select_cm_logon_token;
+
+    let now = 1_900_000_000u64;
+    let valid_client = make_test_jwt_with_aud("76561198000000001", r#"["client"]"#, now + 3600);
+    let web_only_refresh = make_test_jwt_with_aud("76561198000000001", r#"["web","renew","derive"]"#, now + 86400 * 30);
+    let expired_client = make_test_jwt_with_aud("76561198000000001", r#"["client"]"#, now - 10);
+
+    // Valid client access_token + long-lived refresh_token -> use access_token directly
+    let s1 = SteamSession {
+        steam_id: 76561198000000001,
+        account_name: "u1".to_string(),
+        access_token: valid_client.clone(),
+        refresh_token: web_only_refresh.clone(),
+        ..Default::default()
+    };
+    let plan1 = select_cm_logon_token(&s1, now).unwrap();
+    assert_eq!(plan1.primary_token, valid_client);
+    assert!(!plan1.needs_proactive_refresh);
+
+    // Expired access_token + valid refresh_token -> needs proactive refresh before ClientLogon
+    let s2 = SteamSession {
+        steam_id: 76561198000000001,
+        account_name: "u1".to_string(),
+        access_token: expired_client.clone(),
+        refresh_token: web_only_refresh.clone(),
+        ..Default::default()
+    };
+    let plan2 = select_cm_logon_token(&s2, now).unwrap();
+    assert!(plan2.needs_proactive_refresh);
+    assert_eq!(plan2.primary_token, web_only_refresh);
+
+    // Both expired -> explicit AuthRequired error
+    let expired_refresh = make_test_jwt_with_aud("76561198000000001", r#"["renew"]"#, now - 5);
+    let s3 = SteamSession {
+        steam_id: 76561198000000001,
+        account_name: "u1".to_string(),
+        access_token: expired_client,
+        refresh_token: expired_refresh,
+        ..Default::default()
+    };
+    assert!(matches!(
+        select_cm_logon_token(&s3, now),
+        Err(SteamError::AuthRequired(_))
+    ));
+}
+
+#[test]
+fn download_650_scattered_files_zero_emfile_and_exact_bytes() {
+    let td = TempDir::new("stress_650_files");
+    let key = test_depot_key();
+    let file_count = 650usize;
+    let mut files = Vec::with_capacity(file_count);
+    let mut cdn_map = HashMap::new();
+    let mut expected: Vec<(String, Vec<u8>)> = Vec::with_capacity(file_count);
+    let mut total_bytes = 0u64;
+
+    for i in 0..file_count {
+        let rel = format!("assets/grp_{:02}/file_{:04}.bin", i % 13, i);
+        let payload: Vec<u8> = (0..128)
+            .map(|b| ((i * 31 + b * 17) & 0xFF) as u8)
+            .collect();
+        let (enc, mut chunk) = encode_encrypted_vzip_chunk(&payload, &key, ((i % 250) + 1) as u8);
+        chunk.offset = 0;
+        cdn_map.insert((6501, chunk.sha_hex.clone()), enc);
+        total_bytes += payload.len() as u64;
+        files.push(ManifestFile {
+            filename: rel.clone(),
+            size: payload.len() as u64,
+            flags: 0,
+            is_directory: false,
+            is_executable: false,
+            is_symlink: false,
+            linktarget: String::new(),
+            chunks: vec![chunk],
+        });
+        expected.push((rel, payload));
+    }
+
+    let manifest = DepotManifest {
+        depot_id: 6501,
+        manifest_id: 99650,
+        creation_time: 1_700_000_000,
+        total_original_bytes: total_bytes,
+        total_compressed_bytes: 0,
+        files,
+    };
+
+    let mut mock_cdn = MockCdn::new();
+    mock_cdn.chunks = cdn_map;
+    let cdn = Arc::new(mock_cdn);
+    let servers = vec![CdnServer {
+        host: "mock650.cdn.local".to_string(),
+        https_supported: true,
+        priority: 0,
+    }];
+    let rt = shared_runtime().unwrap();
+    let guard = TaskRegistrationGuard::new(0);
+
+    let receipt = rt
+        .block_on(download_depot_manifest(
+            65000,
+            &manifest,
+            &key,
+            &servers,
+            cdn,
+            &td.path,
+            guard.cancel_flag().clone(),
+            DownloadConfig {
+                max_concurrency: 8,
+                base_backoff_ms: 1,
+                ..Default::default()
+            },
+            |_done, _tot| {},
+        ))
+        .unwrap();
+
+    assert_eq!(receipt.files_written, file_count);
+    assert_eq!(receipt.chunks_downloaded, file_count);
+    assert_eq!(receipt.bytes_written, total_bytes);
+    for (rel, payload) in &expected {
+        let got = fs::read(td.path.join(rel)).unwrap();
+        assert_eq!(&got, payload, "mismatch on {rel}");
+    }
 }

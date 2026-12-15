@@ -952,6 +952,7 @@ static NSString *const kMCLastWgConfKey = @"mc_last_wg_conf_text";
         tf.text = savedUrl;
         tf.keyboardType = UIKeyboardTypeURL;
         tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        MCAttachKeyboardDismissAccessory(tf);
     }];
     __weak typeof(self) weakSelf = self;
     [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"⚡ 立即获取配置", @"⚡ Fetch Config")

@@ -4,6 +4,7 @@
 #import "jit_probe.h"
 #import "keychain_vault.h"
 #import "mc_i18n.h"
+#import "ui_components.h"
 
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <arpa/inet.h>
@@ -444,10 +445,12 @@ NSString * _Nullable MCP2PLocalLanIPv4(void) {
     [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
         tf.placeholder = @"192.168.x.x";
         tf.keyboardType = UIKeyboardTypeNumbersAndPunctuation;
+        MCAttachKeyboardDismissAccessory(tf);
     }];
     [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
         tf.placeholder = @"PID (e.g. 12345)";
         tf.keyboardType = UIKeyboardTypeNumberPad;
+        MCAttachKeyboardDismissAccessory(tf);
     }];
     __weak typeof(self) weakSelf = self;
     [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"添加并操作", @"Add Peer")

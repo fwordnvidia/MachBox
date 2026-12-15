@@ -19,8 +19,11 @@ typedef NS_ENUM(NSInteger, MCLoopbackStatus) {
     MCLoopbackStatusUnreachable,
 };
 
-/// Returns YES if PlugIns/MachBoxJITHelper.appex is bundled inside the main app.
+/// Returns YES if Built-in StikJIT helper extension is bundled inside the main app.
 BOOL MCBuiltinJITHelperIsEmbedded(void);
+
+/// Verifies `CS_DEBUGGED` remains active after stopping the loopback VPN tunnel.
+BOOL MCBuiltinJITVerifyCSDebuggedPersistsAfterVpnStop(BOOL (*jitProbeFn)(void), void (*stopVpnFn)(void));
 
 /// Returns YES if on-device pairing (libmadeira_rppairing + iOS 26/27+) is supported on this build/device.
 BOOL MCBuiltinJITOnDevicePairingSupported(void);
@@ -108,6 +111,11 @@ NSURL * _Nullable MCWriteWireGuardConfTempFile(NSString *confText);
 
 /// Probes LocalDevVPN's 10.7.0.1:62078 loopback route and lockdownd TCP reachability asynchronously.
 - (void)probeLoopbackWithCompletion:(void (^)(MCLoopbackStatus status, NSString *detail))completion;
+
+/// Stops any active loopback / WireGuard VPN tunnel once `CS_DEBUGGED` is enabled, freeing the VPN slot.
+- (void)stopLoopbackVPNAfterJITActivationWithCompletion:(void (^ _Nullable)(BOOL vpnStopped,
+                                                                           BOOL jitStillActive,
+                                                                           NSString *detail))completion;
 
 @end
 

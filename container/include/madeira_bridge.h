@@ -53,6 +53,14 @@ int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
                                     size_t err_buf_len);
 void machbox_madeira_set_metal_layer(void *ca_metal_layer);
 void machbox_madeira_set_screen_size(int32_t width, int32_t height);
+void machbox_madeira_set_surface_frame(double win_x,
+                                       double win_y,
+                                       double win_w,
+                                       double win_h,
+                                       double game_x,
+                                       double game_y,
+                                       double game_w,
+                                       double game_h);
 typedef void (*MachBoxMadeiraTextInputCallback)(bool active, const char *reason, void *ctx);
 
 void machbox_madeira_touch_event(int32_t kind, int32_t x, int32_t y);

@@ -6,7 +6,7 @@ NS_ASSUME_NONNULL_BEGIN
 
 /// Native iOS Steam login, Store/Owned search, L0-L5 pre-flight inspection,
 /// streaming CDN downloader (with background keepalive), and on-device packager UI.
-@interface MCSteamStoreViewController : GCEventViewController <MCGamepadNavTarget, UIDocumentPickerDelegate, UITableViewDataSource, UITableViewDelegate, UITextFieldDelegate>
+@interface MCSteamStoreViewController : GCEventViewController <MCGamepadNavTarget, UIDocumentPickerDelegate, UITableViewDataSource, UITableViewDelegate, UITextFieldDelegate, UIGestureRecognizerDelegate>
 
 @property (nonatomic, copy, nullable) NSString *appSupportDir;
 @property (nonatomic, copy, nullable) NSString *gamesDir;

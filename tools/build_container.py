@@ -498,6 +498,8 @@ def main():
         os.path.join(CONTAINER_DIR, "builtin_soft_kbd.m"),
         os.path.join(CONTAINER_DIR, "runtime_doctor.m"),
         os.path.join(CONTAINER_DIR, "touch_mouse_controller.m"),
+        os.path.join(CONTAINER_DIR, "moonlight_absolute_touch_handler.m"),
+        os.path.join(CONTAINER_DIR, "moonlight_relative_touch_handler.m"),
         os.path.join(CONTAINER_DIR, "touch_mouse_core.c"),
         os.path.join(CONTAINER_DIR, "builtin_soft_kbd_core.c"),
         os.path.join(CONTAINER_DIR, "diag_ring.c"),
@@ -517,7 +519,7 @@ def main():
         "-framework", "Foundation", "-framework", "UIKit", "-framework", "CoreGraphics", "-framework", "Security", "-framework", "CFNetwork",
         "-framework", "UniformTypeIdentifiers", "-framework", "QuartzCore",
         "-framework", "AVFoundation", "-framework", "CoreImage",
-        "-framework", "UserNotifications", "-framework", "BackgroundTasks", "-framework", "Network",
+        "-framework", "UserNotifications", "-framework", "BackgroundTasks", "-framework", "Network", "-framework", "NetworkExtension",
         "-framework", "Metal", *([] if a.simulator else ["-framework", "MetalFX"]), "-framework", "GameController",
         "-o", exe_path,
     ]

@@ -149,12 +149,10 @@ static bool mc_query_game_rect(int *cx_out, int *cy_out, int *cw_out, int *ch_ou
     if (!gotClient) {
         cx = 0;
         cy = 0;
-        const char *envW = getenv("MADEIRA_SCREEN_W");
-        const char *envH = getenv("MADEIRA_SCREEN_H");
-        if (envW && envW[0] && envH && envH[0]) {
-            winios_screen_size(&cw, &ch);
-        }
+        winios_screen_size(&cw, &ch);
         if (cw <= 0 || ch <= 0) {
+            const char *envW = getenv("MADEIRA_SCREEN_W");
+            const char *envH = getenv("MADEIRA_SCREEN_H");
             cw = (envW && atoi(envW) > 0) ? atoi(envW) : 1280;
             ch = (envH && atoi(envH) > 0) ? atoi(envH) : 720;
         }
@@ -722,17 +720,26 @@ void machbox_madeira_set_screen_size(int32_t width, int32_t height) {
     winios_display_mode_changed(width, height);
 }
 
-static void mc_schedule_post_tap_probe(int32_t tapX, int32_t tapY) {
-    g_last_touch_up_time = CACurrentMediaTime();
-    static const double delays[3] = {0.08, 0.22, 0.42};
-    for (int i = 0; i < 3; i++) {
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delays[i] * NSEC_PER_SEC)),
-                       dispatch_get_main_queue(), ^{
-            if (wine_process_is_running() != 0) {
-                winios_pointer(tapX, tapY, 0x8001u /* MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE */, 0);
-            }
-        });
+void machbox_madeira_set_surface_frame(double win_x,
+                                       double win_y,
+                                       double win_w,
+                                       double win_h,
+                                       double game_x,
+                                       double game_y,
+                                       double game_w,
+                                       double game_h) {
+    if (win_w > 0.0 && win_h > 0.0) {
+        winios_set_compositor_frame(win_x, win_y, win_w, win_h);
     }
+    if (game_w > 0.0 && game_h > 0.0) {
+        winios_set_desktop_rect(game_x, game_y, game_w, game_h, 1);
+    }
+}
+
+static void mc_schedule_post_tap_probe(int32_t tapX, int32_t tapY) {
+    (void)tapX;
+    (void)tapY;
+    g_last_touch_up_time = CACurrentMediaTime();
 }
 
 void machbox_madeira_touch_event(int32_t kind, int32_t x, int32_t y) {
@@ -940,6 +947,9 @@ int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
         }
 
         setenv("MADEIRA_NLS_EXTRA", "1", 1);
+        if (!getenv("MADEIRA_CLICK_FOCUS")) {
+            setenv("MADEIRA_CLICK_FOCUS", "1", 0);
+        }
         if (cfg->shift_jis_locale) {
             setenv("MADEIRA_JAPANESE", "1", 1);
         } else {

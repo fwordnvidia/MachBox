@@ -11,6 +11,8 @@ FOUNDATION_EXPORT void MCAnimateSpring(NSTimeInterval duration,
                                        void (^ _Nullable completion)(BOOL finished));
 FOUNDATION_EXPORT void MCHapticImpact(UIImpactFeedbackStyle style);
 FOUNDATION_EXPORT void MCHapticSelection(void);
+FOUNDATION_EXPORT UIView *MCBuildKeyboardDismissAccessoryBar(UIResponder * _Nullable targetResponder);
+FOUNDATION_EXPORT void MCAttachKeyboardDismissAccessory(UITextField *textField);
 
 FOUNDATION_EXPORT NSString *const MCUpdateCheckDidFinishNotification;
 FOUNDATION_EXPORT NSString *MCCurrentAppVersion(void);

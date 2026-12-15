@@ -36,4 +36,11 @@ extern NSString *const MCGameKeyboardSetVisibleNotification;
 
 @end
 
+/// Zero-deadlock hard termination: starts a 300ms detached POSIX `_exit(0)` watchdog,
+/// performs fast async Save Vault flush / `.boot_ticket.json` cleanup, and calls `_exit(0)` (never `exit(0)`).
+FOUNDATION_EXPORT void MCHardExitWithCleanFlush(BOOL clearBootTicket,
+                                                NSString * _Nullable gameId,
+                                                NSString * _Nullable gameTitle,
+                                                NSString * _Nullable modeStr);
+
 NS_ASSUME_NONNULL_END

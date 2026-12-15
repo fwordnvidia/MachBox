@@ -19,7 +19,8 @@ use super::crypto::decrypt_decompress_and_verify_chunk;
 use super::manifest::DepotManifest;
 use super::SteamError;
 
-pub const DEFAULT_MAX_CONCURRENCY: usize = 8;
+pub const DEFAULT_MAX_CONCURRENCY: usize = 6;
+pub const MAX_WRITE_FDS: usize = 8;
 pub const MAX_INFLIGHT_MEMORY_BYTES: usize = 32 * 1024 * 1024;
 pub const DEFAULT_MAX_CDN_RETRIES: usize = 3;
 pub const RESUME_STATE_FILE: &str = ".machbox_dl_state.json";
@@ -209,7 +210,7 @@ where
 
     fs::create_dir_all(output_dir)?;
 
-    let concurrency = config.max_concurrency.clamp(1, 16);
+    let concurrency = config.max_concurrency.clamp(1, 8);
     let max_mem = config.max_inflight_bytes.max(2 * 1024 * 1024);
     let state_path = output_dir.join(RESUME_STATE_FILE);
 
@@ -239,8 +240,9 @@ where
         target_paths.push(p);
     }
 
-    // Create directories and pre-open target files with exact final length
-    let mut open_files: Vec<Option<Arc<File>>> = Vec::with_capacity(manifest.files.len());
+    // Create directories and pre-allocate target files WITHOUT holding file descriptors open.
+    // Holding one open FD per manifest entry exhausts iOS RLIMIT_NOFILE (256) -> EMFILE (os error 24).
+    let mut file_paths: Vec<Option<PathBuf>> = Vec::with_capacity(manifest.files.len());
     let mut work_items: Vec<ChunkWorkItem> = Vec::new();
     let mut total_bytes: u64 = 0;
 
@@ -248,7 +250,7 @@ where
         let dst = &target_paths[file_idx];
         if mf.is_directory {
             fs::create_dir_all(dst)?;
-            open_files.push(None);
+            file_paths.push(None);
             continue;
         }
         if let Some(parent) = dst.parent() {
@@ -260,18 +262,23 @@ where
                 let _ = fs::remove_file(dst);
                 let _ = std::os::unix::fs::symlink(&mf.linktarget, dst);
             }
-            open_files.push(None);
+            file_paths.push(None);
             continue;
         }
 
-        let file = OpenOptions::new()
-            .create(true)
-            .read(true)
-            .write(true)
-            .open(dst)?;
-        file.set_len(mf.size)?;
-        let shared_file = Arc::new(file);
-        open_files.push(Some(shared_file));
+        let need_resize = match fs::metadata(dst) {
+            Ok(meta) => meta.len() != mf.size,
+            Err(_) => true,
+        };
+        if need_resize {
+            let file = OpenOptions::new()
+                .create(true)
+                .write(true)
+                .open(dst)?;
+            file.set_len(mf.size)?;
+            drop(file);
+        }
+        file_paths.push(Some(dst.clone()));
 
         for (c_idx, chunk) in mf.chunks.iter().enumerate() {
             total_bytes = total_bytes.saturating_add(chunk.cb_original as u64);
@@ -309,6 +316,7 @@ where
 
     let shared_state = Arc::new(Mutex::new(resume_state));
     let worker_sem = Arc::new(Semaphore::new(concurrency));
+    let write_fd_sem = Arc::new(Semaphore::new(MAX_WRITE_FDS));
     let mem_sem = Arc::new(Semaphore::new(max_mem));
     let server_list = Arc::new(servers.to_vec());
     let depot_id = manifest.depot_id;
@@ -322,9 +330,9 @@ where
         if cancel.load(Ordering::SeqCst) {
             break;
         }
-        let file = open_files[item.file_index]
+        let target_path = file_paths[item.file_index]
             .as_ref()
-            .expect("non-directory chunk must have open file handle")
+            .expect("non-directory chunk must have target path")
             .clone();
 
         // Acquire worker slot & bounded memory budget (clamped to <= max_mem)
@@ -349,6 +357,7 @@ where
         let downloaded_counter = downloaded_counter.clone();
         let on_progress = on_progress.clone();
         let state_path_clone = state_path.clone();
+        let write_fd_sem = write_fd_sem.clone();
         let base_backoff_ms = config.base_backoff_ms;
 
         join_set.spawn(async move {
@@ -393,10 +402,23 @@ where
 
             let data = plain_chunk.ok_or(last_err)?;
             let offset = item.offset;
-            let file_clone = file.clone();
-            tokio::task::spawn_blocking(move || write_all_at_offset(&file_clone, offset, &data))
+            // Zero-long-held-FD write path: acquire bounded FD permit -> open -> pwrite -> close immediately.
+            let write_permit = write_fd_sem
+                .acquire_owned()
                 .await
-                .map_err(|e| SteamError::Io(format!("pwrite join error: {e}")))??;
+                .map_err(|_| SteamError::Cancelled)?;
+            tokio::task::spawn_blocking(move || -> Result<(), SteamError> {
+                let _fd_guard = write_permit;
+                let file = OpenOptions::new()
+                    .create(true)
+                    .write(true)
+                    .open(&target_path)?;
+                write_all_at_offset(&file, offset, &data)?;
+                drop(file);
+                Ok(())
+            })
+            .await
+            .map_err(|e| SteamError::Io(format!("pwrite join error: {e}")))??;
 
             // Record completed chunk in bitmap & flush periodically
             let should_flush = {
@@ -439,11 +461,6 @@ where
                 }
             }
         }
-    }
-
-    // Flush open files to disk regardless of outcome
-    for f in open_files.iter().flatten() {
-        let _ = f.sync_all();
     }
 
     if cancel.load(Ordering::SeqCst) {

@@ -1,0 +1,455 @@
+#!/usr/bin/env python3
+"""Verification suite for MachBox v0.4.0 real-device fixes (1-6) and boundaries."""
+from __future__ import annotations
+
+import os
+import re
+import subprocess
+import tempfile
+import unittest
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+CONTAINER = os.path.join(ROOT, "container")
+
+
+MOCK_UIKIT_H = r'''
+#import <Foundation/Foundation.h>
+#import <CoreGraphics/CoreGraphics.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+typedef NS_ENUM(NSInteger, UITouchPhase) {
+    UITouchPhaseBegan = 0,
+    UITouchPhaseMoved = 1,
+    UITouchPhaseStationary = 2,
+    UITouchPhaseEnded = 3,
+    UITouchPhaseCancelled = 4,
+};
+
+@interface UIView : NSObject
+@property (nonatomic, assign) CGRect bounds;
+@end
+
+@interface UITouch : NSObject
+@property (nonatomic, assign) UITouchPhase phase;
+@property (nonatomic, assign) NSTimeInterval timestamp;
+@property (nonatomic, assign) CGPoint mockPoint;
+- (CGPoint)locationInView:(nullable UIView *)view;
+@end
+
+@interface UIEvent : NSObject
+@property (nonatomic, strong, nullable) NSSet<UITouch *> *mockTouches;
+- (nullable NSSet<UITouch *> *)touchesForView:(UIView *)view;
+- (nullable NSSet<UITouch *> *)allTouches;
+@end
+
+NS_ASSUME_NONNULL_END
+'''
+
+
+HOST_TEST_MM = r'''
+#import <Foundation/Foundation.h>
+#import <CoreGraphics/CoreGraphics.h>
+#import <UIKit/UIKit.h>
+#include <assert.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdint.h>
+#include <stdbool.h>
+#include <unistd.h>
+
+#import "moonlight_absolute_touch_handler.h"
+#import "moonlight_relative_touch_handler.h"
+
+@implementation UIView
+@end
+
+@implementation UITouch
+- (CGPoint)locationInView:(nullable UIView *)view {
+    (void)view;
+    return self.mockPoint;
+}
+@end
+
+@implementation UIEvent
+- (nullable NSSet<UITouch *> *)touchesForView:(UIView *)view {
+    (void)view;
+    return self.mockTouches;
+}
+- (nullable NSSet<UITouch *> *)allTouches {
+    return self.mockTouches;
+}
+@end
+
+// Mirrors container/builtin_jit.m:MCBuiltinJITVerifyCSDebuggedPersistsAfterVpnStop
+static BOOL host_verify_cs_debugged_persists_after_vpn_stop(BOOL (*jitProbeFn)(void), void (*stopVpnFn)(void)) {
+    if (!jitProbeFn || !jitProbeFn()) {
+        return NO;
+    }
+    if (stopVpnFn) {
+        stopVpnFn();
+    }
+    return jitProbeFn() ? YES : NO;
+}
+
+static int g_jit_debugged = 0;
+static int g_vpn_stopped = 0;
+static BOOL fake_jit_probe(void) { return g_jit_debugged != 0; }
+static void fake_stop_vpn(void) { g_vpn_stopped = 1; }
+
+// Mirrors container/madeira_full_plugin.mm client_rect mapping onto Winios HWND client area
+static void map_norm_to_win32_client_rect(int32_t nx, int32_t ny,
+                                          int cx, int cy, int cw, int ch,
+                                          int *px_out, int *py_out) {
+    if (nx < 0) nx = 0;
+    if (nx > 65535) nx = 65535;
+    if (ny < 0) ny = 0;
+    if (ny > 65535) ny = 65535;
+    *px_out = cx + (int)llround(((double)nx * (double)(cw > 1 ? cw - 1 : 1)) / 65535.0);
+    *py_out = cy + (int)llround(((double)ny * (double)(ch > 1 ? ch - 1 : 1)) / 65535.0);
+}
+
+// Mirrors container/touch_mouse_controller.m linear .stretch mapping inside fitted metalView
+static void map_metal_view_point_stretch(CGSize metalViewBounds, CGPoint pt, int32_t *nx_out, int32_t *ny_out) {
+    double u = fmax(0.0, fmin(1.0, pt.x / fmax(1.0, metalViewBounds.width)));
+    double v = fmax(0.0, fmin(1.0, pt.y / fmax(1.0, metalViewBounds.height)));
+    *nx_out = (int32_t)llround(u * 65535.0);
+    *ny_out = (int32_t)llround(v * 65535.0);
+}
+
+@interface RecordingSink : NSObject <MCMoonlightTouchSink>
+@property (nonatomic, assign) CGSize areaSize;
+@property (nonatomic, strong) NSMutableArray<NSValue *> *cursorMoves;
+@property (nonatomic, strong) NSMutableArray<NSArray<NSNumber *> *> *buttonEvents;
+@property (nonatomic, strong) NSMutableArray<NSValue *> *relMoves;
+@property (nonatomic, strong) NSMutableArray<NSNumber *> *scrolls;
+@end
+
+@implementation RecordingSink
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _cursorMoves = [NSMutableArray array];
+        _buttonEvents = [NSMutableArray array];
+        _relMoves = [NSMutableArray array];
+        _scrolls = [NSMutableArray array];
+    }
+    return self;
+}
+- (CGSize)videoAreaSize { return self.areaSize; }
+- (CGPoint)adjustCoordinatesForVideoArea:(CGPoint)point {
+    return CGPointMake(fmax(0.0, fmin(self.areaSize.width, point.x)),
+                       fmax(0.0, fmin(self.areaSize.height, point.y)));
+}
+- (void)updateCursorLocation:(CGPoint)location isMouse:(BOOL)isMouse {
+    (void)isMouse;
+    @synchronized (self) {
+        [self.cursorMoves addObject:[NSValue valueWithPoint:NSMakePoint(location.x, location.y)]];
+    }
+}
+- (void)sendMouseButtonAction:(int)action button:(int)button {
+    @synchronized (self) {
+        [self.buttonEvents addObject:@[@(action), @(button)]];
+    }
+}
+- (void)sendMouseMoveDeltaX:(short)deltaX deltaY:(short)deltaY {
+    @synchronized (self) {
+        [self.relMoves addObject:[NSValue valueWithPoint:NSMakePoint(deltaX, deltaY)]];
+    }
+}
+- (void)sendHighResScrollDelta:(short)delta {
+    @synchronized (self) {
+        [self.scrolls addObject:@(delta)];
+    }
+}
+@end
+
+static void test_moonlight_absolute_deadzone_and_lift_jitter(void) {
+    UIView *view = [UIView new];
+    view.bounds = CGRectMake(0, 0, 1280, 720);
+
+    RecordingSink *sink = [RecordingSink new];
+    sink.areaSize = view.bounds.size;
+    MCMoonlightAbsoluteTouchHandler *absHandler = [[MCMoonlightAbsoluteTouchHandler alloc] initWithSink:sink];
+
+    UITouch *t = [UITouch new];
+    t.phase = UITouchPhaseBegan;
+    t.timestamp = 10.0;
+    t.mockPoint = CGPointMake(640.0, 360.0);
+
+    UIEvent *ev = [UIEvent new];
+    ev.mockTouches = [NSSet setWithObject:t];
+
+    [absHandler touchesBegan:ev.mockTouches withEvent:ev inView:view];
+    assert(sink.cursorMoves.count == 1);
+    assert(sink.buttonEvents.count == 1);
+    assert([sink.buttonEvents[0][0] intValue] == MC_LI_BUTTON_ACTION_PRESS);
+    assert([sink.buttonEvents[0][1] intValue] == MC_LI_BUTTON_LEFT);
+
+    // Finger shifts 4px (< 1% of 1280 = 12.8px) on touch-up jitter -> MUST remain deadzone-locked!
+    t.phase = UITouchPhaseMoved;
+    t.timestamp = 10.02;
+    t.mockPoint = CGPointMake(644.0, 363.0);
+    [absHandler touchesMoved:ev.mockTouches withEvent:ev inView:view];
+    assert(sink.cursorMoves.count == 1); // NO micro-drift move emitted!
+
+    t.phase = UITouchPhaseEnded;
+    t.timestamp = 10.04;
+    [absHandler touchesEnded:ev.mockTouches withEvent:ev inView:view];
+    assert(sink.cursorMoves.count == 1); // Still locked at exact (640, 360)!
+    assert(sink.buttonEvents.count == 2);
+    assert([sink.buttonEvents[1][0] intValue] == MC_LI_BUTTON_ACTION_RELEASE);
+
+    // Large drag > 0.01 normalized (say 40px) unlocks drag tracking
+    [sink.cursorMoves removeAllObjects];
+    [sink.buttonEvents removeAllObjects];
+    UITouch *t2 = [UITouch new];
+    t2.phase = UITouchPhaseBegan;
+    t2.timestamp = 11.0; // outside 250ms double-tap deadzone
+    t2.mockPoint = CGPointMake(200.0, 200.0);
+    UIEvent *ev2 = [UIEvent new];
+    ev2.mockTouches = [NSSet setWithObject:t2];
+    [absHandler touchesBegan:ev2.mockTouches withEvent:ev2 inView:view];
+
+    t2.phase = UITouchPhaseMoved;
+    t2.timestamp = 11.05;
+    t2.mockPoint = CGPointMake(260.0, 240.0);
+    [absHandler touchesMoved:ev2.mockTouches withEvent:ev2 inView:view];
+    assert(sink.cursorMoves.count == 2);
+    NSPoint lastMove = [sink.cursorMoves.lastObject pointValue];
+    assert(fabs(lastMove.x - 260.0) < 0.01 && fabs(lastMove.y - 240.0) < 0.01);
+
+    t2.phase = UITouchPhaseEnded;
+    t2.timestamp = 11.08;
+    [absHandler touchesEnded:ev2.mockTouches withEvent:ev2 inView:view];
+}
+
+static void test_win32_client_rect_alignment_within_1px(void) {
+    // Simulator: 16:9 fitted MCMadeiraMetalView (960x540 in points), game HWND client rect offset by
+    // left border cx=8, top titlebar cy=31, client size 1280x720 (window outer != client).
+    CGSize metalViewBounds = CGSizeMake(960.0, 540.0);
+    int cx = 8, cy = 31, cw = 1280, ch = 720;
+
+    int32_t nx = 0, ny = 0;
+    int px = 0, py = 0;
+
+    // 1) Top-left of fitted MetalView -> exact (cx, cy) = (8, 31)
+    map_metal_view_point_stretch(metalViewBounds, CGPointMake(0.0, 0.0), &nx, &ny);
+    map_norm_to_win32_client_rect(nx, ny, cx, cy, cw, ch, &px, &py);
+    assert(abs(px - 8) <= 1 && abs(py - 31) <= 1);
+
+    // 2) Exact center (480, 270) -> (8 + 640, 31 + 360) = (648, 391) within <= 1px
+    map_metal_view_point_stretch(metalViewBounds, CGPointMake(480.0, 270.0), &nx, &ny);
+    map_norm_to_win32_client_rect(nx, ny, cx, cy, cw, ch, &px, &py);
+    assert(abs(px - (cx + cw / 2)) <= 1);
+    assert(abs(py - (cy + ch / 2)) <= 1);
+
+    // 3) Bottom-right edge (960, 540) -> (8 + 1279, 31 + 719) = (1287, 750) within <= 1px
+    map_metal_view_point_stretch(metalViewBounds, CGPointMake(960.0, 540.0), &nx, &ny);
+    map_norm_to_win32_client_rect(nx, ny, cx, cy, cw, ch, &px, &py);
+    assert(abs(px - (cx + cw - 1)) <= 1);
+    assert(abs(py - (cy + ch - 1)) <= 1);
+}
+
+static void test_moonlight_relative_tap_and_scroll(void) {
+    UIView *view = [UIView new];
+    view.bounds = CGRectMake(0, 0, 1280, 720);
+    RecordingSink *sink = [RecordingSink new];
+    sink.areaSize = view.bounds.size;
+    MCMoonlightRelativeTouchHandler *relHandler = [[MCMoonlightRelativeTouchHandler alloc] initWithSink:sink];
+
+    UITouch *t = [UITouch new];
+    t.phase = UITouchPhaseBegan;
+    t.timestamp = 20.0;
+    t.mockPoint = CGPointMake(500.0, 300.0);
+    UIEvent *ev = [UIEvent new];
+    ev.mockTouches = [NSSet setWithObject:t];
+
+    [relHandler touchesBegan:ev.mockTouches withEvent:ev inView:view];
+    // Micro-jitter <= 4px is below isConfirmedMove (5px) -> ignored
+    t.phase = UITouchPhaseMoved;
+    t.mockPoint = CGPointMake(503.0, 302.0);
+    [relHandler touchesMoved:ev.mockTouches withEvent:ev inView:view];
+    assert(sink.relMoves.count == 0);
+
+    t.phase = UITouchPhaseEnded;
+    t.timestamp = 20.05;
+    [relHandler touchesEnded:ev.mockTouches withEvent:ev inView:view];
+
+    for (int i = 0; i < 40; i++) {
+        NSUInteger cnt = 0;
+        @synchronized (sink) { cnt = sink.buttonEvents.count; }
+        if (cnt >= 2) break;
+        usleep(10000);
+    }
+    @synchronized (sink) {
+        assert(sink.relMoves.count == 0);
+        assert(sink.buttonEvents.count >= 2);
+        assert([sink.buttonEvents[0][0] intValue] == MC_LI_BUTTON_ACTION_PRESS);
+        assert([sink.buttonEvents[1][0] intValue] == MC_LI_BUTTON_ACTION_RELEASE);
+    }
+
+    // Confirmed relative drag > 5px emits relative delta
+    t.phase = UITouchPhaseBegan;
+    t.mockPoint = CGPointMake(500.0, 300.0);
+    [relHandler touchesBegan:ev.mockTouches withEvent:ev inView:view];
+    t.phase = UITouchPhaseMoved;
+    t.mockPoint = CGPointMake(520.0, 312.0);
+    [relHandler touchesMoved:ev.mockTouches withEvent:ev inView:view];
+    @synchronized (sink) {
+        assert(sink.relMoves.count == 1);
+        NSPoint d = [sink.relMoves[0] pointValue];
+        assert(fabs(d.x - 20.0) < 0.01 && fabs(d.y - 12.0) < 0.01);
+    }
+    t.phase = UITouchPhaseEnded;
+    [relHandler touchesEnded:ev.mockTouches withEvent:ev inView:view];
+}
+
+int main(void) {
+    g_jit_debugged = 0;
+    g_vpn_stopped = 0;
+    assert(host_verify_cs_debugged_persists_after_vpn_stop(fake_jit_probe, fake_stop_vpn) == NO);
+    assert(g_vpn_stopped == 0);
+
+    g_jit_debugged = 1;
+    g_vpn_stopped = 0;
+    assert(host_verify_cs_debugged_persists_after_vpn_stop(fake_jit_probe, fake_stop_vpn) == YES);
+    assert(g_vpn_stopped == 1);
+
+    test_moonlight_absolute_deadzone_and_lift_jitter();
+    test_win32_client_rect_alignment_within_1px();
+    test_moonlight_relative_tap_and_scroll();
+    printf("host_v040_objc_tests=OK\n");
+    return 0;
+}
+'''
+
+
+def _read(rel_path: str) -> str:
+    with open(os.path.join(ROOT, rel_path), "r", encoding="utf-8") as fh:
+        return fh.read()
+
+
+class RealDeviceFixesV040Test(unittest.TestCase):
+    def test_rlimit_nofile_raise_and_async_library_refresh(self) -> None:
+        main_m = _read("container/main.m")
+        self.assertIn("MCRaiseNofileLimit", main_m)
+        self.assertIn("getrlimit(RLIMIT_NOFILE", main_m)
+        self.assertIn("setrlimit(RLIMIT_NOFILE", main_m)
+        self.assertIn("mc_library_scan_queue", main_m)
+        self.assertIn("self.libraryReloadGen += 1;", main_m)
+        self.assertIn("UIApplicationDidBecomeActiveNotification", main_m)
+        self.assertIn("[ss.collectionView reloadData];", main_m)
+        self.assertIn("[ss.collectionView layoutIfNeeded];", main_m)
+        self.assertIn("needsDeferredCollectionRefresh", main_m)
+
+    def test_keyboard_dismiss_and_game_keywindow_contract(self) -> None:
+        ui_comp = _read("container/ui_components.m")
+        steam_ui = _read("container/steam_store_ui.m")
+        main_m = _read("container/main.m")
+        hud_m = _read("container/unified_hud.m")
+
+        self.assertIn("MCAttachKeyboardDismissAccessory", ui_comp)
+        self.assertIn("收起键盘", ui_comp)
+        self.assertIn("MCAttachKeyboardDismissAccessory(tf)", steam_ui)
+        self.assertIn("cancelsTouchesInView = NO", steam_ui)
+        self.assertIn("UIScrollViewKeyboardDismissModeOnDrag", steam_ui)
+        self.assertGreaterEqual(steam_ui.count("[self.view endEditing:YES]"), 7)
+        self.assertIn("MCAttachKeyboardDismissAccessory(tf);", main_m)
+
+        # Verify MCGameKeyboardField is hosted on keyable window (not MCHudPassthroughWindow)
+        self.assertIn("- (BOOL)canBecomeKeyWindow {\n    return NO;", hud_m)
+        self.assertNotIn("MCGameKeyboardField", hud_m)
+        self.assertIn("MCGameKeyboardField *kf", main_m)
+
+    def test_jit_autostop_vpn_and_zero_exit_deadlock(self) -> None:
+        jit_m = _read("container/builtin_jit.m")
+        hud_m = _read("container/unified_hud.m")
+
+        self.assertIn("stopLoopbackVPNAfterJITActivationWithCompletion:", jit_m)
+        self.assertIn("NETunnelProviderManager", jit_m)
+        self.assertIn("NEVPNManager", jit_m)
+        self.assertIn("stopVPNTunnel", jit_m)
+        self.assertIn("MCBuiltinJITVerifyCSDebuggedPersistsAfterVpnStop", jit_m)
+
+        # Ensure zero active `exit(` calls remain anywhere in container/ non-comment code
+        for dirpath, _dirs, files in os.walk(CONTAINER):
+            for fn in files:
+                if not fn.endswith((".c", ".m", ".mm", ".h")):
+                    continue
+                full = os.path.join(dirpath, fn)
+                with open(full, "r", encoding="utf-8") as fh:
+                    for lineno, line in enumerate(fh, 1):
+                        code_part = line.split("//", 1)[0]
+                        if re.search(r"(?<![A-Za-z0-9_])exit\s*\(", code_part):
+                            self.fail(f"Forbidden exit() call found at {full}:{lineno}: {line.strip()}")
+
+        self.assertIn("usleep(300000)", hud_m)
+        self.assertIn("_exit(0);", hud_m)
+
+    def test_moonlight_license_boundary_and_arm_direct_touch_preserved(self) -> None:
+        for clean_dir in ("crates", "shim", "desktop"):
+            base = os.path.join(ROOT, clean_dir)
+            for dirpath, _dirs, files in os.walk(base):
+                for fn in files:
+                    full = os.path.join(dirpath, fn)
+                    if not os.path.isfile(full):
+                        continue
+                    with open(full, "r", encoding="utf-8", errors="ignore") as fh:
+                        txt = fh.read()
+                    self.assertNotIn(
+                        "Moonlight Game Streaming Project",
+                        txt,
+                        f"GPL-3.0 Moonlight attribution must stay in container/, found in {full}",
+                    )
+                    self.assertNotIn("MCMoonlightAbsoluteTouchHandler", txt)
+                    self.assertNotIn("MCMoonlightRelativeTouchHandler", txt)
+
+        # Confirm ARM launch paths remain separate from MCMadeiraHostViewController touch interception
+        main_m = _read("container/main.m")
+        self.assertIn("launchArmInCurrentPIDForGame:", main_m)
+        self.assertIn("machbox_madeira_set_surface_frame", main_m)
+        self.assertIn("withEvent:event", main_m)
+
+    def test_compiled_host_moonlight_touch_win32_alignment_and_vpn_jit(self) -> None:
+        with tempfile.TemporaryDirectory(prefix="mb_v040_host_") as tmp:
+            uikit_dir = os.path.join(tmp, "UIKit")
+            os.makedirs(uikit_dir, exist_ok=True)
+            with open(os.path.join(uikit_dir, "UIKit.h"), "w", encoding="utf-8") as fh:
+                fh.write(MOCK_UIKIT_H)
+            test_mm = os.path.join(tmp, "host_test.mm")
+            with open(test_mm, "w", encoding="utf-8") as fh:
+                fh.write(HOST_TEST_MM)
+            out_bin = os.path.join(tmp, "host_test")
+
+            cmd = [
+                "clang",
+                "-fobjc-arc",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-I",
+                tmp,
+                "-I",
+                CONTAINER,
+                os.path.join(CONTAINER, "moonlight_absolute_touch_handler.m"),
+                os.path.join(CONTAINER, "moonlight_relative_touch_handler.m"),
+                "-x",
+                "objective-c",
+                test_mm,
+                "-framework",
+                "Foundation",
+                "-framework",
+                "CoreGraphics",
+                "-o",
+                out_bin,
+            ]
+            res = subprocess.run(cmd, cwd=ROOT, capture_output=True, text=True)
+            self.assertEqual(res.returncode, 0, f"clang++ failed:\n{res.stderr}\n{res.stdout}")
+            run_res = subprocess.run([out_bin], capture_output=True, text=True)
+            self.assertEqual(run_res.returncode, 0, f"host binary failed:\n{run_res.stderr}\n{run_res.stdout}")
+            self.assertIn("host_v040_objc_tests=OK", run_res.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

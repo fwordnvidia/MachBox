@@ -20,7 +20,7 @@ use crate::save_vault;
 use crate::stage;
 use crate::steam;
 use crate::steam::auth::{self, CredentialsLoginRequest, HttpAuthApiTransport, SteamSession};
-use crate::steam::cm::{HttpCdnTransport, LiveSteamCmBackend, SteamBackend};
+use crate::steam::cm::{acquire_shared_cm_backend, HttpCdnTransport, SteamBackend};
 use crate::steam::downloader::{download_depot_manifest, DownloadConfig};
 use crate::steam::planner::{self, InstallPlan};
 use crate::steam::store::{self, HttpStoreTransport};
@@ -453,13 +453,13 @@ pub unsafe extern "C" fn machbox_steam_plan_install_json(
         let session: SteamSession =
             serde_json::from_str(&sess_str).map_err(|e| format!("invalid session_json: {e}"))?;
         let rt = steam::shared_runtime().map_err(|e| e.to_string())?;
-        let backend = LiveSteamCmBackend::new(session).map_err(|e| e.to_string())?;
+        let backend = acquire_shared_cm_backend(session).map_err(|e| e.to_string())?;
         let cdn = HttpCdnTransport::new().map_err(|e| e.to_string())?;
         let guard = steam::TaskRegistrationGuard::new(0);
         let plan = rt
             .block_on(planner::plan_install(
                 app_id,
-                &backend,
+                backend.as_ref(),
                 &cdn,
                 guard.cancel_flag(),
             ))
@@ -467,6 +467,11 @@ pub unsafe extern "C" fn machbox_steam_plan_install_json(
         let mut val = serde_json::to_value(&plan).map_err(|e| e.to_string())?;
         if let Some(obj) = val.as_object_mut() {
             obj.insert("ok".to_string(), serde_json::Value::Bool(true));
+            if let Some(updated) = backend.take_refreshed_session() {
+                if let Ok(sv) = serde_json::to_value(updated) {
+                    obj.insert("updated_session".to_string(), sv);
+                }
+            }
         }
         Ok(val)
     })
@@ -493,7 +498,7 @@ pub unsafe extern "C" fn machbox_steam_download_depot_json(
         let req: SteamDownloadRequest = serde_json::from_str(&raw)
             .map_err(|e| (MACHBOX_ERR_OPERATION_FAILED, format!("invalid request_json: {e}")))?;
         let rt = steam::shared_runtime().map_err(|e| (e.ffi_code(), e.to_string()))?;
-        let backend = LiveSteamCmBackend::new(req.session)
+        let backend = acquire_shared_cm_backend(req.session)
             .map_err(|e| (e.ffi_code(), e.to_string()))?;
         let cdn = Arc::new(HttpCdnTransport::new().map_err(|e| (e.ffi_code(), e.to_string()))?);
         let task_guard = steam::TaskRegistrationGuard::new(task_id);
@@ -512,7 +517,7 @@ pub unsafe extern "C" fn machbox_steam_download_depot_json(
                     key_app_id,
                     req.depot_id,
                     &servers,
-                    &backend,
+                    backend.as_ref(),
                     cdn.as_ref(),
                 )
                 .await;

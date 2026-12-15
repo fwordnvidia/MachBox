@@ -332,6 +332,31 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     [self buildAuthViewIn:body accent:accent];
     [self buildStoreViewIn:body accent:accent];
     self.storeContainer.hidden = YES;
+
+    UITapGestureRecognizer *dismissTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(dismissKeyboardTap:)];
+    dismissTap.cancelsTouchesInView = NO;
+    dismissTap.delaysTouchesBegan = NO;
+    dismissTap.delaysTouchesEnded = NO;
+    dismissTap.delegate = self;
+    [self.view addGestureRecognizer:dismissTap];
+}
+
+- (void)dismissKeyboardTap:(UITapGestureRecognizer *)gr {
+    if (gr.state == UIGestureRecognizerStateEnded) {
+        [self.view endEditing:YES];
+    }
+}
+
+- (BOOL)gestureRecognizer:(UIGestureRecognizer *)gestureRecognizer shouldReceiveTouch:(UITouch *)touch {
+    (void)gestureRecognizer;
+    UIView *v = touch.view;
+    while (v && v != self.view) {
+        if ([v isKindOfClass:UITextField.class] || [v isKindOfClass:UITextView.class]) {
+            return NO;
+        }
+        v = v.superview;
+    }
+    return YES;
 }
 
 - (UITextField *)makeStyledFieldWithPlaceholder:(NSString *)ph secure:(BOOL)secure {
@@ -353,6 +378,7 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     tf.leftView = pad;
     tf.leftViewMode = UITextFieldViewModeAlways;
     tf.delegate = self;
+    MCAttachKeyboardDismissAccessory(tf);
     [tf.heightAnchor constraintEqualToConstant:32].active = YES;
     return tf;
 }
@@ -740,6 +766,9 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
                     NSString *acct = [merged[@"account_name"] description];
                     if (!acct.length) acct = [merged[@"steam_id"] description] ?: @"Steam User";
                     self.accountStatusLabel.text = [NSString stringWithFormat:MCLoc(@"已登录: %@", @"Signed In: %@"), acct];
+                    if (self.allOwnedApps.count == 0) {
+                        [self fetchOwnedApps];
+                    }
                 }
             });
         });
@@ -934,6 +963,7 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
 }
 
 - (void)logoutTapped {
+    [self.view endEditing:YES];
     [self.qrPollTimer invalidate];
     self.qrPollTimer = nil;
     MCKeychainClearSteamSession();
@@ -946,6 +976,7 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
 }
 
 - (void)closeTapped {
+    [self.view endEditing:YES];
     if (self.isDownloading) {
         [self cancelDownloadTapped];
     }
@@ -987,14 +1018,17 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
 }
 
 - (void)scrollListPageUp {
+    [self.view endEditing:YES];
     [self scrollListPageByFraction:-0.75];
 }
 
 - (void)scrollListPageDown {
+    [self.view endEditing:YES];
     [self scrollListPageByFraction:0.75];
 }
 
 - (void)storeModeChanged:(UISegmentedControl *)seg {
+    [self.view endEditing:YES];
     if (seg.selectedSegmentIndex == 0 && self.activeSession) {
         if (self.allOwnedApps.count > 0) {
             self.appResults = [self filteredOwnedAppsForQuery:self.searchField.text ?: @""];
@@ -1184,9 +1218,33 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSDictionary *plan = mc_parse_rust_json(machbox_steam_plan_install_json(appId, sessJSON.UTF8String));
         dispatch_async(dispatch_get_main_queue(), ^{
+            NSDictionary *upd = [plan[@"updated_session"] isKindOfClass:NSDictionary.class] ? plan[@"updated_session"] : nil;
+            if (upd.count) {
+                NSMutableDictionary *merged = [upd mutableCopy];
+                NSString *newAcct = [merged[@"account_name"] isKindOfClass:NSString.class] ? merged[@"account_name"] : @"";
+                NSString *curAcct = [self.activeSession[@"account_name"] isKindOfClass:NSString.class] ? self.activeSession[@"account_name"] : @"";
+                if (!newAcct.length && curAcct.length) {
+                    merged[@"account_name"] = curAcct;
+                }
+                self.activeSession = merged;
+                sMCRecentSteamSession = merged;
+                NSData *ud = [NSJSONSerialization dataWithJSONObject:merged options:0 error:nil];
+                if (ud.length) {
+                    NSString *jsonStr = [[NSString alloc] initWithData:ud encoding:NSUTF8StringEncoding];
+                    if (jsonStr.length) MCKeychainSaveSteamSessionJSON(jsonStr);
+                }
+            }
             if (![plan[@"ok"] boolValue]) {
                 self.planBadgeChip = self.planBadgeChip;
-                self.planDetailsLabel.text = plan[@"error"] ?: MCLoc(@"预检失败", @"Pre-flight failed");
+                NSString *err = [plan[@"error"] isKindOfClass:NSString.class] ? plan[@"error"] : nil;
+                self.planDetailsLabel.text = err ?: MCLoc(@"预检失败", @"Pre-flight failed");
+                if (err.length && ([err rangeOfString:@"revoked" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                                   [err rangeOfString:@"refresh_token has expired" options:NSCaseInsensitiveSearch].location != NSNotFound)) {
+                    [self logoutTapped];
+                    [self showAlert:MCLoc(@"Steam 登录凭证已失效", @"Steam Session Expired")
+                            message:MCLoc(@"你的 Steam 刷新令牌已被吊销或过期，已清除本地凭据，请重新扫码或输入账号密码登录。",
+                                          @"Your Steam refresh token was revoked or expired. Local session cleared; please sign in again.")];
+                }
                 return;
             }
             self.pendingPlan = plan;
@@ -1320,6 +1378,7 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
 #pragma mark - Streaming Download + Staging + New Inode Signing
 
 - (void)startDownloadTapped {
+    [self.view endEditing:YES];
     if (!self.pendingPlan || !self.activeSession || self.isDownloading) return;
     uint32_t appId = [self.pendingPlan[@"app_id"] isKindOfClass:NSNumber.class] ? [self.pendingPlan[@"app_id"] unsignedIntValue] : 0;
     uint32_t depotId = [self.pendingPlan[@"selected_depot_id"] isKindOfClass:NSNumber.class] ? [self.pendingPlan[@"selected_depot_id"] unsignedIntValue] : 0;
@@ -1423,6 +1482,7 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
 }
 
 - (void)cancelDownloadTapped {
+    [self.view endEditing:YES];
     if (self.isDownloading && self.activeDownloadTaskId != 0) {
         machbox_steam_cancel_task(self.activeDownloadTaskId);
     }
@@ -1485,7 +1545,10 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
         UIAlertController *a = [UIAlertController alertControllerWithTitle:MCLoc(@"输入 .p12 证书密码", @"Enter .p12 Password")
                                                                    message:[NSString stringWithFormat:MCLoc(@"请输入 %@ 的导出密码", @"Enter export password for %@"), filename]
                                                             preferredStyle:UIAlertControllerStyleAlert];
-        [a addTextFieldWithConfigurationHandler:^(UITextField *tf) { tf.secureTextEntry = YES; }];
+        [a addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+            tf.secureTextEntry = YES;
+            MCAttachKeyboardDismissAccessory(tf);
+        }];
         [a addAction:[UIAlertAction actionWithTitle:MCLoc(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
         [a addAction:[UIAlertAction actionWithTitle:MCLoc(@"确定", @"OK") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *act) {
             [self importP12Data:data filename:filename password:a.textFields.firstObject.text ?: @""];
@@ -1532,6 +1595,7 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
 }
 
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
+    [self.view endEditing:YES];
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (indexPath.row >= (NSInteger)self.appResults.count) return;
     self.tableFocusRow = indexPath.row;
@@ -1595,6 +1659,7 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
 }
 
 - (void)showAlert:(NSString *)title message:(NSString *)msg {
+    [self.view endEditing:YES];
     UIAlertController *a = [UIAlertController alertControllerWithTitle:title message:msg preferredStyle:UIAlertControllerStyleAlert];
     [a addAction:[UIAlertAction actionWithTitle:MCLoc(@"好", @"OK") style:UIAlertActionStyleCancel handler:nil]];
     [self presentViewController:a animated:YES completion:nil];

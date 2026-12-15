@@ -9,6 +9,8 @@
 #import <mach/mach.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
+#include <limits.h>
+#include <sys/resource.h>
 #import <stdlib.h>
 #import <stdio.h>
 #import <string.h>
@@ -752,6 +754,8 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
 @property (nonatomic) NSInteger selectedIndex;
 @property (nonatomic) CGSize lastLayoutSize;
 @property (nonatomic) CGSize lastSafeLayoutSize;
+@property (nonatomic) NSUInteger libraryReloadGen;
+@property (nonatomic) BOOL needsDeferredCollectionRefresh;
 @end
 
 @implementation MCLibraryViewController
@@ -807,6 +811,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     [nc addObserver:self selector:@selector(onControllerDidChange:) name:MCInputDeviceStateDidChangeNotification object:nil];
     [nc addObserver:self selector:@selector(onControllerDidChange:) name:GCControllerDidConnectNotification object:nil];
     [nc addObserver:self selector:@selector(onControllerDidChange:) name:GCControllerDidDisconnectNotification object:nil];
+    [nc addObserver:self selector:@selector(onLibraryAsyncUpdate:) name:UIApplicationDidBecomeActiveNotification object:nil];
 
     [NSFileManager.defaultManager createDirectoryAtPath:MCGamesDir() withIntermediateDirectories:YES attributes:nil error:nil];
     [[MCGamepadNavigator shared] start];
@@ -1516,6 +1521,19 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
         self.lastLayoutSize = boundsSz;
         self.lastSafeLayoutSize = safeSz;
         [self updateCollectionLayoutMetrics];
+        if (!self.needsDeferredCollectionRefresh) {
+            self.needsDeferredCollectionRefresh = YES;
+            __weak typeof(self) weakSelf = self;
+            dispatch_async(dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) ss = weakSelf;
+                if (!ss) return;
+                ss.needsDeferredCollectionRefresh = NO;
+                [ss applyViewModeLayoutAnimated:NO];
+                [ss.collectionView reloadData];
+                [ss.collectionView layoutIfNeeded];
+                [ss refreshAllFocusRingsAnimated:NO];
+            });
+        }
     }
 }
 
@@ -2133,51 +2151,93 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     };
 }
 
+static dispatch_queue_t mc_library_scan_queue(void) {
+    static dispatch_queue_t q;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        q = dispatch_queue_create("com.machbox.library.scan", DISPATCH_QUEUE_SERIAL);
+    });
+    return q;
+}
+
 - (void)reloadLibrary {
-    [self.games removeAllObjects];
+    self.libraryReloadGen += 1;
+    NSUInteger gen = self.libraryReloadGen;
+    NSString *hostTeam = [self.hostTeam copy] ?: @"";
+    NSString *prevSelectedId = (self.selectedIndex >= 0 && self.selectedIndex < (NSInteger)self.games.count)
+        ? [self.games[(NSUInteger)self.selectedIndex].gameId copy]
+        : nil;
 
-    NSFileManager *fm = NSFileManager.defaultManager;
-    NSString *root = MCGamesDir();
-    NSArray *items = [[fm contentsOfDirectoryAtPath:root error:nil] sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
-    NSUInteger decodedIconCount = 0;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(mc_library_scan_queue(), ^{
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSString *root = MCGamesDir();
+        [fm createDirectoryAtPath:root withIntermediateDirectories:YES attributes:nil error:nil];
+        NSArray *items = [[fm contentsOfDirectoryAtPath:root error:nil] sortedArrayUsingSelector:@selector(localizedStandardCompare:)];
+        NSMutableArray<MCGameEntry *> *scanned = [NSMutableArray arrayWithCapacity:items.count];
+        NSUInteger decodedIconCount = 0;
 
-    for (NSString *sub in items) {
-        NSString *dir = [root stringByAppendingPathComponent:sub];
-        NSString *mp = [dir stringByAppendingPathComponent:@"game_manifest.json"];
-        if (![fm fileExistsAtPath:mp]) mp = [dir stringByAppendingPathComponent:@"manifest.json"];
-        NSData *md = [NSData dataWithContentsOfFile:mp];
-        if (!md) continue;
-        NSDictionary *m = [NSJSONSerialization JSONObjectWithData:md options:0 error:nil];
-        if (![m isKindOfClass:NSDictionary.class]) continue;
+        for (NSString *sub in items) {
+            NSString *dir = [root stringByAppendingPathComponent:sub];
+            NSString *mp = [dir stringByAppendingPathComponent:@"game_manifest.json"];
+            if (![fm fileExistsAtPath:mp]) mp = [dir stringByAppendingPathComponent:@"manifest.json"];
+            NSData *md = [NSData dataWithContentsOfFile:mp];
+            if (!md) continue;
+            NSDictionary *m = [NSJSONSerialization JSONObjectWithData:md options:0 error:nil];
+            if (![m isKindOfClass:NSDictionary.class]) continue;
 
-        MCGameEntry *e = [MCGameEntry new];
-        e.gameId = [m[@"id"] isKindOfClass:NSString.class] ? m[@"id"] : sub;
-        e.dirPath = dir;
-        e.manifest = m;
+            MCGameEntry *e = [MCGameEntry new];
+            e.gameId = [m[@"id"] isKindOfClass:NSString.class] ? m[@"id"] : sub;
+            e.dirPath = dir;
+            e.manifest = m;
 
-        NSString *dylibRel = [m[@"dylib_rel"] isKindOfClass:NSString.class] ? m[@"dylib_rel"] : nil;
-        NSString *dylibPath = dylibRel ? [dir stringByAppendingPathComponent:dylibRel] : nil;
-        char tbuf[64] = "";
-        e.signedTeam = (dylibPath && mc_read_macho_team(dylibPath.fileSystemRepresentation, tbuf, sizeof tbuf) == 0) ? @(tbuf) : @"";
-        if (m[@"requires_p12_signing"] != nil && ![m[@"requires_p12_signing"] boolValue]) {
-            e.needsResign = NO;
-        } else {
-            e.needsResign = self.hostTeam.length > 0 && ![e.signedTeam isEqualToString:self.hostTeam];
+            NSString *dylibRel = [m[@"dylib_rel"] isKindOfClass:NSString.class] ? m[@"dylib_rel"] : nil;
+            NSString *dylibPath = dylibRel ? [dir stringByAppendingPathComponent:dylibRel] : nil;
+            char tbuf[64] = "";
+            e.signedTeam = (dylibPath && mc_read_macho_team(dylibPath.fileSystemRepresentation, tbuf, sizeof tbuf) == 0) ? @(tbuf) : @"";
+            if (m[@"requires_p12_signing"] != nil && ![m[@"requires_p12_signing"] boolValue]) {
+                e.needsResign = NO;
+            } else {
+                e.needsResign = hostTeam.length > 0 && ![e.signedTeam isEqualToString:hostTeam];
+            }
+            e.artwork = MCLoadArtworkForGame(dir, m);
+            if (!e.artwork.isSynthesized) decodedIconCount++;
+            [scanned addObject:e];
         }
-        e.artwork = MCLoadArtworkForGame(dir, m);
-        if (!e.artwork.isSynthesized) decodedIconCount++;
-        [self.games addObject:e];
-    }
 
-    if (self.games.count == 0) {
-        self.selectedIndex = 0;
-    } else if (self.selectedIndex >= (NSInteger)self.games.count) {
-        self.selectedIndex = (NSInteger)self.games.count - 1;
-    }
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) ss = weakSelf;
+            if (!ss || ss.libraryReloadGen != gen) return;
 
-    [self updateStatusUI];
-    [self applyViewModeLayoutAnimated:NO];
-    NSLog(@"MC library loaded %lu games (icons=%lu)", (unsigned long)self.games.count, (unsigned long)decodedIconCount);
+            [ss.games setArray:scanned];
+            NSInteger restoredIdx = ss.selectedIndex;
+            if (prevSelectedId.length > 0) {
+                for (NSUInteger i = 0; i < ss.games.count; i++) {
+                    if ([ss.games[i].gameId isEqualToString:prevSelectedId]) {
+                        restoredIdx = (NSInteger)i;
+                        break;
+                    }
+                }
+            }
+            if (ss.games.count == 0) {
+                ss.selectedIndex = 0;
+            } else if (restoredIdx < 0) {
+                ss.selectedIndex = 0;
+            } else if (restoredIdx >= (NSInteger)ss.games.count) {
+                ss.selectedIndex = (NSInteger)ss.games.count - 1;
+            } else {
+                ss.selectedIndex = restoredIdx;
+            }
+
+            [ss updateStatusUI];
+            [ss applyViewModeLayoutAnimated:NO];
+            [ss.flowLayout invalidateLayout];
+            [ss.collectionView reloadData];
+            [ss.collectionView layoutIfNeeded];
+            [ss refreshAllFocusRingsAnimated:NO];
+            NSLog(@"MC library loaded %lu games (icons=%lu)", (unsigned long)ss.games.count, (unsigned long)decodedIconCount);
+        });
+    });
 }
 
 #pragma mark - UICollectionViewDataSource & Delegate
@@ -2808,6 +2868,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
         [a addTextFieldWithConfigurationHandler:^(UITextField *tf) {
             tf.secureTextEntry = YES;
             tf.placeholder = MCLoc(@"证书密码", @"Certificate Password");
+            MCAttachKeyboardDismissAccessory(tf);
         }];
         [a addAction:[UIAlertAction actionWithTitle:MCLoc(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
         [a addAction:[UIAlertAction actionWithTitle:MCLoc(@"确定", @"OK") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *act) {
@@ -3087,7 +3148,7 @@ static void MCPopulateBootTicketInMemory(MCGameEntry *g,
                                            style:UIAlertActionStyleDestructive
                                          handler:^(__unused UIAlertAction *act) {
         MCCloudTriggerActiveGamePushIfNeeded("coldBootArmedExit");
-        exit(0);
+        MCHardExitWithCleanFlush(NO, g.gameId, title, modeStr);
     }]];
     [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"稍后手动重启", @"I'll Reopen Manually")
                                            style:UIAlertActionStyleCancel
@@ -4725,6 +4786,18 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
         self.metalView.bounds = targetBounds;
         self.metalView.center = targetCenter;
     }
+    if (gMadeiraHandle) {
+        typedef void (*set_surface_frame_fn_t)(double, double, double, double, double, double, double, double);
+        set_surface_frame_fn_t sfFn = (set_surface_frame_fn_t)dlsym(gMadeiraHandle, "machbox_madeira_set_surface_frame");
+        if (sfFn) {
+            CGRect winRect = self.view.window
+                ? [self.view convertRect:self.view.bounds toView:self.view.window]
+                : self.view.bounds;
+            sfFn((double)winRect.origin.x, (double)winRect.origin.y,
+                 (double)winRect.size.width, (double)winRect.size.height,
+                 (double)vpX, (double)vpY, (double)vpW, (double)vpH);
+        }
+    }
     if (!CGRectEqualToRect(self.lastLoggedContainerBounds, self.view.bounds) ||
         !CGRectEqualToRect(self.lastLoggedMetalFrame, targetFrame) ||
         !CGSizeEqualToSize(self.lastLoggedGuestSize, self.guestSize)) {
@@ -4831,32 +4904,32 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
 }
 
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    (void)event;
     [[MCTouchMouseController shared] handleTouchesBegan:touches
+                                              withEvent:event
                                                  inView:self.metalView
                                               guestSize:self.guestSize
                                           madeiraHandle:gMadeiraHandle];
 }
 
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    (void)event;
     [[MCTouchMouseController shared] handleTouchesMoved:touches
+                                              withEvent:event
                                                  inView:self.metalView
                                               guestSize:self.guestSize
                                           madeiraHandle:gMadeiraHandle];
 }
 
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    (void)event;
     [[MCTouchMouseController shared] handleTouchesEnded:touches
+                                              withEvent:event
                                                  inView:self.metalView
                                               guestSize:self.guestSize
                                           madeiraHandle:gMadeiraHandle];
 }
 
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
-    (void)event;
     [[MCTouchMouseController shared] handleTouchesCancelled:touches
+                                                  withEvent:event
                                                      inView:self.metalView
                                                   guestSize:self.guestSize
                                               madeiraHandle:gMadeiraHandle];
@@ -5095,6 +5168,32 @@ configurationForConnectingSceneSession:(UISceneSession *)connectingSceneSession
 }
 @end
 
+static void MCRaiseNofileLimit(void) {
+    struct rlimit rl;
+    if (getrlimit(RLIMIT_NOFILE, &rl) != 0) return;
+    rlim_t cap = rl.rlim_max;
+#ifdef OPEN_MAX
+    if (cap == RLIM_INFINITY || cap > (rlim_t)OPEN_MAX) {
+        cap = (rlim_t)OPEN_MAX;
+    }
+#endif
+    const rlim_t targets[] = { 4096, 2048, 1024 };
+    for (size_t i = 0; i < sizeof(targets) / sizeof(targets[0]); i++) {
+        rlim_t target = targets[i];
+        if (cap != RLIM_INFINITY && target > cap) target = cap;
+        if (target <= rl.rlim_cur) return;
+        struct rlimit next = rl;
+        next.rlim_cur = target;
+        if (setrlimit(RLIMIT_NOFILE, &next) == 0) {
+            machbox_diag_log(MB_DIAG_INFO, "BOOT", "RLIMIT_NOFILE raised %llu -> %llu (max=%llu)",
+                             (unsigned long long)rl.rlim_cur,
+                             (unsigned long long)target,
+                             (unsigned long long)rl.rlim_max);
+            return;
+        }
+    }
+}
+
 int main(int argc, char *argv[]) {
     // LINE 1 PURE POSIX BOOT DISPATCHER (Zero Foundation / ObjC / heap allocation before ticket unlink)
     gHostArgc = argc;
@@ -5104,6 +5203,7 @@ int main(int argc, char *argv[]) {
     gBootMode = machbox_boot_consume_ticket(home, (uint64_t)time(NULL), &gBootTicket, &gBootTicketExpired);
     machbox_diag_log(MB_DIAG_INFO, "BOOT", "main() consumed ticket mode=%d expired=%d game=%s",
                      (int)gBootMode, (int)gBootTicketExpired, gBootTicket.game_id);
+    MCRaiseNofileLimit();
 
     if (gBootMode == BOOT_MODE_LAUNCHER) {
         // Reserve Wine/FEX early VA with PROT_NONE before UIKit/ObjC allocations so same-PID

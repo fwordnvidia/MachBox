@@ -149,6 +149,7 @@ pub(crate) fn build_steam_http_client(
     ensure_crypto_provider();
     let mut builder = reqwest::Client::builder()
         .user_agent("MachBox/0.4.0 (iOS/macOS)")
+        .pool_max_idle_per_host(8)
         .connect_timeout(std::time::Duration::from_secs(8))
         .timeout(std::time::Duration::from_secs(timeout_secs));
 

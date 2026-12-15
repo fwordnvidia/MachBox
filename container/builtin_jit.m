@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later WITH MachBox-Linking-Runtime-Exception
 #import "builtin_jit.h"
+#import "diag_ring.h"
 #import "jit_probe.h"
 #import "keychain_vault.h"
 #import "mc_i18n.h"
 
+#import <NetworkExtension/NetworkExtension.h>
 #import <UIKit/UIKit.h>
 #import <arpa/inet.h>
 #import <dlfcn.h>
@@ -128,6 +130,16 @@ BOOL MCBuiltinJITHelperIsEmbedded(void) {
     return mc_helper_bundle_identifier().length > 0;
 }
 
+BOOL MCBuiltinJITVerifyCSDebuggedPersistsAfterVpnStop(BOOL (*jitProbeFn)(void), void (*stopVpnFn)(void)) {
+    if (!jitProbeFn || !jitProbeFn()) {
+        return NO;
+    }
+    if (stopVpnFn) {
+        stopVpnFn();
+    }
+    return jitProbeFn() ? YES : NO;
+}
+
 BOOL MCBuiltinJITOnDevicePairingSupported(void) {
 #if MC_RPPAIRING_ACTIVE
     NSOperatingSystemVersion v = NSProcessInfo.processInfo.operatingSystemVersion;
@@ -146,6 +158,7 @@ BOOL MCBuiltinJITOnDevicePairingSupported(void) {
 @property (nonatomic, strong, nullable) NSTimer *jitPollTimer;
 @property (nonatomic, copy, nullable) void (^completion)(BOOL ok, NSString *message);
 @property (nonatomic, assign) BOOL finished;
+@property (nonatomic, assign) BOOL detached;
 @end
 
 @implementation MCActiveHelperCall
@@ -286,6 +299,14 @@ BOOL MCBuiltinJITOnDevicePairingSupported(void) {
             }
             BOOL ok = [resp[@"success"] boolValue];
             NSString *msg = [resp[@"message"] isKindOfClass:NSString.class] ? resp[@"message"] : (ok ? @"OK" : @"Failed");
+            dispatch_async(dispatch_get_main_queue(), ^{
+                MCActiveHelperCall *sc = weakCall;
+                MCBuiltinJITManager *ss = weakSelf;
+                if (sc) sc.detached = ok;
+                if (ok && [operation isEqualToString:@"enable"] && machbox_is_jit_enabled() && ss) {
+                    [ss stopLoopbackVPNAfterJITActivationWithCompletion:nil];
+                }
+            });
             finishCall(ok, msg, YES);
         }];
 
@@ -314,7 +335,17 @@ BOOL MCBuiltinJITOnDevicePairingSupported(void) {
                 if (machbox_is_jit_enabled()) {
                     [timer invalidate];
                     sc.jitPollTimer = nil;
-                    // Keep `sc` in `activeCalls` so the debugging helper extension stays alive.
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.9 * NSEC_PER_SEC)),
+                                   dispatch_get_main_queue(), ^{
+                        MCBuiltinJITManager *ss = weakSelf;
+                        MCActiveHelperCall *callRef = weakCall;
+                        if (ss && machbox_is_jit_enabled()) {
+                            [ss stopLoopbackVPNAfterJITActivationWithCompletion:nil];
+                            if (callRef) {
+                                [ss.activeCalls removeObject:callRef];
+                            }
+                        }
+                    });
                     finishCall(YES, MCLoc(@"内置 StikJIT 已成功激活 (CS_DEBUGGED=1)！",
                                           @"Built-in StikJIT activated (CS_DEBUGGED=1)!"), NO);
                     return;
@@ -421,6 +452,9 @@ BOOL MCBuiltinJITOnDevicePairingSupported(void) {
     __weak typeof(self) weakSelf = self;
     [self sendHelperRequestDict:req operation:@"enable" onStatus:onStatus watchJitBecome1:YES completion:^(BOOL ok, NSString *message) {
         if (ok || machbox_is_jit_enabled()) {
+            if (machbox_is_jit_enabled()) {
+                [weakSelf stopLoopbackVPNAfterJITActivationWithCompletion:nil];
+            }
             if (completion) completion(YES, message);
             return;
         }
@@ -1247,6 +1281,95 @@ static NSString * _Nullable mc_ifname_for_ipv4(in_addr_t ip) {
             if (completion) completion(outStatus, outDetail);
         });
     });
+}
+
+- (void)stopLoopbackVPNAfterJITActivationWithCompletion:(void (^ _Nullable)(BOOL vpnStopped,
+                                                                           BOOL jitStillActive,
+                                                                           NSString *detail))completion {
+    if (!machbox_is_jit_enabled()) {
+        if (completion) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(NO, NO, @"JIT not active (CS_DEBUGGED == 0)");
+            });
+        }
+        return;
+    }
+
+    // Release any finished helper calls and ensure no relay/loopback sockets linger.
+    dispatch_block_t work = ^{
+        NSMutableArray<MCActiveHelperCall *> *toRemove = [NSMutableArray array];
+        for (MCActiveHelperCall *c in self.activeCalls) {
+            if (c.finished || c.detached) {
+                [c.jitPollTimer invalidate];
+                c.jitPollTimer = nil;
+                [toRemove addObject:c];
+            }
+        }
+        if (toRemove.count) {
+            [self.activeCalls removeObjectsInArray:toRemove];
+        }
+
+        __block BOOL stoppedAny = NO;
+        dispatch_group_t grp = dispatch_group_create();
+
+        dispatch_group_enter(grp);
+        [NETunnelProviderManager loadAllFromPreferencesWithCompletionHandler:^(NSArray<NETunnelProviderManager *> * _Nullable managers,
+                                                                               NSError * _Nullable error) {
+            (void)error;
+            BOOL stoppedTunnel = NO;
+            for (NETunnelProviderManager *mgr in managers) {
+                NEVPNStatus st = mgr.connection.status;
+                if (st == NEVPNStatusConnected || st == NEVPNStatusConnecting || st == NEVPNStatusReasserting) {
+                    [mgr.connection stopVPNTunnel];
+                    stoppedTunnel = YES;
+                }
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (stoppedTunnel) {
+                    stoppedAny = YES;
+                }
+                dispatch_group_leave(grp);
+            });
+        }];
+
+        dispatch_group_enter(grp);
+        NEVPNManager *sharedMgr = [NEVPNManager sharedManager];
+        [sharedMgr loadFromPreferencesWithCompletionHandler:^(NSError * _Nullable error) {
+            (void)error;
+            NEVPNStatus st = sharedMgr.connection.status;
+            BOOL stoppedShared = NO;
+            if (st == NEVPNStatusConnected || st == NEVPNStatusConnecting || st == NEVPNStatusReasserting) {
+                [sharedMgr.connection stopVPNTunnel];
+                stoppedShared = YES;
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (stoppedShared) {
+                    stoppedAny = YES;
+                }
+                dispatch_group_leave(grp);
+            });
+        }];
+
+        dispatch_group_notify(grp, dispatch_get_main_queue(), ^{
+            BOOL jitPersisted = machbox_is_jit_enabled();
+            NSString *msg = [NSString stringWithFormat:
+                @"vpn_stopped=%d cs_debugged_persisted=%d",
+                (int)stoppedAny, (int)jitPersisted];
+            machbox_diag_log(jitPersisted ? MB_DIAG_INFO : MB_DIAG_WARN,
+                             "JIT",
+                             "auto-stop loopback VPN (%s)",
+                             msg.UTF8String);
+            if (completion) {
+                completion(stoppedAny, jitPersisted, msg);
+            }
+        });
+    };
+
+    if (NSThread.isMainThread) {
+        work();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), work);
+    }
 }
 
 @end
