@@ -1,0 +1,370 @@
+// SPDX-License-Identifier: GPL-3.0-or-later WITH MachBox-Linking-Runtime-Exception
+#import "builtin_soft_kbd.h"
+#import "builtin_soft_kbd_core.h"
+#import "diag_ring.h"
+#import "mc_i18n.h"
+
+#import <QuartzCore/QuartzCore.h>
+
+NSString *const MCBuiltinKeyboardSetVisibleNotification = @"MCBuiltinKeyboardSetVisibleNotification";
+NSString *const MCGameKeyboardTextInjectNotification = @"MCGameKeyboardTextInjectNotification";
+NSString *const MCGameKeyboardKeyVKNotification = @"MCGameKeyboardKeyVKNotification";
+NSString *const MCGameKeyboardForceSystemNotification = @"MCGameKeyboardForceSystemNotification";
+
+@interface MCSoftKeyButton : UIButton
+@property (nonatomic, copy) NSString *keyId;
+@property (nonatomic, copy) NSString *normalTitle;
+@property (nonatomic, copy, nullable) NSString *shiftedTitle;
+@property (nonatomic, assign) BOOL isAccentKey;
+@end
+
+@implementation MCSoftKeyButton
+@end
+
+@interface MCBuiltinFloatingKeyboardView ()
+@property (nonatomic, assign, readwrite) BOOL shiftActive;
+@property (nonatomic, strong) UILabel *titleLabel;
+@property (nonatomic, strong) NSMutableArray<MCSoftKeyButton *> *keyButtons;
+@property (nonatomic, strong) MCSoftKeyButton *shiftButton;
+@property (nonatomic, strong) UIImpactFeedbackGenerator *haptic;
+@end
+
+@implementation MCBuiltinFloatingKeyboardView
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        _keyButtons = [NSMutableArray array];
+        _haptic = [[UIImpactFeedbackGenerator alloc] initWithStyle:UIImpactFeedbackStyleLight];
+        [self buildUI];
+    }
+    return self;
+}
+
+- (void)applyStyleToKeyButton:(MCSoftKeyButton *)btn
+                        title:(NSString *)title
+                   background:(UIColor *)bg
+                   foreground:(UIColor *)fg {
+    UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
+    cfg.title = title;
+    cfg.contentInsets = NSDirectionalEdgeInsetsMake(2, 3, 2, 3);
+    cfg.baseForegroundColor = fg;
+    cfg.background.backgroundColor = bg;
+    cfg.background.cornerRadius = 6.0;
+    cfg.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *inAttr) {
+        NSMutableDictionary *d = [inAttr mutableCopy];
+        d[NSFontAttributeName] = [UIFont systemFontOfSize:12.0 weight:UIFontWeightSemibold];
+        return d;
+    };
+    btn.configuration = cfg;
+}
+
+- (MCSoftKeyButton *)makeKeyButtonWithId:(NSString *)keyId
+                                  normal:(NSString *)normal
+                                 shifted:(nullable NSString *)shifted
+                                  accent:(BOOL)accent {
+    MCSoftKeyButton *b = [MCSoftKeyButton buttonWithType:UIButtonTypeSystem];
+    b.keyId = keyId;
+    b.normalTitle = normal;
+    b.shiftedTitle = shifted;
+    b.isAccentKey = accent;
+    b.translatesAutoresizingMaskIntoConstraints = NO;
+    [b.heightAnchor constraintEqualToConstant:30].active = YES;
+    UIColor *bg = accent
+        ? [UIColor colorWithRed:0.16 green:0.32 blue:0.46 alpha:0.95]
+        : [UIColor colorWithWhite:1.0 alpha:0.14];
+    [self applyStyleToKeyButton:b title:normal background:bg foreground:UIColor.whiteColor];
+    [b addTarget:self action:@selector(onTapKeyButton:) forControlEvents:UIControlEventTouchUpInside];
+    [self.keyButtons addObject:b];
+    return b;
+}
+
+- (UIButton *)makeHeaderActionButton:(NSString *)title
+                              bgColor:(UIColor *)bgColor
+                             selector:(SEL)sel {
+    UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
+    cfg.title = title;
+    cfg.contentInsets = NSDirectionalEdgeInsetsMake(3, 8, 3, 8);
+    cfg.baseForegroundColor = UIColor.whiteColor;
+    cfg.background.backgroundColor = bgColor;
+    cfg.background.cornerRadius = 7.0;
+    cfg.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *inAttr) {
+        NSMutableDictionary *d = [inAttr mutableCopy];
+        d[NSFontAttributeName] = [UIFont systemFontOfSize:11.0 weight:UIFontWeightSemibold];
+        return d;
+    };
+    btn.configuration = cfg;
+    [btn addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
+    return btn;
+}
+
+- (void)buildUI {
+    self.translatesAutoresizingMaskIntoConstraints = NO;
+    self.backgroundColor = [UIColor colorWithRed:0.06 green:0.08 blue:0.13 alpha:0.92];
+    self.layer.cornerRadius = 14.0;
+    self.layer.cornerCurve = kCACornerCurveContinuous;
+    self.layer.borderWidth = 1.0;
+    self.layer.borderColor = [UIColor colorWithRed:0.35 green:0.85 blue:1.0 alpha:0.42].CGColor;
+    self.layer.shadowColor = UIColor.blackColor.CGColor;
+    self.layer.shadowOpacity = 0.45f;
+    self.layer.shadowRadius = 12.0f;
+    self.layer.shadowOffset = CGSizeMake(0, 6);
+
+    UIStackView *outer = [UIStackView new];
+    outer.translatesAutoresizingMaskIntoConstraints = NO;
+    outer.axis = UILayoutConstraintAxisVertical;
+    outer.spacing = 4.0;
+    outer.distribution = UIStackViewDistributionFill;
+    [self addSubview:outer];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [outer.topAnchor constraintEqualToAnchor:self.topAnchor constant:7],
+        [outer.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-7],
+        [outer.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:8],
+        [outer.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-8],
+    ]];
+
+    // Draggable header bar
+    UIView *hdr = [UIView new];
+    hdr.translatesAutoresizingMaskIntoConstraints = NO;
+    [hdr.heightAnchor constraintEqualToConstant:26].active = YES;
+    UIPanGestureRecognizer *drag = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPanKeyboard:)];
+    drag.cancelsTouchesInView = NO;
+    drag.delaysTouchesBegan = NO;
+    [hdr addGestureRecognizer:drag];
+
+    UIStackView *hdrRow = [UIStackView new];
+    hdrRow.translatesAutoresizingMaskIntoConstraints = NO;
+    hdrRow.axis = UILayoutConstraintAxisHorizontal;
+    hdrRow.spacing = 6.0;
+    hdrRow.alignment = UIStackViewAlignmentCenter;
+    [hdr addSubview:hdrRow];
+    [NSLayoutConstraint activateConstraints:@[
+        [hdrRow.topAnchor constraintEqualToAnchor:hdr.topAnchor],
+        [hdrRow.bottomAnchor constraintEqualToAnchor:hdr.bottomAnchor],
+        [hdrRow.leadingAnchor constraintEqualToAnchor:hdr.leadingAnchor],
+        [hdrRow.trailingAnchor constraintEqualToAnchor:hdr.trailingAnchor],
+    ]];
+
+    UILabel *titleLbl = [UILabel new];
+    titleLbl.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
+    titleLbl.textColor = [UIColor colorWithWhite:0.92 alpha:0.95];
+    titleLbl.text = MCLoc(@"⌨️ 内置键盘 (拖动移动)", @"⌨️ Built-in Keyboard (Drag)");
+    [titleLbl setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    self.titleLabel = titleLbl;
+
+    UIButton *pasteBtn = [self makeHeaderActionButton:MCLoc(@"粘贴剪贴板", @"Paste")
+                                              bgColor:[UIColor colorWithRed:0.14 green:0.42 blue:0.56 alpha:0.95]
+                                             selector:@selector(onTapPaste)];
+    UIButton *sysBtn = [self makeHeaderActionButton:MCLoc(@"系统键盘", @"System Kbd")
+                                            bgColor:[UIColor colorWithWhite:1.0 alpha:0.16]
+                                           selector:@selector(onTapSystemKeyboard)];
+    UIButton *hideBtn = [self makeHeaderActionButton:MCLoc(@"收起", @"Hide")
+                                             bgColor:[UIColor colorWithRed:0.65 green:0.22 blue:0.24 alpha:0.92]
+                                            selector:@selector(onTapHide)];
+
+    [hdrRow addArrangedSubview:titleLbl];
+    [hdrRow addArrangedSubview:[UIView new]];
+    [hdrRow addArrangedSubview:pasteBtn];
+    [hdrRow addArrangedSubview:sysBtn];
+    [hdrRow addArrangedSubview:hideBtn];
+    [outer addArrangedSubview:hdr];
+
+    // Row 1: ESC, 1..0, Backspace
+    UIStackView *r1 = [self makeKeyRow];
+    [r1 addArrangedSubview:[self makeKeyButtonWithId:@"esc" normal:@"ESC" shifted:nil accent:YES]];
+    NSArray<NSString *> *digits = @[@"1", @"2", @"3", @"4", @"5", @"6", @"7", @"8", @"9", @"0"];
+    NSArray<NSString *> *digitsSh = @[@"!", @"@", @"#", @"$", @"%", @"^", @"&", @"*", @"(", @")"];
+    for (NSUInteger i = 0; i < digits.count; i++) {
+        [r1 addArrangedSubview:[self makeKeyButtonWithId:digits[i] normal:digits[i] shifted:digitsSh[i] accent:NO]];
+    }
+    [r1 addArrangedSubview:[self makeKeyButtonWithId:@"bksp" normal:@"⌫" shifted:nil accent:YES]];
+    [outer addArrangedSubview:r1];
+
+    // Row 2: Tab, q..p
+    UIStackView *r2 = [self makeKeyRow];
+    [r2 addArrangedSubview:[self makeKeyButtonWithId:@"tab" normal:@"Tab" shifted:nil accent:YES]];
+    for (NSString *k in @[@"q", @"w", @"e", @"r", @"t", @"y", @"u", @"i", @"o", @"p"]) {
+        [r2 addArrangedSubview:[self makeKeyButtonWithId:k normal:k shifted:k.uppercaseString accent:NO]];
+    }
+    [outer addArrangedSubview:r2];
+
+    // Row 3: Shift, a..l, Enter
+    UIStackView *r3 = [self makeKeyRow];
+    MCSoftKeyButton *shiftBtn = [self makeKeyButtonWithId:@"shift" normal:@"⇧" shifted:@"⇧" accent:YES];
+    self.shiftButton = shiftBtn;
+    [r3 addArrangedSubview:shiftBtn];
+    for (NSString *k in @[@"a", @"s", @"d", @"f", @"g", @"h", @"j", @"k", @"l"]) {
+        [r3 addArrangedSubview:[self makeKeyButtonWithId:k normal:k shifted:k.uppercaseString accent:NO]];
+    }
+    [r3 addArrangedSubview:[self makeKeyButtonWithId:@"enter" normal:@"⏎" shifted:nil accent:YES]];
+    [outer addArrangedSubview:r3];
+
+    // Row 4: z..m, -, /, arrows
+    UIStackView *r4 = [self makeKeyRow];
+    for (NSString *k in @[@"z", @"x", @"c", @"v", @"b", @"n", @"m"]) {
+        [r4 addArrangedSubview:[self makeKeyButtonWithId:k normal:k shifted:k.uppercaseString accent:NO]];
+    }
+    [r4 addArrangedSubview:[self makeKeyButtonWithId:@"-" normal:@"-" shifted:@"_" accent:NO]];
+    [r4 addArrangedSubview:[self makeKeyButtonWithId:@"/" normal:@"/" shifted:@"?" accent:NO]];
+    [r4 addArrangedSubview:[self makeKeyButtonWithId:@"left" normal:@"←" shifted:nil accent:YES]];
+    [r4 addArrangedSubview:[self makeKeyButtonWithId:@"up" normal:@"↑" shifted:nil accent:YES]];
+    [r4 addArrangedSubview:[self makeKeyButtonWithId:@"down" normal:@"↓" shifted:nil accent:YES]];
+    [r4 addArrangedSubview:[self makeKeyButtonWithId:@"right" normal:@"→" shifted:nil accent:YES]];
+    [outer addArrangedSubview:r4];
+
+    // Row 5: , . Space = [ ]
+    UIStackView *r5 = [UIStackView new];
+    r5.axis = UILayoutConstraintAxisHorizontal;
+    r5.spacing = 4.0;
+    r5.distribution = UIStackViewDistributionFill;
+
+    MCSoftKeyButton *commaBtn = [self makeKeyButtonWithId:@"," normal:@"," shifted:@"<" accent:NO];
+    MCSoftKeyButton *dotBtn = [self makeKeyButtonWithId:@"." normal:@"." shifted:@">" accent:NO];
+    MCSoftKeyButton *eqBtn = [self makeKeyButtonWithId:@"=" normal:@"=" shifted:@"+" accent:NO];
+    MCSoftKeyButton *spaceBtn = [self makeKeyButtonWithId:@"space" normal:MCLoc(@"空格 Space", @"Space") shifted:nil accent:NO];
+    MCSoftKeyButton *lbrBtn = [self makeKeyButtonWithId:@"[" normal:@"[" shifted:@"{" accent:NO];
+    MCSoftKeyButton *rbrBtn = [self makeKeyButtonWithId:@"]" normal:@"]" shifted:@"}" accent:NO];
+
+    [commaBtn.widthAnchor constraintEqualToConstant:44].active = YES;
+    [dotBtn.widthAnchor constraintEqualToConstant:44].active = YES;
+    [eqBtn.widthAnchor constraintEqualToConstant:44].active = YES;
+    [lbrBtn.widthAnchor constraintEqualToConstant:44].active = YES;
+    [rbrBtn.widthAnchor constraintEqualToConstant:44].active = YES;
+
+    [r5 addArrangedSubview:commaBtn];
+    [r5 addArrangedSubview:dotBtn];
+    [r5 addArrangedSubview:eqBtn];
+    [r5 addArrangedSubview:spaceBtn];
+    [r5 addArrangedSubview:lbrBtn];
+    [r5 addArrangedSubview:rbrBtn];
+    [outer addArrangedSubview:r5];
+}
+
+- (UIStackView *)makeKeyRow {
+    UIStackView *row = [UIStackView new];
+    row.axis = UILayoutConstraintAxisHorizontal;
+    row.spacing = 4.0;
+    row.distribution = UIStackViewDistributionFillEqually;
+    return row;
+}
+
+- (void)refreshShiftAppearance {
+    for (MCSoftKeyButton *btn in self.keyButtons) {
+        if ([btn.keyId isEqualToString:@"shift"]) {
+            UIColor *bg = self.shiftActive
+                ? [UIColor colorWithRed:0.15 green:0.75 blue:0.65 alpha:1.0]
+                : [UIColor colorWithRed:0.16 green:0.32 blue:0.46 alpha:0.95];
+            UIColor *fg = self.shiftActive ? UIColor.blackColor : UIColor.whiteColor;
+            [self applyStyleToKeyButton:btn title:@"⇧" background:bg foreground:fg];
+            continue;
+        }
+        if (btn.shiftedTitle.length) {
+            NSString *t = self.shiftActive ? btn.shiftedTitle : btn.normalTitle;
+            UIColor *bg = btn.isAccentKey
+                ? [UIColor colorWithRed:0.16 green:0.32 blue:0.46 alpha:0.95]
+                : [UIColor colorWithWhite:1.0 alpha:0.14];
+            [self applyStyleToKeyButton:btn title:t background:bg foreground:UIColor.whiteColor];
+        }
+    }
+}
+
+- (void)emitText:(NSString *)text {
+    if (!text.length) return;
+    if (self.onCommitText) {
+        self.onCommitText(text);
+    } else {
+        [NSNotificationCenter.defaultCenter postNotificationName:MCGameKeyboardTextInjectNotification
+                                                          object:nil
+                                                        userInfo:@{@"text": text}];
+    }
+}
+
+- (void)emitVK:(int32_t)vk {
+    if (self.onKeyVK) {
+        self.onKeyVK(vk, YES);
+        self.onKeyVK(vk, NO);
+    } else {
+        [NSNotificationCenter.defaultCenter postNotificationName:MCGameKeyboardKeyVKNotification
+                                                          object:nil
+                                                        userInfo:@{@"vk": @(vk), @"down": @(YES)}];
+        [NSNotificationCenter.defaultCenter postNotificationName:MCGameKeyboardKeyVKNotification
+                                                          object:nil
+                                                        userInfo:@{@"vk": @(vk), @"down": @(NO)}];
+    }
+}
+
+- (void)onTapKeyButton:(MCSoftKeyButton *)btn {
+    [self.haptic impactOccurred];
+    if ([btn.keyId isEqualToString:@"shift"]) {
+        self.shiftActive = !self.shiftActive;
+        [self refreshShiftAppearance];
+        return;
+    }
+
+    MachBoxSoftKeyAction act;
+    if (!machbox_soft_kbd_resolve_key(btn.keyId.UTF8String ?: "", self.shiftActive ? true : false, &act)) {
+        return;
+    }
+    if (act.is_vk) {
+        [self emitVK:act.vk];
+    } else if (act.utf8[0] != '\0') {
+        [self emitText:@(act.utf8)];
+        if (self.shiftActive) {
+            self.shiftActive = NO;
+            [self refreshShiftAppearance];
+        }
+    }
+}
+
+- (void)onTapPaste {
+    [self.haptic impactOccurred];
+    NSString *s = UIPasteboard.generalPasteboard.string;
+    if (s.length) {
+        machbox_diag_log(MB_DIAG_INFO, "KBD", "builtin keyboard pasted %lu chars", (unsigned long)s.length);
+        [self emitText:s];
+    }
+}
+
+- (void)onTapSystemKeyboard {
+    [self.haptic impactOccurred];
+    machbox_diag_log(MB_DIAG_INFO, "KBD", "builtin keyboard user switched to system keyboard");
+    if (self.onRequestSystemKeyboard) {
+        self.onRequestSystemKeyboard();
+    } else {
+        [NSNotificationCenter.defaultCenter postNotificationName:MCGameKeyboardForceSystemNotification object:nil];
+    }
+}
+
+- (void)onTapHide {
+    [self.haptic impactOccurred];
+    if (self.onRequestHide) {
+        self.onRequestHide();
+    } else {
+        [NSNotificationCenter.defaultCenter postNotificationName:MCBuiltinKeyboardSetVisibleNotification
+                                                          object:nil
+                                                        userInfo:@{@"visible": @(NO), @"reason": @"user_hide"}];
+    }
+}
+
+- (void)onPanKeyboard:(UIPanGestureRecognizer *)gr {
+    if (!self.superview) return;
+    CGPoint t = [gr translationInView:self.superview];
+    [gr setTranslation:CGPointZero inView:self.superview];
+
+    CGRect cur = self.frame;
+    CGSize pSz = self.superview.bounds.size;
+    CGFloat minX = 4.0;
+    CGFloat maxX = MAX(minX, pSz.width - cur.size.width - 4.0);
+    CGFloat minY = 4.0;
+    CGFloat maxY = MAX(minY, pSz.height - cur.size.height - 4.0);
+
+    CGFloat nextX = MAX(minX, MIN(maxX, cur.origin.x + t.x));
+    CGFloat nextY = MAX(minY, MIN(maxY, cur.origin.y + t.y));
+    CGFloat dx = nextX - cur.origin.x;
+    CGFloat dy = nextY - cur.origin.y;
+    self.transform = CGAffineTransformTranslate(self.transform, dx, dy);
+}
+
+@end

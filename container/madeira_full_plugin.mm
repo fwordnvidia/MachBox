@@ -56,6 +56,8 @@ int32_t NtUserGetGUIThreadInfo(uint32_t id, MBWineGuiThreadInfo *info);
 int32_t NtUserGetClassName(void *hwnd, int32_t real, MBWineUnicodeString *name);
 int32_t NtUserGetClipCursor(int32_t *rect4);
 int32_t NtUserGetCaretPos(int32_t *pt2);
+void *get_window_input_context(void *hwnd);
+uintptr_t NtUserQueryInputContext(void *himc, uint32_t attr);
 void winios_screen_size(int *w, int *h);
 
 void wine_log_set_file(const char *path);
@@ -107,6 +109,9 @@ static uint32_t g_center_snap_count = 0;
 static double g_center_snap_window_start = 0.0;
 static int32_t g_last_caret_x = -1;
 static int32_t g_last_caret_y = -1;
+static void *g_last_ime_hwnd = NULL;
+static void *g_last_ime_himc = NULL;
+static uintptr_t g_last_ime_client_ptr = 0;
 static uint32_t g_cursor_bgra_buf[WINIOS_CURSOR_MAX * WINIOS_CURSOR_MAX];
 static pthread_mutex_t g_client_rect_lock = PTHREAD_MUTEX_INITIALIZER;
 static int g_cached_cx = 0, g_cached_cy = 0, g_cached_cw = 0, g_cached_ch = 0;
@@ -269,8 +274,30 @@ static void mc_madeira_cursor_notify(void) {
         }
     }
 
-    bool active = hasCaret || isEditClass || (g_cursor_is_ibeam && dtTap >= 0.0 && dtTap < 1.2);
-    const char *reason = hasCaret ? "win32_caret" : (isEditClass ? "win32_edit" : (active ? "ibeam_cursor" : "none"));
+    bool hasImeFocus = false;
+    if (haveGui && gui.hwndFocus != NULL) {
+        void *himc = get_window_input_context(gui.hwndFocus);
+        uintptr_t clientPtr = himc ? NtUserQueryInputContext(himc, 0 /* NtUserInputContextClientPtr */) : 0;
+        bool imeChanged = (gui.hwndFocus != g_last_ime_hwnd) ||
+                          (himc != g_last_ime_himc) ||
+                          (clientPtr != g_last_ime_client_ptr);
+        if (himc != NULL && clientPtr != 0 && imeChanged && dtTap >= 0.0 && dtTap < 1.2) {
+            hasImeFocus = true;
+        }
+        g_last_ime_hwnd = gui.hwndFocus;
+        g_last_ime_himc = himc;
+        g_last_ime_client_ptr = clientPtr;
+    } else {
+        g_last_ime_hwnd = NULL;
+        g_last_ime_himc = NULL;
+        g_last_ime_client_ptr = 0;
+    }
+
+    bool active = hasCaret || isEditClass || hasImeFocus || (g_cursor_is_ibeam && dtTap >= 0.0 && dtTap < 1.2);
+    const char *reason = hasCaret ? "win32_caret"
+                                  : (isEditClass ? "win32_edit"
+                                                 : (hasImeFocus ? "win32_ime"
+                                                                : (active ? "ibeam_cursor" : "none")));
     bool changed = (active != g_last_text_active);
     bool retrigger = (active && dtTap >= 0.0 && dtTap < 0.8 && (now - g_last_retrigger_time) > 0.5);
 
@@ -964,6 +991,9 @@ int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
         g_prev_cursor_py = -1;
         g_center_snap_count = 0;
         g_center_snap_window_start = 0.0;
+        g_last_ime_hwnd = NULL;
+        g_last_ime_himc = NULL;
+        g_last_ime_client_ptr = 0;
         __atomic_store_n(&g_cursor_locked_for_3d, 0, __ATOMIC_RELEASE);
         winios_direct_cursor_enable(mc_madeira_cursor_notify);
         winios_direct_cursor_track(1);

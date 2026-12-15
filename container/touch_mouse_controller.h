@@ -21,6 +21,7 @@ extern NSString *const MCTouchMouseCrosshairNotification;
 @property (nonatomic, assign) BOOL showTouchCrosshair;
 @property (nonatomic, copy, nullable, readonly) NSString *activeGameId;
 @property (nonatomic, copy, nullable, readonly) NSString *activeWorkingDir;
+@property (nonatomic, assign, readonly) CGPoint lastTouchWindowPoint;
 
 - (MachBoxTouchMouseMode)persistedModeForGameId:(nullable NSString *)gameId
                                      workingDir:(nullable NSString *)workingDir;

@@ -36,6 +36,10 @@
 #import "shim_loader.h"
 #import "steam_store_ui.h"
 #import "aot_optimizer.h"
+#import "builtin_soft_kbd.h"
+#import "builtin_soft_kbd_core.h"
+#import "diag_ring.h"
+#import "runtime_doctor.h"
 #import "thermal_guard.h"
 #import "touch_mouse_controller.h"
 #import "unified_hud.h"
@@ -81,6 +85,11 @@ static void MCReserveHostEarlyVA(void) {
             break;
         }
     }
+    machbox_diag_log((gHostEarlyWinBase != 0 && gHostEarlyPoolBase != 0) ? MB_DIAG_INFO : MB_DIAG_WARN,
+                     "BOOT",
+                     "host early VA reserved win=0x%llx pool=%lluMB",
+                     (unsigned long long)gHostEarlyWinBase,
+                     (unsigned long long)(gHostEarlyPoolSize >> 20));
 }
 
 static void MCReleaseHostEarlyVA(void) {
@@ -658,6 +667,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
 @property (nonatomic, strong) MCGlassSurfaceView *viewModePill;
 @property (nonatomic, strong) MCGlassButton *gfxTopBtn;
 @property (nonatomic, strong) MCGlassButton *toolsTopBtn;
+@property (nonatomic, strong) MCGlassButton *doctorTopBtn;
 @property (nonatomic, strong) MCGlassButton *steamTopBtn;
 @property (nonatomic, strong) MCGlassButton *importTopBtn;
 
@@ -1014,6 +1024,10 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     [toolsBtn addTarget:self action:@selector(openQuickToolsMenu) forControlEvents:UIControlEventTouchUpInside];
     self.toolsTopBtn = toolsBtn;
 
+    MCGlassButton *doctorBtn = [MCGlassButton buttonWithTitle:MCLoc(@"一键自检", @"Doctor") symbolName:@"wrench.and.screwdriver" style:MCGlassButtonStyleGlass];
+    [doctorBtn addTarget:self action:@selector(openRuntimeDoctor) forControlEvents:UIControlEventTouchUpInside];
+    self.doctorTopBtn = doctorBtn;
+
     MCGlassButton *steamBtn = [MCGlassButton buttonWithTitle:MCLoc(@"Steam 直装", @"Steam") symbolName:@"arrow.down.circle.fill" style:MCGlassButtonStylePrimary];
     [steamBtn addTarget:self action:@selector(openSteamStore) forControlEvents:UIControlEventTouchUpInside];
     self.steamTopBtn = steamBtn;
@@ -1022,7 +1036,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     [impBtn addTarget:self action:@selector(pickGame) forControlEvents:UIControlEventTouchUpInside];
     self.importTopBtn = impBtn;
 
-    UIStackView *rightGroup = [[UIStackView alloc] initWithArrangedSubviews:@[modePill, gfxBtn, toolsBtn, steamBtn, impBtn]];
+    UIStackView *rightGroup = [[UIStackView alloc] initWithArrangedSubviews:@[modePill, gfxBtn, toolsBtn, doctorBtn, steamBtn, impBtn]];
     rightGroup.axis = UILayoutConstraintAxisHorizontal;
     rightGroup.alignment = UIStackViewAlignmentCenter;
     rightGroup.spacing = 8;
@@ -1040,6 +1054,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
         [modePill.heightAnchor constraintEqualToConstant:34],
         [gfxBtn.heightAnchor constraintEqualToConstant:34],
         [toolsBtn.heightAnchor constraintEqualToConstant:34],
+        [doctorBtn.heightAnchor constraintEqualToConstant:34],
         [steamBtn.heightAnchor constraintEqualToConstant:34],
         [impBtn.heightAnchor constraintEqualToConstant:34],
     ]];
@@ -1462,6 +1477,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
 
     [self.gfxTopBtn setTitleText:(compactW ? nil : MCLoc(@"控制中心", @"Control Center")) symbolName:@"slider.horizontal.3"];
     [self.toolsTopBtn setTitleText:(compactW ? nil : MCLoc(@"工具与存档", @"Tools")) symbolName:@"square.grid.2x2"];
+    [self.doctorTopBtn setTitleText:(compactW ? nil : MCLoc(@"一键自检", @"Doctor")) symbolName:@"wrench.and.screwdriver"];
     [self.importTopBtn setTitleText:(safeSz.width < 940.0 ? nil : MCLoc(@"导入游戏", @"Import")) symbolName:@"plus"];
     self.padTopChip.hidden = compactW || (safeSz.width < 680.0);
     self.dockHintLabel.hidden = (safeSz.width < 680.0);
@@ -1758,6 +1774,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     BOOL compactW = (safeSz.width > 1.0 && safeSz.width < 700.0);
     [self.gfxTopBtn setTitleText:(compactW ? nil : MCLoc(@"控制中心", @"Control Center")) symbolName:@"slider.horizontal.3"];
     [self.toolsTopBtn setTitleText:(compactW ? nil : MCLoc(@"工具与存档", @"Tools")) symbolName:@"square.grid.2x2"];
+    [self.doctorTopBtn setTitleText:(compactW ? nil : MCLoc(@"一键自检", @"Doctor")) symbolName:@"wrench.and.screwdriver"];
     [self.importTopBtn setTitleText:(safeSz.width < 940.0 ? nil : MCLoc(@"导入游戏", @"Import")) symbolName:@"plus"];
     [self.heroPlayBtn setTitleText:MCLoc(@"立即启动", @"Play Now") symbolName:@"play.fill"];
     [self.heroGfxBtn setTitleText:MCLoc(@"控制中心预设", @"Control Center") symbolName:@"slider.horizontal.3"];
@@ -2036,8 +2053,9 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
                                 width:(inTop && self.topBarFocusIndex == 0) ? 2.0 : 0.75];
     [self.gfxTopBtn setKeyboardFocused:(inTop && self.topBarFocusIndex == 1) accentColor:accent];
     [self.toolsTopBtn setKeyboardFocused:(inTop && self.topBarFocusIndex == 2) accentColor:accent];
-    [self.steamTopBtn setKeyboardFocused:(inTop && self.topBarFocusIndex == 3) accentColor:accent];
-    [self.importTopBtn setKeyboardFocused:(inTop && self.topBarFocusIndex == 4) accentColor:accent];
+    [self.doctorTopBtn setKeyboardFocused:(inTop && self.topBarFocusIndex == 3) accentColor:accent];
+    [self.steamTopBtn setKeyboardFocused:(inTop && self.topBarFocusIndex == 4) accentColor:accent];
+    [self.importTopBtn setKeyboardFocused:(inTop && self.topBarFocusIndex == 5) accentColor:accent];
 
     // Zone 1: Hero Actions
     BOOL inHero = hw && (self.focusZone == MCFocusZoneHeroActions) && !self.heroStage.hidden;
@@ -2233,8 +2251,10 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     } else if (idx == 2) {
         [self openQuickToolsMenu];
     } else if (idx == 3) {
-        [self openSteamStore];
+        [self openRuntimeDoctor];
     } else if (idx == 4) {
+        [self openSteamStore];
+    } else if (idx == 5) {
         [self pickGame];
     }
 }
@@ -2286,7 +2306,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
             MCHapticSelection();
             [self refreshAllFocusRingsAnimated:YES];
         } else if (action == MCGamepadActionRight) {
-            self.topBarFocusIndex = MIN(4, self.topBarFocusIndex + 1);
+            self.topBarFocusIndex = MIN(5, self.topBarFocusIndex + 1);
             MCHapticSelection();
             [self refreshAllFocusRingsAnimated:YES];
         } else if (action == MCGamepadActionDown) {
@@ -2386,12 +2406,23 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     [self presentViewController:menu animated:YES completion:nil];
 }
 
+- (void)openRuntimeDoctor {
+    MCRuntimeDoctorViewController *doc = [MCRuntimeDoctorViewController new];
+    doc.modalPresentationStyle = UIModalPresentationFormSheet;
+    [self presentViewController:doc animated:YES completion:nil];
+}
+
 - (void)openQuickToolsMenu {
     __weak typeof(self) weakSelf = self;
     NSString *lanSub = MCLanServerIsRunning()
         ? [NSString stringWithFormat:MCLoc(@"运行中: %@", @"Running: %@"), MCLanServerURLString() ?: MCLoc(@"已开启", @"Active")]
         : MCLoc(@"支持 Mac / Windows / Android 浏览器无线推送", @"Push games wirelessly from Mac / Windows / Android browsers");
     NSArray<MCActionMenuItem *> *items = @[
+        [MCActionMenuItem itemWithTitle:MCLoc(@"🛠 一键自检 (MachBox Doctor)", @"🛠 One-Click Diagnostics (MachBox Doctor)")
+                               subtitle:MCLoc(@"检查内存配额、JIT/隧道、软键盘链路、画面对齐与最近异常", @"Check memory quota, JIT/tunnel, keyboard pipeline, layout & recent errors")
+                             symbolName:@"wrench.and.screwdriver.fill"
+                            destructive:NO
+                                handler:^{ [weakSelf openRuntimeDoctor]; }],
         [MCActionMenuItem itemWithTitle:MCLoc(@"Steam 端侧直装 (免电脑换壳/签名)", @"On-Device Steam Store (Direct Download & Repack)")
                                subtitle:[MCRunnerRegistry runnerStatusSummary]
                              symbolName:@"arrow.down.circle.fill"
@@ -3124,11 +3155,19 @@ static void MCPopulateBootTicketInMemory(MCGameEntry *g,
     }
 
     const char *home = MCBootHome().fileSystemRepresentation;
+    machbox_diag_log(MB_DIAG_INFO, "BOOT", "same-PID launchX86 game=%s jit=%d",
+                     g.gameId.UTF8String ?: "", (int)machbox_is_jit_enabled());
     MCReleaseHostEarlyVA();
     if (!gMadeiraHandle) {
         char madeiraPath[2048];
         if (MCResolveMadeiraEnginePathC(home, madeiraPath, sizeof(madeiraPath))) {
             gMadeiraHandle = dlopen(madeiraPath, RTLD_NOW | RTLD_GLOBAL);
+            if (!gMadeiraHandle) {
+                const char *dlerr = dlerror();
+                machbox_diag_log(MB_DIAG_ERR, "DLOPEN", "dlopen %s failed: %s", madeiraPath, dlerr ? dlerr : "unknown");
+            } else {
+                machbox_diag_log(MB_DIAG_INFO, "DLOPEN", "loaded Madeira runtime %s", madeiraPath);
+            }
         }
     }
     if (gMadeiraHandle && !gMadeiraEarlyVAReserved) {
@@ -3137,6 +3176,10 @@ static void MCPopulateBootTicketInMemory(MCGameEntry *g,
         if (reserveFn &&
             reserveFn(&gMadeiraEarlyVABytes, gMadeiraEarlyBootErr, sizeof(gMadeiraEarlyBootErr)) == MACHBOX_MADEIRA_OK) {
             gMadeiraEarlyVAReserved = true;
+            machbox_diag_log(MB_DIAG_INFO, "BOOT", "Madeira VA handoff ok (%llu MB)",
+                             (unsigned long long)(gMadeiraEarlyVABytes >> 20));
+        } else {
+            machbox_diag_log(MB_DIAG_ERR, "BOOT", "Madeira VA handoff failed: %s", gMadeiraEarlyBootErr);
         }
     }
     if (!gMadeiraHandle) {
@@ -3177,8 +3220,11 @@ static void MCPopulateBootTicketInMemory(MCGameEntry *g,
 
     MCReleaseHostEarlyVA();
     const char *home = MCBootHome().fileSystemRepresentation;
+    machbox_diag_log(MB_DIAG_INFO, "BOOT", "same-PID launchArm game=%s mode=%s",
+                     g.gameId.UTF8String ?: "", modeStr.UTF8String ?: "");
     NSString *shimErr = nil;
     if (!MCShimEnsureLoaded(&shimErr)) {
+        machbox_diag_log(MB_DIAG_ERR, "DLOPEN", "Shim dlopen failed: %s", (shimErr ?: @"unknown").UTF8String);
         MCRecordBlackboxWithTicket(home, MB_STAGE_01_TICKET_CONSUMED, &gBootTicket,
                                    (uint32_t)memSt.availableMB, (uint32_t)(memSt.physicalGB * 1024.0),
                                    false, (shimErr ?: @"libMachBoxShim dlopen failed").UTF8String);
@@ -3857,10 +3903,24 @@ static int32_t MCExecuteMadeiraLaunchWithCurrentTicket(const MCPreflightMemorySt
 
 @implementation MCGameKeyboardField
 
+- (BOOL)canBecomeFirstResponder {
+    return YES;
+}
+
+- (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    (void)point;
+    (void)event;
+    // Never steal touch gestures from the game surface, while staying 100% eligible for UIKit first responder.
+    return nil;
+}
+
 - (instancetype)initWithFrame:(CGRect)frame {
     self = [super initWithFrame:frame];
     if (self) {
-        self.alpha = 0.01;
+        self.alpha = 0.02;
+        self.userInteractionEnabled = YES;
+        self.enabled = YES;
+        self.hidden = NO;
         self.autocorrectionType = UITextAutocorrectionTypeNo;
         self.autocapitalizationType = UITextAutocapitalizationTypeNone;
         self.smartQuotesType = UITextSmartQuotesTypeNo;
@@ -4001,7 +4061,9 @@ static int32_t MCExecuteMadeiraLaunchWithCurrentTicket(const MCPreflightMemorySt
 
 @end
 
-@interface MCMadeiraHostViewController : UIViewController
+@interface MCMadeiraHostViewController : UIViewController {
+    MachBoxKbdFallbackState _kbdFallbackState;
+}
 @property (nonatomic) MCPreflightMemoryStatus memStatus;
 @property (nonatomic, strong) MCMadeiraMetalView *metalView;
 @property (nonatomic, strong) UIView *statusPill;
@@ -4009,7 +4071,12 @@ static int32_t MCExecuteMadeiraLaunchWithCurrentTicket(const MCPreflightMemorySt
 @property (nonatomic, strong) MCGameKeyboardField *keyboardField;
 @property (nonatomic, assign) BOOL keyboardVisible;
 @property (nonatomic, assign) BOOL keyboardOpenedAutomatically;
+@property (nonatomic, assign) BOOL forceSystemKbdOnce;
+@property (nonatomic, assign) uint64_t kbdRequestToken;
 @property (nonatomic, assign) CGSize guestSize;
+@property (nonatomic, assign) CGRect lastLoggedContainerBounds;
+@property (nonatomic, assign) CGRect lastLoggedMetalFrame;
+@property (nonatomic, assign) CGSize lastLoggedGuestSize;
 @property (nonatomic, assign) BOOL launchStarted;
 @property (nonatomic, assign) BOOL surfaceSeeded;
 @property (nonatomic, assign) BOOL observingDrawableSize;
@@ -4018,11 +4085,15 @@ static int32_t MCExecuteMadeiraLaunchWithCurrentTicket(const MCPreflightMemorySt
 @property (nonatomic, assign) BOOL firstFrameLogged;
 @end
 
+static __weak MCMadeiraHostViewController *gActiveMadeiraHostVC = nil;
 static void MCMadeiraTextInputStateCallback(bool active, const char *reason, void *ctx);
 
 @implementation MCMadeiraHostViewController
 
 - (void)dealloc {
+    if (gActiveMadeiraHostVC == self) {
+        gActiveMadeiraHostVC = nil;
+    }
     [NSNotificationCenter.defaultCenter removeObserver:self];
     if (_observingDrawableSize && _metalView.metalLayer) {
         @try {
@@ -4190,6 +4261,8 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    gActiveMadeiraHostVC = self;
+    machbox_kbd_fallback_init(&_kbdFallbackState, 250);
     self.view.backgroundColor = UIColor.blackColor;
     self.view.multipleTouchEnabled = YES;
 
@@ -4230,34 +4303,20 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
         [lbl.trailingAnchor constraintEqualToAnchor:pill.trailingAnchor constant:-16],
     ]];
 
-    MCGameKeyboardField *kf = [[MCGameKeyboardField alloc] initWithFrame:CGRectMake(4, 4, 2, 2)];
+    MCGameKeyboardField *kf = [[MCGameKeyboardField alloc] initWithFrame:CGRectMake(2, 2, 4, 4)];
     kf.alpha = 0.02;
-    kf.userInteractionEnabled = NO;
+    kf.userInteractionEnabled = YES;
+    kf.enabled = YES;
+    kf.hidden = NO;
     kf.backgroundColor = UIColor.clearColor;
     kf.textColor = UIColor.clearColor;
     kf.tintColor = UIColor.clearColor;
     __weak typeof(self) weakSelf = self;
     kf.onCommitText = ^(NSString *text) {
-        if (!text.length || !gMadeiraHandle) return;
-        typedef void (*text_fn_t)(const char *);
-        static text_fn_t textFn = NULL;
-        if (!textFn) {
-            textFn = (text_fn_t)dlsym(gMadeiraHandle, "machbox_madeira_text_event");
-        }
-        if (textFn) {
-            textFn(text.UTF8String);
-        }
+        [weakSelf injectTextIntoMadeira:text];
     };
     kf.onKeyVK = ^(int32_t vk, BOOL down) {
-        if (!gMadeiraHandle) return;
-        typedef void (*key_fn_t)(int32_t, bool);
-        static key_fn_t keyFn = NULL;
-        if (!keyFn) {
-            keyFn = (key_fn_t)dlsym(gMadeiraHandle, "machbox_madeira_key_event");
-        }
-        if (keyFn) {
-            keyFn(vk, down ? true : false);
-        }
+        [weakSelf injectKeyVKIntoMadeira:vk down:down];
     };
     kf.onDismissRequested = ^{
         [weakSelf hideSoftKeyboardFromAuto:NO];
@@ -4273,9 +4332,37 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
     [nc addObserver:self selector:@selector(onKeyboardToggleNotification:) name:MCGameKeyboardToggleNotification object:nil];
     [nc addObserver:self selector:@selector(onKeyboardSetVisibleNotification:) name:MCGameKeyboardSetVisibleNotification object:nil];
+    [nc addObserver:self selector:@selector(onKeyboardTextInjectNotification:) name:MCGameKeyboardTextInjectNotification object:nil];
+    [nc addObserver:self selector:@selector(onKeyboardKeyVKNotification:) name:MCGameKeyboardKeyVKNotification object:nil];
+    [nc addObserver:self selector:@selector(onKeyboardForceSystemNotification:) name:MCGameKeyboardForceSystemNotification object:nil];
     [nc addObserver:self selector:@selector(onMadeiraDisplayModeChangedNotification:) name:@"MadeiraDisplayModeChanged" object:nil];
     [nc addObserver:self selector:@selector(onSystemKeyboardWillShow:) name:UIKeyboardWillShowNotification object:nil];
+    [nc addObserver:self selector:@selector(onSystemKeyboardWillChangeFrame:) name:UIKeyboardWillChangeFrameNotification object:nil];
     [nc addObserver:self selector:@selector(onSystemKeyboardWillHide:) name:UIKeyboardWillHideNotification object:nil];
+}
+
+- (void)injectTextIntoMadeira:(NSString *)text {
+    if (!text.length || !gMadeiraHandle) return;
+    typedef void (*text_fn_t)(const char *);
+    static text_fn_t textFn = NULL;
+    if (!textFn) {
+        textFn = (text_fn_t)dlsym(gMadeiraHandle, "machbox_madeira_text_event");
+    }
+    if (textFn) {
+        textFn(text.UTF8String);
+    }
+}
+
+- (void)injectKeyVKIntoMadeira:(int32_t)vk down:(BOOL)down {
+    if (!gMadeiraHandle) return;
+    typedef void (*key_fn_t)(int32_t, bool);
+    static key_fn_t keyFn = NULL;
+    if (!keyFn) {
+        keyFn = (key_fn_t)dlsym(gMadeiraHandle, "machbox_madeira_key_event");
+    }
+    if (keyFn) {
+        keyFn(vk, down ? true : false);
+    }
 }
 
 - (void)observeValueForKeyPath:(NSString *)keyPath
@@ -4300,10 +4387,22 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
 
 - (void)showSoftKeyboardAuto:(BOOL)isAuto {
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (isAuto && GCKeyboard.coalescedKeyboard != nil) {
+        BOOL forceSys = self.forceSystemKbdOnce;
+        self.forceSystemKbdOnce = NO;
+        BOOL hwAttached = (GCKeyboard.coalescedKeyboard != nil);
+        if (isAuto && hwAttached) {
+            machbox_diag_log(MB_DIAG_INFO, "KBD", "auto keyboard skipped (hardware/HID keyboard attached)");
             return;
         }
-        if (!self.keyboardField) return;
+        if (!self.keyboardField) {
+            machbox_diag_log(MB_DIAG_ERR, "KBD", "showSoftKeyboard failed: keyboardField nil");
+            if (!isAuto) {
+                [NSNotificationCenter.defaultCenter postNotificationName:MCBuiltinKeyboardSetVisibleNotification
+                                                                  object:nil
+                                                                userInfo:@{@"visible": @(YES), @"reason": @"field_nil"}];
+            }
+            return;
+        }
         if (isAuto) {
             if (!self.keyboardVisible && ![self.keyboardField isFirstResponder]) {
                 self.keyboardOpenedAutomatically = YES;
@@ -4314,9 +4413,49 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
         if (self.view.window && !self.view.window.isKeyWindow) {
             [self.view.window makeKeyWindow];
         }
-        if (![self.keyboardField isFirstResponder]) {
+        BOOL ok = [self.keyboardField isFirstResponder];
+        if (!ok) {
             [self.keyboardField resetSentinel];
-            [self.keyboardField becomeFirstResponder];
+            ok = [self.keyboardField becomeFirstResponder];
+        }
+        machbox_diag_log(ok ? MB_DIAG_INFO : MB_DIAG_WARN,
+                         "KBD",
+                         "becomeFirstResponder auto=%d ok=%d win=%p key=%d uie=%d hw=%d",
+                         (int)isAuto,
+                         (int)ok,
+                         (__bridge void *)self.view.window,
+                         (int)(self.view.window ? self.view.window.isKeyWindow : NO),
+                         (int)self.keyboardField.userInteractionEnabled,
+                         (int)hwAttached);
+
+        if (!isAuto) {
+            uint64_t nowMs = (uint64_t)llround(CACurrentMediaTime() * 1000.0);
+            BOOL hwSuppressed = forceSys ? NO : hwAttached;
+            BOOL immFallback = machbox_kbd_fallback_begin_request(&self->_kbdFallbackState,
+                                                                  nowMs,
+                                                                  ok ? true : false,
+                                                                  hwSuppressed ? true : false);
+            if (immFallback) {
+                machbox_diag_log(MB_DIAG_WARN, "KBD", "immediate fallback to builtin keyboard (ok=%d hw=%d)", (int)ok, (int)hwAttached);
+                [NSNotificationCenter.defaultCenter postNotificationName:MCBuiltinKeyboardSetVisibleNotification
+                                                                  object:nil
+                                                                userInfo:@{@"visible": @(YES), @"reason": ok ? @"hw_kbd" : @"become_no"}];
+                return;
+            }
+
+            uint64_t tok = ++self.kbdRequestToken;
+            __weak typeof(self) weakSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                __strong typeof(weakSelf) s = weakSelf;
+                if (!s || s.kbdRequestToken != tok) return;
+                uint64_t pollMs = (uint64_t)llround(CACurrentMediaTime() * 1000.0);
+                if (!s.keyboardVisible && machbox_kbd_fallback_poll_timeout(&s->_kbdFallbackState, pollMs)) {
+                    machbox_diag_log(MB_DIAG_WARN, "KBD", "system keyboard 250ms timeout -> presenting builtin keyboard");
+                    [NSNotificationCenter.defaultCenter postNotificationName:MCBuiltinKeyboardSetVisibleNotification
+                                                                      object:nil
+                                                                    userInfo:@{@"visible": @(YES), @"reason": @"timeout_250ms"}];
+                }
+            });
         }
     });
 }
@@ -4326,13 +4465,20 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
         return;
     }
     self.keyboardOpenedAutomatically = NO;
+    self.kbdRequestToken++;
+    machbox_kbd_fallback_reset(&_kbdFallbackState);
     if ([self.keyboardField isFirstResponder]) {
         [self.keyboardField resignFirstResponder];
+    }
+    if (!isAuto) {
+        [NSNotificationCenter.defaultCenter postNotificationName:MCBuiltinKeyboardSetVisibleNotification
+                                                          object:nil
+                                                        userInfo:@{@"visible": @(NO), @"reason": @"hide_manual"}];
     }
 }
 
 - (void)toggleSoftKeyboard {
-    if ([self.keyboardField isFirstResponder] || self.keyboardVisible) {
+    if ([self.keyboardField isFirstResponder] || self.keyboardVisible || [[MCUnifiedHUDController shared] isBuiltinKeyboardVisible]) {
         [self hideSoftKeyboardFromAuto:NO];
     } else {
         [self showSoftKeyboardAuto:NO];
@@ -4361,15 +4507,75 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
     }
 }
 
+- (void)onKeyboardTextInjectNotification:(NSNotification *)n {
+    NSString *text = [n.userInfo[@"text"] description];
+    if (text.length) {
+        [self injectTextIntoMadeira:text];
+    }
+}
+
+- (void)onKeyboardKeyVKNotification:(NSNotification *)n {
+    NSNumber *vkNum = n.userInfo[@"vk"];
+    if (!vkNum) return;
+    int32_t vk = [vkNum intValue];
+    BOOL down = [n.userInfo[@"down"] boolValue];
+    [self injectKeyVKIntoMadeira:vk down:down];
+}
+
+- (void)onKeyboardForceSystemNotification:(NSNotification *)n {
+    (void)n;
+    self.forceSystemKbdOnce = YES;
+    [self showSoftKeyboardAuto:NO];
+}
+
 - (void)onSystemKeyboardWillShow:(NSNotification *)n {
     (void)n;
     self.keyboardVisible = YES;
+    machbox_kbd_fallback_on_system_shown(&_kbdFallbackState);
+    machbox_diag_log(MB_DIAG_INFO, "KBD", "UIKeyboardWillShow received");
+    [NSNotificationCenter.defaultCenter postNotificationName:MCBuiltinKeyboardSetVisibleNotification
+                                                      object:nil
+                                                    userInfo:@{@"visible": @(NO), @"reason": @"sys_shown"}];
+}
+
+- (void)onSystemKeyboardWillChangeFrame:(NSNotification *)n {
+    NSDictionary *info = n.userInfo;
+    NSValue *endVal = info[UIKeyboardFrameEndUserInfoKey];
+    if (!endVal || !self.view.window || !self.metalView) return;
+    CGRect endScreen = endVal.CGRectValue;
+    CGRect endInView = [self.view convertRect:endScreen fromView:nil];
+    CGFloat viewH = self.view.bounds.size.height;
+    CGFloat kbTop = endInView.origin.y;
+    BOOL visible = (kbTop < viewH - 24.0) && (endInView.size.height > 80.0);
+    CGFloat shift = 0.0;
+    if (visible) {
+        CGPoint tapWin = [MCTouchMouseController shared].lastTouchWindowPoint;
+        CGPoint tapInView = [self.view convertPoint:tapWin fromView:self.view.window];
+        if (tapInView.y >= kbTop - 44.0) {
+            shift = MIN(endInView.size.height * 0.85, MAX(0.0, tapInView.y - (kbTop - 52.0)));
+        } else if (self.keyboardOpenedAutomatically) {
+            shift = MIN(endInView.size.height * 0.40, 100.0);
+        }
+    }
+    NSTimeInterval dur = [info[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
+    if (dur <= 0.0) dur = 0.22;
+    [UIView animateWithDuration:dur animations:^{
+        self.metalView.transform = (shift > 1.0)
+            ? CGAffineTransformMakeTranslation(0.0, -shift)
+            : CGAffineTransformIdentity;
+    }];
 }
 
 - (void)onSystemKeyboardWillHide:(NSNotification *)n {
-    (void)n;
+    NSDictionary *info = n.userInfo;
     self.keyboardVisible = NO;
     self.keyboardOpenedAutomatically = NO;
+    machbox_diag_log(MB_DIAG_INFO, "KBD", "UIKeyboardWillHide received");
+    NSTimeInterval dur = [info[UIKeyboardAnimationDurationUserInfoKey] doubleValue];
+    if (dur <= 0.0) dur = 0.20;
+    [UIView animateWithDuration:dur animations:^{
+        self.metalView.transform = CGAffineTransformIdentity;
+    }];
 }
 
 - (void)layoutMetalViewForCurrentSurface {
@@ -4446,8 +4652,26 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
     CGFloat vpX = floor((pts.width - vpW) * 0.5);
     CGFloat vpY = floor((pts.height - vpH) * 0.5);
     CGRect targetFrame = CGRectMake(vpX, vpY, vpW, vpH);
-    if (!CGRectEqualToRect(self.metalView.frame, targetFrame)) {
-        self.metalView.frame = targetFrame;
+    CGRect targetBounds = CGRectMake(0.0, 0.0, vpW, vpH);
+    CGPoint targetCenter = CGPointMake(vpX + vpW * 0.5, vpY + vpH * 0.5);
+    if (!CGRectEqualToRect(self.metalView.bounds, targetBounds) ||
+        !CGPointEqualToPoint(self.metalView.center, targetCenter)) {
+        self.metalView.bounds = targetBounds;
+        self.metalView.center = targetCenter;
+    }
+    if (!CGRectEqualToRect(self.lastLoggedContainerBounds, self.view.bounds) ||
+        !CGRectEqualToRect(self.lastLoggedMetalFrame, targetFrame) ||
+        !CGSizeEqualToSize(self.lastLoggedGuestSize, self.guestSize)) {
+        self.lastLoggedContainerBounds = self.view.bounds;
+        self.lastLoggedMetalFrame = targetFrame;
+        self.lastLoggedGuestSize = self.guestSize;
+        machbox_diag_log(MB_DIAG_INFO,
+                         "VIEW",
+                         "layout bounds=(%.0f,%.0f) metal=(%.0f,%.0f,%.0f,%.0f) drawable=(%.0f,%.0f) guest=(%d,%d)",
+                         pts.width, pts.height,
+                         vpX, vpY, vpW, vpH,
+                         ml.drawableSize.width, ml.drawableSize.height,
+                         gw, gh);
     }
 }
 
@@ -4469,6 +4693,7 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
 
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
+    gActiveMadeiraHostVC = self;
     [self layoutMetalViewForCurrentSurface];
     if (self.launchStarted) return;
     self.launchStarted = YES;
@@ -4573,8 +4798,35 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
 
 @end
 
+MCHostRuntimeDiagSnapshot MCCollectHostRuntimeDiagSnapshot(void) {
+    MCHostRuntimeDiagSnapshot snap;
+    memset(&snap, 0, sizeof(snap));
+    snap.bootMode = (int)gBootMode;
+    snap.madeiraHandleLoaded = (gMadeiraHandle != NULL);
+    MCMadeiraHostViewController *vc = gActiveMadeiraHostVC;
+    if (vc) {
+        snap.hostActive = YES;
+        snap.windowAttached = (vc.view.window != nil);
+        snap.windowIsKey = (vc.view.window != nil && vc.view.window.isKeyWindow);
+        snap.keyboardFieldAttached = (vc.keyboardField != nil && vc.keyboardField.superview != nil);
+        snap.keyboardFieldUserInteractionEnabled = (vc.keyboardField != nil && vc.keyboardField.userInteractionEnabled);
+        snap.keyboardFieldHidden = (vc.keyboardField == nil || vc.keyboardField.hidden);
+        snap.keyboardFieldAlpha = vc.keyboardField ? (double)vc.keyboardField.alpha : 0.0;
+        snap.keyboardVisible = vc.keyboardVisible;
+        snap.containerBounds = vc.view.bounds;
+        snap.metalViewFrame = vc.metalView ? CGRectMake(vc.metalView.center.x - vc.metalView.bounds.size.width * 0.5,
+                                                         vc.metalView.center.y - vc.metalView.bounds.size.height * 0.5,
+                                                         vc.metalView.bounds.size.width,
+                                                         vc.metalView.bounds.size.height)
+                                           : CGRectZero;
+        snap.guestSize = vc.guestSize;
+    }
+    return snap;
+}
+
 static void MCMadeiraTextInputStateCallback(bool active, const char *reason, void *ctx) {
-    (void)reason;
+    machbox_diag_log(MB_DIAG_INFO, "KBD", "Madeira text input probe active=%d reason=%s",
+                     (int)active, reason ? reason : "none");
     MCMadeiraHostViewController *vc = (__bridge MCMadeiraHostViewController *)ctx;
     if (![vc isKindOfClass:MCMadeiraHostViewController.class]) return;
     if (active) {
@@ -4784,6 +5036,8 @@ int main(int argc, char *argv[]) {
     const char *home = getenv("HOME");
     if (!home || !home[0]) home = ".";
     gBootMode = machbox_boot_consume_ticket(home, (uint64_t)time(NULL), &gBootTicket, &gBootTicketExpired);
+    machbox_diag_log(MB_DIAG_INFO, "BOOT", "main() consumed ticket mode=%d expired=%d game=%s",
+                     (int)gBootMode, (int)gBootTicketExpired, gBootTicket.game_id);
 
     if (gBootMode == BOOT_MODE_LAUNCHER) {
         // Reserve Wine/FEX early VA with PROT_NONE before UIKit/ObjC allocations so same-PID

@@ -16,8 +16,10 @@ extern NSString *const MCGameKeyboardSetVisibleNotification;
 @interface MCUnifiedHUDController : NSObject
 
 + (instancetype)shared;
++ (BOOL)isAttached;
 
 @property (nonatomic, readonly, getter=isVisible) BOOL visible;
+@property (nonatomic, readonly, getter=isBuiltinKeyboardVisible) BOOL builtinKeyboardVisible;
 
 /// Attaches the pass-through HUD overlay window to `scene` for the active game.
 - (void)attachToWindowScene:(UIWindowScene *)scene

@@ -43,6 +43,7 @@ static MachBoxTouchMouseMode mc_sanitize_touch_mode(NSInteger raw) {
 }
 @property (nonatomic, copy, nullable, readwrite) NSString *activeGameId;
 @property (nonatomic, copy, nullable, readwrite) NSString *activeWorkingDir;
+@property (nonatomic, assign, readwrite) CGPoint lastTouchWindowPoint;
 @property (nonatomic, strong, nullable) NSTimer *tickTimer;
 @property (nonatomic, strong) NSMutableArray<UITouch *> *activeTouches;
 @property (nonatomic, strong, nullable) UIImpactFeedbackGenerator *haptic;
@@ -343,6 +344,7 @@ static MachBoxTouchMouseMode mc_sanitize_touch_mode(NSInteger raw) {
 
     if (self.activeTouches.count == 1 && prevCount == 0) {
         CGPoint pt = [self.activeTouches[0] locationInView:view];
+        self.lastTouchWindowPoint = [self.activeTouches[0] locationInView:view.window];
         machbox_touch_mouse_touch_began(&_state, &vp, (float)pt.x, (float)pt.y, nowMs, &out);
         [self dispatchOut:&out handle:handle];
         [self emitCrosshairForTouchPoint:pt inView:view viewport:&vp];
@@ -419,6 +421,9 @@ static MachBoxTouchMouseMode mc_sanitize_touch_mode(NSInteger raw) {
         if (!cancelled) {
             UITouch *t = touches.anyObject;
             CGPoint pt = t ? [t locationInView:view] : p0Before;
+            if (t) {
+                self.lastTouchWindowPoint = [t locationInView:view.window];
+            }
             machbox_touch_mouse_touch_ended(&_state, &vp, (float)pt.x, (float)pt.y, nowMs, &out);
             [self dispatchOut:&out handle:handle];
             if (self.showTouchCrosshair) {

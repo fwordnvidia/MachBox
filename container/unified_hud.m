@@ -1,9 +1,12 @@
 // SPDX-License-Identifier: GPL-3.0-or-later WITH MachBox-Linking-Runtime-Exception
 #import "unified_hud.h"
+#import "builtin_soft_kbd.h"
 #import "cloud_saves.h"
 #import "crash_blackbox.h"
+#import "diag_ring.h"
 #import "include/machbox_core.h"
 #import "mc_i18n.h"
+#import "runtime_doctor.h"
 #import "shim_loader.h"
 #import "thermal_guard.h"
 #import "touch_mouse_controller.h"
@@ -23,7 +26,9 @@ NSString *const MCGameKeyboardSetVisibleNotification = @"MCGameKeyboardSetVisibl
 @interface MCHudPassthroughWindow : UIWindow
 @property (nonatomic, weak, nullable) UIView *touchPillView;
 @property (nonatomic, weak, nullable) UIView *touchStripView;
+@property (nonatomic, weak, nullable) UIView *builtinKeyboardView;
 @property (nonatomic) BOOL hudExpanded;
+@property (nonatomic) BOOL modalPresented;
 @end
 
 @implementation MCHudPassthroughWindow
@@ -46,15 +51,19 @@ NSString *const MCGameKeyboardSetVisibleNotification = @"MCGameKeyboardSetVisibl
 }
 
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
-    MachBoxOverlayRect rects[2] = {
+    if (self.modalPresented || self.rootViewController.presentedViewController != nil) {
+        return [super hitTest:point withEvent:event];
+    }
+    MachBoxOverlayRect rects[3] = {
         [self overlayRectForView:self.touchStripView],
         [self overlayRectForView:self.touchPillView],
+        [self overlayRectForView:self.builtinKeyboardView],
     };
     if (!machbox_hud_passthrough_should_intercept(self.hudExpanded ? true : false,
                                                   (float)point.x,
                                                   (float)point.y,
                                                   rects,
-                                                  2)) {
+                                                  3)) {
         return nil;
     }
     UIView *hit = [super hitTest:point withEvent:event];
@@ -65,6 +74,10 @@ NSString *const MCGameKeyboardSetVisibleNotification = @"MCGameKeyboardSetVisibl
     }
     if (self.touchPillView && !self.touchPillView.hidden && hit &&
         ([hit isEqual:self.touchPillView] || [hit isDescendantOfView:self.touchPillView])) {
+        return hit;
+    }
+    if (self.builtinKeyboardView && !self.builtinKeyboardView.hidden && hit &&
+        ([hit isEqual:self.builtinKeyboardView] || [hit isDescendantOfView:self.builtinKeyboardView])) {
         return hit;
     }
     return nil;
@@ -109,6 +122,8 @@ NSString *const MCGameKeyboardSetVisibleNotification = @"MCGameKeyboardSetVisibl
 @property (nonatomic, strong) UIButton *keyboardPanelBtn;
 @property (nonatomic, strong) UIButton *snapshotBtn;
 @property (nonatomic, strong) UIButton *exitBtn;
+@property (nonatomic, strong) UIButton *doctorBtn;
+@property (nonatomic, strong) MCBuiltinFloatingKeyboardView *builtinKbdView;
 @property (nonatomic, strong) UILabel *toastLabel;
 @property (nonatomic, strong) NSTimer *perfTimer;
 @property (nonatomic) NSInteger focusRow;
@@ -135,6 +150,10 @@ NSString *const MCGameKeyboardSetVisibleNotification = @"MCGameKeyboardSetVisibl
                                            selector:@selector(onTouchCrosshairNotification:)
                                                name:MCTouchMouseCrosshairNotification
                                              object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self
+                                           selector:@selector(onBuiltinKeyboardSetVisibleNotification:)
+                                               name:MCBuiltinKeyboardSetVisibleNotification
+                                             object:nil];
 
     // Single merged top-right floating capsule [ 👆 点哪点哪 ▾ | ⌨️ | ⚙︎ HUD ] (no overlapping pills)
     UIView *capsule = [UIView new];
@@ -145,6 +164,8 @@ NSString *const MCGameKeyboardSetVisibleNotification = @"MCGameKeyboardSetVisibl
     capsule.layer.borderWidth = 1.0;
     capsule.layer.borderColor = [UIColor colorWithRed:0.35 green:0.85 blue:1.0 alpha:0.42].CGColor;
     UIPanGestureRecognizer *pillPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPanTouchPill:)];
+    pillPan.cancelsTouchesInView = NO;
+    pillPan.delaysTouchesBegan = NO;
     [capsule addGestureRecognizer:pillPan];
     [self.view addSubview:capsule];
     self.unifiedCapsuleView = capsule;
@@ -494,7 +515,32 @@ NSString *const MCGameKeyboardSetVisibleNotification = @"MCGameKeyboardSetVisibl
     [btnRow addArrangedSubview:exitBtn];
     [rootStack addArrangedSubview:btnRow];
 
-    self.focusableRows = @[touchSeg, topKbdBtn, showPillSw, crosshairSw, fpsSeg, thSw, hdrSw, rcasSeg, hapSw, kbdPanelBtn, snapBtn, exitBtn];
+    UIButton *doctorBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    doctorBtn.backgroundColor = [UIColor colorWithRed:0.13 green:0.36 blue:0.44 alpha:1.0];
+    doctorBtn.layer.cornerRadius = 12;
+    [doctorBtn.heightAnchor constraintEqualToConstant:40].active = YES;
+    [doctorBtn setTitle:MCLoc(@"🛠 一键自检 (MachBox Doctor)", @"🛠 One-Click Diagnostics (Doctor)") forState:UIControlStateNormal];
+    [doctorBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    doctorBtn.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+    [doctorBtn addTarget:self action:@selector(onTapRuntimeDoctor) forControlEvents:UIControlEventTouchUpInside];
+    self.doctorBtn = doctorBtn;
+    [rootStack addArrangedSubview:doctorBtn];
+
+    self.focusableRows = @[touchSeg, topKbdBtn, showPillSw, crosshairSw, fpsSeg, thSw, hdrSw, rcasSeg, hapSw, kbdPanelBtn, snapBtn, exitBtn, doctorBtn];
+
+    MCBuiltinFloatingKeyboardView *bkbd = [[MCBuiltinFloatingKeyboardView alloc] initWithFrame:CGRectZero];
+    bkbd.hidden = YES;
+    __weak typeof(self) weakHudSelf = self;
+    bkbd.onRequestHide = ^{
+        weakHudSelf.builtinKbdView.hidden = YES;
+        machbox_diag_log(MB_DIAG_INFO, "KBD", "builtin floating keyboard hidden");
+    };
+    bkbd.onRequestSystemKeyboard = ^{
+        weakHudSelf.builtinKbdView.hidden = YES;
+        [NSNotificationCenter.defaultCenter postNotificationName:MCGameKeyboardForceSystemNotification object:nil];
+    };
+    [self.view insertSubview:bkbd belowSubview:backdrop];
+    self.builtinKbdView = bkbd;
 
     UILabel *toast = [UILabel new];
     toast.translatesAutoresizingMaskIntoConstraints = NO;
@@ -554,6 +600,13 @@ NSString *const MCGameKeyboardSetVisibleNotification = @"MCGameKeyboardSetVisibl
         [toast.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
         [toast.widthAnchor constraintGreaterThanOrEqualToConstant:220],
         [toast.heightAnchor constraintEqualToConstant:34],
+
+        [bkbd.centerXAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.centerXAnchor],
+        [bkbd.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor constant:-8],
+        [bkbd.widthAnchor constraintLessThanOrEqualToConstant:520],
+        [bkbd.widthAnchor constraintLessThanOrEqualToAnchor:self.view.safeAreaLayoutGuide.widthAnchor constant:-16],
+        [bkbd.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.view.safeAreaLayoutGuide.leadingAnchor constant:8],
+        [bkbd.trailingAnchor constraintLessThanOrEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-8],
     ]];
 
     [self reloadControlsFromState];
@@ -899,16 +952,72 @@ NSString *const MCGameKeyboardSetVisibleNotification = @"MCGameKeyboardSetVisibl
     });
 }
 
+- (void)onBuiltinKeyboardSetVisibleNotification:(NSNotification *)n {
+    NSDictionary *info = n.userInfo;
+    BOOL visible = [info[@"visible"] boolValue];
+    NSString *reason = [info[@"reason"] description] ?: @"notify";
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self.builtinKbdView.hidden = !visible;
+        if (visible) {
+            self.builtinKbdView.alpha = 1.0;
+            [self.view bringSubviewToFront:self.builtinKbdView];
+            [self.view bringSubviewToFront:self.unifiedCapsuleView];
+            [self.view bringSubviewToFront:self.backdropView];
+            [self.view bringSubviewToFront:self.panelView];
+            [self.view bringSubviewToFront:self.toastLabel];
+        }
+        machbox_diag_log(MB_DIAG_INFO, "KBD", "builtinKbd visible=%d reason=%s", (int)visible, reason.UTF8String ?: "");
+    });
+}
+
 - (void)onTapKeyboardPill {
     [self scheduleTouchPillIdleFade];
+    machbox_diag_log(MB_DIAG_INFO, "KBD", "HUD pill ⌨️ tapped (engine=%d builtinVisible=%d)",
+                     (int)self.engineKind, (int)(!self.builtinKbdView.hidden));
+    if (self.builtinKbdView && !self.builtinKbdView.hidden) {
+        self.builtinKbdView.hidden = YES;
+        return;
+    }
+    if (self.engineKind != MB_ENGINE_X86_MADEIRA) {
+        self.builtinKbdView.hidden = NO;
+        [self.view bringSubviewToFront:self.builtinKbdView];
+        [self.view bringSubviewToFront:self.unifiedCapsuleView];
+        return;
+    }
     [NSNotificationCenter.defaultCenter postNotificationName:MCGameKeyboardToggleNotification object:nil];
 }
 
 - (void)onTapKeyboardFromPanel {
+    machbox_diag_log(MB_DIAG_INFO, "KBD", "HUD panel keyboard tapped (engine=%d builtinVisible=%d)",
+                     (int)self.engineKind, (int)(!self.builtinKbdView.hidden));
     [self collapseHUD];
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.builtinKbdView && !self.builtinKbdView.hidden) {
+            self.builtinKbdView.hidden = YES;
+            return;
+        }
+        if (self.engineKind != MB_ENGINE_X86_MADEIRA) {
+            self.builtinKbdView.hidden = NO;
+            [self.view bringSubviewToFront:self.builtinKbdView];
+            [self.view bringSubviewToFront:self.unifiedCapsuleView];
+            return;
+        }
         [NSNotificationCenter.defaultCenter postNotificationName:MCGameKeyboardToggleNotification object:nil];
     });
+}
+
+- (void)onTapRuntimeDoctor {
+    MCHudPassthroughWindow *hudWin = [self.view.window isKindOfClass:MCHudPassthroughWindow.class]
+        ? (MCHudPassthroughWindow *)self.view.window
+        : nil;
+    hudWin.modalPresented = YES;
+    MCRuntimeDoctorViewController *doc = [MCRuntimeDoctorViewController new];
+    doc.modalPresentationStyle = UIModalPresentationFormSheet;
+    __weak typeof(hudWin) weakWin = hudWin;
+    doc.onDismissRequested = ^{
+        weakWin.modalPresented = NO;
+    };
+    [self presentViewController:doc animated:YES completion:nil];
 }
 
 - (void)onTapCleanExit {
@@ -985,6 +1094,14 @@ NSString *const MCGameKeyboardSetVisibleNotification = @"MCGameKeyboardSetVisibl
         inst = [[MCUnifiedHUDController alloc] init];
     });
     return inst;
+}
+
++ (BOOL)isAttached {
+    return [self shared].window != nil && [self shared].hudVC != nil;
+}
+
+- (BOOL)isBuiltinKeyboardVisible {
+    return self.hudVC.builtinKbdView != nil && !self.hudVC.builtinKbdView.hidden;
 }
 
 - (instancetype)init {
@@ -1137,6 +1254,7 @@ NSString *const MCGameKeyboardSetVisibleNotification = @"MCGameKeyboardSetVisibl
         [vc loadViewIfNeeded];
         win.touchPillView = vc.unifiedCapsuleView;
         win.touchStripView = vc.touchStripView;
+        win.builtinKeyboardView = vc.builtinKbdView;
 
         self.window = win;
         self.hudVC = vc;
