@@ -1,0 +1,201 @@
+#!/usr/bin/env python3
+"""Compile & link Madeira's iOS C/ObjC/C++ runtime + static archives into libMadeiraEngine.dylib."""
+from __future__ import annotations
+
+import argparse
+import os
+import subprocess
+import sys
+
+HERE = os.path.dirname(os.path.abspath(__file__))
+ROOT = os.path.abspath(os.path.join(HERE, ".."))
+CONTAINER_DIR = os.path.join(ROOT, "container")
+
+
+def run(cmd, env=None):
+    merged = (env if env is not None else os.environ).copy()
+    merged.setdefault("IPHONEOS_DEPLOYMENT_TARGET", "18.0")
+    r = subprocess.run(cmd, capture_output=True, text=True, env=merged)
+    if r.returncode != 0:
+        sys.exit(f"FAILED: {' '.join(cmd)}\n--- stdout ---\n{r.stdout[-1500:]}\n--- stderr ---\n{r.stderr[-3000:]}")
+    return r.stdout
+
+
+def main():
+    ap = argparse.ArgumentParser(description="Build prebuilt libMadeiraEngine.dylib from build/madeira-work")
+    ap.add_argument(
+        "--work-dir",
+        default=os.path.join(ROOT, "build", "madeira-work"),
+        help="Isolated Madeira work tree containing compiled .a libraries",
+    )
+    ap.add_argument(
+        "--out-dir",
+        default=os.path.join(ROOT, "build", "madeira-prebuilt"),
+        help="Output directory where libMadeiraEngine.dylib will be written",
+    )
+    ap.add_argument("--sdk", default="iphoneos")
+    ap.add_argument("--target", default="arm64-apple-ios18.0")
+    a = ap.parse_args()
+
+    work = os.path.abspath(a.work_dir)
+    out_dir = os.path.abspath(a.out_dir)
+    obj_dir = os.path.join(work, "obj_madeira_engine")
+    os.makedirs(out_dir, exist_ok=True)
+    os.makedirs(obj_dir, exist_ok=True)
+
+    app_madeira = os.path.join(work, "app", "Madeira")
+    fex_root = os.path.join(work, "FEX")
+    fex_build = os.path.join(fex_root, "build-ios")
+
+    required_archives = [
+        os.path.join(fex_build, "FEXCore", "Source", "libFEXCore.a"),
+        os.path.join(fex_build, "FEXCore", "Source", "libFEXCore_Base.a"),
+        os.path.join(fex_build, "External", "fmt", "libfmt.a"),
+        os.path.join(fex_build, "External", "cephes", "libcephes_128bit.a"),
+        os.path.join(fex_build, "External", "xxhash", "cmake_unofficial", "libxxhash.a"),
+        os.path.join(fex_build, "External", "SoftFloat-3e", "libsoftfloat_3e.a"),
+        os.path.join(fex_build, "FEXCore", "Source", "libJemallocLibs.a"),
+        os.path.join(app_madeira, "libwineserver.a"),
+        os.path.join(app_madeira, "libntdll_unix.a"),
+        os.path.join(app_madeira, "libwin32u_unix.a"),
+        os.path.join(app_madeira, "libdxmt_combined.a"),
+        os.path.join(app_madeira, "libgnutls.a"),
+        os.path.join(app_madeira, "libhogweed.a"),
+        os.path.join(app_build := app_madeira, "libnettle.a"),
+        os.path.join(app_build, "libgmp.a"),
+        os.path.join(app_build, "libavformat.a"),
+        os.path.join(app_build, "libavcodec.a"),
+        os.path.join(app_build, "libswresample.a"),
+        os.path.join(app_build, "libavutil.a"),
+    ]
+    missing = [p for p in required_archives if not os.path.isfile(p)]
+    if missing:
+        sys.exit("ERROR: missing compiled Madeira static archives:\n  " + "\n  ".join(missing))
+
+    sdk_path = run(["xcrun", "--sdk", a.sdk, "--show-sdk-path"]).strip()
+    common_inc = [
+        "-isysroot", sdk_path,
+        "-target", a.target,
+        "-O2",
+        "-fPIC",
+        "-I", os.path.join(CONTAINER_DIR, "include"),
+        "-I", app_madeira,
+        "-I", os.path.join(app_madeira, "Winios"),
+        "-I", os.path.join(fex_root, "FEXCore", "include"),
+        "-I", os.path.join(fex_root, "FEXHeaderUtils"),
+        "-I", os.path.join(fex_root, "CodeEmitter"),
+        "-I", os.path.join(fex_root, "External", "fmt", "include"),
+        "-I", os.path.join(fex_root, "External", "range-v3", "include"),
+        "-I", os.path.join(fex_root, "External", "unordered_dense", "include"),
+        "-I", fex_build,
+        "-I", os.path.join(fex_build, "include"),
+        "-I", os.path.join(fex_build, "FEXCore", "Source"),
+        "-I", fex_root,
+    ]
+
+    sources = [
+        (os.path.join(CONTAINER_DIR, "madeira_full_plugin.mm"), "objc++"),
+        (os.path.join(app_madeira, "JITAllocator.c"), "c"),
+        (os.path.join(app_madeira, "FEXBridge.mm"), "objc++"),
+        (os.path.join(app_madeira, "WineServerBridge.m"), "objc"),
+        (os.path.join(app_madeira, "WineProcessBridge.m"), "objc"),
+        (os.path.join(app_madeira, "wine_stubs.c"), "c"),
+        (os.path.join(app_madeira, "PrefixExtractor.c"), "c"),
+        (os.path.join(app_madeira, "IOSDisplayShim.m"), "objc"),
+        (os.path.join(app_madeira, "Winios", "Winios.m"), "objc"),
+        (os.path.join(app_madeira, "Winios", "WiniosGL.m"), "objc"),
+        (os.path.join(app_madeira, "Winios", "MetalBackgroundGate.m"), "objc"),
+        (os.path.join(app_madeira, "Winios", "BackgroundCPUCap.c"), "c"),
+        (os.path.join(app_madeira, "Winios", "WiniosGamepad.c"), "c"),
+        (os.path.join(app_madeira, "Winios", "WiniosCursor.c"), "c"),
+        (os.path.join(app_madeira, "PadOutput.m"), "objc"),
+        (os.path.join(app_madeira, "PhonePointer.m"), "objc"),
+        (os.path.join(app_madeira, "DonorPool.m"), "objc"),
+    ]
+
+    objs = []
+    for src, lang in sources:
+        if not os.path.isfile(src):
+            sys.exit(f"ERROR: missing source file: {src}")
+        base = os.path.basename(src).replace(".", "_")
+        obj = os.path.join(obj_dir, f"{base}.o")
+        compiler = "clang++" if lang == "objc++" else "clang"
+        cmd = ["xcrun", "-sdk", a.sdk, compiler, *common_inc]
+        if lang == "objc++":
+            cmd += ["-x", "objective-c++", "-std=gnu++20", "-fobjc-arc", "-fblocks"]
+        elif lang == "objc":
+            cmd += ["-x", "objective-c", "-fobjc-arc", "-fblocks"]
+        else:
+            cmd += ["-x", "c", "-std=gnu11"]
+        cmd += ["-c", src, "-o", obj]
+        print(f"compiling {os.path.relpath(src, ROOT)}...")
+        run(cmd)
+        objs.append(obj)
+
+    out_dylib = os.path.join(out_dir, "libMadeiraEngine.dylib")
+    frameworks = [
+        "Foundation",
+        "UIKit",
+        "CoreGraphics",
+        "CoreText",
+        "ImageIO",
+        "Metal",
+        "QuartzCore",
+        "MetalFX",
+        "OpenGLES",
+        "IOSurface",
+        "IOKit",
+        "VideoToolbox",
+        "CoreMedia",
+        "CoreVideo",
+        "AudioToolbox",
+        "CoreFoundation",
+        "GameController",
+        "CoreHaptics",
+        "AVFoundation",
+        "Security",
+    ]
+    fw_flags = []
+    for fw in frameworks:
+        fw_flags.extend(["-framework", fw])
+
+    link_cmd = [
+        "xcrun", "-sdk", a.sdk, "clang++",
+        "-isysroot", sdk_path,
+        "-target", a.target,
+        "-dynamiclib",
+        "-fobjc-arc",
+        "-dead_strip",
+        "-install_name", "@rpath/libMadeiraEngine.dylib",
+        *objs,
+        *required_archives,
+        *fw_flags,
+        "-lc++",
+        "-lz",
+        "-lsqlite3",
+        "-llzma",
+        "-o", out_dylib,
+    ]
+    print(f"linking {out_dylib}...")
+    run(link_cmd)
+
+    exports = run(["xcrun", "dyld_info", "-exports", out_dylib])
+    for sym in (
+        "_machbox_madeira_abi_version",
+        "_machbox_madeira_is_full_runtime",
+        "_machbox_madeira_reserve_early_va",
+        "_machbox_madeira_launch_game",
+        "_machbox_madeira_set_metal_layer",
+        "_machbox_madeira_set_screen_size",
+        "_machbox_madeira_touch_event",
+        "_machbox_madeira_is_running",
+        "_macdrv_functions",
+    ):
+        if sym not in exports:
+            sys.exit(f"ERROR: expected symbol {sym} missing from {out_dylib}")
+
+    print(f"built and verified prebuilt Madeira engine -> {out_dylib}")
+
+
+if __name__ == "__main__":
+    main()

@@ -65,6 +65,10 @@ pub struct QrPollResult {
     /// `"pending"`, `"authenticated"`, or `"expired"`.
     pub status: String,
     pub new_challenge_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub new_client_id: Option<u64>,
+    #[serde(default)]
+    pub had_remote_interaction: bool,
     pub session: Option<SteamSession>,
 }
 
@@ -168,20 +172,21 @@ pub trait AuthApiTransport: Send + Sync {
 
 /// Live HTTPS transport using `reqwest` (`rustls` + `ring` + `webpki-roots`).
 pub struct HttpAuthApiTransport {
-    client: reqwest::Client,
+    direct_v4_client: reqwest::Client,
+    direct_dual_client: reqwest::Client,
+    proxy_client: reqwest::Client,
     base_url: String,
 }
 
 impl HttpAuthApiTransport {
     pub fn new() -> Result<Self, SteamError> {
-        super::ensure_crypto_provider();
-        let client = reqwest::Client::builder()
-            .user_agent("MachBox/0.4.0 (iOS/macOS)")
-            .timeout(std::time::Duration::from_secs(20))
-            .build()
-            .map_err(|e| SteamError::Network(format!("auth http client init: {e}")))?;
+        let direct_v4_client = super::build_steam_http_client(10, true, false)?;
+        let direct_dual_client = super::build_steam_http_client(10, false, false)?;
+        let proxy_client = super::build_steam_http_client(10, false, true)?;
         Ok(Self {
-            client,
+            direct_v4_client,
+            direct_dual_client,
+            proxy_client,
             base_url: "https://api.steampowered.com".to_string(),
         })
     }
@@ -196,56 +201,101 @@ impl AuthApiTransport for HttpAuthApiTransport {
     ) -> BoxFuture<'a, Result<Vec<u8>, SteamError>> {
         Box::pin(async move {
             let encoded = base64::engine::general_purpose::STANDARD.encode(input_protobuf);
-            let url = format!("{}/{}/", self.base_url.trim_end_matches('/'), interface_method);
+            let base_url = format!("{}/{}/", self.base_url.trim_end_matches('/'), interface_method);
+            let candidate_urls: Vec<String> = match super::steam_api_fallback_url(&base_url) {
+                Some(alt) => vec![base_url, alt],
+                None => vec![base_url],
+            };
 
-            let resp = if use_post {
-                self.client
-                    .post(&url)
-                    .form(&[("input_protobuf_encoded", encoded)])
-                    .send()
-                    .await
-            } else {
-                self.client
-                    .get(&url)
-                    .query(&[("input_protobuf_encoded", encoded)])
-                    .send()
-                    .await
-            }
-            .map_err(|e| SteamError::Network(format!("Steam auth request failed: {e}")))?;
+            let mut last_err: Option<SteamError> = None;
 
-            let eresult = resp
-                .headers()
-                .get("x-eresult")
-                .and_then(|v| v.to_str().ok())
-                .and_then(|s| s.parse::<i32>().ok())
-                .unwrap_or(1);
-
-            if !resp.status().is_success() {
-                return Err(SteamError::Network(format!(
-                    "Steam auth HTTP status {}",
-                    resp.status()
-                )));
-            }
-
-            if eresult != 1 {
-                return match eresult {
-                    5 => Err(SteamError::AuthRequired(
-                        "invalid account credentials or guard code (EResult=5)".to_string(),
-                    )),
-                    20 => Err(SteamError::Network("Steam auth service unavailable".to_string())),
-                    42 => Err(SteamError::AuthRequired("auth session expired".to_string())),
-                    84 => Err(SteamError::Network("Steam auth rate limited (try later)".to_string())),
-                    _ => Err(SteamError::AuthRequired(format!(
-                        "Steam authentication rejected (EResult={eresult})"
-                    ))),
+            for url in &candidate_urls {
+                let tiers = if super::has_env_proxy() && !url.contains("api.steamchina.com") {
+                    [
+                        (0u64, &self.proxy_client),
+                        (100u64, &self.direct_v4_client),
+                        (200u64, &self.direct_dual_client),
+                    ]
+                } else {
+                    [
+                        (0u64, &self.direct_v4_client),
+                        (100u64, &self.direct_dual_client),
+                        (200u64, &self.proxy_client),
+                    ]
                 };
+                for (delay_ms, active_client) in tiers {
+                    if delay_ms > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                    }
+
+                    let send_res = if use_post {
+                        active_client
+                            .post(url)
+                            .form(&[("input_protobuf_encoded", encoded.as_str())])
+                            .send()
+                            .await
+                    } else {
+                        active_client
+                            .get(url)
+                            .query(&[("input_protobuf_encoded", encoded.as_str())])
+                            .send()
+                            .await
+                    };
+
+                    let resp = match send_res {
+                        Ok(r) => r,
+                        Err(e) => {
+                            last_err = Some(SteamError::Network(format!(
+                                "Steam auth request failed: {}",
+                                super::format_reqwest_error(&e)
+                            )));
+                            continue;
+                        }
+                    };
+
+                    let eresult = resp
+                        .headers()
+                        .get("x-eresult")
+                        .and_then(|v| v.to_str().ok())
+                        .and_then(|s| s.parse::<i32>().ok())
+                        .unwrap_or(1);
+
+                    if !resp.status().is_success() {
+                        let st = resp.status();
+                        if st.is_server_error() || st.as_u16() == 429 {
+                            last_err = Some(SteamError::Network(format!("Steam auth HTTP status {st}")));
+                            continue;
+                        }
+                        return Err(SteamError::Network(format!("Steam auth HTTP status {st}")));
+                    }
+
+                    if eresult != 1 {
+                        return match eresult {
+                            5 => Err(SteamError::AuthRequired(
+                                "invalid account credentials or guard code (EResult=5)".to_string(),
+                            )),
+                            20 => Err(SteamError::Network("Steam auth service unavailable".to_string())),
+                            42 => Err(SteamError::AuthRequired("auth session expired".to_string())),
+                            84 => Err(SteamError::Network("Steam auth rate limited (try later)".to_string())),
+                            _ => Err(SteamError::AuthRequired(format!(
+                                "Steam authentication rejected (EResult={eresult})"
+                            ))),
+                        };
+                    }
+
+                    match resp.bytes().await {
+                        Ok(bytes) => return Ok(bytes.to_vec()),
+                        Err(e) => {
+                            last_err = Some(SteamError::Network(format!(
+                                "Steam auth body read failed: {}",
+                                super::format_reqwest_error(&e)
+                            )));
+                        }
+                    }
+                }
             }
 
-            let bytes = resp
-                .bytes()
-                .await
-                .map_err(|e| SteamError::Network(format!("Steam auth body read failed: {e}")))?;
-            Ok(bytes.to_vec())
+            Err(last_err.unwrap_or_else(|| SteamError::Network("Steam auth request failed".to_string())))
         })
     }
 }
@@ -351,6 +401,8 @@ pub async fn poll_qr_login(
         return Ok(QrPollResult {
             status: "authenticated".to_string(),
             new_challenge_url: None,
+            new_client_id: None,
+            had_remote_interaction: true,
             session: Some(SteamSession {
                 steam_id,
                 account_name: resp.account_name,
@@ -372,6 +424,12 @@ pub async fn poll_qr_login(
         } else {
             Some(resp.new_challenge_url)
         },
+        new_client_id: if resp.new_client_id != 0 {
+            Some(resp.new_client_id)
+        } else {
+            None
+        },
+        had_remote_interaction: resp.had_remote_interaction,
         session: None,
     })
 }

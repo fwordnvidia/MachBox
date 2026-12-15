@@ -376,9 +376,29 @@ fn find_rpgmaker_www_dir(root: &Path) -> Option<PathBuf> {
     None
 }
 
+fn target_ios_platform() -> u32 {
+    if std::env::var("MACHBOX_TARGET_PLATFORM")
+        .map(|v| v.eq_ignore_ascii_case("iossimulator"))
+        .unwrap_or(false)
+        || cfg!(all(target_os = "ios", target_abi = "sim"))
+    {
+        macho::PLATFORM_IOSSIMULATOR
+    } else {
+        macho::PLATFORM_IOS
+    }
+}
+
+fn target_stub_platform_name() -> &'static str {
+    if target_ios_platform() == macho::PLATFORM_IOSSIMULATOR {
+        "iossimulator"
+    } else {
+        "ios"
+    }
+}
+
 fn find_windows_primary_exe(dir: &Path) -> Option<String> {
     let mut best: Option<(u64, String)> = None;
-    for ent in WalkDir::new(dir).max_depth(3).into_iter().flatten() {
+    for ent in WalkDir::new(dir).max_depth(4).into_iter().flatten() {
         if !ent.file_type().is_file() {
             continue;
         }
@@ -392,12 +412,18 @@ fn find_windows_primary_exe(dir: &Path) -> Option<String> {
         {
             continue;
         }
+        let rel = ent
+            .path()
+            .strip_prefix(dir)
+            .ok()
+            .map(|p| p.to_string_lossy().replace('\\', "/"))
+            .unwrap_or(name);
         let sz = ent.metadata().map(|m| m.len()).unwrap_or(0);
         if best.as_ref().map_or(true, |(b_sz, _)| sz > *b_sz) {
-            best = Some((sz, name));
+            best = Some((sz, rel));
         }
     }
-    best.map(|(_, n)| n)
+    best.map(|(_, r)| r)
 }
 
 fn stage_l1_repack(
@@ -577,7 +603,7 @@ fn stage_l2_repack(
                 &inter_tmp,
                 (17, 0, 0),
                 (18, 0, 0),
-                macho::PLATFORM_IOS,
+                target_ios_platform(),
             )
             .map_err(|e| format!("retarget L2 native plugin {}: {e}", src_plugin.display()))?;
 
@@ -786,6 +812,27 @@ fn stage_l0_arm_native(
     repair_framework_symlinks_in_app(&mac_root);
     let _ = fs::remove_dir_all(contents.join("_CodeSignature"));
 
+    // LÖVE runs 5 `for i=1, 100 do end` LuaJIT warmup loops before calling `jit.off()`,
+    // which triggers SIGILL on Zero-JIT iOS when an arm64 LÖVE bundle is staged as L0.
+    let love_fw_bin = contents.join("Frameworks/love.framework/love");
+    if love_fw_bin.is_file() {
+        let needle = b"for i=1, 100 do end";
+        let repl = b"jit.off()          ";
+        if let Ok(mut raw) = fs::read(&love_fw_bin) {
+            let mut start = 0usize;
+            let mut changed = false;
+            while let Some(pos) = raw[start..].windows(needle.len()).position(|w| w == needle) {
+                let abs = start + pos;
+                raw[abs..abs + repl.len()].copy_from_slice(repl);
+                start = abs + repl.len();
+                changed = true;
+            }
+            if changed {
+                let _ = fs::write(&love_fw_bin, &raw);
+            }
+        }
+    }
+
     let mut steam_app_id = discover_local_steam_app_id(raw_download_dir);
     if steam_app_id.is_empty() && plan.app_id > 0 {
         steam_app_id = plan.app_id.to_string();
@@ -839,7 +886,7 @@ fn stage_l0_arm_native(
         };
 
         let inter_ios = macos_dir.join(format!(".retarget_{}.tmp", Uuid::new_v4().simple()));
-        macho::retarget_macho_to_new_file(&m, &inter_ios, (17, 0, 0), (18, 0, 0), macho::PLATFORM_IOS)
+        macho::retarget_macho_to_new_file(&m, &inter_ios, (17, 0, 0), (18, 0, 0), target_ios_platform())
             .map_err(|e| format!("retarget {} failed: {e}", m.display()))?;
 
         retargeted_intermediates.push((inter_ios, final_target.clone(), is_main));
@@ -889,13 +936,40 @@ fn stage_l0_arm_native(
     shim_aliases.insert("AudioToolbox", "AudioUnit");
 
     let ios_names = idx.names.clone();
+    let is_known_ios_syslib = |p: &str| -> bool {
+        p.starts_with("/usr/lib/libSystem")
+            || p.starts_with("/usr/lib/libobjc")
+            || p.starts_with("/usr/lib/libc++")
+            || p.starts_with("/usr/lib/libz")
+            || p.starts_with("/usr/lib/libbz2")
+            || p.starts_with("/usr/lib/libiconv")
+            || p.starts_with("/usr/lib/libsqlite3")
+            || p.starts_with("/usr/lib/libxml2")
+            || p.contains("Foundation.framework")
+            || p.contains("CoreFoundation.framework")
+            || p.contains("QuartzCore.framework")
+            || p.contains("GameController.framework")
+            || p.contains("CoreHaptics.framework")
+            || p.contains("AVFoundation.framework")
+            || p.contains("Metal.framework")
+            || p.contains("MetalKit.framework")
+            || p.contains("CoreText.framework")
+            || p.contains("ImageIO.framework")
+            || p.contains("CoreMedia.framework")
+            || p.contains("UIKit.framework")
+            || p.contains("WebKit.framework")
+            || p.contains("StoreKit.framework")
+    };
     let target_of = |p: &str| -> Option<String> {
         let ln = lib_name(p);
         let t = reexport_instead
             .get(ln.as_str())
             .map(|s| s.to_string())
             .unwrap_or_else(|| ios_path(p, &ios_names));
-        if ios_names.contains(&t) || t.starts_with("@rpath/") {
+        if ios_names.contains(&t)
+            || t.starts_with("@rpath/")
+            || (ios_names.is_empty() && is_known_ios_syslib(p))
+        {
             Some(t)
         } else {
             None
@@ -929,8 +1003,14 @@ fn stage_l0_arm_native(
             };
             let name = lib_name(&p);
             let alias = shim_aliases.get(name.as_str()).copied();
-            if base_exports.contains_key(&name)
-                || alias.map(|a| base_exports.contains_key(a)).unwrap_or(false)
+            if base_exports
+                .get(&name)
+                .map(|s| s.is_empty() || s.contains(&imp.sym))
+                .unwrap_or(false)
+                || alias
+                    .and_then(|a| base_exports.get(a))
+                    .map(|s| s.is_empty() || s.contains(&imp.sym))
+                    .unwrap_or(false)
             {
                 continue;
             }
@@ -960,6 +1040,11 @@ fn stage_l0_arm_native(
         .iter()
         .filter(|p| {
             let ln = lib_name(p);
+            let missing_syms = missing.get(*p).map(|s| !s.is_empty()).unwrap_or(false);
+            let foreign_syms = foreign.get(*p).map(|s| !s.is_empty()).unwrap_or(false);
+            if missing_syms || foreign_syms {
+                return true;
+            }
             if base_exports.contains_key(&ln) {
                 return false;
             }
@@ -968,15 +1053,8 @@ fn stage_l0_arm_native(
                     return false;
                 }
             }
-            // Generate stub if symbols missing, foreign owners detected, or non-libSystem/Foundation macOS syslib when SDK index absent
-            let missing_syms = missing.get(*p).map(|s| !s.is_empty()).unwrap_or(false);
-            let foreign_syms = foreign.get(*p).map(|s| !s.is_empty()).unwrap_or(false);
-            let known_always_ios = p.starts_with("/usr/lib/libSystem")
-                || p.starts_with("/usr/lib/libobjc")
-                || p.starts_with("/usr/lib/libc++")
-                || p.contains("Foundation.framework")
-                || p.contains("CoreFoundation.framework");
-            missing_syms || foreign_syms || (!known_always_ios && target_of(p).is_none())
+            let known_always_ios = is_known_ios_syslib(p);
+            !known_always_ios && target_of(p).is_none()
         })
         .cloned()
         .collect();
@@ -1046,7 +1124,7 @@ fn stage_l0_arm_native(
                 "@executable_path/Frameworks".to_string(),
                 "@loader_path".to_string(),
             ],
-            "ios",
+            target_stub_platform_name(),
             "@executable_path/Frameworks/libShim_AppKit.dylib",
             "MCStubObject",
         )
@@ -1101,10 +1179,27 @@ fn stage_l0_arm_native(
                     let norm = dep
                         .replace("@executable_path/../", &format!("{l_to_contents}/"))
                         .replace("@executable_path/", &format!("{l_to_macos}/"));
-                    if norm != *dep {
-                        change_deps.insert(dep.clone(), norm);
+                    let flattened = ios_path(&norm, &ios_names);
+                    if flattened != *dep {
+                        change_deps.insert(dep.clone(), flattened);
                     }
                 }
+            }
+        }
+
+        let mut change_rpaths = HashMap::new();
+        for rp in macho::get_rpaths(&bin_path).unwrap_or_default() {
+            let new_rp = if rp == "@executable_path" {
+                l_to_macos.clone()
+            } else if let Some(rest) = rp.strip_prefix("@executable_path/../") {
+                format!("{l_to_contents}/{rest}")
+            } else if let Some(rest) = rp.strip_prefix("@executable_path/") {
+                format!("{l_to_macos}/{rest}")
+            } else {
+                rp.clone()
+            };
+            if new_rp != rp {
+                change_rpaths.insert(rp, new_rp);
             }
         }
 
@@ -1124,13 +1219,21 @@ fn stage_l0_arm_native(
                 final_target.file_name().unwrap_or_default().to_string_lossy()
             ))
         } else {
-            None
+            macho::get_install_name(&bin_path).ok().flatten().and_then(|oid| {
+                if !oid.starts_with('/') {
+                    let ip = ios_path(&oid, &ios_names);
+                    if ip != oid {
+                        return Some(ip);
+                    }
+                }
+                None
+            })
         };
         macho::rewrite_load_commands(
             &bin_path,
             &tmp_unsigned,
             &change_deps,
-            &HashMap::new(),
+            &change_rpaths,
             &wanted_rpaths,
             main_id.as_deref(),
             true,
@@ -1150,11 +1253,16 @@ fn stage_l0_arm_native(
     let _ = fs::remove_file(&orig_exe);
 
     let app_base = mac_app.file_name().and_then(|s| s.to_str()).unwrap_or("");
+    let staged_folder_name = staged_game_dir
+        .file_name()
+        .and_then(|s| s.to_str())
+        .filter(|s| !s.is_empty())
+        .unwrap_or(&game_id);
     let mut redirects = BTreeMap::new();
     if !app_base.is_empty() && app_base != "Mac" {
         redirects.insert(
             format!("/{app_base}/Contents"),
-            format!("Documents/Games/{game_id}/Mac/Contents"),
+            format!("Documents/Games/{staged_folder_name}/Mac/Contents"),
         );
     }
 
@@ -1217,7 +1325,13 @@ fn stage_madeira_x86(
     fs::create_dir_all(&win_root).map_err(|e| e.to_string())?;
     copy_dir_deref(raw_download_dir, &win_root, &[])?;
 
-    let exe_name = find_windows_primary_exe(&win_root).unwrap_or_else(|| "Game.exe".to_string());
+    let exe_rel = find_windows_primary_exe(&win_root).unwrap_or_else(|| "Game.exe".to_string());
+    let exe_name = Path::new(&exe_rel)
+        .file_name()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Game.exe")
+        .to_string();
+    let entry_exe = format!("WinGame/{exe_rel}");
     let game_id = make_game_id(&plan.app_name, plan.app_id);
     let manifest_path = staged_game_dir.join("game_manifest.json");
     let manifest = serde_json::json!({
@@ -1225,6 +1339,7 @@ fn stage_madeira_x86(
         "name": plan.app_name,
         "bundle_id": format!("com.macosgametoios.madeira.{}", safe_bundle_id(&game_id)),
         "exe_name": exe_name,
+        "entry_exe": entry_exe,
         "dylib_rel": "",
         "mac_root_rel": "WinGame",
         "win_root_rel": "WinGame",

@@ -2,7 +2,6 @@
 
 use std::future::Future;
 use std::pin::Pin;
-use std::time::Duration;
 
 use serde::{Deserialize, Serialize};
 
@@ -28,45 +27,82 @@ pub trait StoreHttpTransport: Send + Sync {
 
 /// Live `reqwest` (`rustls` + `ring`) transport.
 pub struct HttpStoreTransport {
-    client: reqwest::Client,
+    direct_v4_client: reqwest::Client,
+    direct_dual_client: reqwest::Client,
+    proxy_client: reqwest::Client,
 }
 
 impl HttpStoreTransport {
     pub fn new() -> Result<Self, SteamError> {
-        super::ensure_crypto_provider();
-        let client = reqwest::Client::builder()
-            .user_agent("MachBox/0.4.0 (iOS/macOS)")
-            .timeout(Duration::from_secs(15))
-            .build()
-            .map_err(|e| SteamError::Network(format!("store http init: {e}")))?;
-        Ok(Self { client })
+        let direct_v4_client = super::build_steam_http_client(8, true, false)?;
+        let direct_dual_client = super::build_steam_http_client(8, false, false)?;
+        let proxy_client = super::build_steam_http_client(8, false, true)?;
+        Ok(Self {
+            direct_v4_client,
+            direct_dual_client,
+            proxy_client,
+        })
     }
 }
 
 impl StoreHttpTransport for HttpStoreTransport {
     fn get_json<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<serde_json::Value, SteamError>> {
         Box::pin(async move {
-            let resp = self
-                .client
-                .get(url)
-                .send()
-                .await
-                .map_err(|e| SteamError::Network(format!("store HTTP GET failed: {e}")))?;
-            if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
-                return Err(SteamError::AuthRequired(format!(
-                    "Steam API rejected token (HTTP {})",
-                    resp.status()
-                )));
+            let candidate_urls: Vec<String> = match super::steam_api_fallback_url(url) {
+                Some(alt) => vec![url.to_string(), alt],
+                None => vec![url.to_string()],
+            };
+            let mut last_err: Option<SteamError> = None;
+            for cand_url in &candidate_urls {
+                let tiers: [(&reqwest::Client, u64); 3] =
+                    if super::has_env_proxy() && !cand_url.contains("api.steamchina.com") {
+                        [
+                            (&self.proxy_client, 0),
+                            (&self.direct_v4_client, 100),
+                            (&self.direct_dual_client, 200),
+                        ]
+                    } else {
+                        [
+                            (&self.direct_v4_client, 0),
+                            (&self.direct_dual_client, 100),
+                            (&self.proxy_client, 200),
+                        ]
+                    };
+                for (active_client, delay_ms) in tiers {
+                    if delay_ms > 0 {
+                        tokio::time::sleep(std::time::Duration::from_millis(delay_ms)).await;
+                    }
+                    let resp = match active_client.get(cand_url).send().await {
+                        Ok(r) => r,
+                        Err(e) => {
+                            last_err = Some(SteamError::Network(format!(
+                                "store HTTP GET failed: {}",
+                                super::format_reqwest_error(&e)
+                            )));
+                            continue;
+                        }
+                    };
+                    if resp.status().as_u16() == 401 || resp.status().as_u16() == 403 {
+                        return Err(SteamError::AuthRequired(format!(
+                            "Steam API rejected token (HTTP {})",
+                            resp.status()
+                        )));
+                    }
+                    if !resp.status().is_success() {
+                        let st = resp.status();
+                        if st.is_server_error() {
+                            last_err = Some(SteamError::Network(format!("Steam store API returned HTTP {st}")));
+                            continue;
+                        }
+                        return Err(SteamError::Network(format!("Steam store API returned HTTP {st}")));
+                    }
+                    return resp
+                        .json::<serde_json::Value>()
+                        .await
+                        .map_err(|e| SteamError::Protocol(format!("store JSON decode error: {e}")));
+                }
             }
-            if !resp.status().is_success() {
-                return Err(SteamError::Network(format!(
-                    "Steam store API returned HTTP {}",
-                    resp.status()
-                )));
-            }
-            resp.json::<serde_json::Value>()
-                .await
-                .map_err(|e| SteamError::Protocol(format!("store JSON decode error: {e}")))
+            Err(last_err.unwrap_or_else(|| SteamError::Network("store HTTP GET failed".to_string())))
         })
     }
 }

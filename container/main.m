@@ -30,6 +30,8 @@
 #import "keychain_vault.h"
 #import "ondevice_packager.h"
 #import "preflight_guard.h"
+#import "p2p_jit.h"
+#import "builtin_jit.h"
 #import "shim_loader.h"
 #import "steam_store_ui.h"
 #import "aot_optimizer.h"
@@ -1921,14 +1923,18 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     self.engHdrLabel.textColor = accent;
     self.engVersionLabel.textColor = [accent colorWithAlphaComponent:0.90];
 
+    BOOL isX86Madeira = ([[g.manifest[@"execution_mode"] description] isEqualToString:@"x86_madeira"] ||
+                         [g.manifest[@"requires_jit"] boolValue]);
     NSString *statusText = g.needsResign
         ? [NSString stringWithFormat:MCLoc(@"需签名 (%@)", @"Needs Sign (%@)"), g.signedTeam.length ? g.signedTeam : MCLoc(@"未签", @"Unsigned")]
-        : MCLoc(@"ARM64 原生就绪", @"ARM64 Native Ready");
-    UIColor *statusAccent = g.needsResign ? [UIColor systemOrangeColor] : accent;
+        : (isX86Madeira
+           ? MCLoc(@"x86 动态模式 (L4 · 需 JIT)", @"x86 Dynamic (L4 · JIT)")
+           : MCLoc(@"ARM64 原生就绪", @"ARM64 Native Ready"));
+    UIColor *statusAccent = (g.needsResign || isX86Madeira) ? [UIColor systemOrangeColor] : accent;
     [self.heroStatusChip updateWithDotColor:statusAccent
                                  symbolName:nil
                                        text:statusText
-                                  textColor:(g.needsResign ? [UIColor systemOrangeColor] : [UIColor colorWithWhite:0.96 alpha:1.0])];
+                                  textColor:((g.needsResign || isX86Madeira) ? [UIColor systemOrangeColor] : [UIColor colorWithWhite:0.96 alpha:1.0])];
     [self.heroStatusChip setTintedAccent:statusAccent];
 
     NSString *gid = g.gameId.length ? g.gameId : (g.manifest[@"bundle_id"] ?: @"macos");
@@ -2119,15 +2125,19 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     if (indexPath.item < (NSInteger)self.games.count) {
         MCGameEntry *g = self.games[(NSUInteger)indexPath.item];
         NSString *title = g.manifest[@"name"] ?: g.gameId;
+        BOOL isX86Cell = ([[g.manifest[@"execution_mode"] description] isEqualToString:@"x86_madeira"] ||
+                          [g.manifest[@"requires_jit"] boolValue]);
         NSString *badge = g.needsResign
             ? MCLoc(@"待签", @"Sign")
-            : (g.artwork.versionString.length ? [NSString stringWithFormat:@"v%@", g.artwork.versionString] : @"ARM64");
+            : (isX86Cell
+               ? @"x86 · JIT"
+               : (g.artwork.versionString.length ? [NSString stringWithFormat:@"v%@", g.artwork.versionString] : @"ARM64"));
         [cell configureWithTitle:title
                        badgeText:badge
                          artwork:g.artwork.image
                      isWideCover:g.artwork.isWideCover
                  isPortraitCover:g.artwork.isPortraitCover
-                     needsResign:g.needsResign
+                     needsResign:(g.needsResign || isX86Cell)
                      accentColor:(g.artwork.accentColor ?: [UIColor colorWithRed:0.18 green:0.88 blue:0.81 alpha:1.0])
                          focused:focused];
     } else {
@@ -2382,6 +2392,15 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
                              symbolName:@"doc.text.fill"
                             destructive:NO
                                 handler:^{ MCPresentLicensesViewerOnVC(weakSelf); }],
+        [MCActionMenuItem itemWithTitle:MCLoc(@"🤝 双机互助开 JIT (无 VPN / 无电脑)", @"🤝 Peer LAN JIT Helper (Zero VPN)")
+                               subtitle:MCLoc(@"帮助同 Wi-Fi / 热点下的另一台 iPhone/iPad 开启 JIT", @"Attach & enable JIT for another iPhone/iPad over LAN")
+                             symbolName:@"antenna.radiowaves.left.and.right"
+                            destructive:NO
+                                handler:^{
+            MCP2PJitHelperViewController *p2p = [MCP2PJitHelperViewController new];
+            p2p.modalPresentationStyle = UIModalPresentationOverFullScreen;
+            [weakSelf presentViewController:p2p animated:YES completion:nil];
+        }],
         [MCActionMenuItem itemWithTitle:MCLoc(@"刷新游戏库与图标缓存", @"Refresh Library & Artwork Cache")
                                subtitle:MCLoc(@"重新扫描 Documents/Games", @"Rescan Documents/Games")
                              symbolName:@"arrow.clockwise"
@@ -3423,6 +3442,750 @@ static bool MCResolveMadeiraEnginePathC(const char *home, char *outPath, size_t 
 
 static BOOL gMCColdBootActive = NO;
 static NSString *gMCColdBootDylibPath = nil;
+static BOOL gMadeiraShouldPresentHost = NO;
+
+static bool MCMadeiraIsFullRuntimeLoaded(void) {
+    if (!gMadeiraHandle) return false;
+    typedef bool (*is_full_fn_t)(void);
+    is_full_fn_t fn = (is_full_fn_t)dlsym(gMadeiraHandle, "machbox_madeira_is_full_runtime");
+    return fn ? fn() : false;
+}
+
+static int32_t MCExecuteMadeiraLaunchWithCurrentTicket(const MCPreflightMemoryStatus *memSt,
+                                                       char *outErr,
+                                                       size_t outErrLen) {
+    if (outErr && outErrLen > 0) outErr[0] = '\0';
+    const char *home = MCBootHome().fileSystemRepresentation;
+    bool jitOk = machbox_is_jit_enabled();
+    MCRecordBlackboxWithTicket(home, MB_STAGE_03_PREFLIGHT_PASSED, &gBootTicket,
+                               (uint32_t)memSt->availableMB, (uint32_t)(memSt->physicalGB * 1024.0),
+                               jitOk, "");
+    typedef int32_t (*launch_fn_t)(const MachBoxMadeiraLaunchConfig *, char *, size_t);
+    launch_fn_t launchFn = gMadeiraHandle
+        ? (launch_fn_t)dlsym(gMadeiraHandle, "machbox_madeira_launch_game")
+        : NULL;
+    if (!launchFn) {
+        if (outErr && outErrLen > 0) {
+            snprintf(outErr, outErrLen, "Missing machbox_madeira_launch_game symbol in libMadeiraEngine.dylib");
+        }
+        return MACHBOX_MADEIRA_ERR_LAUNCH_FAILED;
+    }
+
+    MCRecordBlackboxWithTicket(home, MB_STAGE_04_ENGINE_DLOPEN_OK, &gBootTicket,
+                               (uint32_t)memSt->availableMB, (uint32_t)(memSt->physicalGB * 1024.0),
+                               jitOk, "");
+    MachBoxMadeiraLaunchConfig cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.struct_size = (uint32_t)sizeof(cfg);
+    NSString *x86Entry = @(gBootTicket.entry_path);
+    if (x86Entry.length && ![x86Entry hasPrefix:@"/"]) {
+        x86Entry = [NSHomeDirectory() stringByAppendingPathComponent:x86Entry];
+    }
+    NSString *x86Work = @(gBootTicket.working_dir);
+    if (x86Work.length && ![x86Work hasPrefix:@"/"]) {
+        x86Work = [NSHomeDirectory() stringByAppendingPathComponent:x86Work];
+    }
+    cfg.exe_path = x86Entry.fileSystemRepresentation;
+    cfg.working_dir = x86Work.fileSystemRepresentation;
+    NSString *prefixDir = [MCAppSupportDir() stringByAppendingPathComponent:
+                           [NSString stringWithFormat:@"wineprefix_%s", gBootTicket.game_id]];
+    [NSFileManager.defaultManager createDirectoryAtPath:prefixDir withIntermediateDirectories:YES attributes:nil error:nil];
+    cfg.wine_prefix_dir = prefixDir.fileSystemRepresentation;
+    cfg.game_id = gBootTicket.game_id;
+    cfg.target_fps_cap = (memSt->physicalGB < 6.5) ? 30 : 60;
+    cfg.low_memory_mode = (memSt->physicalGB < 6.5);
+    BOOL useShiftJIS = NO;
+    if (x86Work.length) {
+        NSData *md = [NSData dataWithContentsOfFile:[x86Work stringByAppendingPathComponent:@"game_manifest.json"]];
+        if (md) {
+            NSDictionary *m = [NSJSONSerialization JSONObjectWithData:md options:0 error:nil];
+            if ([m isKindOfClass:NSDictionary.class] && [m[@"shift_jis_locale"] respondsToSelector:@selector(boolValue)]) {
+                useShiftJIS = [m[@"shift_jis_locale"] boolValue];
+            }
+        }
+    }
+    cfg.shift_jis_locale = useShiftJIS ? true : false;
+
+    int32_t rc = launchFn(&cfg, outErr, outErrLen);
+    if (rc == MACHBOX_MADEIRA_OK) {
+        gBootGameActive = true;
+        MCSaveMarkGameSessionStarted(@(gBootTicket.game_id));
+        if (MCMadeiraIsFullRuntimeLoaded()) {
+            MachBoxBootTicket savedTicket = gBootTicket;
+            uint32_t avMB = (uint32_t)memSt->availableMB;
+            uint32_t phMB = (uint32_t)(memSt->physicalGB * 1024.0);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                MCRecordBlackboxWithTicket(MCBootHome().fileSystemRepresentation,
+                                           MB_STAGE_05_FIRST_FRAME_PRESENTED, &savedTicket,
+                                           avMB, phMB, true, "");
+            });
+        } else {
+            MCRecordBlackboxWithTicket(home, MB_STAGE_06_CLEAN_EXIT, &gBootTicket,
+                                       (uint32_t)memSt->availableMB, (uint32_t)(memSt->physicalGB * 1024.0),
+                                       jitOk, "");
+        }
+    } else {
+        MCRecordBlackboxWithTicket(home, MB_STAGE_04_ENGINE_DLOPEN_OK, &gBootTicket,
+                                   (uint32_t)memSt->availableMB, (uint32_t)(memSt->physicalGB * 1024.0),
+                                   jitOk, (outErr && outErr[0]) ? outErr : "Madeira launch failed");
+    }
+    return rc;
+}
+
+@interface MCMadeiraMetalView : UIView
+@property (nonatomic, readonly) CAMetalLayer *metalLayer;
+@end
+
+@implementation MCMadeiraMetalView
++ (Class)layerClass { return CAMetalLayer.class; }
+- (CAMetalLayer *)metalLayer { return (CAMetalLayer *)self.layer; }
+@end
+
+@interface MCGameKeyboardField : UITextField <UITextFieldDelegate>
+@property (nonatomic, copy) void (^onCommitText)(NSString *text);
+@property (nonatomic, copy) void (^onKeyVK)(int32_t vk, BOOL down);
+@property (nonatomic, copy) void (^onDismissRequested)(void);
+@property (nonatomic, assign) BOOL ignoreTextChange;
+- (void)resetSentinel;
+@end
+
+@implementation MCGameKeyboardField
+
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.alpha = 0.01;
+        self.autocorrectionType = UITextAutocorrectionTypeNo;
+        self.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        self.smartQuotesType = UITextSmartQuotesTypeNo;
+        self.smartDashesType = UITextSmartDashesTypeNo;
+        self.spellCheckingType = UITextSpellCheckingTypeNo;
+        self.returnKeyType = UIReturnKeySend;
+        self.keyboardAppearance = UIKeyboardAppearanceDark;
+        self.delegate = self;
+        self.text = @" ";
+        [self addTarget:self action:@selector(handleEditingChanged) forControlEvents:UIControlEventEditingChanged];
+        self.inputAccessoryView = [self buildAccessoryBar];
+    }
+    return self;
+}
+
+- (void)resetSentinel {
+    self.ignoreTextChange = YES;
+    self.text = @" ";
+    self.ignoreTextChange = NO;
+}
+
+- (void)deleteBackward {
+    BOOL hadMarked = (self.markedTextRange != nil);
+    [super deleteBackward];
+    if (!hadMarked && self.onKeyVK) {
+        self.onKeyVK(0x08 /* VK_BACK */, YES);
+        self.onKeyVK(0x08 /* VK_BACK */, NO);
+    }
+}
+
+- (void)handleEditingChanged {
+    if (self.ignoreTextChange) return;
+    if (self.markedTextRange != nil) return;
+    NSString *cur = self.text ?: @"";
+    NSString *delta = nil;
+    if (cur.length > 1 && [cur hasPrefix:@" "]) {
+        delta = [cur substringFromIndex:1];
+    } else if (cur.length > 0 && ![cur isEqualToString:@" "]) {
+        delta = cur;
+    }
+    [self resetSentinel];
+    if (delta.length && self.onCommitText) {
+        self.onCommitText(delta);
+    }
+}
+
+- (BOOL)textFieldShouldReturn:(UITextField *)textField {
+    (void)textField;
+    if (self.onKeyVK) {
+        self.onKeyVK(0x0D /* VK_RETURN */, YES);
+        self.onKeyVK(0x0D /* VK_RETURN */, NO);
+    }
+    return NO;
+}
+
+- (UIView *)buildAccessoryBar {
+    UIView *bar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, UIScreen.mainScreen.bounds.size.width, 44)];
+    bar.backgroundColor = [UIColor colorWithRed:0.08 green:0.10 blue:0.15 alpha:0.96];
+    UIView *sep = [[UIView alloc] initWithFrame:CGRectMake(0, 0, UIScreen.mainScreen.bounds.size.width, 0.5)];
+    sep.autoresizingMask = UIViewAutoresizingFlexibleWidth;
+    sep.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.18];
+    [bar addSubview:sep];
+
+    UIScrollView *scroll = [UIScrollView new];
+    scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    scroll.showsHorizontalScrollIndicator = NO;
+    [bar addSubview:scroll];
+
+    UIStackView *row = [UIStackView new];
+    row.translatesAutoresizingMaskIntoConstraints = NO;
+    row.axis = UILayoutConstraintAxisHorizontal;
+    row.spacing = 8;
+    row.alignment = UIStackViewAlignmentCenter;
+    [scroll addSubview:row];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [scroll.topAnchor constraintEqualToAnchor:bar.topAnchor],
+        [scroll.bottomAnchor constraintEqualToAnchor:bar.bottomAnchor],
+        [scroll.leadingAnchor constraintEqualToAnchor:bar.leadingAnchor constant:8],
+        [scroll.trailingAnchor constraintEqualToAnchor:bar.trailingAnchor constant:-8],
+        [row.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor constant:6],
+        [row.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor constant:-6],
+        [row.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor],
+        [row.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor],
+        [row.heightAnchor constraintEqualToConstant:32],
+    ]];
+
+    NSArray<NSDictionary *> *items = @[
+        @{@"t": MCLoc(@"粘贴", @"Paste"), @"k": @(-1)},
+        @{@"t": MCLoc(@"回车", @"Enter"), @"k": @(0x0D)},
+        @{@"t": MCLoc(@"退格", @"Back"),  @"k": @(0x08)},
+        @{@"t": @"Esc",                     @"k": @(0x1B)},
+        @{@"t": @"Tab",                     @"k": @(0x09)},
+        @{@"t": @"←",                       @"k": @(0x25)},
+        @{@"t": @"↑",                       @"k": @(0x26)},
+        @{@"t": @"↓",                       @"k": @(0x28)},
+        @{@"t": @"→",                       @"k": @(0x27)},
+        @{@"t": MCLoc(@"完成", @"Done"),   @"k": @(-2)},
+    ];
+
+    for (NSDictionary *item in items) {
+        NSInteger code = [item[@"k"] integerValue];
+        UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+        btn.tag = code;
+        UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
+        cfg.title = item[@"t"];
+        cfg.contentInsets = NSDirectionalEdgeInsetsMake(4, 10, 4, 10);
+        cfg.baseForegroundColor = UIColor.whiteColor;
+        cfg.background.backgroundColor = (code == -2)
+            ? [UIColor colorWithRed:0.12 green:0.55 blue:0.48 alpha:1.0]
+            : [UIColor colorWithWhite:1.0 alpha:0.12];
+        cfg.background.cornerRadius = 8;
+        btn.configuration = cfg;
+        [btn addTarget:self action:@selector(onAccessoryButtonTap:) forControlEvents:UIControlEventTouchUpInside];
+        [row addArrangedSubview:btn];
+    }
+    return bar;
+}
+
+- (void)onAccessoryButtonTap:(UIButton *)btn {
+    NSInteger code = btn.tag;
+    if (code == -2) {
+        if (self.onDismissRequested) self.onDismissRequested();
+        return;
+    }
+    if (code == -1) {
+        NSString *s = UIPasteboard.generalPasteboard.string;
+        if (s.length && self.onCommitText) {
+            self.onCommitText(s);
+        }
+        return;
+    }
+    if (self.onKeyVK) {
+        self.onKeyVK((int32_t)code, YES);
+        self.onKeyVK((int32_t)code, NO);
+    }
+}
+
+@end
+
+@interface MCMadeiraHostViewController : UIViewController
+@property (nonatomic) MCPreflightMemoryStatus memStatus;
+@property (nonatomic, strong) MCMadeiraMetalView *metalView;
+@property (nonatomic, strong) UIView *statusPill;
+@property (nonatomic, strong) UILabel *statusLabel;
+@property (nonatomic, strong) MCGameKeyboardField *keyboardField;
+@property (nonatomic, assign) BOOL keyboardVisible;
+@property (nonatomic, assign) BOOL keyboardOpenedAutomatically;
+@property (nonatomic, assign) CGSize guestSize;
+@property (nonatomic, assign) BOOL launchStarted;
+@property (nonatomic, strong) NSTimer *exitMonitorTimer;
+@property (nonatomic, assign) BOOL exitAlertShown;
+@property (nonatomic, assign) BOOL firstFrameLogged;
+@end
+
+static void MCMadeiraTextInputStateCallback(bool active, const char *reason, void *ctx);
+
+@implementation MCMadeiraHostViewController
+
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+    if (gMadeiraHandle) {
+        typedef void (*set_ti_cb_t)(MachBoxMadeiraTextInputCallback, void *);
+        set_ti_cb_t setCb = (set_ti_cb_t)dlsym(gMadeiraHandle, "machbox_madeira_set_text_input_callback");
+        if (setCb) setCb(NULL, NULL);
+    }
+    [_exitMonitorTimer invalidate];
+    _exitMonitorTimer = nil;
+}
+
+- (void)viewWillDisappear:(BOOL)animated {
+    [super viewWillDisappear:animated];
+    if (gMadeiraHandle) {
+        typedef void (*set_ti_cb_t)(MachBoxMadeiraTextInputCallback, void *);
+        set_ti_cb_t setCb = (set_ti_cb_t)dlsym(gMadeiraHandle, "machbox_madeira_set_text_input_callback");
+        if (setCb) setCb(NULL, NULL);
+    }
+    [self.keyboardField resignFirstResponder];
+    [self.exitMonitorTimer invalidate];
+    self.exitMonitorTimer = nil;
+}
+
+- (void)returnToLibrary {
+    if (gMadeiraHandle) {
+        typedef void (*set_ti_cb_t)(MachBoxMadeiraTextInputCallback, void *);
+        set_ti_cb_t setCb = (set_ti_cb_t)dlsym(gMadeiraHandle, "machbox_madeira_set_text_input_callback");
+        if (setCb) setCb(NULL, NULL);
+    }
+    [self.keyboardField resignFirstResponder];
+    [self.exitMonitorTimer invalidate];
+    self.exitMonitorTimer = nil;
+    [[MCUnifiedHUDController shared] detachHUD];
+    if (self.presentingViewController) {
+        [self dismissViewControllerAnimated:YES completion:nil];
+    } else if (gMainIpadWindow) {
+        MCLibraryViewController *lib = [MCLibraryViewController new];
+        UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:lib];
+        nav.navigationBarHidden = YES;
+        gMainIpadWindow.rootViewController = nav;
+    }
+}
+
+- (NSString *)recentMadeiraLogSummary {
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    NSString *logPath = [docs stringByAppendingPathComponent:@"madeira-log.txt"];
+    NSFileHandle *fh = [NSFileHandle fileHandleForReadingAtPath:logPath];
+    if (!fh) {
+        return MCLoc(@"Wine 进程已退出（未找到 Documents/madeira-log.txt）。",
+                     @"Wine process exited (Documents/madeira-log.txt not found).");
+    }
+    unsigned long long len = [fh seekToEndOfFile];
+    unsigned long long tail = 16384;
+    if (len > tail) {
+        [fh seekToFileOffset:(len - tail)];
+    } else {
+        [fh seekToFileOffset:0];
+    }
+    NSData *data = [fh readDataToEndOfFile];
+    [fh closeFile];
+    NSString *text = [[NSString alloc] initWithData:data encoding:NSUTF8StringEncoding]
+        ?: [[NSString alloc] initWithData:data encoding:NSISOLatin1StringEncoding];
+    if (!text.length) {
+        return MCLoc(@"Wine 进程已退出（日志为空）。", @"Wine process exited (empty log).");
+    }
+    NSArray<NSString *> *rawLines = [text componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
+    NSMutableArray<NSString *> *filtered = [NSMutableArray array];
+    NSMutableArray<NSString *> *nonEmpty = [NSMutableArray array];
+    for (NSString *line in rawLines) {
+        NSString *t = [line stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (!t.length) continue;
+        [nonEmpty addObject:t];
+        if ([t rangeOfString:@"err:"].location != NSNotFound ||
+            [t rangeOfString:@"Wine exited"].location != NSNotFound ||
+            [t rangeOfString:@"Unhandled exception"].location != NSNotFound ||
+            [t rangeOfString:@"[nls-missing]"].location != NSNotFound ||
+            [t rangeOfString:@"[display]"].location != NSNotFound ||
+            [t rangeOfString:@"FAIL"].location != NSNotFound) {
+            [filtered addObject:t];
+        }
+    }
+    NSArray<NSString *> *src = filtered.count ? filtered : nonEmpty;
+    NSUInteger keep = MIN((NSUInteger)8, src.count);
+    NSArray<NSString *> *tailLines = [src subarrayWithRange:NSMakeRange(src.count - keep, keep)];
+    NSString *joined = [tailLines componentsJoinedByString:@"\n"];
+    if (joined.length > 700) {
+        joined = [@"...\n" stringByAppendingString:[joined substringFromIndex:(joined.length - 696)]];
+    }
+    return joined.length ? joined : MCLoc(@"Wine 进程已意外退出。", @"Wine process exited unexpectedly.");
+}
+
+- (void)startExitMonitor {
+    [self.exitMonitorTimer invalidate];
+    self.exitMonitorTimer = nil;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        __strong typeof(weakSelf) s = weakSelf;
+        if (!s || s.exitAlertShown) return;
+        s.exitMonitorTimer = [NSTimer scheduledTimerWithTimeInterval:1.5 repeats:YES block:^(__unused NSTimer *t) {
+            __strong typeof(weakSelf) ss = weakSelf;
+            if (!ss || ss.exitAlertShown) {
+                [t invalidate];
+                return;
+            }
+            typedef bool (*is_running_fn_t)(void);
+            typedef uint64_t (*frame_count_fn_t)(void);
+            is_running_fn_t isRunning = gMadeiraHandle
+                ? (is_running_fn_t)dlsym(gMadeiraHandle, "machbox_madeira_is_running")
+                : NULL;
+            if (!isRunning || isRunning()) {
+                frame_count_fn_t frameFn = gMadeiraHandle
+                    ? (frame_count_fn_t)dlsym(gMadeiraHandle, "machbox_madeira_frame_count")
+                    : NULL;
+                if (frameFn) {
+                    uint64_t frames = frameFn();
+                    NSLog(@"[MadeiraHost] running=1 frames=%llu", (unsigned long long)frames);
+                    if (frames > 0 && !ss.firstFrameLogged) {
+                        ss.firstFrameLogged = YES;
+                        ss.statusPill.hidden = YES;
+                        ss.statusPill.alpha = 0.0;
+                        MCRecordBlackboxWithTicket(MCBootHome().fileSystemRepresentation,
+                                                   MB_STAGE_05_FIRST_FRAME_PRESENTED, &gBootTicket,
+                                                   (uint32_t)ss.memStatus.availableMB,
+                                                   (uint32_t)(ss.memStatus.physicalGB * 1024.0),
+                                                   true, "");
+                    }
+                }
+                return;
+            }
+
+            ss.exitAlertShown = YES;
+            [ss.exitMonitorTimer invalidate];
+            ss.exitMonitorTimer = nil;
+            [[MCUnifiedHUDController shared] detachHUD];
+            ss.statusPill.hidden = YES;
+
+            NSString *summary = [ss recentMadeiraLogSummary];
+            UIAlertController *ac = [UIAlertController alertControllerWithTitle:MCLoc(@"Madeira x86 进程已退出", @"Madeira x86 Process Exited")
+                                                                        message:summary
+                                                                 preferredStyle:UIAlertControllerStyleAlert];
+            [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"返回游戏库", @"Back to Library")
+                                                   style:UIAlertActionStyleDefault
+                                                 handler:^(__unused UIAlertAction *act) {
+                [ss returnToLibrary];
+            }]];
+            if (!ss.presentedViewController) {
+                [ss presentViewController:ac animated:YES completion:nil];
+            }
+        }];
+    });
+}
+
+- (BOOL)prefersStatusBarHidden { return YES; }
+- (BOOL)prefersHomeIndicatorAutoHidden { return YES; }
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations { return UIInterfaceOrientationMaskLandscape; }
+
+- (void)viewDidLoad {
+    [super viewDidLoad];
+    self.view.backgroundColor = UIColor.blackColor;
+    self.view.multipleTouchEnabled = YES;
+
+    MCMadeiraMetalView *mv = [[MCMadeiraMetalView alloc] initWithFrame:self.view.bounds];
+    mv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    mv.backgroundColor = UIColor.blackColor;
+    mv.userInteractionEnabled = NO;
+    [self.view addSubview:mv];
+    self.metalView = mv;
+
+    UIView *pill = [UIView new];
+    pill.translatesAutoresizingMaskIntoConstraints = NO;
+    pill.backgroundColor = [UIColor colorWithRed:0.06 green:0.08 blue:0.12 alpha:0.86];
+    pill.layer.cornerRadius = 16;
+    pill.layer.borderWidth = 1.0;
+    pill.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.16].CGColor;
+    [self.view addSubview:pill];
+    self.statusPill = pill;
+
+    UILabel *lbl = [UILabel new];
+    lbl.translatesAutoresizingMaskIntoConstraints = NO;
+    lbl.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+    lbl.textColor = UIColor.whiteColor;
+    lbl.text = [NSString stringWithFormat:MCLoc(@"正在初始化 Madeira x86 (FEX + Wine + DXMT)：%s...",
+                                                @"Initializing Madeira x86 (FEX + Wine + DXMT): %s..."),
+                gBootTicket.game_title];
+    [pill addSubview:lbl];
+    self.statusLabel = lbl;
+
+    [NSLayoutConstraint activateConstraints:@[
+        [pill.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
+        [pill.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:16],
+        [lbl.topAnchor constraintEqualToAnchor:pill.topAnchor constant:10],
+        [lbl.bottomAnchor constraintEqualToAnchor:pill.bottomAnchor constant:-10],
+        [lbl.leadingAnchor constraintEqualToAnchor:pill.leadingAnchor constant:16],
+        [lbl.trailingAnchor constraintEqualToAnchor:pill.trailingAnchor constant:-16],
+    ]];
+
+    MCGameKeyboardField *kf = [[MCGameKeyboardField alloc] initWithFrame:CGRectMake(-100, -100, 1, 1)];
+    __weak typeof(self) weakSelf = self;
+    kf.onCommitText = ^(NSString *text) {
+        if (!text.length || !gMadeiraHandle) return;
+        typedef void (*text_fn_t)(const char *);
+        static text_fn_t textFn = NULL;
+        if (!textFn) {
+            textFn = (text_fn_t)dlsym(gMadeiraHandle, "machbox_madeira_text_event");
+        }
+        if (textFn) {
+            textFn(text.UTF8String);
+        }
+    };
+    kf.onKeyVK = ^(int32_t vk, BOOL down) {
+        if (!gMadeiraHandle) return;
+        typedef void (*key_fn_t)(int32_t, bool);
+        static key_fn_t keyFn = NULL;
+        if (!keyFn) {
+            keyFn = (key_fn_t)dlsym(gMadeiraHandle, "machbox_madeira_key_event");
+        }
+        if (keyFn) {
+            keyFn(vk, down ? true : false);
+        }
+    };
+    kf.onDismissRequested = ^{
+        [weakSelf hideSoftKeyboardFromAuto:NO];
+    };
+    [self.view addSubview:kf];
+    self.keyboardField = kf;
+
+    UITapGestureRecognizer *threeTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(onThreeFingerTap:)];
+    threeTap.numberOfTouchesRequired = 3;
+    threeTap.cancelsTouchesInView = NO;
+    [self.view addGestureRecognizer:threeTap];
+
+    NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+    [nc addObserver:self selector:@selector(onKeyboardToggleNotification:) name:MCGameKeyboardToggleNotification object:nil];
+    [nc addObserver:self selector:@selector(onKeyboardSetVisibleNotification:) name:MCGameKeyboardSetVisibleNotification object:nil];
+    [nc addObserver:self selector:@selector(onSystemKeyboardWillShow:) name:UIKeyboardWillShowNotification object:nil];
+    [nc addObserver:self selector:@selector(onSystemKeyboardWillHide:) name:UIKeyboardWillHideNotification object:nil];
+}
+
+- (void)showSoftKeyboardAuto:(BOOL)isAuto {
+    if (isAuto && GCKeyboard.coalescedKeyboard != nil) {
+        return;
+    }
+    if (!self.keyboardField) return;
+    if (isAuto) {
+        if (!self.keyboardVisible && ![self.keyboardField isFirstResponder]) {
+            self.keyboardOpenedAutomatically = YES;
+        }
+    } else {
+        self.keyboardOpenedAutomatically = NO;
+    }
+    if (![self.keyboardField isFirstResponder]) {
+        [self.keyboardField resetSentinel];
+        [self.keyboardField becomeFirstResponder];
+    }
+}
+
+- (void)hideSoftKeyboardFromAuto:(BOOL)isAuto {
+    if (isAuto && !self.keyboardOpenedAutomatically) {
+        return;
+    }
+    self.keyboardOpenedAutomatically = NO;
+    if ([self.keyboardField isFirstResponder]) {
+        [self.keyboardField resignFirstResponder];
+    }
+}
+
+- (void)toggleSoftKeyboard {
+    if ([self.keyboardField isFirstResponder] || self.keyboardVisible) {
+        [self hideSoftKeyboardFromAuto:NO];
+    } else {
+        [self showSoftKeyboardAuto:NO];
+    }
+}
+
+- (void)onThreeFingerTap:(UITapGestureRecognizer *)gr {
+    if (gr.state == UIGestureRecognizerStateEnded) {
+        [self toggleSoftKeyboard];
+    }
+}
+
+- (void)onKeyboardToggleNotification:(NSNotification *)n {
+    (void)n;
+    [self toggleSoftKeyboard];
+}
+
+- (void)onKeyboardSetVisibleNotification:(NSNotification *)n {
+    NSDictionary *info = n.userInfo;
+    BOOL visible = [info[@"visible"] boolValue];
+    BOOL isAuto = [info[@"auto"] boolValue];
+    if (visible) {
+        [self showSoftKeyboardAuto:isAuto];
+    } else {
+        [self hideSoftKeyboardFromAuto:isAuto];
+    }
+}
+
+- (void)onSystemKeyboardWillShow:(NSNotification *)n {
+    (void)n;
+    self.keyboardVisible = YES;
+}
+
+- (void)onSystemKeyboardWillHide:(NSNotification *)n {
+    (void)n;
+    self.keyboardVisible = NO;
+    self.keyboardOpenedAutomatically = NO;
+}
+
+- (void)viewDidLayoutSubviews {
+    [super viewDidLayoutSubviews];
+    CGSize pts = self.view.bounds.size;
+    if (pts.width <= 0 || pts.height <= 0) return;
+
+    CGFloat aspect = pts.width / pts.height;
+    int32_t gw = 1280;
+    int32_t gh = (int32_t)llround(gw / MAX(aspect, 0.5));
+    if (gh % 2 != 0) gh += 1;
+    if (gh < 480) gh = 720;
+    self.guestSize = CGSizeMake(gw, gh);
+
+    CAMetalLayer *ml = self.metalView.metalLayer;
+    CGFloat scale = self.view.window.screen.scale ?: UIScreen.mainScreen.scale;
+    ml.frame = self.metalView.bounds;
+    ml.contentsScale = scale;
+    ml.drawableSize = CGSizeMake(pts.width * scale, pts.height * scale);
+
+    if (gMadeiraHandle) {
+        typedef void (*set_layer_fn_t)(void *);
+        typedef void (*set_size_fn_t)(int32_t, int32_t);
+        set_layer_fn_t setLayer = (set_layer_fn_t)dlsym(gMadeiraHandle, "machbox_madeira_set_metal_layer");
+        set_size_fn_t setSize = (set_size_fn_t)dlsym(gMadeiraHandle, "machbox_madeira_set_screen_size");
+        if (setLayer) setLayer((__bridge void *)ml);
+        if (setSize) setSize(gw, gh);
+    }
+}
+
+- (void)viewDidAppear:(BOOL)animated {
+    [super viewDidAppear:animated];
+    if (self.launchStarted) return;
+    self.launchStarted = YES;
+
+    UIWindowScene *ws = self.view.window.windowScene;
+    if (ws) {
+        [[MCThermalGuard shared] startForEngine:MB_ENGINE_X86_MADEIRA gameId:@(gBootTicket.game_id)];
+        [[MCUnifiedHUDController shared] attachToWindowScene:ws
+                                                  engineKind:MB_ENGINE_X86_MADEIRA
+                                                      gameId:@(gBootTicket.game_id)
+                                                   gameTitle:@(gBootTicket.game_title)
+                                                  workingDir:@(gBootTicket.working_dir)
+                                                     modeStr:@(gBootTicket.mode_str)];
+    }
+
+    if (gMadeiraHandle) {
+        typedef void (*set_ti_cb_t)(MachBoxMadeiraTextInputCallback, void *);
+        set_ti_cb_t setCb = (set_ti_cb_t)dlsym(gMadeiraHandle, "machbox_madeira_set_text_input_callback");
+        if (setCb) {
+            setCb(MCMadeiraTextInputStateCallback, (__bridge void *)self);
+        }
+    }
+
+    MCPreflightMemoryStatus memSt = self.memStatus;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        char launchErr[512] = "";
+        int32_t rc = MCExecuteMadeiraLaunchWithCurrentTicket(&memSt, launchErr, sizeof(launchErr));
+        NSString *errMsg = @(launchErr[0] ? launchErr : "Madeira launch did not complete.");
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) s = weakSelf;
+            if (!s) return;
+            if (rc == MACHBOX_MADEIRA_OK) {
+                s.statusLabel.text = MCLoc(@"Madeira x86 运行中（双指下滑或按 L3+R3 打开 HUD）",
+                                           @"Madeira x86 running (2-finger swipe down or L3+R3 for HUD)");
+                [s startExitMonitor];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    [UIView animateWithDuration:0.35 animations:^{
+                        s.statusPill.alpha = 0.0;
+                    } completion:^(__unused BOOL finished) {
+                        s.statusPill.hidden = YES;
+                    }];
+                });
+            } else {
+                [[MCUnifiedHUDController shared] detachHUD];
+                s.statusPill.hidden = YES;
+                NSString *msg = errMsg;
+                UIAlertController *ac = [UIAlertController alertControllerWithTitle:MCLoc(@"Madeira x86 引擎状态", @"Madeira x86 Runtime Notice")
+                                                                            message:msg
+                                                                     preferredStyle:UIAlertControllerStyleAlert];
+                [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"返回游戏库", @"Back to Library")
+                                                       style:UIAlertActionStyleDefault
+                                                     handler:^(__unused UIAlertAction *act) {
+                    [s returnToLibrary];
+                }]];
+                [s presentViewController:ac animated:YES completion:nil];
+            }
+        });
+    });
+}
+
+- (void)forwardTouch:(UITouch *)touch kind:(int32_t)kind {
+    if (!touch || !gMadeiraHandle) return;
+    typedef void (*touch_fn_t)(int32_t, int32_t, int32_t);
+    static touch_fn_t touchFn = NULL;
+    if (!touchFn) {
+        touchFn = (touch_fn_t)dlsym(gMadeiraHandle, "machbox_madeira_touch_event");
+    }
+    if (!touchFn) return;
+    CGSize b = self.view.bounds.size;
+    if (b.width <= 0 || b.height <= 0 || self.guestSize.width <= 0 || self.guestSize.height <= 0) return;
+    CGPoint pt = [touch locationInView:self.view];
+    int32_t gx = (int32_t)llround(MAX(0.0, MIN(1.0, pt.x / b.width)) * self.guestSize.width);
+    int32_t gy = (int32_t)llround(MAX(0.0, MIN(1.0, pt.y / b.height)) * self.guestSize.height);
+    touchFn(kind, gx, gy);
+}
+
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    (void)event;
+    [self forwardTouch:touches.anyObject kind:0];
+}
+
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    (void)event;
+    [self forwardTouch:touches.anyObject kind:1];
+}
+
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    (void)event;
+    [self forwardTouch:touches.anyObject kind:2];
+}
+
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    (void)event;
+    [self forwardTouch:touches.anyObject kind:2];
+}
+
+@end
+
+static void MCMadeiraTextInputStateCallback(bool active, const char *reason, void *ctx) {
+    (void)reason;
+    MCMadeiraHostViewController *vc = (__bridge MCMadeiraHostViewController *)ctx;
+    if (![vc isKindOfClass:MCMadeiraHostViewController.class]) return;
+    if (active) {
+        [vc showSoftKeyboardAuto:YES];
+    } else {
+        [vc hideSoftKeyboardFromAuto:YES];
+    }
+}
+
+static void MCFinishMadeiraLaunchAfterJitReady(UIViewController *presenter) {
+    MCPreflightMemoryStatus memSt = MCPreflightCheckMemoryForMode(@"x86_madeira", gBootTicket.bypass_mem_guard);
+    void (^runLaunch)(void) = ^{
+        if (MCMadeiraIsFullRuntimeLoaded()) {
+            MCMadeiraHostViewController *host = [MCMadeiraHostViewController new];
+            host.memStatus = memSt;
+            host.modalPresentationStyle = UIModalPresentationFullScreen;
+            [presenter presentViewController:host animated:YES completion:nil];
+            return;
+        }
+        char launchErr[512] = "";
+        int32_t rc = MCExecuteMadeiraLaunchWithCurrentTicket(&memSt, launchErr, sizeof(launchErr));
+        if (rc != MACHBOX_MADEIRA_OK) {
+            UIAlertController *ac = [UIAlertController alertControllerWithTitle:MCLoc(@"Madeira x86 引擎状态", @"Madeira x86 Runtime Notice")
+                                                                        message:@(launchErr[0] ? launchErr : "Madeira launch did not complete.")
+                                                                 preferredStyle:UIAlertControllerStyleAlert];
+            [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"确定", @"OK") style:UIAlertActionStyleDefault handler:nil]];
+            [presenter presentViewController:ac animated:YES completion:nil];
+        }
+    };
+    if (memSt.shouldWarn) {
+        MCPresentMemoryGuardAlertOnVC(presenter, memSt, @(gBootTicket.game_title), runLaunch, nil);
+        return;
+    }
+    runLaunch();
+}
 
 @interface MCSceneDelegate : UIResponder <UIWindowSceneDelegate>
 @property (nonatomic, strong) UIWindow *window;
@@ -3454,14 +4217,15 @@ static NSString *gMCColdBootDylibPath = nil;
         }
     }
 
-    if (gBootMode == BOOT_MODE_X86) {
-        [[MCThermalGuard shared] startForEngine:MB_ENGINE_X86_MADEIRA gameId:@(gBootTicket.game_id)];
-        [[MCUnifiedHUDController shared] attachToWindowScene:ws
-                                                  engineKind:MB_ENGINE_X86_MADEIRA
-                                                      gameId:@(gBootTicket.game_id)
-                                                   gameTitle:@(gBootTicket.game_title)
-                                                  workingDir:@(gBootTicket.working_dir)
-                                                     modeStr:@(gBootTicket.mode_str)];
+    if (gBootMode == BOOT_MODE_X86 && gMadeiraShouldPresentHost) {
+        gMadeiraShouldPresentHost = NO;
+        MCMadeiraHostViewController *host = [MCMadeiraHostViewController new];
+        host.memStatus = MCPreflightCheckMemoryForMode(@"x86_madeira", gBootTicket.bypass_mem_guard);
+        w.rootViewController = host;
+        [w makeKeyAndVisible];
+        self.window = w;
+        gMainIpadWindow = w;
+        return;
     }
 
     MCLibraryViewController *vc = [MCLibraryViewController new];
@@ -3483,9 +4247,33 @@ static NSString *gMCColdBootDylibPath = nil;
         gMadeiraEarlyBootErr[0] = '\0';
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.25 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             if (rc == MACHBOX_MADEIRA_ERR_JIT_MISSING) {
+                const char *autoJit = getenv("MACHBOX_AUTO_STIKJIT");
+                if (autoJit && autoJit[0] == '1') {
+                    NSLog(@"[MCAutoJIT] Triggering built-in StikJIT automatically for %s", gBootTicket.game_id);
+                    __weak typeof(nav) weakNav = nav;
+                    [[MCBuiltinJITManager shared] enableJITForCurrentProcessWithStatus:^(NSString *status) {
+                        NSLog(@"[MCAutoJIT] status: %@", status);
+                    } completion:^(BOOL ok, NSString *message) {
+                        NSLog(@"[MCAutoJIT] done ok=%d msg=%@", ok, message);
+                        if (ok && machbox_is_jit_enabled()) {
+                            UIViewController *presenter = weakNav;
+                            if (presenter) {
+                                MCFinishMadeiraLaunchAfterJitReady(presenter);
+                            }
+                        }
+                    }];
+                    return;
+                }
                 MCJitWizardViewController *wiz = [MCJitWizardViewController new];
                 wiz.gameTitle = @(gBootTicket.game_title);
                 wiz.modalPresentationStyle = UIModalPresentationOverFullScreen;
+                __weak typeof(nav) weakNav = nav;
+                wiz.onJitReady = ^{
+                    UIViewController *presenter = weakNav;
+                    if (presenter) {
+                        MCFinishMadeiraLaunchAfterJitReady(presenter);
+                    }
+                };
                 [nav presentViewController:wiz animated:YES completion:nil];
             } else {
                 UIAlertController *ac = [UIAlertController alertControllerWithTitle:MCLoc(@"Madeira x86 引擎状态", @"Madeira x86 Runtime Notice")
@@ -3576,7 +4364,7 @@ int main(int argc, char *argv[]) {
         // NEVER loads libMachBoxShim.dylib (strict isolation).
         char madeiraPath[2048];
         if (MCResolveMadeiraEnginePathC(home, madeiraPath, sizeof(madeiraPath))) {
-            gMadeiraHandle = dlopen(madeiraPath, RTLD_NOW | RTLD_LOCAL);
+            gMadeiraHandle = dlopen(madeiraPath, RTLD_NOW | RTLD_GLOBAL);
             if (gMadeiraHandle) {
                 typedef int32_t (*reserve_fn_t)(uint64_t *, char *, size_t);
                 reserve_fn_t reserveFn = (reserve_fn_t)dlsym(gMadeiraHandle, "machbox_madeira_reserve_early_va");
@@ -3624,47 +4412,13 @@ int main(int argc, char *argv[]) {
                 MCRecordBlackboxWithTicket(home, MB_STAGE_02_EARLY_VA_RESERVED, &gBootTicket,
                                            (uint32_t)memSt.availableMB, (uint32_t)(memSt.physicalGB * 1024.0),
                                            jitOk, gMadeiraEarlyBootErr);
+            } else if (MCMadeiraIsFullRuntimeLoaded()) {
+                gMadeiraShouldPresentHost = YES;
             } else {
-                MCRecordBlackboxWithTicket(home, MB_STAGE_03_PREFLIGHT_PASSED, &gBootTicket,
-                                           (uint32_t)memSt.availableMB, (uint32_t)(memSt.physicalGB * 1024.0),
-                                           jitOk, "");
-                typedef int32_t (*launch_fn_t)(const MachBoxMadeiraLaunchConfig *, char *, size_t);
-                launch_fn_t launchFn = gMadeiraHandle
-                    ? (launch_fn_t)dlsym(gMadeiraHandle, "machbox_madeira_launch_game")
-                    : NULL;
-                if (launchFn) {
-                    MCRecordBlackboxWithTicket(home, MB_STAGE_04_ENGINE_DLOPEN_OK, &gBootTicket,
-                                               (uint32_t)memSt.availableMB, (uint32_t)(memSt.physicalGB * 1024.0),
-                                               jitOk, "");
-                    MachBoxMadeiraLaunchConfig cfg;
-                    memset(&cfg, 0, sizeof(cfg));
-                    cfg.struct_size = (uint32_t)sizeof(cfg);
-                    cfg.exe_path = gBootTicket.entry_path;
-                    cfg.working_dir = gBootTicket.working_dir;
-                    NSString *prefixDir = [MCAppSupportDir() stringByAppendingPathComponent:
-                                           [NSString stringWithFormat:@"wineprefix_%s", gBootTicket.game_id]];
-                    [NSFileManager.defaultManager createDirectoryAtPath:prefixDir withIntermediateDirectories:YES attributes:nil error:nil];
-                    cfg.wine_prefix_dir = prefixDir.fileSystemRepresentation;
-                    cfg.game_id = gBootTicket.game_id;
-                    cfg.target_fps_cap = (memSt.physicalGB < 6.5) ? 30 : 60;
-                    cfg.low_memory_mode = (memSt.physicalGB < 6.5);
-                    cfg.shift_jis_locale = true;
-
-                    gMadeiraLaunchRc = launchFn(&cfg, gMadeiraEarlyBootErr, sizeof(gMadeiraEarlyBootErr));
-                    if (gMadeiraLaunchRc == MACHBOX_MADEIRA_OK) {
-                        gBootGameActive = true;
-                        MCRecordBlackboxWithTicket(home, MB_STAGE_06_CLEAN_EXIT, &gBootTicket,
-                                                   (uint32_t)memSt.availableMB, (uint32_t)(memSt.physicalGB * 1024.0),
-                                                   jitOk, "");
-                        return 0;
-                    }
-                    MCRecordBlackboxWithTicket(home, MB_STAGE_04_ENGINE_DLOPEN_OK, &gBootTicket,
-                                               (uint32_t)memSt.availableMB, (uint32_t)(memSt.physicalGB * 1024.0),
-                                               jitOk, gMadeiraEarlyBootErr);
-                } else {
-                    gMadeiraLaunchRc = MACHBOX_MADEIRA_ERR_LAUNCH_FAILED;
-                    snprintf(gMadeiraEarlyBootErr, sizeof(gMadeiraEarlyBootErr),
-                             "Missing machbox_madeira_launch_game symbol in libMadeiraEngine.dylib");
+                gMadeiraLaunchRc = MCExecuteMadeiraLaunchWithCurrentTicket(
+                    &memSt, gMadeiraEarlyBootErr, sizeof(gMadeiraEarlyBootErr));
+                if (gMadeiraLaunchRc == MACHBOX_MADEIRA_OK) {
+                    return 0;
                 }
             }
             // Fall through into clean Launcher UI window to display JIT Wizard or Madeira diagnostic alert.
@@ -3685,6 +4439,9 @@ int main(int argc, char *argv[]) {
                                            (uint32_t)memSt.availableMB, (uint32_t)(memSt.physicalGB * 1024.0),
                                            false, "");
                 NSString *gameDir = @(gBootTicket.working_dir);
+                if (gameDir.length && ![gameDir hasPrefix:@"/"]) {
+                    gameDir = [NSHomeDirectory() stringByAppendingPathComponent:gameDir];
+                }
                 NSData *manData = [NSData dataWithContentsOfFile:[gameDir stringByAppendingPathComponent:@"game_manifest.json"]];
                 NSDictionary *manifest = manData ? [NSJSONSerialization JSONObjectWithData:manData options:0 error:nil] : nil;
                 if ([gameDir length] && [manifest isKindOfClass:NSDictionary.class]) {
@@ -3714,6 +4471,14 @@ int main(int argc, char *argv[]) {
                                                (uint32_t)memSt.availableMB, (uint32_t)(memSt.physicalGB * 1024.0),
                                                false, (err ?: @"Guest dlopen failed").UTF8String);
                     NSLog(@"MC ARM cold-boot error: %@", err);
+                    _exit(1);
+                } else {
+                    NSString *missErr = [NSString stringWithFormat:@"Missing or invalid game_manifest.json at %@", gameDir];
+                    MCRecordBlackboxWithTicket(home, MB_STAGE_03_PREFLIGHT_PASSED, &gBootTicket,
+                                               (uint32_t)memSt.availableMB, (uint32_t)(memSt.physicalGB * 1024.0),
+                                               false, missErr.UTF8String);
+                    NSLog(@"MC ARM cold-boot error: %@", missErr);
+                    _exit(1);
                 }
             }
             return UIApplicationMain(argc, argv, nil, NSStringFromClass(MCAppDelegate.class));

@@ -35,6 +35,15 @@ int32_t machbox_madeira_reserve_early_va(uint64_t *reserved_bytes_out,
 int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
                                     char *err_buf,
                                     size_t err_buf_len);
+void machbox_madeira_set_metal_layer(void *ca_metal_layer);
+void machbox_madeira_set_screen_size(int32_t width, int32_t height);
+typedef void (*MachBoxMadeiraTextInputCallback)(bool active, const char *reason, void *ctx);
+
+void machbox_madeira_touch_event(int32_t kind, int32_t x, int32_t y);
+void machbox_madeira_key_event(int32_t vk, bool down);
+void machbox_madeira_text_event(const char *utf8_text);
+void machbox_madeira_set_text_input_callback(MachBoxMadeiraTextInputCallback cb, void *ctx);
+bool machbox_madeira_is_running(void);
 
 #ifdef __cplusplus
 }

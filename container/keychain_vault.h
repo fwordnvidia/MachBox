@@ -18,4 +18,22 @@ BOOL MCKeychainHasP12Credentials(void);
 /// Clears stored `.p12` bytes and passphrase from iOS Keychain.
 void MCKeychainClearP12(void);
 
+/// Securely persists StikJIT / RPPairing plist bytes in iOS Keychain (WhenUnlockedThisDeviceOnly).
+BOOL MCKeychainSaveJitPairingData(NSData *plistData);
+/// Loads previously persisted pairing plist bytes from iOS Keychain (or nil if absent).
+NSData * _Nullable MCKeychainLoadJitPairingData(void);
+/// Returns YES if a pairing plist is stored in Keychain.
+BOOL MCKeychainHasJitPairingData(void);
+/// Clears stored pairing plist bytes from iOS Keychain.
+void MCKeychainClearJitPairingData(void);
+
+/// Securely persists a remote peer device's pairing plist in iOS Keychain (Scheme 3 P2P JIT).
+BOOL MCKeychainSavePeerJitPairingData(NSString *peerId, NSData *plistData);
+/// Loads a remote peer device's pairing plist from iOS Keychain.
+NSData * _Nullable MCKeychainLoadPeerJitPairingData(NSString *peerId);
+/// Returns YES if a remote peer device's pairing plist is saved in iOS Keychain.
+BOOL MCKeychainHasPeerJitPairingData(NSString *peerId);
+/// Deletes a remote peer device's pairing plist from iOS Keychain.
+void MCKeychainClearPeerJitPairingData(NSString *peerId);
+
 NS_ASSUME_NONNULL_END

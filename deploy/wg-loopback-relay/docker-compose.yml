@@ -1,0 +1,21 @@
+services:
+  machbox-wg-relay:
+    build:
+      context: ../..
+      dockerfile: deploy/wg-loopback-relay/Dockerfile
+    restart: unless-stopped
+    ports:
+      - "51820:51820/udp"
+      - "8080:8080/tcp"
+    volumes:
+      - ./data:/data
+    command:
+      - serve
+      - --listen
+      - 0.0.0.0:51820
+      - --endpoint
+      - ${WG_PUBLIC_ENDPOINT:?Set WG_PUBLIC_ENDPOINT=your.server.ip:51820}
+      - --http-bind
+      - 0.0.0.0:8080
+      - --config
+      - /data/relay.json

@@ -6,9 +6,11 @@
 #import "ui_components.h"
 
 #import <AVFoundation/AVFoundation.h>
+#import <CFNetwork/CFNetwork.h>
 #import <CoreImage/CoreImage.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #include <stdatomic.h>
+#include <stdlib.h>
 
 @interface MCSteamStoreViewController ()
 
@@ -18,6 +20,7 @@
 @property (nonatomic, strong, nullable) NSTimer *qrPollTimer;
 
 @property (nonatomic, copy) NSArray<NSDictionary *> *appResults;
+@property (nonatomic, copy) NSArray<NSDictionary *> *allOwnedApps;
 @property (nonatomic, strong, nullable) NSDictionary *pendingPlan;
 @property (nonatomic, copy, nullable) NSString *pendingRawDir;
 @property (nonatomic, copy, nullable) NSString *pendingStagedDir;
@@ -32,7 +35,12 @@
 // Auth views
 @property (nonatomic, strong) UIView *authContainer;
 @property (nonatomic, strong) UIImageView *qrImageView;
+@property (nonatomic, strong) UIActivityIndicatorView *qrSpinner;
 @property (nonatomic, strong) UILabel *qrStatusLabel;
+@property (nonatomic, strong) MCGlassButton *qrGenerateBtn;
+@property (nonatomic) BOOL isFetchingQr;
+@property (nonatomic) BOOL isPollingQr;
+@property (nonatomic) NSInteger qrPollConsecutiveErrors;
 @property (nonatomic, strong) UITextField *userField;
 @property (nonatomic, strong) UITextField *passField;
 @property (nonatomic, strong) UITextField *guardField;
@@ -47,6 +55,7 @@
 @property (nonatomic, strong) UISegmentedControl *modeSegment;
 @property (nonatomic, strong) UITextField *searchField;
 @property (nonatomic, strong) UITableView *resultsTable;
+@property (nonatomic, strong) UILabel *listCountLabel;
 
 // Plan & Progress card
 @property (nonatomic, strong) MCGlassSurfaceView *planCard;
@@ -68,6 +77,44 @@
                       speedMBps:(double)speedMBps;
 
 @end
+
+static NSDictionary *sMCRecentSteamSession = nil;
+
+static dispatch_queue_t mc_steam_audio_queue(void) {
+    static dispatch_queue_t q;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        q = dispatch_queue_create("com.machbox.steam.audio", DISPATCH_QUEUE_SERIAL);
+    });
+    return q;
+}
+
+static void mc_sync_system_proxy_env(void) {
+    const char *cur = getenv("HTTPS_PROXY");
+    if (cur && cur[0]) return;
+    CFDictionaryRef cfSettings = CFNetworkCopySystemProxySettings();
+    if (!cfSettings) return;
+    NSDictionary *settings = (__bridge_transfer NSDictionary *)cfSettings;
+    BOOL httpsOn = [settings[(__bridge NSString *)CFSTR("HTTPSEnable")] boolValue];
+    NSString *httpsHost = settings[(__bridge NSString *)CFSTR("HTTPSProxy")];
+    NSInteger httpsPort = [settings[(__bridge NSString *)CFSTR("HTTPSPort")] integerValue];
+    if (httpsOn && [httpsHost isKindOfClass:NSString.class] && httpsHost.length && httpsPort > 0) {
+        NSString *url = [NSString stringWithFormat:@"http://%@:%ld", httpsHost, (long)httpsPort];
+        setenv("HTTPS_PROXY", url.UTF8String, 0);
+        NSLog(@"MC Steam proxy env HTTPS_PROXY=%@:%ld", httpsHost, (long)httpsPort);
+    }
+    BOOL httpOn = [settings[(__bridge NSString *)CFSTR("HTTPEnable")] boolValue];
+    NSString *httpHost = settings[(__bridge NSString *)CFSTR("HTTPProxy")];
+    NSInteger httpPort = [settings[(__bridge NSString *)CFSTR("HTTPPort")] integerValue];
+    if (httpOn && [httpHost isKindOfClass:NSString.class] && httpHost.length && httpPort > 0) {
+        NSString *url = [NSString stringWithFormat:@"http://%@:%ld", httpHost, (long)httpPort];
+        setenv("HTTP_PROXY", url.UTF8String, 0);
+        if (!getenv("HTTPS_PROXY")) {
+            setenv("HTTPS_PROXY", url.UTF8String, 0);
+            NSLog(@"MC Steam proxy env HTTPS_PROXY(via HTTP)=%@:%ld", httpHost, (long)httpPort);
+        }
+    }
+}
 
 static NSString *mc_consume_rust_str(char *raw) {
     if (!raw) return nil;
@@ -138,7 +185,9 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    mc_sync_system_proxy_env();
     self.appResults = @[];
+    self.allOwnedApps = @[];
     self.bgTaskId = UIBackgroundTaskInvalid;
     self.tableFocusRow = 0;
     self.view.backgroundColor = [UIColor colorWithRed:0.05 green:0.07 blue:0.11 alpha:1.0];
@@ -173,6 +222,7 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     // Header strip
     UIView *hdr = [UIView new];
     hdr.translatesAutoresizingMaskIntoConstraints = NO;
+    [hdr setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
     [self.view addSubview:hdr];
 
     UILabel *titleLbl = [UILabel new];
@@ -180,22 +230,26 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     titleLbl.font = [UIFont systemFontOfSize:19 weight:UIFontWeightBold];
     titleLbl.textColor = UIColor.whiteColor;
     titleLbl.text = MCLoc(@"Steam 端侧直装 (v0.4.0)", @"On-Device Steam Installer (v0.4.0)");
+    [titleLbl setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
 
     UILabel *accLbl = [UILabel new];
     accLbl.translatesAutoresizingMaskIntoConstraints = NO;
     accLbl.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
     accLbl.textColor = [UIColor colorWithWhite:0.78 alpha:0.9];
     accLbl.text = MCLoc(@"未登录", @"Not Signed In");
+    [accLbl setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
     self.accountStatusLabel = accLbl;
 
     MCGlassButton *closeBtn = [MCGlassButton buttonWithTitle:MCLoc(@"关闭", @"Close")
                                                   symbolName:@"xmark"
                                                        style:MCGlassButtonStyleGlass];
+    closeBtn.translatesAutoresizingMaskIntoConstraints = NO;
     [closeBtn addTarget:self action:@selector(closeTapped) forControlEvents:UIControlEventTouchUpInside];
 
     MCGlassButton *logoutBtn = [MCGlassButton buttonWithTitle:MCLoc(@"切换账号", @"Switch Account")
                                                    symbolName:@"rectangle.portrait.and.arrow.right"
                                                         style:MCGlassButtonStyleGlass];
+    logoutBtn.translatesAutoresizingMaskIntoConstraints = NO;
     [logoutBtn addTarget:self action:@selector(logoutTapped) forControlEvents:UIControlEventTouchUpInside];
 
     [hdr addSubview:titleLbl];
@@ -204,9 +258,10 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     [hdr addSubview:closeBtn];
 
     [NSLayoutConstraint activateConstraints:@[
-        [hdr.topAnchor constraintEqualToAnchor:sg.topAnchor constant:12],
-        [hdr.leadingAnchor constraintEqualToAnchor:sg.leadingAnchor constant:18],
-        [hdr.trailingAnchor constraintEqualToAnchor:sg.trailingAnchor constant:-18],
+        [hdr.topAnchor constraintEqualToAnchor:sg.topAnchor constant:8],
+        [hdr.leadingAnchor constraintEqualToAnchor:sg.leadingAnchor constant:16],
+        [hdr.trailingAnchor constraintEqualToAnchor:sg.trailingAnchor constant:-16],
+        [hdr.heightAnchor constraintGreaterThanOrEqualToConstant:38],
         [titleLbl.topAnchor constraintEqualToAnchor:hdr.topAnchor],
         [titleLbl.leadingAnchor constraintEqualToAnchor:hdr.leadingAnchor],
         [accLbl.topAnchor constraintEqualToAnchor:titleLbl.bottomAnchor constant:2],
@@ -214,15 +269,16 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
         [accLbl.bottomAnchor constraintEqualToAnchor:hdr.bottomAnchor],
         [closeBtn.trailingAnchor constraintEqualToAnchor:hdr.trailingAnchor],
         [closeBtn.centerYAnchor constraintEqualToAnchor:hdr.centerYAnchor],
-        [closeBtn.heightAnchor constraintEqualToConstant:34],
+        [closeBtn.heightAnchor constraintEqualToConstant:32],
         [logoutBtn.trailingAnchor constraintEqualToAnchor:closeBtn.leadingAnchor constant:-8],
         [logoutBtn.centerYAnchor constraintEqualToAnchor:hdr.centerYAnchor],
-        [logoutBtn.heightAnchor constraintEqualToConstant:34],
+        [logoutBtn.heightAnchor constraintEqualToConstant:32],
     ]];
 
     // Runner Status + Keepalive row
     UIView *infoStrip = [UIView new];
     infoStrip.translatesAutoresizingMaskIntoConstraints = NO;
+    [infoStrip setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
     [self.view addSubview:infoStrip];
 
     UILabel *runLbl = [UILabel new];
@@ -249,7 +305,7 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     [infoStrip addSubview:kaSw];
 
     [NSLayoutConstraint activateConstraints:@[
-        [infoStrip.topAnchor constraintEqualToAnchor:hdr.bottomAnchor constant:8],
+        [infoStrip.topAnchor constraintEqualToAnchor:hdr.bottomAnchor constant:4],
         [infoStrip.leadingAnchor constraintEqualToAnchor:hdr.leadingAnchor],
         [infoStrip.trailingAnchor constraintEqualToAnchor:hdr.trailingAnchor],
         [runLbl.leadingAnchor constraintEqualToAnchor:infoStrip.leadingAnchor],
@@ -267,10 +323,10 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     body.translatesAutoresizingMaskIntoConstraints = NO;
     [self.view addSubview:body];
     [NSLayoutConstraint activateConstraints:@[
-        [body.topAnchor constraintEqualToAnchor:infoStrip.bottomAnchor constant:10],
+        [body.topAnchor constraintEqualToAnchor:infoStrip.bottomAnchor constant:6],
         [body.leadingAnchor constraintEqualToAnchor:hdr.leadingAnchor],
         [body.trailingAnchor constraintEqualToAnchor:hdr.trailingAnchor],
-        [body.bottomAnchor constraintEqualToAnchor:sg.bottomAnchor constant:-12],
+        [body.bottomAnchor constraintEqualToAnchor:sg.bottomAnchor constant:-8],
     ]];
 
     [self buildAuthViewIn:body accent:accent];
@@ -297,7 +353,7 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     tf.leftView = pad;
     tf.leftViewMode = UITextFieldViewModeAlways;
     tf.delegate = self;
-    [tf.heightAnchor constraintEqualToConstant:36].active = YES;
+    [tf.heightAnchor constraintEqualToConstant:32].active = YES;
     return tf;
 }
 
@@ -326,35 +382,54 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     qrImg.contentMode = UIViewContentModeScaleAspectFit;
     self.qrImageView = qrImg;
 
+    UIActivityIndicatorView *spinner = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleLarge];
+    spinner.translatesAutoresizingMaskIntoConstraints = NO;
+    spinner.color = [UIColor colorWithRed:0.08 green:0.12 blue:0.18 alpha:1.0];
+    spinner.hidesWhenStopped = YES;
+    [qrImg addSubview:spinner];
+    self.qrSpinner = spinner;
+    [NSLayoutConstraint activateConstraints:@[
+        [spinner.centerXAnchor constraintEqualToAnchor:qrImg.centerXAnchor],
+        [spinner.centerYAnchor constraintEqualToAnchor:qrImg.centerYAnchor],
+    ]];
+
     UILabel *qrLbl = [UILabel new];
     qrLbl.translatesAutoresizingMaskIntoConstraints = NO;
-    qrLbl.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightMedium];
+    qrLbl.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
     qrLbl.textColor = [UIColor colorWithWhite:0.88 alpha:1.0];
-    qrLbl.numberOfLines = 3;
+    qrLbl.numberOfLines = 4;
+    qrLbl.adjustsFontSizeToFitWidth = YES;
+    qrLbl.minimumScaleFactor = 0.8;
     qrLbl.textAlignment = NSTextAlignmentCenter;
     qrLbl.text = MCLoc(@"点击“生成二维码”后，用手机 Steam App 扫码一键登录", @"Tap Generate QR, then scan with the Steam mobile app");
     self.qrStatusLabel = qrLbl;
 
-    MCGlassButton *qrBtn = [MCGlassButton buttonWithTitle:MCLoc(@"生成 Steam 二维码", @"Generate Steam QR")
+    MCGlassButton *qrBtn = [MCGlassButton buttonWithTitle:MCLoc(@"生成 / 刷新 Steam 二维码", @"Generate / Refresh QR")
                                                symbolName:@"qrcode"
                                                     style:MCGlassButtonStylePrimary];
     qrBtn.accentColor = accent;
     [qrBtn addTarget:self action:@selector(startQrTapped) forControlEvents:UIControlEventTouchUpInside];
+    self.qrGenerateBtn = qrBtn;
 
     UIStackView *qrStack = [[UIStackView alloc] initWithArrangedSubviews:@[qrImg, qrLbl, qrBtn]];
     qrStack.axis = UILayoutConstraintAxisVertical;
     qrStack.alignment = UIStackViewAlignmentCenter;
-    qrStack.spacing = 12;
+    qrStack.spacing = 8;
     qrStack.translatesAutoresizingMaskIntoConstraints = NO;
     [qrCard.contentContainer addSubview:qrStack];
+
+    NSLayoutConstraint *prefQrH = [qrImg.heightAnchor constraintEqualToConstant:138];
+    prefQrH.priority = UILayoutPriorityDefaultHigh;
     [NSLayoutConstraint activateConstraints:@[
-        [qrImg.widthAnchor constraintEqualToConstant:176],
-        [qrImg.heightAnchor constraintEqualToConstant:176],
-        [qrBtn.heightAnchor constraintEqualToConstant:38],
-        [qrStack.topAnchor constraintEqualToAnchor:qrCard.contentContainer.topAnchor constant:18],
-        [qrStack.leadingAnchor constraintEqualToAnchor:qrCard.contentContainer.leadingAnchor constant:16],
-        [qrStack.trailingAnchor constraintEqualToAnchor:qrCard.contentContainer.trailingAnchor constant:-16],
-        [qrStack.bottomAnchor constraintLessThanOrEqualToAnchor:qrCard.contentContainer.bottomAnchor constant:-16],
+        [qrImg.widthAnchor constraintEqualToAnchor:qrImg.heightAnchor],
+        [qrImg.heightAnchor constraintLessThanOrEqualToConstant:146],
+        [qrImg.heightAnchor constraintGreaterThanOrEqualToConstant:104],
+        prefQrH,
+        [qrBtn.heightAnchor constraintEqualToConstant:34],
+        [qrStack.topAnchor constraintEqualToAnchor:qrCard.contentContainer.topAnchor constant:10],
+        [qrStack.leadingAnchor constraintEqualToAnchor:qrCard.contentContainer.leadingAnchor constant:14],
+        [qrStack.trailingAnchor constraintEqualToAnchor:qrCard.contentContainer.trailingAnchor constant:-14],
+        [qrStack.bottomAnchor constraintLessThanOrEqualToAnchor:qrCard.contentContainer.bottomAnchor constant:-10],
     ]];
 
     // Right: Credentials + 2FA Card
@@ -363,7 +438,7 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     [credCard setBorderColor:[UIColor colorWithWhite:1.0 alpha:0.16] width:0.75];
 
     UILabel *credTitle = [UILabel new];
-    credTitle.font = [UIFont systemFontOfSize:15 weight:UIFontWeightBold];
+    credTitle.font = [UIFont systemFontOfSize:14.5 weight:UIFontWeightBold];
     credTitle.textColor = UIColor.whiteColor;
     credTitle.text = MCLoc(@"账号密码 + 2FA 登录", @"Credentials + Steam Guard Login");
 
@@ -379,15 +454,15 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
 
     UIStackView *credStack = [[UIStackView alloc] initWithArrangedSubviews:@[credTitle, self.userField, self.passField, self.guardField, loginBtn]];
     credStack.axis = UILayoutConstraintAxisVertical;
-    credStack.spacing = 10;
+    credStack.spacing = 8;
     credStack.translatesAutoresizingMaskIntoConstraints = NO;
     [credCard.contentContainer addSubview:credStack];
     [NSLayoutConstraint activateConstraints:@[
-        [loginBtn.heightAnchor constraintEqualToConstant:38],
-        [credStack.topAnchor constraintEqualToAnchor:credCard.contentContainer.topAnchor constant:18],
-        [credStack.leadingAnchor constraintEqualToAnchor:credCard.contentContainer.leadingAnchor constant:18],
-        [credStack.trailingAnchor constraintEqualToAnchor:credCard.contentContainer.trailingAnchor constant:-18],
-        [credStack.bottomAnchor constraintLessThanOrEqualToAnchor:credCard.contentContainer.bottomAnchor constant:-18],
+        [loginBtn.heightAnchor constraintEqualToConstant:34],
+        [credStack.topAnchor constraintEqualToAnchor:credCard.contentContainer.topAnchor constant:12],
+        [credStack.leadingAnchor constraintEqualToAnchor:credCard.contentContainer.leadingAnchor constant:16],
+        [credStack.trailingAnchor constraintEqualToAnchor:credCard.contentContainer.trailingAnchor constant:-16],
+        [credStack.bottomAnchor constraintLessThanOrEqualToAnchor:credCard.contentContainer.bottomAnchor constant:-12],
     ]];
 
     UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[qrCard, credCard]];
@@ -426,13 +501,29 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     ]];
     seg.translatesAutoresizingMaskIntoConstraints = NO;
     seg.selectedSegmentIndex = 0;
+    seg.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.08];
+    seg.selectedSegmentTintColor = accent;
+    [seg setTitleTextAttributes:@{
+        NSForegroundColorAttributeName: [UIColor colorWithWhite:0.88 alpha:1.0],
+        NSFontAttributeName: [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold],
+    } forState:UIControlStateNormal];
+    [seg setTitleTextAttributes:@{
+        NSForegroundColorAttributeName: UIColor.blackColor,
+        NSFontAttributeName: [UIFont systemFontOfSize:12.5 weight:UIFontWeightBold],
+    } forState:UIControlStateSelected];
     [seg addTarget:self action:@selector(storeModeChanged:) forControlEvents:UIControlEventValueChanged];
     self.modeSegment = seg;
 
-    self.searchField = [self makeStyledFieldWithPlaceholder:MCLoc(@"输入游戏关键词或 AppID (如 413150 / Celeste)", @"Keyword or AppID (e.g. 504230 / Celeste)") secure:NO];
-    MCGlassButton *goBtn = [MCGlassButton buttonWithTitle:MCLoc(@"检索/预检", @"Go / Inspect")
+    self.searchField = [self makeStyledFieldWithPlaceholder:MCLoc(@"搜游戏名或 AppID (如 2077 / Celeste)", @"Search game name or AppID (e.g. 2077 / Celeste)") secure:NO];
+    self.searchField.clearButtonMode = UITextFieldViewModeWhileEditing;
+    [self.searchField addTarget:self action:@selector(searchTextChanged:) forControlEvents:UIControlEventEditingChanged];
+
+    MCGlassButton *goBtn = [MCGlassButton buttonWithTitle:MCLoc(@"搜索", @"Search")
                                                symbolName:@"magnifyingglass"
                                                     style:MCGlassButtonStylePrimary];
+    goBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [goBtn setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [goBtn setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     goBtn.accentColor = accent;
     [goBtn addTarget:self action:@selector(searchOrInspectTapped) forControlEvents:UIControlEventTouchUpInside];
 
@@ -443,14 +534,51 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     tv.layer.borderWidth = 0.75;
     tv.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.12].CGColor;
     tv.separatorColor = [UIColor colorWithWhite:1.0 alpha:0.08];
+    tv.showsVerticalScrollIndicator = YES;
+    tv.indicatorStyle = UIScrollViewIndicatorStyleWhite;
+    tv.alwaysBounceVertical = YES;
+    tv.scrollEnabled = YES;
+    tv.keyboardDismissMode = UIScrollViewKeyboardDismissModeOnDrag;
+    tv.rowHeight = 50.0;
     tv.dataSource = self;
     tv.delegate = self;
     self.resultsTable = tv;
+
+    UIView *pagerBar = [UIView new];
+    pagerBar.translatesAutoresizingMaskIntoConstraints = NO;
+
+    UILabel *cntLbl = [UILabel new];
+    cntLbl.translatesAutoresizingMaskIntoConstraints = NO;
+    cntLbl.font = [UIFont monospacedDigitSystemFontOfSize:11.5 weight:UIFontWeightMedium];
+    cntLbl.textColor = [UIColor colorWithWhite:0.74 alpha:0.9];
+    cntLbl.text = MCLoc(@"共 0 款", @"0 games");
+    self.listCountLabel = cntLbl;
+
+    MCGlassButton *upBtn = [MCGlassButton buttonWithTitle:MCLoc(@"▲ 上翻", @"▲ Up")
+                                               symbolName:nil
+                                                    style:MCGlassButtonStyleGlass];
+    upBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [upBtn setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [upBtn setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [upBtn addTarget:self action:@selector(scrollListPageUp) forControlEvents:UIControlEventTouchUpInside];
+
+    MCGlassButton *dnBtn = [MCGlassButton buttonWithTitle:MCLoc(@"▼ 下翻", @"▼ Down")
+                                               symbolName:nil
+                                                    style:MCGlassButtonStyleGlass];
+    dnBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [dnBtn setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [dnBtn setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [dnBtn addTarget:self action:@selector(scrollListPageDown) forControlEvents:UIControlEventTouchUpInside];
+
+    [pagerBar addSubview:cntLbl];
+    [pagerBar addSubview:upBtn];
+    [pagerBar addSubview:dnBtn];
 
     [leftCol addSubview:seg];
     [leftCol addSubview:self.searchField];
     [leftCol addSubview:goBtn];
     [leftCol addSubview:tv];
+    [leftCol addSubview:pagerBar];
 
     [NSLayoutConstraint activateConstraints:@[
         [seg.topAnchor constraintEqualToAnchor:leftCol.topAnchor],
@@ -461,11 +589,25 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
         [goBtn.centerYAnchor constraintEqualToAnchor:self.searchField.centerYAnchor],
         [goBtn.leadingAnchor constraintEqualToAnchor:self.searchField.trailingAnchor constant:8],
         [goBtn.trailingAnchor constraintEqualToAnchor:leftCol.trailingAnchor],
-        [goBtn.heightAnchor constraintEqualToConstant:36],
+        [goBtn.heightAnchor constraintEqualToConstant:32],
+        [goBtn.widthAnchor constraintGreaterThanOrEqualToConstant:76],
         [tv.topAnchor constraintEqualToAnchor:self.searchField.bottomAnchor constant:8],
         [tv.leadingAnchor constraintEqualToAnchor:leftCol.leadingAnchor],
         [tv.trailingAnchor constraintEqualToAnchor:leftCol.trailingAnchor],
-        [tv.bottomAnchor constraintEqualToAnchor:leftCol.bottomAnchor],
+        [pagerBar.topAnchor constraintEqualToAnchor:tv.bottomAnchor constant:6],
+        [pagerBar.leadingAnchor constraintEqualToAnchor:leftCol.leadingAnchor],
+        [pagerBar.trailingAnchor constraintEqualToAnchor:leftCol.trailingAnchor],
+        [pagerBar.bottomAnchor constraintEqualToAnchor:leftCol.bottomAnchor],
+        [pagerBar.heightAnchor constraintEqualToConstant:28],
+        [cntLbl.leadingAnchor constraintEqualToAnchor:pagerBar.leadingAnchor constant:4],
+        [cntLbl.centerYAnchor constraintEqualToAnchor:pagerBar.centerYAnchor],
+        [dnBtn.trailingAnchor constraintEqualToAnchor:pagerBar.trailingAnchor],
+        [dnBtn.centerYAnchor constraintEqualToAnchor:pagerBar.centerYAnchor],
+        [dnBtn.heightAnchor constraintEqualToConstant:26],
+        [upBtn.trailingAnchor constraintEqualToAnchor:dnBtn.leadingAnchor constant:-6],
+        [upBtn.centerYAnchor constraintEqualToAnchor:pagerBar.centerYAnchor],
+        [upBtn.heightAnchor constraintEqualToConstant:26],
+        [cntLbl.trailingAnchor constraintLessThanOrEqualToAnchor:upBtn.leadingAnchor constant:-8],
     ]];
 
     // Right column: Pre-flight Plan + Progress Card
@@ -557,22 +699,67 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
 #pragma mark - Session Restore & Auth
 
 - (void)tryAutoRestoreSession {
+    if (sMCRecentSteamSession && [sMCRecentSteamSession[@"access_token"] isKindOfClass:NSString.class]) {
+        [self activateSession:sMCRecentSteamSession];
+        return;
+    }
     NSString *savedJSON = MCKeychainLoadSteamSessionJSON();
-    if (!savedJSON.length) return;
+    if (!savedJSON.length) {
+        [self startQrTapped];
+        return;
+    }
     NSDictionary *saved = [NSJSONSerialization JSONObjectWithData:[savedJSON dataUsingEncoding:NSUTF8StringEncoding]
                                                           options:0
                                                             error:nil];
     NSString *refresh = [saved isKindOfClass:NSDictionary.class] ? saved[@"refresh_token"] : nil;
-    if (![refresh isKindOfClass:NSString.class] || !refresh.length) return;
+    if (![refresh isKindOfClass:NSString.class] || !refresh.length) {
+        [self startQrTapped];
+        return;
+    }
+
+    NSString *savedAcct = [saved[@"account_name"] isKindOfClass:NSString.class] ? saved[@"account_name"] : @"";
+    NSString *cachedTok = [saved[@"access_token"] isKindOfClass:NSString.class] ? saved[@"access_token"] : @"";
+    if (cachedTok.length) {
+        [self activateSession:saved];
+        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+            NSDictionary *res = mc_parse_rust_json(machbox_steam_restore_session_json(refresh.UTF8String));
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if ([res[@"ok"] boolValue] && [res[@"session"] isKindOfClass:NSDictionary.class]) {
+                    NSMutableDictionary *merged = [res[@"session"] mutableCopy];
+                    NSString *newAcct = [merged[@"account_name"] isKindOfClass:NSString.class] ? merged[@"account_name"] : @"";
+                    if (!newAcct.length && savedAcct.length) {
+                        merged[@"account_name"] = savedAcct;
+                    }
+                    self.activeSession = merged;
+                    sMCRecentSteamSession = merged;
+                    NSData *d = [NSJSONSerialization dataWithJSONObject:merged options:0 error:nil];
+                    if (d.length) {
+                        NSString *jsonStr = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+                        if (jsonStr.length) MCKeychainSaveSteamSessionJSON(jsonStr);
+                    }
+                    NSString *acct = [merged[@"account_name"] description];
+                    if (!acct.length) acct = [merged[@"steam_id"] description] ?: @"Steam User";
+                    self.accountStatusLabel.text = [NSString stringWithFormat:MCLoc(@"已登录: %@", @"Signed In: %@"), acct];
+                }
+            });
+        });
+        return;
+    }
 
     self.accountStatusLabel.text = MCLoc(@"正在自动恢复钥匙串会话...", @"Restoring saved Keychain session...");
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSDictionary *res = mc_parse_rust_json(machbox_steam_restore_session_json(refresh.UTF8String));
         dispatch_async(dispatch_get_main_queue(), ^{
             if ([res[@"ok"] boolValue] && [res[@"session"] isKindOfClass:NSDictionary.class]) {
-                [self activateSession:res[@"session"]];
+                NSMutableDictionary *merged = [res[@"session"] mutableCopy];
+                NSString *newAcct = [merged[@"account_name"] isKindOfClass:NSString.class] ? merged[@"account_name"] : @"";
+                if (!newAcct.length && savedAcct.length) {
+                    merged[@"account_name"] = savedAcct;
+                }
+                [self activateSession:merged];
             } else {
                 self.accountStatusLabel.text = MCLoc(@"会话已过期，请重新登录", @"Session expired, please sign in");
+                [self startQrTapped];
             }
         });
     });
@@ -580,6 +767,7 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
 
 - (void)activateSession:(NSDictionary *)session {
     self.activeSession = session;
+    sMCRecentSteamSession = session;
     [self.qrPollTimer invalidate];
     self.qrPollTimer = nil;
 
@@ -621,12 +809,22 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
 }
 
 - (void)startQrTapped {
-    self.qrStatusLabel.text = MCLoc(@"正在向 Steam CM 申请二维码...", @"Requesting QR challenge from Steam...");
+    if (self.isFetchingQr) return;
+    mc_sync_system_proxy_env();
+    self.isFetchingQr = YES;
+    self.isPollingQr = NO;
+    self.qrPollConsecutiveErrors = 0;
+    self.qrGenerateBtn.enabled = NO;
+    [self.qrSpinner startAnimating];
+    self.qrStatusLabel.text = MCLoc(@"正在连接 Steam 申请二维码...", @"Requesting QR challenge from Steam...");
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSDictionary *res = mc_parse_rust_json(machbox_steam_qr_start_json());
         dispatch_async(dispatch_get_main_queue(), ^{
+            self.isFetchingQr = NO;
+            self.qrGenerateBtn.enabled = YES;
+            [self.qrSpinner stopAnimating];
             if (![res[@"ok"] boolValue]) {
-                self.qrStatusLabel.text = res[@"error"] ?: MCLoc(@"二维码申请失败", @"QR request failed");
+                self.qrStatusLabel.text = res[@"error"] ?: MCLoc(@"二维码申请失败，请点击重试", @"QR request failed, tap to retry");
                 return;
             }
             self.qrClientId = [res[@"client_id"] description];
@@ -645,17 +843,47 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
 }
 
 - (void)pollQrTick {
+    if (self.isFetchingQr || self.isPollingQr) return;
     if (!self.qrClientId.length || !self.qrRequestId.length) return;
+    mc_sync_system_proxy_env();
+    self.isPollingQr = YES;
     uint64_t cid = (uint64_t)strtoull(self.qrClientId.UTF8String, NULL, 10);
     NSString *reqId = [self.qrRequestId copy];
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSDictionary *res = mc_parse_rust_json(machbox_steam_qr_poll_json(cid, reqId.UTF8String));
         dispatch_async(dispatch_get_main_queue(), ^{
-            if (![res[@"ok"] boolValue]) return;
+            self.isPollingQr = NO;
+            if (![res[@"ok"] boolValue]) {
+                self.qrPollConsecutiveErrors += 1;
+                NSString *errStr = [res[@"error"] isKindOfClass:NSString.class] ? res[@"error"] : @"";
+                if ([errStr rangeOfString:@"expired" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                    [errStr rangeOfString:@"EResult=42" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                    [self.qrPollTimer invalidate];
+                    self.qrPollTimer = nil;
+                    [self startQrTapped];
+                    return;
+                }
+                if (self.qrPollConsecutiveErrors >= 3) {
+                    self.qrStatusLabel.text = errStr.length ? errStr : MCLoc(@"等待扫码确认时网络轮询异常，请点击刷新重试", @"QR poll network error, tap refresh to retry");
+                }
+                return;
+            }
+            self.qrPollConsecutiveErrors = 0;
             if ([res[@"session"] isKindOfClass:NSDictionary.class]) {
                 [self activateSession:res[@"session"]];
-            } else if ([res[@"new_challenge_url"] isKindOfClass:NSString.class] && [res[@"new_challenge_url"] length]) {
+                return;
+            }
+            if ([res[@"new_client_id"] respondsToSelector:@selector(unsignedLongLongValue)]) {
+                uint64_t newCid = [res[@"new_client_id"] unsignedLongLongValue];
+                if (newCid != 0) {
+                    self.qrClientId = [NSString stringWithFormat:@"%llu", newCid];
+                }
+            }
+            if ([res[@"new_challenge_url"] isKindOfClass:NSString.class] && [res[@"new_challenge_url"] length]) {
                 self.qrImageView.image = [self renderQRCodeImage:res[@"new_challenge_url"] size:352.0];
+            }
+            if ([res[@"had_remote_interaction"] boolValue]) {
+                self.qrStatusLabel.text = MCLoc(@"已检测到扫码，请在手机 Steam App 点击确认登录...", @"QR scanned! Confirm sign-in in the Steam Mobile App...");
             }
         });
     });
@@ -709,10 +937,12 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     [self.qrPollTimer invalidate];
     self.qrPollTimer = nil;
     MCKeychainClearSteamSession();
+    sMCRecentSteamSession = nil;
     self.activeSession = nil;
     self.authContainer.hidden = NO;
     self.storeContainer.hidden = YES;
     self.accountStatusLabel.text = MCLoc(@"未登录", @"Not Signed In");
+    [self startQrTapped];
 }
 
 - (void)closeTapped {
@@ -724,22 +954,136 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
 
 #pragma mark - Store / Owned Search & Pre-Flight Plan
 
+- (void)updateListCountLabel {
+    self.tableFocusRow = 0;
+    if (self.listCountLabel) {
+        self.listCountLabel.text = [NSString stringWithFormat:MCLoc(@"共 %lu 款", @"%lu games"), (unsigned long)self.appResults.count];
+    }
+}
+
+- (NSArray<NSDictionary *> *)filteredOwnedAppsForQuery:(NSString *)q {
+    NSString *trimmed = [q stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!trimmed.length) return self.allOwnedApps ?: @[];
+    NSString *lowQ = trimmed.lowercaseString;
+    NSMutableArray<NSDictionary *> *out = [NSMutableArray new];
+    for (NSDictionary *item in self.allOwnedApps) {
+        NSString *name = [[item[@"name"] description] ?: @"" lowercaseString];
+        NSString *aid = [item[@"app_id"] description] ?: @"";
+        if ([name containsString:lowQ] || [aid hasPrefix:trimmed]) {
+            [out addObject:item];
+        }
+    }
+    return out;
+}
+
+- (void)scrollListPageByFraction:(CGFloat)frac {
+    if (!self.resultsTable) return;
+    CGFloat visibleH = self.resultsTable.bounds.size.height;
+    if (visibleH <= 0.0) return;
+    CGFloat maxOffY = MAX(0.0, self.resultsTable.contentSize.height - visibleH);
+    CGFloat targetY = self.resultsTable.contentOffset.y + visibleH * frac;
+    targetY = MAX(0.0, MIN(maxOffY, targetY));
+    [self.resultsTable setContentOffset:CGPointMake(0.0, targetY) animated:YES];
+}
+
+- (void)scrollListPageUp {
+    [self scrollListPageByFraction:-0.75];
+}
+
+- (void)scrollListPageDown {
+    [self scrollListPageByFraction:0.75];
+}
+
 - (void)storeModeChanged:(UISegmentedControl *)seg {
     if (seg.selectedSegmentIndex == 0 && self.activeSession) {
-        [self fetchOwnedApps];
+        if (self.allOwnedApps.count > 0) {
+            self.appResults = [self filteredOwnedAppsForQuery:self.searchField.text ?: @""];
+            [self.resultsTable reloadData];
+            [self updateListCountLabel];
+        } else {
+            [self fetchOwnedApps];
+        }
+    } else if (seg.selectedSegmentIndex == 1) {
+        NSString *q = [self.searchField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+        if (q.length) [self searchOrInspectTapped];
+    }
+}
+
+- (void)searchTextChanged:(UITextField *)tf {
+    if (self.modeSegment.selectedSegmentIndex == 0 && self.allOwnedApps.count > 0) {
+        self.appResults = [self filteredOwnedAppsForQuery:tf.text ?: @""];
+        [self.resultsTable reloadData];
+        [self updateListCountLabel];
+    }
+}
+
+- (NSString *)ownedAppsCachePath {
+    return [[self effectiveAppSupportDir] stringByAppendingPathComponent:@"owned_apps_cache.json"];
+}
+
+- (void)loadOwnedAppsFromCacheIfEmpty {
+    if (self.allOwnedApps.count > 0) return;
+    NSData *d = [NSData dataWithContentsOfFile:[self ownedAppsCachePath]];
+    if (!d.length) return;
+    NSArray *arr = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+    if ([arr isKindOfClass:NSArray.class] && arr.count > 0) {
+        self.allOwnedApps = arr;
+        self.appResults = [self filteredOwnedAppsForQuery:self.searchField.text ?: @""];
+        [self.resultsTable reloadData];
+        [self updateListCountLabel];
+    }
+}
+
+- (void)saveOwnedAppsToCache:(NSArray<NSDictionary *> *)items {
+    if (!items.count) return;
+    NSString *dir = [self effectiveAppSupportDir];
+    [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSData *d = [NSJSONSerialization dataWithJSONObject:items options:0 error:nil];
+    if (d.length) {
+        [d writeToFile:[self ownedAppsCachePath] atomically:YES];
     }
 }
 
 - (void)fetchOwnedApps {
     if (!self.activeSession) return;
+    mc_sync_system_proxy_env();
+    [self loadOwnedAppsFromCacheIfEmpty];
     NSData *d = [NSJSONSerialization dataWithJSONObject:self.activeSession options:0 error:nil];
     NSString *sessJSON = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+    if (!self.appResults.count) {
+        self.planDetailsLabel.text = MCLoc(@"正在同步 Steam 已购游戏库，也可直接在左侧输入游戏名或 AppID 搜索...",
+                                           @"Loading owned Steam games; or search by name / AppID on the left...");
+    } else {
+        self.planDetailsLabel.text = [NSString stringWithFormat:MCLoc(@"已显示本地缓存 %lu 款已购游戏，正在后台同步最新列表...",
+                                                                      @"Showing %lu cached owned games while refreshing..."),
+                                      (unsigned long)self.allOwnedApps.count];
+    }
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSDictionary *res = mc_parse_rust_json(machbox_steam_list_owned_apps_json(sessJSON.UTF8String));
         dispatch_async(dispatch_get_main_queue(), ^{
             if ([res[@"ok"] boolValue] && [res[@"items"] isKindOfClass:NSArray.class]) {
-                self.appResults = res[@"items"];
+                self.allOwnedApps = res[@"items"];
+                [self saveOwnedAppsToCache:self.allOwnedApps];
+                self.appResults = [self filteredOwnedAppsForQuery:self.searchField.text ?: @""];
                 [self.resultsTable reloadData];
+                [self updateListCountLabel];
+                if (self.allOwnedApps.count == 0) {
+                    self.planDetailsLabel.text = MCLoc(@"未读取到公开已购列表（Steam 个人资料可能为私密）。可直接在上方输入游戏名搜索商店。",
+                                                       @"No owned games returned (profile may be private). Enter any game title above to search the Steam Store.");
+                } else {
+                    self.planDetailsLabel.text = [NSString stringWithFormat:MCLoc(@"已加载 %lu 款已购游戏，输入关键词实时筛选或点击任意游戏自动检测 ARM/x86 方案。",
+                                                                                  @"Loaded %lu owned games. Type to filter or tap any game to auto-plan ARM vs x86."),
+                                                  (unsigned long)self.allOwnedApps.count];
+                }
+            } else if (self.allOwnedApps.count > 0) {
+                self.planDetailsLabel.text = [NSString stringWithFormat:MCLoc(@"已加载缓存库 %lu 款游戏（本次在线刷新失败，可直接选中预检或重试）。",
+                                                                              @"Using %lu cached owned games (online refresh failed; tap any game to inspect)."),
+                                              (unsigned long)self.allOwnedApps.count];
+            } else {
+                NSString *err = [res[@"error"] isKindOfClass:NSString.class] ? res[@"error"] : @"";
+                self.planDetailsLabel.text = [NSString stringWithFormat:MCLoc(@"已购库同步失败：%@\n可直接输入游戏名搜索商店。",
+                                                                              @"Failed to load owned library: %@\nType a game name above to search."),
+                                              err.length ? err : @"Network error"];
             }
         });
     });
@@ -749,25 +1093,71 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     [self.view endEditing:YES];
     NSString *q = [self.searchField.text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
     if (!q.length) {
-        if (self.activeSession) [self fetchOwnedApps];
-        return;
-    }
-    NSCharacterSet *digits = [NSCharacterSet decimalDigitCharacterSet];
-    if ([q stringByTrimmingCharactersInSet:digits].length == 0) {
-        uint32_t appId = (uint32_t)strtoul(q.UTF8String, NULL, 10);
-        [self runPreFlightPlanForAppId:appId fallbackTitle:[NSString stringWithFormat:@"App %u", appId]];
+        if (self.activeSession) {
+            self.modeSegment.selectedSegmentIndex = 0;
+            [self fetchOwnedApps];
+        }
         return;
     }
 
+    if (self.modeSegment.selectedSegmentIndex == 0 && self.allOwnedApps.count > 0) {
+        NSArray<NSDictionary *> *filtered = [self filteredOwnedAppsForQuery:q];
+        if (filtered.count > 0) {
+            self.appResults = filtered;
+            [self.resultsTable reloadData];
+            [self updateListCountLabel];
+            if (filtered.count == 1) {
+                NSDictionary *only = filtered.firstObject;
+                [self runPreFlightPlanForAppId:[only[@"app_id"] unsignedIntValue]
+                                 fallbackTitle:[only[@"name"] description] ?: @"Game"];
+            }
+            return;
+        }
+    }
+
+    NSCharacterSet *digits = [NSCharacterSet decimalDigitCharacterSet];
+    BOOL isNumeric = ([q stringByTrimmingCharactersInSet:digits].length == 0);
+    uint32_t directAppId = isNumeric ? (uint32_t)strtoul(q.UTF8String, NULL, 10) : 0;
+
+    mc_sync_system_proxy_env();
+    self.modeSegment.selectedSegmentIndex = 1;
+    self.planDetailsLabel.text = [NSString stringWithFormat:MCLoc(@"正在搜索 Steam 商店: \"%@\"...", @"Searching Steam Store for \"%@\"..."), q];
+
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        NSDictionary *res = mc_parse_rust_json(machbox_steam_search_apps_json(q.UTF8String, 25));
+        NSDictionary *res = mc_parse_rust_json(machbox_steam_search_apps_json(q.UTF8String, 30));
         dispatch_async(dispatch_get_main_queue(), ^{
+            NSMutableArray<NSDictionary *> *items = [NSMutableArray new];
             if ([res[@"ok"] boolValue] && [res[@"items"] isKindOfClass:NSArray.class]) {
-                self.appResults = res[@"items"];
-                self.modeSegment.selectedSegmentIndex = 1;
+                [items addObjectsFromArray:res[@"items"]];
+            }
+            if (isNumeric && directAppId > 0) {
+                BOOL alreadyListed = NO;
+                for (NSDictionary *it in items) {
+                    if ([it[@"app_id"] unsignedIntValue] == directAppId) {
+                        alreadyListed = YES;
+                        break;
+                    }
+                }
+                if (!alreadyListed) {
+                    [items addObject:@{
+                        @"app_id": @(directAppId),
+                        @"name": [NSString stringWithFormat:MCLoc(@"直接预检 AppID %u", @"Inspect AppID %u Directly"), directAppId],
+                        @"price_text": @"AppID",
+                    }];
+                }
+            }
+
+            if (items.count > 0) {
+                self.appResults = items;
                 [self.resultsTable reloadData];
+                [self updateListCountLabel];
+                [self.resultsTable setContentOffset:CGPointZero animated:NO];
+                self.planDetailsLabel.text = [NSString stringWithFormat:MCLoc(@"找到 %lu 个商店结果，点击左侧条目开始 ARM/x86 自动检测。",
+                                                                              @"Found %lu store results. Tap an item to inspect ARM vs x86."),
+                                              (unsigned long)items.count];
             } else {
-                [self showAlert:MCLoc(@"搜索失败", @"Search Failed") message:res[@"error"] ?: @"No results"];
+                [self showAlert:MCLoc(@"未找到匹配游戏", @"No Matching Games")
+                        message:res[@"error"] ?: MCLoc(@"未在商店找到匹配结果，请换个关键词重试。", @"Try a different keyword or AppID.")];
             }
         });
     });
@@ -803,11 +1193,11 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
             NSData *pd = [NSJSONSerialization dataWithJSONObject:plan options:0 error:nil];
             self.pendingPlanJSON = [[NSString alloc] initWithData:pd encoding:NSUTF8StringEncoding];
 
-            NSString *tier = [plan[@"tier"] description] ?: @"";
-            NSString *mode = [plan[@"execution_mode"] description] ?: @"";
-            NSString *engine = [plan[@"engine"] description] ?: @"";
-            uint64_t estDisk = [plan[@"estimated_disk_bytes"] unsignedLongLongValue];
-            uint64_t estDL = [plan[@"estimated_download_bytes"] unsignedLongLongValue];
+            NSString *tier = [plan[@"tier"] isKindOfClass:NSString.class] ? plan[@"tier"] : @"";
+            NSString *mode = [plan[@"execution_mode"] isKindOfClass:NSString.class] ? plan[@"execution_mode"] : @"";
+            NSString *engine = [plan[@"engine"] isKindOfClass:NSString.class] ? plan[@"engine"] : @"";
+            uint64_t estDisk = [plan[@"estimated_disk_bytes"] isKindOfClass:NSNumber.class] ? [plan[@"estimated_disk_bytes"] unsignedLongLongValue] : 0;
+            uint64_t estDL = [plan[@"estimated_download_bytes"] isKindOfClass:NSNumber.class] ? [plan[@"estimated_download_bytes"] unsignedLongLongValue] : 0;
             uint64_t freeBytes = [self availableSandboxBytes];
 
             UIColor *chipColor = [UIColor systemGreenColor];
@@ -838,12 +1228,15 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
             }
 
             [self.planBadgeChip updateWithDotColor:chipColor symbolName:@"cpu" text:badgeText textColor:UIColor.whiteColor];
-            self.planTitleLabel.text = [plan[@"app_name"] description] ?: title;
+            NSString *resolvedName = [plan[@"app_name"] isKindOfClass:NSString.class] ? plan[@"app_name"] : nil;
+            self.planTitleLabel.text = resolvedName.length ? resolvedName : title;
 
             double dlMB = (double)estDL / (1024.0 * 1024.0);
             double diskMB = (double)estDisk / (1024.0 * 1024.0);
             double freeGB = (double)freeBytes / (1024.0 * 1024.0 * 1024.0);
-            NSString *extraReason = plan[@"block_reason"] ? [NSString stringWithFormat:@"\n%@", plan[@"block_reason"]] : @"";
+            NSString *blockReasonStr = [plan[@"block_reason"] isKindOfClass:NSString.class] ? plan[@"block_reason"] : nil;
+            NSString *extraReason = blockReasonStr.length ? [NSString stringWithFormat:@"\n%@", blockReasonStr] : @"";
+            NSString *selOS = [plan[@"selected_os"] isKindOfClass:NSString.class] ? plan[@"selected_os"] : @"-";
             NSString *spaceWarn = @"";
             if (freeBytes != UINT64_MAX && estDisk + (256ULL << 20) > freeBytes) {
                 allowDownload = NO;
@@ -852,7 +1245,7 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
             self.planDetailsLabel.text = [NSString stringWithFormat:
                 MCLoc(@"AppID: %u · 引擎: %@ · 选中 OS: %@\n预计下载: %.1f MB · 解压占用: %.1f MB · 可用空间: %.1f GB%@%@",
                       @"AppID: %u · Engine: %@ · Target OS: %@\nDownload: %.1f MB · Disk: %.1f MB · Free: %.1f GB%@%@"),
-                appId, engine, plan[@"selected_os"] ?: @"-", dlMB, diskMB, freeGB, spaceWarn, extraReason];
+                appId, engine, selOS, dlMB, diskMB, freeGB, spaceWarn, extraReason];
             self.actionInstallBtn.enabled = allowDownload;
         });
     });
@@ -883,26 +1276,37 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
 
 - (void)startSilentAudioKeepaliveIfEnabled {
     if (!self.keepaliveSwitch.isOn) return;
-    AVAudioSession *sess = [AVAudioSession sharedInstance];
-    [sess setCategory:AVAudioSessionCategoryPlayback
-          withOptions:AVAudioSessionCategoryOptionMixWithOthers
-                error:nil];
-    [sess setActive:YES error:nil];
-    NSError *err = nil;
-    self.silentPlayer = [[AVAudioPlayer alloc] initWithData:[self buildSilentWav1SecondPCM] error:&err];
-    if (self.silentPlayer && !err) {
-        self.silentPlayer.numberOfLoops = -1;
-        self.silentPlayer.volume = 0.0f;
-        [self.silentPlayer play];
-    }
+    NSData *wav = [self buildSilentWav1SecondPCM];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(mc_steam_audio_queue(), ^{
+        AVAudioSession *sess = [AVAudioSession sharedInstance];
+        [sess setCategory:AVAudioSessionCategoryPlayback
+              withOptions:AVAudioSessionCategoryOptionMixWithOthers
+                    error:nil];
+        [sess setActive:YES error:nil];
+        NSError *err = nil;
+        AVAudioPlayer *player = [[AVAudioPlayer alloc] initWithData:wav error:&err];
+        if (player && !err) {
+            player.numberOfLoops = -1;
+            player.volume = 0.0f;
+            [player play];
+            dispatch_async(dispatch_get_main_queue(), ^{
+                weakSelf.silentPlayer = player;
+            });
+        }
+    });
 }
 
 - (void)stopSilentAudioKeepalive {
-    if (self.silentPlayer) {
-        [self.silentPlayer stop];
-        self.silentPlayer = nil;
-    }
-    [[AVAudioSession sharedInstance] setActive:NO withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation error:nil];
+    AVAudioPlayer *player = self.silentPlayer;
+    self.silentPlayer = nil;
+    if (!player) return;
+    dispatch_async(mc_steam_audio_queue(), ^{
+        [player stop];
+        [[AVAudioSession sharedInstance] setActive:NO
+                                       withOptions:AVAudioSessionSetActiveOptionNotifyOthersOnDeactivation
+                                             error:nil];
+    });
 }
 
 - (void)endBgTaskSafely {
@@ -917,10 +1321,14 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
 
 - (void)startDownloadTapped {
     if (!self.pendingPlan || !self.activeSession || self.isDownloading) return;
-    uint32_t appId = [self.pendingPlan[@"app_id"] unsignedIntValue];
-    uint32_t depotId = [self.pendingPlan[@"selected_depot_id"] unsignedIntValue];
-    uint64_t manifestId = [self.pendingPlan[@"selected_manifest_id"] unsignedLongLongValue];
-    if (!depotId || !manifestId) return;
+    uint32_t appId = [self.pendingPlan[@"app_id"] isKindOfClass:NSNumber.class] ? [self.pendingPlan[@"app_id"] unsignedIntValue] : 0;
+    uint32_t depotId = [self.pendingPlan[@"selected_depot_id"] isKindOfClass:NSNumber.class] ? [self.pendingPlan[@"selected_depot_id"] unsignedIntValue] : 0;
+    uint64_t manifestId = [self.pendingPlan[@"selected_manifest_id"] isKindOfClass:NSNumber.class] ? [self.pendingPlan[@"selected_manifest_id"] unsignedLongLongValue] : 0;
+    if (!appId || !depotId || !manifestId) {
+        [self showAlert:MCLoc(@"无法下载该条目", @"Cannot Download Title")
+                message:MCLoc(@"该游戏当前未命中可用下载 Depot（可能受平台或反作弊限制）。", @"No downloadable depot selected for this title.")];
+        return;
+    }
 
     NSString *rawDir = [[self steamDownloadsDir] stringByAppendingPathComponent:[NSString stringWithFormat:@"app_%u_depot_%u", appId, depotId]];
     NSString *stagedDir = [[self effectiveGamesDir] stringByAppendingPathComponent:[NSString stringWithFormat:@"steam_%u", appId]];
@@ -1145,7 +1553,18 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
         [self closeTapped];
         return;
     }
-    if (self.storeContainer.hidden || !self.appResults.count) return;
+    if (self.storeContainer.hidden) return;
+    if (action == MCGamepadActionLB && self.modeSegment.selectedSegmentIndex != 0) {
+        self.modeSegment.selectedSegmentIndex = 0;
+        [self storeModeChanged:self.modeSegment];
+        return;
+    }
+    if (action == MCGamepadActionRB && self.modeSegment.selectedSegmentIndex != 1) {
+        self.modeSegment.selectedSegmentIndex = 1;
+        [self storeModeChanged:self.modeSegment];
+        return;
+    }
+    if (!self.appResults.count) return;
     if (action == MCGamepadActionUp && self.tableFocusRow > 0) {
         self.tableFocusRow--;
         [self.resultsTable selectRowAtIndexPath:[NSIndexPath indexPathForRow:self.tableFocusRow inSection:0]
@@ -1153,6 +1572,16 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
                                  scrollPosition:UITableViewScrollPositionMiddle];
     } else if (action == MCGamepadActionDown && self.tableFocusRow + 1 < (NSInteger)self.appResults.count) {
         self.tableFocusRow++;
+        [self.resultsTable selectRowAtIndexPath:[NSIndexPath indexPathForRow:self.tableFocusRow inSection:0]
+                                       animated:YES
+                                 scrollPosition:UITableViewScrollPositionMiddle];
+    } else if (action == MCGamepadActionLeft && self.tableFocusRow > 0) {
+        self.tableFocusRow = MAX(0, self.tableFocusRow - 5);
+        [self.resultsTable selectRowAtIndexPath:[NSIndexPath indexPathForRow:self.tableFocusRow inSection:0]
+                                       animated:YES
+                                 scrollPosition:UITableViewScrollPositionMiddle];
+    } else if (action == MCGamepadActionRight && self.tableFocusRow + 1 < (NSInteger)self.appResults.count) {
+        self.tableFocusRow = MIN((NSInteger)self.appResults.count - 1, self.tableFocusRow + 5);
         [self.resultsTable selectRowAtIndexPath:[NSIndexPath indexPathForRow:self.tableFocusRow inSection:0]
                                        animated:YES
                                  scrollPosition:UITableViewScrollPositionMiddle];

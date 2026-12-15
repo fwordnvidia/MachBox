@@ -2,5 +2,9 @@
 resolver = "2"
 members = [
     "crates/machbox-core",
+    "crates/machbox-wg-relay",
     "desktop/src-tauri",
+]
+exclude = [
+    "upstream/madeira/build/rppairing-ios",
 ]

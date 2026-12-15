@@ -1689,20 +1689,117 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
 @end
 
 @interface ShimSoftKeyField : UITextField
+@property (nonatomic, assign) BOOL ignoreTextChange;
+@property (nonatomic, copy) void (^onDismissRequested)(void);
+- (void)resetSentinel;
 @end
 @implementation ShimSoftKeyField
-- (void)insertText:(NSString *)text {
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.keyboardAppearance = UIKeyboardAppearanceDark;
+        self.smartQuotesType = UITextSmartQuotesTypeNo;
+        self.smartDashesType = UITextSmartDashesTypeNo;
+        self.text = @" ";
+        [self addTarget:self action:@selector(handleEditingChanged) forControlEvents:UIControlEventEditingChanged];
+        self.inputAccessoryView = [self buildAccessoryBar];
+    }
+    return self;
+}
+- (void)resetSentinel {
+    self.ignoreTextChange = YES;
+    self.text = @" ";
+    self.ignoreTextChange = NO;
+}
+- (void)emitText:(NSString *)text {
     for (NSUInteger i = 0; i < text.length; i++) {
-        unichar ch = [text characterAtIndex:i];
-        NSString *s = [text substringWithRange:NSMakeRange(i, 1)];
-        unsigned short code = ShimAsciiToKeyCode(ch);
-        ShimInjectKey(code, s, YES);
-        ShimInjectKey(code, s, NO);
+        NSRange r = [text rangeOfComposedCharacterSequenceAtIndex:i];
+        NSString *s = [text substringWithRange:r];
+        unichar ch = [s characterAtIndex:0];
+        if (ch == '\n' || ch == '\r') {
+            ShimInjectKey(36, @"\r", YES);
+            ShimInjectKey(36, @"\r", NO);
+        } else {
+            unsigned short code = ShimAsciiToKeyCode(ch);
+            ShimInjectKey(code, s, YES);
+            ShimInjectKey(code, s, NO);
+        }
+        i = r.location + r.length - 1;
+    }
+}
+- (void)handleEditingChanged {
+    if (self.ignoreTextChange) return;
+    if (self.markedTextRange != nil) return;
+    NSString *cur = self.text ?: @"";
+    NSString *delta = nil;
+    if (cur.length > 1 && [cur hasPrefix:@" "]) {
+        delta = [cur substringFromIndex:1];
+    } else if (cur.length > 0 && ![cur isEqualToString:@" "]) {
+        delta = cur;
+    }
+    [self resetSentinel];
+    if (delta.length) {
+        [self emitText:delta];
     }
 }
 - (void)deleteBackward {
-    ShimInjectKey(51, @"\x7f", YES);
-    ShimInjectKey(51, @"\x7f", NO);
+    BOOL hadMarked = (self.markedTextRange != nil);
+    [super deleteBackward];
+    if (!hadMarked) {
+        ShimInjectKey(51, @"\x7f", YES);
+        ShimInjectKey(51, @"\x7f", NO);
+    }
+}
+- (UIView *)buildAccessoryBar {
+    UIView *bar = [[UIView alloc] initWithFrame:CGRectMake(0, 0, UIScreen.mainScreen.bounds.size.width, 42)];
+    bar.backgroundColor = [UIColor colorWithRed:0.08 green:0.10 blue:0.15 alpha:0.96];
+    UIStackView *row = [UIStackView new];
+    row.translatesAutoresizingMaskIntoConstraints = NO;
+    row.axis = UILayoutConstraintAxisHorizontal;
+    row.spacing = 8;
+    row.alignment = UIStackViewAlignmentCenter;
+    [bar addSubview:row];
+    [NSLayoutConstraint activateConstraints:@[
+        [row.centerYAnchor constraintEqualToAnchor:bar.centerYAnchor],
+        [row.trailingAnchor constraintEqualToAnchor:bar.safeAreaLayoutGuide.trailingAnchor constant:-10],
+    ]];
+    NSArray<NSDictionary *> *items = @[
+        @{@"t": @"Paste", @"k": @(-1)},
+        @{@"t": @"Esc",   @"k": @(53)},
+        @{@"t": @"Enter", @"k": @(36)},
+        @{@"t": @"Done",  @"k": @(-2)},
+    ];
+    for (NSDictionary *item in items) {
+        NSInteger code = [item[@"k"] integerValue];
+        UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+        b.tag = code;
+        UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
+        cfg.title = item[@"t"];
+        cfg.contentInsets = NSDirectionalEdgeInsetsMake(5, 10, 5, 10);
+        cfg.baseForegroundColor = UIColor.whiteColor;
+        cfg.background.backgroundColor = (code == -2)
+            ? [UIColor colorWithRed:0.12 green:0.55 blue:0.48 alpha:1.0]
+            : [UIColor colorWithWhite:1.0 alpha:0.14];
+        cfg.background.cornerRadius = 8;
+        b.configuration = cfg;
+        [b addTarget:self action:@selector(onBarTap:) forControlEvents:UIControlEventTouchUpInside];
+        [row addArrangedSubview:b];
+    }
+    return bar;
+}
+- (void)onBarTap:(UIButton *)b {
+    if (b.tag == -2) {
+        if (self.onDismissRequested) self.onDismissRequested();
+        return;
+    }
+    if (b.tag == -1) {
+        NSString *s = UIPasteboard.generalPasteboard.string;
+        if (s.length) [self emitText:s];
+        return;
+    }
+    NSString *ch = (b.tag == 53) ? @"\x1b" : @"\r";
+    ShimInjectKey((unsigned short)b.tag, ch, YES);
+    ShimInjectKey((unsigned short)b.tag, ch, NO);
 }
 @end
 
@@ -1750,6 +1847,7 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
 @property (nonatomic) BOOL kbmOpen;
 @property (nonatomic) BOOL padOn;
 @property (nonatomic) BOOL editModeOn;
+@property (nonatomic) BOOL softKbdOpenedAuto;
 // Gamepad-driven panel navigation (polled; never steals guest handlers)
 @property (nonatomic, strong) UIStackView *panelColumn;
 @property (nonatomic, strong) UIView *panelFocusRing;
@@ -2088,6 +2186,10 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
     tf.spellCheckingType = UITextSpellCheckingTypeNo;
     tf.returnKeyType = UIReturnKeySend;
     tf.delegate = self;
+    __weak typeof(self) weakSelf = self;
+    tf.onDismissRequested = ^{
+        [weakSelf setSoftKeyboardVisible:NO isAuto:NO];
+    };
     [c addSubview:tf];
     self.softKeyField = tf;
 
@@ -2994,13 +3096,37 @@ static void ShimEnsureLiveVirtualGC(void) {
     [self refreshChip:self.cmdBtn active:(next & SHIM_MOD_CMD) != 0 title:@"Cmd"];
 }
 
+- (void)setSoftKeyboardVisible:(BOOL)visible isAuto:(BOOL)isAuto {
+    if (visible) {
+        if (isAuto && GCKeyboard.coalescedKeyboard != nil) return;
+        if (!self.softKeyField) return;
+        if (isAuto) {
+            if (![self.softKeyField isFirstResponder]) {
+                self.softKbdOpenedAuto = YES;
+            }
+        } else {
+            self.softKbdOpenedAuto = NO;
+        }
+        if (![self.softKeyField isFirstResponder]) {
+            [self.softKeyField resetSentinel];
+            [self.softKeyField becomeFirstResponder];
+        }
+        [self refreshChip:self.kbdBtn active:YES title:nil];
+    } else {
+        if (isAuto && !self.softKbdOpenedAuto) return;
+        self.softKbdOpenedAuto = NO;
+        if ([self.softKeyField isFirstResponder]) {
+            [self.softKeyField resignFirstResponder];
+        }
+        [self refreshChip:self.kbdBtn active:NO title:nil];
+    }
+}
+
 - (void)toggleSoftKbd {
     if ([self.softKeyField isFirstResponder]) {
-        [self.softKeyField resignFirstResponder];
-        [self refreshChip:self.kbdBtn active:NO title:nil];
+        [self setSoftKeyboardVisible:NO isAuto:NO];
     } else {
-        [self.softKeyField becomeFirstResponder];
-        [self refreshChip:self.kbdBtn active:YES title:nil];
+        [self setSoftKeyboardVisible:YES isAuto:NO];
     }
 }
 
@@ -3106,6 +3232,24 @@ NSDictionary *ShimOverlayDebugSnapshot(void) {
     return [[ShimInputOverlayController shared] debugPanelSnapshot];
 }
 
+__attribute__((visibility("default")))
+void ShimSetSoftKeyboardVisible(BOOL visible, BOOL isAuto) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        ShimInputOverlayController *ctrl = [ShimInputOverlayController shared];
+        [ctrl attachIfReady];
+        [ctrl setSoftKeyboardVisible:visible isAuto:isAuto];
+    });
+}
+
+__attribute__((visibility("default")))
+void ShimToggleSoftKeyboard(void) {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        ShimInputOverlayController *ctrl = [ShimInputOverlayController shared];
+        [ctrl attachIfReady];
+        [ctrl toggleSoftKbd];
+    });
+}
+
 __attribute__((constructor)) static void ShimInputOverlayInit(void) {
     ShimInstallGuestInputGate();
     NSNumber *flag = NSBundle.mainBundle.infoDictionary[@"SHIMInputOverlay"];
@@ -3118,4 +3262,19 @@ __attribute__((constructor)) static void ShimInputOverlayInit(void) {
                 usingBlock:^(__unused NSNotification *n) { [[ShimInputOverlayController shared] attachIfReady]; }];
     [nc addObserverForName:@"SHIMOverlayBringToFrontNotification" object:nil queue:NSOperationQueue.mainQueue
                 usingBlock:^(__unused NSNotification *n) { [[ShimInputOverlayController shared] attachIfReady]; }];
+    [nc addObserverForName:@"MCGameKeyboardToggleNotification" object:nil queue:NSOperationQueue.mainQueue
+                usingBlock:^(__unused NSNotification *n) {
+                    ShimToggleSoftKeyboard();
+                }];
+    [nc addObserverForName:@"MCGameKeyboardSetVisibleNotification" object:nil queue:NSOperationQueue.mainQueue
+                usingBlock:^(NSNotification *n) {
+                    NSDictionary *info = n.userInfo;
+                    ShimSetSoftKeyboardVisible([info[@"visible"] boolValue], [info[@"auto"] boolValue]);
+                }];
+    [nc addObserverForName:UIKeyboardWillHideNotification object:nil queue:NSOperationQueue.mainQueue
+                usingBlock:^(__unused NSNotification *n) {
+                    ShimInputOverlayController *ctrl = [ShimInputOverlayController shared];
+                    ctrl.softKbdOpenedAuto = NO;
+                    [ctrl refreshChip:ctrl.kbdBtn active:NO title:nil];
+                }];
 }

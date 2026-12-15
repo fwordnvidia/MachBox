@@ -1,10 +1,15 @@
 // SPDX-License-Identifier: GPL-3.0-or-later WITH MachBox-Linking-Runtime-Exception
 #import "preflight_guard.h"
+#import "builtin_jit.h"
 #import "crash_blackbox.h"
 #import "jit_probe.h"
+#import "keychain_vault.h"
 #import "mc_i18n.h"
+#import "p2p_jit.h"
 #import "ui_components.h"
 
+#import <CoreImage/CoreImage.h>
+#import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #if __has_include(<os/proc.h>)
 #import <os/proc.h>
 #endif
@@ -72,19 +77,110 @@ void MCPresentMemoryGuardAlertOnVC(UIViewController *vc,
     [vc presentViewController:ac animated:YES completion:nil];
 }
 
-@interface MCJitWizardViewController ()
+#import <unistd.h>
+
+@interface MCJitWizardViewController () <UIDocumentPickerDelegate>
 @property (nonatomic, strong) UILabel *statusBadge;
-@property (nonatomic, strong) UILabel *guideLabel;
+@property (nonatomic, strong) UILabel *metaLabel;
+@property (nonatomic, strong) UIButton *builtinJitBtn;
+@property (nonatomic, strong) UIButton *vpnBtn;
+@property (nonatomic, strong) UIButton *usbCmdCopyBtn;
+@property (nonatomic, strong) UIView *pairingBanner;
+@property (nonatomic, strong) UILabel *pairingBannerTitle;
+@property (nonatomic, strong) UILabel *pairingBannerDetail;
+@property (nonatomic, strong) UILabel *pairingPinLabel;
+@property (nonatomic, strong) UISwitch *autoLaunchSwitch;
 @property (nonatomic, strong) UIButton *launchBtn;
 @property (nonatomic, strong) NSTimer *pollTimer;
 @property (nonatomic) BOOL jitReady;
+@property (nonatomic) BOOL builtinBusy;
+@property (nonatomic) BOOL loopbackProbeInFlight;
+@property (nonatomic) MCLoopbackStatus loopbackStatus;
+@property (nonatomic, copy, nullable) NSString *loopbackDetail;
+@property (nonatomic) BOOL didAutoTriggerLaunch;
 @end
+
+static NSString *const kMCJitAutoLaunchKey = @"mc_jit_auto_launch";
+static NSString *const kMCLastWgRelayUrlKey = @"mc_last_wg_relay_url";
+static NSString *const kMCLastWgConfKey = @"mc_last_wg_conf_text";
 
 @implementation MCJitWizardViewController
 
+- (UIView *)mcBuildStepRowWithNum:(NSString *)num title:(NSString *)title detail:(NSString *)detail {
+    UIView *row = [UIView new];
+    row.translatesAutoresizingMaskIntoConstraints = NO;
+    row.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.05];
+    row.layer.cornerRadius = 12.0;
+    row.layer.cornerCurve = kCACornerCurveContinuous;
+    row.layer.borderWidth = 0.5;
+    row.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.08].CGColor;
+
+    UILabel *numLbl = [UILabel new];
+    numLbl.translatesAutoresizingMaskIntoConstraints = NO;
+    numLbl.text = num;
+    numLbl.font = [UIFont monospacedDigitSystemFontOfSize:13 weight:UIFontWeightBold];
+    numLbl.textColor = UIColor.blackColor;
+    numLbl.backgroundColor = [UIColor colorWithRed:0.32 green:0.88 blue:0.74 alpha:1.0];
+    numLbl.textAlignment = NSTextAlignmentCenter;
+    numLbl.layer.cornerRadius = 11.0;
+    numLbl.clipsToBounds = YES;
+
+    UILabel *tLbl = [UILabel new];
+    tLbl.translatesAutoresizingMaskIntoConstraints = NO;
+    tLbl.text = title;
+    tLbl.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
+    tLbl.textColor = UIColor.whiteColor;
+    tLbl.numberOfLines = 0;
+
+    UILabel *dLbl = [UILabel new];
+    dLbl.translatesAutoresizingMaskIntoConstraints = NO;
+    dLbl.text = detail;
+    dLbl.font = [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];
+    dLbl.textColor = [UIColor colorWithWhite:0.76 alpha:1.0];
+    dLbl.numberOfLines = 0;
+
+    [row addSubview:numLbl];
+    [row addSubview:tLbl];
+    [row addSubview:dLbl];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [numLbl.leadingAnchor constraintEqualToAnchor:row.leadingAnchor constant:12],
+        [numLbl.topAnchor constraintEqualToAnchor:row.topAnchor constant:11],
+        [numLbl.widthAnchor constraintEqualToConstant:22],
+        [numLbl.heightAnchor constraintEqualToConstant:22],
+
+        [tLbl.leadingAnchor constraintEqualToAnchor:numLbl.trailingAnchor constant:10],
+        [tLbl.trailingAnchor constraintEqualToAnchor:row.trailingAnchor constant:-12],
+        [tLbl.topAnchor constraintEqualToAnchor:row.topAnchor constant:10],
+
+        [dLbl.leadingAnchor constraintEqualToAnchor:tLbl.leadingAnchor],
+        [dLbl.trailingAnchor constraintEqualToAnchor:tLbl.trailingAnchor],
+        [dLbl.topAnchor constraintEqualToAnchor:tLbl.bottomAnchor constant:3],
+        [dLbl.bottomAnchor constraintEqualToAnchor:row.bottomAnchor constant:-10],
+    ]];
+    return row;
+}
+
+- (UIButton *)mcBuildSecondaryPillWithTitle:(NSString *)title action:(SEL)sel {
+    UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
+    btn.translatesAutoresizingMaskIntoConstraints = NO;
+    btn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.08];
+    btn.layer.cornerRadius = 10.0;
+    btn.layer.cornerCurve = kCACornerCurveContinuous;
+    btn.layer.borderWidth = 0.5;
+    btn.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.14].CGColor;
+    btn.titleLabel.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold];
+    btn.titleLabel.adjustsFontSizeToFitWidth = YES;
+    btn.titleLabel.minimumScaleFactor = 0.78;
+    [btn setTitle:title forState:UIControlStateNormal];
+    [btn setTitleColor:[UIColor colorWithWhite:0.92 alpha:1.0] forState:UIControlStateNormal];
+    [btn addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
+    return btn;
+}
+
 - (void)viewDidLoad {
     [super viewDidLoad];
-    self.view.backgroundColor = [UIColor colorWithRed:0.05 green:0.06 blue:0.09 alpha:0.98];
+    self.view.backgroundColor = [UIColor colorWithRed:0.04 green:0.05 blue:0.08 alpha:0.96];
 
     UIView *card = [UIView new];
     card.translatesAutoresizingMaskIntoConstraints = NO;
@@ -97,110 +193,310 @@ void MCPresentMemoryGuardAlertOnVC(UIViewController *vc,
 
     UILabel *titleLbl = [UILabel new];
     titleLbl.translatesAutoresizingMaskIntoConstraints = NO;
-    titleLbl.font = [UIFont systemFontOfSize:22 weight:UIFontWeightBold];
+    titleLbl.font = [UIFont systemFontOfSize:19 weight:UIFontWeightBold];
     titleLbl.textColor = UIColor.whiteColor;
-    titleLbl.text = [NSString stringWithFormat:MCLoc(@"JIT 动态调试挂载向导 · %@", @"JIT Activation Wizard · %@"),
+    titleLbl.text = [NSString stringWithFormat:MCLoc(@"开启 JIT · %@", @"Enable JIT · %@"),
                      self.gameTitle ?: @"x86 Game"];
-    titleLbl.numberOfLines = 0;
+    titleLbl.lineBreakMode = NSLineBreakByTruncatingTail;
+
+    UIButton *closeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    closeBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    closeBtn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.10];
+    closeBtn.layer.cornerRadius = 15.0;
+    closeBtn.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightBold];
+    [closeBtn setTitle:@"×" forState:UIControlStateNormal];
+    [closeBtn setTitleColor:[UIColor colorWithWhite:0.85 alpha:1.0] forState:UIControlStateNormal];
+    [closeBtn addTarget:self action:@selector(tapCancel) forControlEvents:UIControlEventTouchUpInside];
 
     UILabel *badge = [UILabel new];
     badge.translatesAutoresizingMaskIntoConstraints = NO;
-    badge.font = [UIFont monospacedSystemFontOfSize:13 weight:UIFontWeightBold];
-    badge.layer.cornerRadius = 10;
+    badge.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightBold];
+    badge.layer.cornerRadius = 9.0;
     badge.clipsToBounds = YES;
     badge.textAlignment = NSTextAlignmentCenter;
+    badge.adjustsFontSizeToFitWidth = YES;
+    badge.minimumScaleFactor = 0.78;
     self.statusBadge = badge;
 
-    NSInteger major = NSProcessInfo.processInfo.operatingSystemVersion.majorVersion;
-    NSString *guideText = nil;
-    if (major >= 27) {
-        guideText = [NSString stringWithFormat:
-            MCLoc(@"检测到当前系统为 iOS / iPadOS %ld：\n\n"
-                  "1. 打开系统「设置 → 开发者 / 无线调试」并启用本机调试配对；\n"
-                  "2. 使用配套本机调试器向当前 MachBox 进程挂载一次调试许可（激活 CS_DEBUGGED）；\n"
-                  "3. 保持本页面开启，每秒会自动检测 csops 状态，变绿后即可直接冷启动 x86 Madeira 引擎。",
-                  @"Detected iOS / iPadOS %ld:\n\n"
-                  "1. Open Settings → Developer / Wireless Debugging and verify local pairing;\n"
-                  "2. Attach JIT permission cleanly to this MachBox process (sets CS_DEBUGGED=1);\n"
-                  "3. Keep this screen open — csops status polls every second and enables Launch automatically."),
-            (long)major];
-    } else {
-        guideText = [NSString stringWithFormat:
-            MCLoc(@"检测到当前系统为 iOS / iPadOS %ld：\n\n"
-                  "1. 先在「sing-box MT」（LocalDevVPN 已从商店下架，请使用 sing-box MT Loopback VPN）中开启本地回环 VPN；\n"
-                  "2. 切换至「StikDebug」并选择 MachBox 进程激活 JIT（挂载后切回 MachBox）；\n"
-                  "3. 本页每秒自动轮询 `csops(CS_DEBUGGED)` 状态，检测到激活后将自动亮起绿灯。",
-                  @"Detected iOS / iPadOS %ld:\n\n"
-                  "1. Enable your Loopback VPN via sing-box MT (note: LocalDevVPN is no longer available);\n"
-                  "2. Open StikDebug and attach JIT to MachBox, then return to this screen;\n"
-                  "3. This view polls `csops(CS_DEBUGGED)` every second and unlocks Launch automatically."),
-            (long)major];
-    }
+    UILabel *metaLbl = [UILabel new];
+    metaLbl.translatesAutoresizingMaskIntoConstraints = NO;
+    metaLbl.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightMedium];
+    metaLbl.textColor = [UIColor colorWithWhite:0.65 alpha:1.0];
+    metaLbl.lineBreakMode = NSLineBreakByTruncatingMiddle;
+    self.metaLabel = metaLbl;
 
-    UILabel *guide = [UILabel new];
-    guide.translatesAutoresizingMaskIntoConstraints = NO;
-    guide.font = [UIFont systemFontOfSize:15 weight:UIFontWeightRegular];
-    guide.textColor = [UIColor colorWithWhite:0.86 alpha:1.0];
-    guide.numberOfLines = 0;
-    guide.text = guideText;
-    self.guideLabel = guide;
+    UIScrollView *scroll = [UIScrollView new];
+    scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    scroll.showsVerticalScrollIndicator = YES;
+    scroll.alwaysBounceVertical = NO;
+
+    UIStackView *bodyStack = [UIStackView new];
+    bodyStack.translatesAutoresizingMaskIntoConstraints = NO;
+    bodyStack.axis = UILayoutConstraintAxisVertical;
+    bodyStack.spacing = 10.0;
+    [scroll addSubview:bodyStack];
+
+    // Primary 1-tap Built-in StikJIT button
+    UIButton *builtinBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    builtinBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    builtinBtn.backgroundColor = [UIColor colorWithRed:0.08 green:0.72 blue:0.62 alpha:1.0];
+    builtinBtn.layer.cornerRadius = 12.0;
+    builtinBtn.layer.cornerCurve = kCACornerCurveContinuous;
+    builtinBtn.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightBold];
+    builtinBtn.titleLabel.adjustsFontSizeToFitWidth = YES;
+    builtinBtn.titleLabel.minimumScaleFactor = 0.8;
+    [builtinBtn setTitle:MCLoc(@"⚡ 一键内置开启 JIT (Built-in StikJIT)", @"⚡ Enable Built-in StikJIT")
+                forState:UIControlStateNormal];
+    [builtinBtn setTitleColor:UIColor.blackColor forState:UIControlStateNormal];
+    [builtinBtn addTarget:self action:@selector(tapEnableBuiltinJIT) forControlEvents:UIControlEventTouchUpInside];
+    [builtinBtn.heightAnchor constraintEqualToConstant:44].active = YES;
+    self.builtinJitBtn = builtinBtn;
+    [bodyStack addArrangedSubview:builtinBtn];
+
+    // Live on-device pairing banner (hidden until active/paired/failed)
+    UIView *pBanner = [UIView new];
+    pBanner.translatesAutoresizingMaskIntoConstraints = NO;
+    pBanner.hidden = YES;
+    pBanner.backgroundColor = [UIColor colorWithRed:0.10 green:0.16 blue:0.24 alpha:1.0];
+    pBanner.layer.cornerRadius = 12.0;
+    pBanner.layer.cornerCurve = kCACornerCurveContinuous;
+    pBanner.layer.borderWidth = 0.8;
+    pBanner.layer.borderColor = [UIColor colorWithRed:0.28 green:0.78 blue:0.96 alpha:0.45].CGColor;
+
+    UIStackView *pStack = [UIStackView new];
+    pStack.translatesAutoresizingMaskIntoConstraints = NO;
+    pStack.axis = UILayoutConstraintAxisVertical;
+    pStack.spacing = 6.0;
+
+    UILabel *pTitle = [UILabel new];
+    pTitle.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightBold];
+    pTitle.textColor = [UIColor colorWithRed:0.45 green:0.88 blue:1.0 alpha:1.0];
+    pTitle.numberOfLines = 0;
+
+    UILabel *pDetail = [UILabel new];
+    pDetail.font = [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];
+    pDetail.textColor = [UIColor colorWithWhite:0.86 alpha:1.0];
+    pDetail.numberOfLines = 0;
+
+    UILabel *pPin = [UILabel new];
+    pPin.hidden = YES;
+    pPin.font = [UIFont monospacedDigitSystemFontOfSize:30 weight:UIFontWeightHeavy];
+    pPin.textColor = [UIColor colorWithRed:0.46 green:0.96 blue:0.65 alpha:1.0];
+    pPin.textAlignment = NSTextAlignmentCenter;
+
+    UIButton *pSettingsBtn = [self mcBuildSecondaryPillWithTitle:MCLoc(@"⚙️ 打开开发者模式设置", @"⚙️ Open Settings")
+                                                          action:@selector(tapOpenSystemSettings)];
+    UIButton *pCancelBtn = [self mcBuildSecondaryPillWithTitle:MCLoc(@"取消配对", @"Cancel Pairing")
+                                                        action:@selector(tapCancelOnDevicePairing)];
+    UIStackView *pBtnRow = [[UIStackView alloc] initWithArrangedSubviews:@[pSettingsBtn, pCancelBtn]];
+    pBtnRow.axis = UILayoutConstraintAxisHorizontal;
+    pBtnRow.distribution = UIStackViewDistributionFillEqually;
+    pBtnRow.spacing = 8.0;
+    [pBtnRow.heightAnchor constraintEqualToConstant:32].active = YES;
+
+    [pStack addArrangedSubview:pTitle];
+    [pStack addArrangedSubview:pDetail];
+    [pStack addArrangedSubview:pPin];
+    [pStack addArrangedSubview:pBtnRow];
+    [pBanner addSubview:pStack];
+    [NSLayoutConstraint activateConstraints:@[
+        [pStack.topAnchor constraintEqualToAnchor:pBanner.topAnchor constant:10],
+        [pStack.leadingAnchor constraintEqualToAnchor:pBanner.leadingAnchor constant:12],
+        [pStack.trailingAnchor constraintEqualToAnchor:pBanner.trailingAnchor constant:-12],
+        [pStack.bottomAnchor constraintEqualToAnchor:pBanner.bottomAnchor constant:-10],
+    ]];
+    self.pairingBanner = pBanner;
+    self.pairingBannerTitle = pTitle;
+    self.pairingBannerDetail = pDetail;
+    self.pairingPinLabel = pPin;
+    [bodyStack addArrangedSubview:pBanner];
+
+    // Quick-action pill row 1: Pairing, WireGuard relay, Dual-Device P2P
+    UIButton *pairBtn = [self mcBuildSecondaryPillWithTitle:MCLoc(@"📱 iOS 27 本机配对", @"📱 On-Device Pair")
+                                                     action:@selector(tapStartOnDevicePairing)];
+    UIButton *vpnBtn = [self mcBuildSecondaryPillWithTitle:MCLoc(@"🛡️ WireGuard 回环", @"🛡️ WireGuard VPN")
+                                                    action:@selector(tapOpenWireGuardRelay)];
+    self.vpnBtn = vpnBtn;
+    UIButton *p2pBtn = [self mcBuildSecondaryPillWithTitle:MCLoc(@"🤝 双机互助开 JIT", @"🤝 Peer LAN JIT")
+                                                    action:@selector(tapOpenP2PJitHelper)];
+    UIStackView *quickRow1 = [[UIStackView alloc] initWithArrangedSubviews:@[pairBtn, vpnBtn, p2pBtn]];
+    quickRow1.axis = UILayoutConstraintAxisHorizontal;
+    quickRow1.distribution = UIStackViewDistributionFillEqually;
+    quickRow1.spacing = 8.0;
+    [quickRow1.heightAnchor constraintEqualToConstant:34].active = YES;
+    [bodyStack addArrangedSubview:quickRow1];
+
+    // Quick-action pill row 2: Pairing import, DDI check, Mac USB LLDB copy
+    UIButton *importBtn = [self mcBuildSecondaryPillWithTitle:MCLoc(@"📂 导入配对文件", @"📂 Import Pairing")
+                                                       action:@selector(tapImportPairingFile)];
+    UIButton *ddiBtn = [self mcBuildSecondaryPillWithTitle:MCLoc(@"🔧 检查/挂载 DDI", @"🔧 Check/Mount DDI")
+                                                    action:@selector(tapPrepareBuiltinDDI)];
+    UIButton *copyBtn = [self mcBuildSecondaryPillWithTitle:MCLoc(@"📋 复制 Mac 命令", @"📋 Copy USB LLDB")
+                                                     action:@selector(tapCopyDebugCommand)];
+    self.usbCmdCopyBtn = copyBtn;
+
+    UIStackView *quickRow2 = [[UIStackView alloc] initWithArrangedSubviews:@[importBtn, ddiBtn, copyBtn]];
+    quickRow2.axis = UILayoutConstraintAxisHorizontal;
+    quickRow2.distribution = UIStackViewDistributionFillEqually;
+    quickRow2.spacing = 8.0;
+    [quickRow2.heightAnchor constraintEqualToConstant:34].active = YES;
+    [bodyStack addArrangedSubview:quickRow2];
+
+    // Concise 3-step visual cards (Built-in StikJIT + WireGuard / P2P)
+    NSInteger major = NSProcessInfo.processInfo.operatingSystemVersion.majorVersion;
+    NSString *step1Detail = (major >= 27)
+        ? MCLoc(@"首次使用点「📱 iOS 27 本机配对」，按提示前往系统设置 › 开发者模式点击「与 MachBox 配对」即可免电脑保存配对文件；也支持「📂 导入配对文件」。",
+                @"Once per device: tap '📱 On-Device Pair' and confirm in Settings › Privacy & Security › Developer Mode (or import a pairingFile.plist).")
+        : MCLoc(@"iOS 26 及以下或需要手工导入时，点「📂 导入配对文件」选取 pairingFile.plist / .mobiledevicepairing，将安全加密存入系统钥匙串。",
+                @"Tap '📂 Import Pairing' to pick your pairingFile.plist (stored encrypted in iOS Keychain).");
+    NSString *step2Detail = MCLoc(
+        @"两选一：1) 点「🛡️ WireGuard 回环」从自建中继获取并开启官方免费 WireGuard 隧道；2) 手边有另一台 iPhone/iPad 或电脑时免 VPN：用另一台设备点「🤝 双机互助开 JIT」直接局域网唤醒！",
+        @"Choose one: (1) Tap '🛡️ WireGuard VPN' for zero-credential official WireGuard loopback relay; OR (2) Zero-VPN LAN mode: run '🤝 Peer LAN JIT' on a second iPhone/iPad or companion Mac.");
+    NSString *step3Detail = MCLoc(
+        @"点击上方绿色「⚡ 一键内置开启 JIT」，无需切出 App，MachBox 会通过内置 StikJIT 扩展原地激活 CS_DEBUGGED=1 并自动启动游戏！",
+        @"Tap '⚡ Enable Built-in StikJIT' above to attach in-app via MachBoxJITHelper and auto-launch the game!");
+
+    [bodyStack addArrangedSubview:[self mcBuildStepRowWithNum:@"1"
+                                                        title:MCLoc(@"首次配对（仅需一次，加密存钥匙串）",
+                                                                    @"Pair Device Once (Saved in Keychain)")
+                                                       detail:step1Detail]];
+    [bodyStack addArrangedSubview:[self mcBuildStepRowWithNum:@"2"
+                                                        title:MCLoc(@"开启本地回环 VPN（重启手机后开一次）",
+                                                                    @"Enable Loopback VPN (Once per Reboot)")
+                                                       detail:step2Detail]];
+    [bodyStack addArrangedSubview:[self mcBuildStepRowWithNum:@"3"
+                                                        title:MCLoc(@"点击内置一键开启 JIT 并自动入游",
+                                                                    @"Enable Built-in StikJIT & Auto-Launch")
+                                                       detail:step3Detail]];
+
+    // Auto-launch switch row
+    UIView *autoRow = [UIView new];
+    autoRow.translatesAutoresizingMaskIntoConstraints = NO;
+    autoRow.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.04];
+    autoRow.layer.cornerRadius = 11.0;
+
+    UILabel *autoLbl = [UILabel new];
+    autoLbl.translatesAutoresizingMaskIntoConstraints = NO;
+    autoLbl.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
+    autoLbl.textColor = [UIColor colorWithWhite:0.88 alpha:1.0];
+    autoLbl.text = MCLoc(@"检测到 JIT 激活后自动启动游戏", @"Auto-launch game as soon as JIT activates");
+    autoLbl.adjustsFontSizeToFitWidth = YES;
+    autoLbl.minimumScaleFactor = 0.8;
+
+    UISwitch *sw = [UISwitch new];
+    sw.translatesAutoresizingMaskIntoConstraints = NO;
+    sw.onTintColor = [UIColor colorWithRed:0.08 green:0.72 blue:0.62 alpha:1.0];
+    id savedAuto = [NSUserDefaults.standardUserDefaults objectForKey:kMCJitAutoLaunchKey];
+    sw.on = (savedAuto == nil) ? YES : [savedAuto boolValue];
+    [sw addTarget:self action:@selector(toggleAutoLaunch:) forControlEvents:UIControlEventValueChanged];
+    self.autoLaunchSwitch = sw;
+
+    [autoRow addSubview:autoLbl];
+    [autoRow addSubview:sw];
+    [NSLayoutConstraint activateConstraints:@[
+        [autoRow.heightAnchor constraintEqualToConstant:44],
+        [autoLbl.leadingAnchor constraintEqualToAnchor:autoRow.leadingAnchor constant:12],
+        [autoLbl.trailingAnchor constraintLessThanOrEqualToAnchor:sw.leadingAnchor constant:-8],
+        [autoLbl.centerYAnchor constraintEqualToAnchor:autoRow.centerYAnchor],
+        [sw.trailingAnchor constraintEqualToAnchor:autoRow.trailingAnchor constant:-12],
+        [sw.centerYAnchor constraintEqualToAnchor:autoRow.centerYAnchor],
+    ]];
+    [bodyStack addArrangedSubview:autoRow];
+
+    // Fixed footer actions
+    UIButton *cancelBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    cancelBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    cancelBtn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.08];
+    cancelBtn.layer.cornerRadius = 12.0;
+    cancelBtn.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+    [cancelBtn setTitle:MCLoc(@"返回游戏库", @"Back") forState:UIControlStateNormal];
+    [cancelBtn setTitleColor:[UIColor colorWithWhite:0.85 alpha:1.0] forState:UIControlStateNormal];
+    [cancelBtn addTarget:self action:@selector(tapCancel) forControlEvents:UIControlEventTouchUpInside];
 
     UIButton *launchBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     launchBtn.translatesAutoresizingMaskIntoConstraints = NO;
-    launchBtn.titleLabel.font = [UIFont systemFontOfSize:16 weight:UIFontWeightSemibold];
-    launchBtn.layer.cornerRadius = 14;
+    launchBtn.titleLabel.font = [UIFont systemFontOfSize:14.5 weight:UIFontWeightBold];
+    launchBtn.titleLabel.adjustsFontSizeToFitWidth = YES;
+    launchBtn.titleLabel.minimumScaleFactor = 0.8;
+    launchBtn.layer.cornerRadius = 12.0;
     [launchBtn addTarget:self action:@selector(tapLaunch) forControlEvents:UIControlEventTouchUpInside];
     self.launchBtn = launchBtn;
 
-    UIButton *cancelBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    cancelBtn.translatesAutoresizingMaskIntoConstraints = NO;
-    cancelBtn.titleLabel.font = [UIFont systemFontOfSize:15 weight:UIFontWeightMedium];
-    [cancelBtn setTitle:MCLoc(@"取消返回游戏库", @"Cancel") forState:UIControlStateNormal];
-    [cancelBtn setTitleColor:[UIColor colorWithWhite:0.75 alpha:1.0] forState:UIControlStateNormal];
-    [cancelBtn addTarget:self action:@selector(tapCancel) forControlEvents:UIControlEventTouchUpInside];
+    UIStackView *footerRow = [[UIStackView alloc] initWithArrangedSubviews:@[cancelBtn, launchBtn]];
+    footerRow.translatesAutoresizingMaskIntoConstraints = NO;
+    footerRow.axis = UILayoutConstraintAxisHorizontal;
+    footerRow.spacing = 10.0;
+    [cancelBtn.widthAnchor constraintEqualToConstant:110].active = YES;
 
     [card addSubview:titleLbl];
+    [card addSubview:closeBtn];
     [card addSubview:badge];
-    [card addSubview:guide];
-    [card addSubview:launchBtn];
-    [card addSubview:cancelBtn];
+    [card addSubview:metaLbl];
+    [card addSubview:scroll];
+    [card addSubview:footerRow];
+
+    NSLayoutConstraint *prefH = [card.heightAnchor constraintEqualToConstant:470];
+    prefH.priority = UILayoutPriorityDefaultHigh;
 
     [NSLayoutConstraint activateConstraints:@[
         [card.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
         [card.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor],
-        [card.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.view.safeAreaLayoutGuide.leadingAnchor constant:24],
-        [card.trailingAnchor constraintLessThanOrEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-24],
-        [card.widthAnchor constraintLessThanOrEqualToConstant:560],
+        [card.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.view.safeAreaLayoutGuide.leadingAnchor constant:16],
+        [card.trailingAnchor constraintLessThanOrEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-16],
+        [card.topAnchor constraintGreaterThanOrEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:8],
+        [card.bottomAnchor constraintLessThanOrEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor constant:-8],
+        [card.widthAnchor constraintLessThanOrEqualToConstant:580],
+        prefH,
 
-        [titleLbl.topAnchor constraintEqualToAnchor:card.topAnchor constant:24],
-        [titleLbl.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:24],
-        [titleLbl.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-24],
+        [titleLbl.topAnchor constraintEqualToAnchor:card.topAnchor constant:16],
+        [titleLbl.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:18],
+        [titleLbl.trailingAnchor constraintLessThanOrEqualToAnchor:closeBtn.leadingAnchor constant:-10],
 
-        [badge.topAnchor constraintEqualToAnchor:titleLbl.bottomAnchor constant:14],
-        [badge.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:24],
-        [badge.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-24],
-        [badge.heightAnchor constraintEqualToConstant:36],
+        [closeBtn.centerYAnchor constraintEqualToAnchor:titleLbl.centerYAnchor],
+        [closeBtn.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-16],
+        [closeBtn.widthAnchor constraintEqualToConstant:30],
+        [closeBtn.heightAnchor constraintEqualToConstant:30],
 
-        [guide.topAnchor constraintEqualToAnchor:badge.bottomAnchor constant:16],
-        [guide.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:24],
-        [guide.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-24],
+        [badge.topAnchor constraintEqualToAnchor:titleLbl.bottomAnchor constant:10],
+        [badge.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:18],
+        [badge.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-18],
+        [badge.heightAnchor constraintEqualToConstant:32],
 
-        [launchBtn.topAnchor constraintEqualToAnchor:guide.bottomAnchor constant:22],
-        [launchBtn.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:24],
-        [launchBtn.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-24],
-        [launchBtn.heightAnchor constraintEqualToConstant:48],
+        [metaLbl.topAnchor constraintEqualToAnchor:badge.bottomAnchor constant:5],
+        [metaLbl.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:18],
+        [metaLbl.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-18],
 
-        [cancelBtn.topAnchor constraintEqualToAnchor:launchBtn.bottomAnchor constant:10],
-        [cancelBtn.centerXAnchor constraintEqualToAnchor:card.centerXAnchor],
-        [cancelBtn.heightAnchor constraintEqualToConstant:38],
-        [cancelBtn.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-18],
+        [scroll.topAnchor constraintEqualToAnchor:metaLbl.bottomAnchor constant:10],
+        [scroll.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:18],
+        [scroll.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-18],
+        [scroll.bottomAnchor constraintEqualToAnchor:footerRow.topAnchor constant:-12],
+
+        [bodyStack.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor],
+        [bodyStack.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor],
+        [bodyStack.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor],
+        [bodyStack.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor],
+        [bodyStack.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor],
+
+        [footerRow.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:18],
+        [footerRow.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-18],
+        [footerRow.heightAnchor constraintEqualToConstant:42],
+        [footerRow.bottomAnchor constraintEqualToAnchor:card.bottomAnchor constant:-16],
     ]];
 
+    [NSNotificationCenter.defaultCenter addObserver:self
+                                           selector:@selector(handleAppDidBecomeActive)
+                                               name:UIApplicationDidBecomeActiveNotification
+                                             object:nil];
     [self refreshJitStatus];
+}
+
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
 }
 
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
+    [MCP2PJitTargetAdvertiser.shared startAdvertising];
     [self refreshJitStatus];
     __weak typeof(self) weakSelf = self;
     self.pollTimer = [NSTimer scheduledTimerWithTimeInterval:1.0 repeats:YES block:^(__unused NSTimer *t) {
@@ -210,29 +506,647 @@ void MCPresentMemoryGuardAlertOnVC(UIViewController *vc,
 
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
+    [MCP2PJitTargetAdvertiser.shared stopAdvertising];
     [self.pollTimer invalidate];
     self.pollTimer = nil;
 }
 
+- (void)handleAppDidBecomeActive {
+    [self refreshJitStatus];
+}
+
+- (void)toggleAutoLaunch:(UISwitch *)sender {
+    [NSUserDefaults.standardUserDefaults setBool:sender.isOn forKey:kMCJitAutoLaunchKey];
+}
+
+- (void)refreshMetaLabel {
+    BOOL hasPair = MCKeychainHasJitPairingData();
+    BOOL hasExt = MCBuiltinJITHelperIsEmbedded();
+    NSString *pairStr = hasPair ? MCLoc(@"🟢 已配对", @"🟢 Paired") : MCLoc(@"🟡 未配对", @"🟡 Unpaired");
+    NSString *vpnStr;
+    switch (self.loopbackStatus) {
+        case MCLoopbackStatusConnected:
+            vpnStr = MCLoc(@"🟢 VPN已通", @"🟢 VPN Ready");
+            break;
+        case MCLoopbackStatusOtherVPN:
+            vpnStr = MCLoc(@"⚠️ 其它VPN", @"⚠️ Other VPN");
+            break;
+        case MCLoopbackStatusNotConnected:
+        case MCLoopbackStatusUnreachable:
+            vpnStr = MCLoc(@"🟡 VPN未连", @"🟡 VPN Off");
+            break;
+        case MCLoopbackStatusUnknown:
+        default:
+            vpnStr = MCLoc(@"⏳ VPN探测中", @"⏳ Probing VPN");
+            break;
+    }
+    NSString *extStr = hasExt ? @"StikJIT:ON" : @"StikJIT:OFF";
+    NSString *lanIP = MCP2PLocalLanIPv4();
+    NSString *lanStr = lanIP.length ? [NSString stringWithFormat:@" · LAN %@", lanIP] : @"";
+    self.metaLabel.text = [NSString stringWithFormat:@"PID %d%@ · %@ · %@ · %@", (int)getpid(), lanStr, pairStr, vpnStr, extStr];
+
+    if (self.vpnBtn) {
+        if (self.loopbackStatus == MCLoopbackStatusConnected) {
+            [self.vpnBtn setTitle:MCLoc(@"🟢 VPN 已连通", @"🟢 VPN Ready") forState:UIControlStateNormal];
+        } else if (self.loopbackStatus == MCLoopbackStatusOtherVPN) {
+            [self.vpnBtn setTitle:MCLoc(@"⚠️ 切回环 VPN", @"⚠️ Switch VPN") forState:UIControlStateNormal];
+        } else {
+            [self.vpnBtn setTitle:MCLoc(@"🛡️ WireGuard 回环", @"🛡️ WireGuard VPN") forState:UIControlStateNormal];
+        }
+    }
+}
+
+- (void)refreshLoopbackStatus {
+    if (self.loopbackProbeInFlight) return;
+    self.loopbackProbeInFlight = YES;
+    __weak typeof(self) weakSelf = self;
+    [[MCBuiltinJITManager shared] probeLoopbackWithCompletion:^(MCLoopbackStatus status, NSString *detail) {
+        MCJitWizardViewController *ss = weakSelf;
+        if (!ss) return;
+        ss.loopbackProbeInFlight = NO;
+        ss.loopbackStatus = status;
+        ss.loopbackDetail = detail;
+        [ss refreshMetaLabel];
+    }];
+}
+
+- (void)showWizardAlertTitle:(NSString *)title message:(NSString *)message {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:title
+                                                                message:message
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"确定", @"OK") style:UIAlertActionStyleDefault handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)performBuiltinJITAttach {
+    self.builtinBusy = YES;
+    self.builtinJitBtn.enabled = NO;
+    [self.builtinJitBtn setTitle:MCLoc(@"⏳ 正在内置挂载 JIT...", @"⏳ Attaching Built-in StikJIT...")
+                        forState:UIControlStateNormal];
+
+    __weak typeof(self) weakSelf = self;
+    [[MCBuiltinJITManager shared] enableJITForCurrentProcessWithStatus:^(NSString *status) {
+        weakSelf.statusBadge.text = [NSString stringWithFormat:@"⏳ %@", status];
+    } completion:^(BOOL ok, NSString *message) {
+        MCJitWizardViewController *ss = weakSelf;
+        if (!ss) return;
+        ss.builtinBusy = NO;
+        ss.builtinJitBtn.enabled = YES;
+        [ss.builtinJitBtn setTitle:MCLoc(@"⚡ 一键内置开启 JIT (Built-in StikJIT)", @"⚡ Enable Built-in StikJIT")
+                          forState:UIControlStateNormal];
+        [ss refreshJitStatus];
+        if (!ok) {
+            [ss showWizardAlertTitle:MCLoc(@"内置开启 JIT 未成功", @"Built-in StikJIT Notice") message:message];
+        }
+    }];
+}
+
+- (void)tapEnableBuiltinJIT {
+    if (self.builtinBusy) return;
+    if (!MCBuiltinJITHelperIsEmbedded()) {
+        [self showWizardAlertTitle:MCLoc(@"内置 StikJIT 扩展未找到", @"Built-in StikJIT Missing")
+                           message:MCLoc(@"当前安装包未包含 PlugIns/MachBoxJITHelper.appex（可能是部分精简签名工具移除了 App Extension）。请改用「↗ 外部 StikDebug」或「📋 复制 Mac 命令」。",
+                                         @"MachBoxJITHelper.appex is missing from PlugIns/. Use external StikDebug or USB LLDB.")];
+        return;
+    }
+    if (!MCKeychainHasJitPairingData()) {
+        __weak typeof(self) weakSelf = self;
+        UIAlertController *ac = [UIAlertController alertControllerWithTitle:MCLoc(@"尚未保存设备配对文件", @"Pairing File Required")
+                                                                    message:MCLoc(@"内置 StikJIT 需要先完成一次本机配对或导入 pairingFile.plist（配对后将加密存储在系统钥匙串中，无需再次导入）。",
+                                                                                  @"Built-in StikJIT needs a device pairing file once (stored securely in Keychain).")
+                                                             preferredStyle:UIAlertControllerStyleAlert];
+        [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"📱 iOS 27 本机免电脑配对", @"📱 On-Device Pair (iOS 27)")
+                                               style:UIAlertActionStyleDefault
+                                             handler:^(__unused UIAlertAction *a) {
+            [weakSelf tapStartOnDevicePairing];
+        }]];
+        [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"📂 导入 pairingFile.plist", @"📂 Import pairingFile.plist")
+                                               style:UIAlertActionStyleDefault
+                                             handler:^(__unused UIAlertAction *a) {
+            [weakSelf tapImportPairingFile];
+        }]];
+        [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"改用外部 StikDebug", @"Use External StikDebug")
+                                               style:UIAlertActionStyleDefault
+                                             handler:^(__unused UIAlertAction *a) {
+            [weakSelf tapOpenStikDebug];
+        }]];
+        [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+        [self presentViewController:ac animated:YES completion:nil];
+        return;
+    }
+
+#if !TARGET_OS_SIMULATOR
+    if (self.loopbackStatus != MCLoopbackStatusUnknown && self.loopbackStatus != MCLoopbackStatusConnected) {
+        __weak typeof(self) weakSelf = self;
+        NSString *detailMsg = self.loopbackDetail.length
+            ? self.loopbackDetail
+            : MCLoc(@"本地回环 VPN 通道未就绪。", @"Loopback VPN is not ready.");
+        NSString *fullMsg = [NSString stringWithFormat:
+            MCLoc(@"%@\n\nBuilt-in StikJIT 需要本地回环通道访问调试端口，请先在 sing-box 中启用回环配置（或连接 LocalDevVPN）。",
+                  @"%@\n\nBuilt-in StikJIT needs a local loopback tunnel (sing-box loopback profile or LocalDevVPN) before attaching."),
+            detailMsg];
+        UIAlertController *ac = [UIAlertController alertControllerWithTitle:MCLoc(@"需先开启回环 VPN", @"Loopback VPN Required")
+                                                                    message:fullMsg
+                                                             preferredStyle:UIAlertControllerStyleAlert];
+        [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"📤 配置 WireGuard 回环 / 其它 VPN", @"📤 Setup WireGuard / VPN")
+                                               style:UIAlertActionStyleDefault
+                                             handler:^(__unused UIAlertAction *a) {
+            [weakSelf tapOpenWireGuardRelay];
+        }]];
+        [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"仍然直接开启 JIT", @"Try Anyway")
+                                               style:UIAlertActionStyleDefault
+                                             handler:^(__unused UIAlertAction *a) {
+            [weakSelf performBuiltinJITAttach];
+        }]];
+        [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+        [self presentViewController:ac animated:YES completion:nil];
+        return;
+    }
+#endif
+
+    [self performBuiltinJITAttach];
+}
+
+- (void)tapPrepareBuiltinDDI {
+    if (self.builtinBusy) return;
+    if (!MCBuiltinJITHelperIsEmbedded() || !MCKeychainHasJitPairingData()) {
+        [self tapEnableBuiltinJIT];
+        return;
+    }
+    self.builtinBusy = YES;
+    [self.builtinJitBtn setTitle:MCLoc(@"⏳ 正在检查回环与 DDI...", @"⏳ Checking VPN & DDI...")
+                        forState:UIControlStateNormal];
+    __weak typeof(self) weakSelf = self;
+    [[MCBuiltinJITManager shared] prepareDeviceWithCompletion:^(BOOL ok, NSString *message) {
+        MCJitWizardViewController *ss = weakSelf;
+        if (!ss) return;
+        ss.builtinBusy = NO;
+        [ss.builtinJitBtn setTitle:MCLoc(@"⚡ 一键内置开启 JIT (Built-in StikJIT)", @"⚡ Enable Built-in StikJIT")
+                          forState:UIControlStateNormal];
+        UIAlertController *ac = [UIAlertController alertControllerWithTitle:(ok ? MCLoc(@"✅ 环境与 DDI 就绪", @"✅ DDI Ready") : MCLoc(@"⚠️ 环境预检未通过", @"⚠️ DDI Check Failed"))
+                                                                    message:message
+                                                             preferredStyle:UIAlertControllerStyleAlert];
+        if (!ok) {
+            [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"重置 DDI 缓存", @"Reset DDI Cache")
+                                                   style:UIAlertActionStyleDestructive
+                                                 handler:^(__unused UIAlertAction *a) {
+                [[MCBuiltinJITManager shared] resetCachedDDIWithCompletion:^(BOOL rOk, NSString *rMsg) {
+                    [ss showWizardAlertTitle:(rOk ? @"DDI Reset" : @"Reset Failed") message:rMsg];
+                }];
+            }]];
+        }
+        [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"确定", @"OK") style:UIAlertActionStyleDefault handler:nil]];
+        [ss presentViewController:ac animated:YES completion:nil];
+    }];
+}
+
+- (void)tapStartOnDevicePairing {
+    __weak typeof(self) weakSelf = self;
+    [[MCBuiltinJITManager shared] startOnDevicePairingWithStateHandler:^(MCPairingState state,
+                                                                         NSString * _Nullable pin,
+                                                                         NSString * _Nullable detail) {
+        MCJitWizardViewController *ss = weakSelf;
+        if (!ss) return;
+        [ss refreshMetaLabel];
+        if (state == MCPairingStateIdle) {
+            ss.pairingBanner.hidden = YES;
+            ss.pairingPinLabel.hidden = YES;
+            return;
+        }
+        ss.pairingBanner.hidden = NO;
+        if (state == MCPairingStateWaiting) {
+            ss.pairingBannerTitle.text = MCLoc(@"📡 等待手机在设置中发起配对...", @"📡 Advertising _remotepairing host...");
+            ss.pairingBannerDetail.text = detail ?: @"";
+            ss.pairingPinLabel.hidden = YES;
+        } else if (state == MCPairingStatePin) {
+            ss.pairingBannerTitle.text = MCLoc(@"🔑 请输入以下 6 位配对 PIN 码", @"🔑 Enter 6-Digit Pairing PIN");
+            ss.pairingBannerDetail.text = detail ?: @"";
+            ss.pairingPinLabel.text = pin ?: @"";
+            ss.pairingPinLabel.hidden = NO;
+        } else if (state == MCPairingStatePaired) {
+            ss.pairingBannerTitle.text = MCLoc(@"✅ 本机配对成功（已存钥匙串）", @"✅ Paired & Saved to Keychain");
+            ss.pairingBannerDetail.text = detail ?: @"";
+            ss.pairingPinLabel.hidden = YES;
+        } else if (state == MCPairingStateFailed) {
+            ss.pairingBannerTitle.text = MCLoc(@"⚠️ 本机配对未完成", @"⚠️ On-Device Pairing");
+            ss.pairingBannerDetail.text = detail ?: @"";
+            ss.pairingPinLabel.hidden = YES;
+        }
+    }];
+}
+
+- (void)tapCancelOnDevicePairing {
+    [[MCBuiltinJITManager shared] cancelOnDevicePairing];
+    self.pairingBanner.hidden = YES;
+    self.pairingPinLabel.hidden = YES;
+    [self refreshMetaLabel];
+}
+
+- (void)tapImportPairingFile {
+    NSArray<UTType *> *types = @[UTTypePropertyList, UTTypeData, UTTypeItem];
+    UIDocumentPickerViewController *picker = [[UIDocumentPickerViewController alloc] initForOpeningContentTypes:types asCopy:YES];
+    picker.delegate = self;
+    picker.allowsMultipleSelection = NO;
+    [self presentViewController:picker animated:YES completion:nil];
+}
+
+- (void)documentPicker:(UIDocumentPickerViewController *)controller didPickDocumentsAtURLs:(NSArray<NSURL *> *)urls {
+    (void)controller;
+    NSURL *url = urls.firstObject;
+    if (!url) return;
+    NSError *err = nil;
+    if ([[MCBuiltinJITManager shared] importPairingFileFromURL:url error:&err]) {
+        [self refreshMetaLabel];
+        [self showWizardAlertTitle:MCLoc(@"✅ 配对文件已导入钥匙串", @"✅ Pairing File Imported")
+                           message:MCLoc(@"已安全保存配对文件！现在只需打开「🌐 回环 VPN」，再点击「⚡ 一键内置开启 JIT」即可。",
+                                         @"Pairing file saved in Keychain. Enable Loopback VPN and tap Enable Built-in StikJIT.")];
+    } else {
+        [self showWizardAlertTitle:MCLoc(@"导入失败", @"Import Failed")
+                           message:err.localizedDescription ?: @"Unknown error"];
+    }
+}
+
+- (void)tapOpenStikDebug {
+    NSString *bid = NSBundle.mainBundle.bundleIdentifier ?: @"com.kurosaki.macprobe";
+    NSString *pidStr = [NSString stringWithFormat:@"%d", (int)getpid()];
+    NSArray<NSString *> *schemes = @[@"stikdebug", @"stikjit"];
+    UIApplication *app = [UIApplication sharedApplication];
+
+    NSURL *chosenURL = nil;
+    for (NSString *sch in schemes) {
+        NSURLComponents *comp = [NSURLComponents new];
+        comp.scheme = sch;
+        comp.host = @"enable-jit";
+        comp.queryItems = @[
+            [NSURLQueryItem queryItemWithName:@"bundle-id" value:bid],
+            [NSURLQueryItem queryItemWithName:@"pid" value:pidStr],
+        ];
+        NSURL *cand = comp.URL;
+        if (cand && [app canOpenURL:cand]) {
+            chosenURL = cand;
+            break;
+        }
+    }
+
+    if (!chosenURL) {
+        UIAlertController *ac = [UIAlertController alertControllerWithTitle:MCLoc(@"未检测到外部 StikDebug", @"External StikDebug Not Installed")
+                                                                    message:MCLoc(@"StikDebug 已从 App Store 全区下架；MachBox 现已直接内置 StikJIT 扩展，请优先使用上方绿色「⚡ 一键内置开启 JIT」，或前往 GitHub 下载旧版侧载 / 复制 Mac USB 调试命令。",
+                                                                                  @"StikDebug was removed from the App Store, and MachBox already embeds Built-in StikJIT above. Alternatively download from GitHub or copy the USB LLDB command.")
+                                                             preferredStyle:UIAlertControllerStyleAlert];
+        __weak typeof(self) weakSelf = self;
+        [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"使用内置 StikJIT (推荐)", @"Use Built-in StikJIT (Recommended)")
+                                               style:UIAlertActionStyleDefault
+                                             handler:^(__unused UIAlertAction *a) {
+            [weakSelf tapEnableBuiltinJIT];
+        }]];
+        [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"查看 StikDebug GitHub 发布页", @"Open StikDebug GitHub Releases")
+                                               style:UIAlertActionStyleDefault
+                                             handler:^(__unused UIAlertAction *a) {
+            NSURL *ghURL = [NSURL URLWithString:@"https://github.com/StikDebug/StikDebug/releases/latest"];
+            if (ghURL) [app openURL:ghURL options:@{} completionHandler:nil];
+        }]];
+        [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"复制电脑 USB 开启命令", @"Copy USB LLDB Command")
+                                               style:UIAlertActionStyleDefault
+                                             handler:^(__unused UIAlertAction *a) {
+            [weakSelf tapCopyDebugCommand];
+        }]];
+        [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+        [self presentViewController:ac animated:YES completion:nil];
+        return;
+    }
+
+    __weak typeof(self) weakSelf = self;
+    [app openURL:chosenURL options:@{} completionHandler:^(BOOL success) {
+        if (!success) {
+            UIAlertController *ac = [UIAlertController alertControllerWithTitle:MCLoc(@"跳转 StikDebug 失败", @"Failed to Open StikDebug")
+                                                                        message:MCLoc(@"系统拒绝打开 StikDebug 链接，建议直接使用内置 StikJIT 或手动切换。",
+                                                                                      @"iOS declined opening the StikDebug URL. Try Built-in StikJIT above.")
+                                                                 preferredStyle:UIAlertControllerStyleAlert];
+            [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"确定", @"OK") style:UIAlertActionStyleDefault handler:nil]];
+            [weakSelf presentViewController:ac animated:YES completion:nil];
+        }
+    }];
+}
+
+- (void)shareSingBoxLoopbackProfile {
+    NSURL *fileURL = MCWriteSingBoxLoopbackProfileTempFile();
+    if (!fileURL) {
+        [self showWizardAlertTitle:MCLoc(@"生成配置失败", @"Export Failed")
+                           message:MCLoc(@"无法生成临时 sing-box 回环配置文件，请改用「复制配置 JSON」。",
+                                         @"Could not write temp sing-box profile; copy the JSON instead.")];
+        return;
+    }
+    UIActivityViewController *av = [[UIActivityViewController alloc] initWithActivityItems:@[fileURL]
+                                                                     applicationActivities:nil];
+    UIPopoverPresentationController *pop = av.popoverPresentationController;
+    if (pop) {
+        pop.sourceView = self.vpnBtn ?: self.view;
+        pop.sourceRect = self.vpnBtn ? self.vpnBtn.bounds : CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+    }
+    [self presentViewController:av animated:YES completion:nil];
+}
+
+- (void)copySingBoxLoopbackProfile {
+    UIPasteboard.generalPasteboard.string = MCSingBoxLoopbackProfileJSON();
+    [self showWizardAlertTitle:MCLoc(@"✅ 已复制 sing-box 回环配置", @"✅ Copied sing-box Profile")
+                       message:MCLoc(@"已将极简本地回环配置 JSON 复制到剪贴板（仅路由 10.7.0.1/32，不影响正常上网）。\n\n"
+                                     "操作步骤：\n"
+                                     "1. 打开 sing-box → 配置 → 新建本地配置\n"
+                                     "2. 全选并清空编辑器里默认的 {}，再粘贴覆盖并保存开启\n"
+                                     "3. 切回 MachBox 看到「🟢 VPN已通」后点开启 JIT 即可。",
+                                     @"Copied sing-box local loopback JSON to clipboard (routes 10.7.0.1/32 only).\n\n"
+                                     "1. Open sing-box -> Profiles -> Create Local\n"
+                                     "2. Paste JSON, save, and enable VPN\n"
+                                     "3. Return to MachBox until '🟢 VPN Ready' appears.")];
+}
+
+- (void)tapOpenP2PJitHelper {
+    MCP2PJitHelperViewController *vc = [MCP2PJitHelperViewController new];
+    vc.modalPresentationStyle = UIModalPresentationOverFullScreen;
+    [self presentViewController:vc animated:YES completion:nil];
+}
+
+- (void)presentWireGuardConfShare:(NSString *)confText {
+    NSURL *fileURL = MCWriteWireGuardConfTempFile(confText);
+    if (!fileURL) {
+        UIPasteboard.generalPasteboard.string = confText;
+        [self showWizardAlertTitle:MCLoc(@"✅ 已复制 WireGuard 配置", @"✅ Copied WireGuard Config")
+                           message:MCLoc(@"请打开 WireGuard → 从剪贴板或文件创建隧道。",
+                                         @"Open WireGuard and import from clipboard or file.")];
+        return;
+    }
+    UIActivityViewController *av = [[UIActivityViewController alloc] initWithActivityItems:@[fileURL]
+                                                                     applicationActivities:nil];
+    UIPopoverPresentationController *pop = av.popoverPresentationController;
+    if (pop) {
+        pop.sourceView = self.vpnBtn ?: self.view;
+        pop.sourceRect = self.vpnBtn ? self.vpnBtn.bounds : CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
+    }
+    [self presentViewController:av animated:YES completion:nil];
+}
+
+- (void)presentWireGuardQRCode:(NSString *)confText {
+    CIFilter *filter = [CIFilter filterWithName:@"CIQRCodeGenerator"];
+    NSData *data = [confText dataUsingEncoding:NSUTF8StringEncoding];
+    if (!filter || !data.length) return;
+    [filter setValue:data forKey:@"inputMessage"];
+    [filter setValue:@"M" forKey:@"inputCorrectionLevel"];
+    CIImage *ciImg = filter.outputImage;
+    if (!ciImg) return;
+    UIImage *qrImg = [UIImage imageWithCIImage:[ciImg imageByApplyingTransform:CGAffineTransformMakeScale(8.0, 8.0)]];
+
+    UIViewController *sheet = [UIViewController new];
+    sheet.view.backgroundColor = [UIColor colorWithRed:0.06 green:0.07 blue:0.10 alpha:1.0];
+    UIImageView *iv = [[UIImageView alloc] initWithImage:qrImg];
+    iv.translatesAutoresizingMaskIntoConstraints = NO;
+    iv.contentMode = UIViewContentModeScaleAspectFit;
+    iv.backgroundColor = UIColor.whiteColor;
+    iv.layer.cornerRadius = 12.0;
+    iv.clipsToBounds = YES;
+
+    UILabel *lbl = [UILabel new];
+    lbl.translatesAutoresizingMaskIntoConstraints = NO;
+    lbl.textColor = UIColor.whiteColor;
+    lbl.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+    lbl.textAlignment = NSTextAlignmentCenter;
+    lbl.numberOfLines = 0;
+    lbl.text = MCLoc(@"用另一台设备打开 WireGuard 扫此码，或截屏后在 WireGuard「+ → 从照片或文件导入」",
+                     @"Scan in WireGuard app (+ -> Create from QR code) or screenshot to import.");
+
+    UIButton *doneBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    doneBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    doneBtn.backgroundColor = [UIColor colorWithRed:0.08 green:0.72 blue:0.62 alpha:1.0];
+    doneBtn.layer.cornerRadius = 10.0;
+    [doneBtn setTitle:MCLoc(@"完成", @"Done") forState:UIControlStateNormal];
+    [doneBtn setTitleColor:UIColor.blackColor forState:UIControlStateNormal];
+    [doneBtn addTarget:sheet action:@selector(mcDismissModalAnimated) forControlEvents:UIControlEventTouchUpInside];
+
+    [sheet.view addSubview:iv];
+    [sheet.view addSubview:lbl];
+    [sheet.view addSubview:doneBtn];
+    [NSLayoutConstraint activateConstraints:@[
+        [iv.centerXAnchor constraintEqualToAnchor:sheet.view.centerXAnchor],
+        [iv.centerYAnchor constraintEqualToAnchor:sheet.view.centerYAnchor constant:-28],
+        [iv.widthAnchor constraintEqualToConstant:220],
+        [iv.heightAnchor constraintEqualToConstant:220],
+        [lbl.topAnchor constraintEqualToAnchor:iv.bottomAnchor constant:14],
+        [lbl.leadingAnchor constraintEqualToAnchor:sheet.view.safeAreaLayoutGuide.leadingAnchor constant:24],
+        [lbl.trailingAnchor constraintEqualToAnchor:sheet.view.safeAreaLayoutGuide.trailingAnchor constant:-24],
+        [doneBtn.topAnchor constraintEqualToAnchor:lbl.bottomAnchor constant:16],
+        [doneBtn.centerXAnchor constraintEqualToAnchor:sheet.view.centerXAnchor],
+        [doneBtn.widthAnchor constraintEqualToConstant:120],
+        [doneBtn.heightAnchor constraintEqualToConstant:38],
+    ]];
+    sheet.modalPresentationStyle = UIModalPresentationPageSheet;
+    [self presentViewController:sheet animated:YES completion:nil];
+}
+
+- (void)promptProvisionWireGuardRelay {
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:MCLoc(@"从零凭据 WireGuard 中继获取", @"Provision WireGuard Relay")
+                                                                message:MCLoc(@"输入部署了 machbox-wg-relay 的服务端 HTTP 地址（仅反射 10.7.0.1 回环，不传配对文件、不走外网流量）：",
+                                                                              @"Enter your machbox-wg-relay HTTP URL (reflects 10.7.0.1 only, zero credentials):")
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    NSString *savedUrl = [NSUserDefaults.standardUserDefaults stringForKey:kMCLastWgRelayUrlKey] ?: @"";
+    [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+        tf.placeholder = @"http://192.168.1.10:8080";
+        tf.text = savedUrl;
+        tf.keyboardType = UIKeyboardTypeURL;
+        tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    }];
+    __weak typeof(self) weakSelf = self;
+    [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"⚡ 立即获取配置", @"⚡ Fetch Config")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(__unused UIAlertAction *a) {
+        MCJitWizardViewController *ss = weakSelf;
+        if (!ss) return;
+        NSString *urlStr = ac.textFields[0].text ?: @"";
+        [NSUserDefaults.standardUserDefaults setObject:urlStr forKey:kMCLastWgRelayUrlKey];
+        ss.statusBadge.text = MCLoc(@"⏳ 正在从中继生成 WireGuard 回环配置...", @"⏳ Provisioning WireGuard config...");
+        [[MCBuiltinJITManager shared] provisionWireGuardRelayFromURL:urlStr completion:^(BOOL ok, NSString * _Nullable confText, NSString *message) {
+            [ss refreshJitStatus];
+            if (!ok || !confText.length) {
+                [ss showWizardAlertTitle:MCLoc(@"获取 WireGuard 配置失败", @"Relay Error") message:message];
+                return;
+            }
+            [NSUserDefaults.standardUserDefaults setObject:confText forKey:kMCLastWgConfKey];
+            UIAlertController *doneAc = [UIAlertController alertControllerWithTitle:MCLoc(@"✅ WireGuard 回环配置已生成", @"✅ WireGuard Config Ready")
+                                                                            message:message
+                                                                     preferredStyle:UIAlertControllerStyleAlert];
+            [doneAc addAction:[UIAlertAction actionWithTitle:MCLoc(@"📤 导入到 WireGuard (.conf)", @"📤 Share .conf to WireGuard")
+                                                       style:UIAlertActionStyleDefault
+                                                     handler:^(__unused UIAlertAction *b) {
+                [ss presentWireGuardConfShare:confText];
+            }]];
+            [doneAc addAction:[UIAlertAction actionWithTitle:MCLoc(@"📱 生成扫描二维码", @"📱 Show QR Code")
+                                                       style:UIAlertActionStyleDefault
+                                                     handler:^(__unused UIAlertAction *b) {
+                [ss presentWireGuardQRCode:confText];
+            }]];
+            [doneAc addAction:[UIAlertAction actionWithTitle:MCLoc(@"📋 复制配置文本", @"📋 Copy Config")
+                                                       style:UIAlertActionStyleDefault
+                                                     handler:^(__unused UIAlertAction *b) {
+                UIPasteboard.generalPasteboard.string = confText;
+            }]];
+            [doneAc addAction:[UIAlertAction actionWithTitle:MCLoc(@"关闭", @"Close") style:UIAlertActionStyleCancel handler:nil]];
+            [ss presentViewController:doneAc animated:YES completion:nil];
+        }];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)tapOpenWireGuardRelay {
+    UIApplication *app = [UIApplication sharedApplication];
+    NSString *savedConf = [NSUserDefaults.standardUserDefaults stringForKey:kMCLastWgConfKey];
+    __weak typeof(self) weakSelf = self;
+    NSString *msg = MCLoc(
+        @"方案 1（零凭据官方 WireGuard）：不上传任何配对文件，仅把 10.7.0.1 回环折返本机。\n"
+        "• 支持从自建/公共 machbox-wg-relay 一键下发 .conf 并导入官方免费 WireGuard App。\n"
+        "• 若使用双机互助或 Mac USB，可完全免开 VPN。",
+        @"Scheme 1 (Official WireGuard + Zero-Credential Relay): reflects 10.7.0.1 only, zero pairing files leave your device.");
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:MCLoc(@"WireGuard 回环与中继配置", @"WireGuard Loopback Relay")
+                                                                message:msg
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"⚡ 从中继地址一键获取配置", @"⚡ Fetch Config from Relay URL")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(__unused UIAlertAction *a) {
+        [weakSelf promptProvisionWireGuardRelay];
+    }]];
+    if (savedConf.length) {
+        [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"📤 分享上次配置到 WireGuard (.conf)", @"📤 Share Saved .conf")
+                                               style:UIAlertActionStyleDefault
+                                             handler:^(__unused UIAlertAction *a) {
+            [weakSelf presentWireGuardConfShare:savedConf];
+        }]];
+        [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"📱 显示上次配置二维码", @"📱 Show Saved QR Code")
+                                               style:UIAlertActionStyleDefault
+                                             handler:^(__unused UIAlertAction *a) {
+            [weakSelf presentWireGuardQRCode:savedConf];
+        }]];
+    }
+    if (MCWireGuardIsInstalled()) {
+        [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"🌐 打开 WireGuard App", @"🌐 Open WireGuard")
+                                               style:UIAlertActionStyleDefault
+                                             handler:^(__unused UIAlertAction *a) {
+            NSURL *u = [NSURL URLWithString:@"wireguard://"];
+            if (u) [app openURL:u options:@{} completionHandler:nil];
+        }]];
+    } else {
+        [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"⬇️ 免费下载官方 WireGuard (App Store)", @"⬇️ Get WireGuard (App Store)")
+                                               style:UIAlertActionStyleDefault
+                                             handler:^(__unused UIAlertAction *a) {
+            [app openURL:MCWireGuardAppStoreURL() options:@{} completionHandler:nil];
+        }]];
+    }
+    [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"⚙️ 其它方式 (sing-box / LocalDevVPN / 外部 StikDebug)", @"⚙️ Other (sing-box / LocalDevVPN / StikDebug)")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(__unused UIAlertAction *a) {
+        [weakSelf tapOpenLoopbackVPN];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)tapOpenLoopbackVPN {
+    UIApplication *app = [UIApplication sharedApplication];
+    if (MCLocalDevVPNIsInstalled() && self.loopbackStatus != MCLoopbackStatusConnected) {
+        NSURL *connectURL = MCLocalDevVPNConnectURL();
+        if (connectURL) {
+            [app openURL:connectURL options:@{} completionHandler:nil];
+            return;
+        }
+    }
+
+    __weak typeof(self) weakSelf = self;
+    NSString *msg = MCLoc(
+        @"因为苹果要求 VPN 权限且下架了 LocalDevVPN，可通过你手机上的 sing-box 导入极简回环配置替代：\n"
+        "• 支持导出 JSON 直接分享到 sing-box，或复制 JSON 粘贴新建本地配置；\n"
+        "• 仅路由 10.7.0.1/32 本机回环，不走任何代理服务器（蜂窝数据下请保持连着 Wi-Fi）。",
+        @"Share or copy the minimal sing-box loopback JSON profile (routes 10.7.0.1/32 only, no proxy server needed; keep Wi-Fi ON).");
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:MCLoc(@"配置 sing-box 回环 VPN", @"Setup sing-box Loopback VPN")
+                                                                message:msg
+                                                         preferredStyle:UIAlertControllerStyleAlert];
+    [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"📤 分享 / 导入到 sing-box (.json)", @"📤 Share JSON to sing-box")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(__unused UIAlertAction *a) {
+        [weakSelf shareSingBoxLoopbackProfile];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"📋 复制 sing-box 回环配置 JSON", @"📋 Copy sing-box JSON")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(__unused UIAlertAction *a) {
+        [weakSelf copySingBoxLoopbackProfile];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"⚙️ 打开系统 VPN 设置", @"⚙️ Open iOS VPN Settings")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(__unused UIAlertAction *a) {
+        NSURL *su = [NSURL URLWithString:UIApplicationOpenSettingsURLString];
+        if (su) [app openURL:su options:@{} completionHandler:nil];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"↗ 使用外部 StikDebug", @"↗ External StikDebug")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(__unused UIAlertAction *a) {
+        [weakSelf tapOpenStikDebug];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"关闭", @"Dismiss") style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:ac animated:YES completion:nil];
+}
+
+- (void)tapOpenSystemSettings {
+    NSURL *su = [NSURL URLWithString:UIApplicationOpenSettingsURLString];
+    if (su) {
+        [[UIApplication sharedApplication] openURL:su options:@{} completionHandler:nil];
+    }
+}
+
+- (void)tapCopyDebugCommand {
+    int pid = (int)getpid();
+    NSString *cmd = [NSString stringWithFormat:@"lldb --batch -o \"device process attach -p %d\" -o \"process detach\"", pid];
+    UIPasteboard.generalPasteboard.string = cmd;
+    [self.usbCmdCopyBtn setTitle:[NSString stringWithFormat:MCLoc(@"✓ 已复制 PID %d", @"✓ Copied PID %d"), pid]
+                     forState:UIControlStateNormal];
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        [weakSelf.usbCmdCopyBtn setTitle:MCLoc(@"📋 复制 Mac 调试命令", @"📋 Copy USB LLDB")
+                             forState:UIControlStateNormal];
+    });
+}
+
 - (void)refreshJitStatus {
+    [self refreshMetaLabel];
+    [self refreshLoopbackStatus];
     bool enabled = machbox_is_jit_enabled();
+    [MCP2PJitTargetAdvertiser.shared updateJitReady:enabled];
     uint32_t flags = machbox_csops_flags();
     self.jitReady = enabled;
     if (enabled) {
-        self.statusBadge.text = [NSString stringWithFormat:MCLoc(@"JIT 已就绪 (CS_DEBUGGED=1 · 0x%08x)", @"JIT Active (CS_DEBUGGED=1 · 0x%08x)"), flags];
         self.statusBadge.backgroundColor = [UIColor colorWithRed:0.11 green:0.35 blue:0.20 alpha:1.0];
         self.statusBadge.textColor = [UIColor colorWithRed:0.46 green:0.96 blue:0.65 alpha:1.0];
         self.launchBtn.enabled = YES;
         self.launchBtn.backgroundColor = [UIColor colorWithRed:0.16 green:0.68 blue:0.38 alpha:1.0];
-        [self.launchBtn setTitle:MCLoc(@"已就绪，立即启动游戏", @"JIT Ready · Launch Game Now") forState:UIControlStateNormal];
+        [self.launchBtn setTitle:MCLoc(@"已就绪，立即启动", @"JIT Ready · Launch") forState:UIControlStateNormal];
         [self.launchBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+        if (self.autoLaunchSwitch.isOn && !self.didAutoTriggerLaunch) {
+            self.didAutoTriggerLaunch = YES;
+            self.statusBadge.text = [NSString stringWithFormat:MCLoc(@"✅ JIT 已激活 (0x%08x) · 正在自动进入游戏...", @"✅ JIT Active (0x%08x) · Auto-launching..."), flags];
+            __weak typeof(self) weakSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if (weakSelf && weakSelf.jitReady && weakSelf.presentingViewController) {
+                    [weakSelf tapLaunch];
+                }
+            });
+        } else if (!self.didAutoTriggerLaunch) {
+            self.statusBadge.text = [NSString stringWithFormat:MCLoc(@"✅ JIT 已就绪 (CS_DEBUGGED=1 · 0x%08x)", @"✅ JIT Active (CS_DEBUGGED=1 · 0x%08x)"), flags];
+        }
     } else {
-        self.statusBadge.text = [NSString stringWithFormat:MCLoc(@"等待 JIT 挂载 (CS_DEBUGGED=0 · 0x%08x)", @"Waiting for JIT (CS_DEBUGGED=0 · 0x%08x)"), flags];
+        self.didAutoTriggerLaunch = NO;
+        if (!self.builtinBusy) {
+            self.statusBadge.text = [NSString stringWithFormat:MCLoc(@"⏳ 等待 JIT 激活 (CS_DEBUGGED=0 · PID %d)", @"⏳ Waiting for JIT (CS_DEBUGGED=0 · PID %d)"), (int)getpid()];
+        }
         self.statusBadge.backgroundColor = [UIColor colorWithRed:0.35 green:0.24 blue:0.08 alpha:1.0];
         self.statusBadge.textColor = [UIColor colorWithRed:1.0 green:0.78 blue:0.35 alpha:1.0];
         self.launchBtn.enabled = NO;
         self.launchBtn.backgroundColor = [UIColor colorWithWhite:0.22 alpha:1.0];
-        [self.launchBtn setTitle:MCLoc(@"请先激活 JIT (每秒自动检测)", @"Attach JIT First (Polling 1Hz...)") forState:UIControlStateNormal];
+        [self.launchBtn setTitle:MCLoc(@"等待开启 JIT...", @"Waiting for JIT...") forState:UIControlStateNormal];
         [self.launchBtn setTitleColor:[UIColor colorWithWhite:0.6 alpha:1.0] forState:UIControlStateNormal];
     }
 }
@@ -248,6 +1162,7 @@ void MCPresentMemoryGuardAlertOnVC(UIViewController *vc,
 }
 
 - (void)tapCancel {
+    self.didAutoTriggerLaunch = YES;
     [self.pollTimer invalidate];
     self.pollTimer = nil;
     void (^cb)(void) = [self.onCancel copy];
@@ -362,6 +1277,12 @@ void MCPresentLicensesViewerOnVC(UIViewController *vc) {
                              action:@selector(mcDismissLicenseSheet)];
     [vc presentViewController:nav animated:YES completion:nil];
 }
+
+@implementation UIViewController (MCModalDismissHelper)
+- (void)mcDismissModalAnimated {
+    [self dismissViewControllerAnimated:YES completion:nil];
+}
+@end
 
 @implementation UINavigationController (MCLicenseDismiss)
 - (void)mcDismissLicenseSheet {

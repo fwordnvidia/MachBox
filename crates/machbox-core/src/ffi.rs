@@ -508,6 +508,14 @@ pub unsafe extern "C" fn machbox_steam_download_depot_json(
                     .fetch_depot_manifest(key_app_id, req.depot_id, req.manifest_id, Some(&depot_key))
                     .await?;
                 let servers = backend.fetch_cdn_servers().await?;
+                steam::cm::prefetch_cdn_auth_tokens(
+                    key_app_id,
+                    req.depot_id,
+                    &servers,
+                    &backend,
+                    cdn.as_ref(),
+                )
+                .await;
                 let cfg = DownloadConfig {
                     max_concurrency: req
                         .max_concurrency

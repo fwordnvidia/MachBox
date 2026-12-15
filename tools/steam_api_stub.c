@@ -12,10 +12,18 @@
 #define STUB_EXPORT __attribute__((visibility("default")))
 #define OFFLINE_STEAM_ID 76561197960287930ULL
 
-// Non-NULL dummy interface table / objects so pointer checks succeed.
+// Non-NULL dummy interface table / objects so pointer & virtual checks succeed.
+static uintptr_t dummy_vtable_noop(void) { return 0; }
 static uintptr_t g_dummy_vtable[64] = {0};
 static void *g_dummy_iface_storage[32] = { g_dummy_vtable };
 static void *const kDummyIface = (void *)g_dummy_iface_storage;
+
+__attribute__((constructor))
+static void init_dummy_vtable(void) {
+    for (size_t i = 0; i < sizeof(g_dummy_vtable) / sizeof(g_dummy_vtable[0]); ++i) {
+        g_dummy_vtable[i] = (uintptr_t)dummy_vtable_noop;
+    }
+}
 
 typedef int32_t HSteamPipe;
 typedef int32_t HSteamUser;
@@ -107,6 +115,19 @@ STUB_EXPORT void *SteamInternal_FindOrCreateGameServerInterface(HSteamUser hStea
     (void)hSteamUser; (void)pszVersion;
     return kDummyIface;
 }
+STUB_EXPORT int32_t SteamInternal_SteamAPI_Init(const char *pszInternalCheckInterfaceVersions, char *pOutErrMsg) {
+    (void)pszInternalCheckInterfaceVersions;
+    if (pOutErrMsg) pOutErrMsg[0] = '\0';
+    return 0; // k_ESteamAPIInitResult_OK
+}
+STUB_EXPORT int32_t SteamInternal_GameServer_Init_V2(
+    uint32_t unIP, uint16_t usGamePort, uint16_t usQueryPort, int eServerMode,
+    const char *pchVersionString, const char *pszInternalCheckInterfaceVersions, char *pOutErrMsg) {
+    (void)unIP; (void)usGamePort; (void)usQueryPort; (void)eServerMode;
+    (void)pchVersionString; (void)pszInternalCheckInterfaceVersions;
+    if (pOutErrMsg) pOutErrMsg[0] = '\0';
+    return 0;
+}
 
 STUB_EXPORT void *SteamClient(void) { return kDummyIface; }
 STUB_EXPORT void *SteamUser(void) { return kDummyIface; }
@@ -166,6 +187,10 @@ STUB_EXPORT bool SteamGameServer_Init(uint32_t unIP, uint16_t usSteamPort, uint1
 }
 STUB_EXPORT void SteamGameServer_Shutdown(void) {}
 STUB_EXPORT void SteamGameServer_RunCallbacks(void) {}
+STUB_EXPORT HSteamUser SteamGameServer_GetHSteamUser(void) { return 1; }
+STUB_EXPORT HSteamPipe SteamGameServer_GetHSteamPipe(void) { return 1; }
+STUB_EXPORT HSteamUser SteamAPI_SteamGameServer_GetHSteamUser(void) { return 1; }
+STUB_EXPORT HSteamPipe SteamAPI_SteamGameServer_GetHSteamPipe(void) { return 1; }
 STUB_EXPORT bool SteamGameServer_BSecure(void) { return false; }
 STUB_EXPORT uint64_t SteamGameServer_GetSteamID(void) { return OFFLINE_STEAM_ID; }
 

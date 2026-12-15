@@ -257,8 +257,8 @@ pub const EMSG_CLIENT_PICS_ACCESS_TOKEN_REQ: u32 = 8901;
 pub const EMSG_CLIENT_PICS_ACCESS_TOKEN_RESP: u32 = 8902;
 pub const EMSG_CLIENT_PICS_PRODUCT_INFO_REQ: u32 = 8903;
 pub const EMSG_CLIENT_PICS_PRODUCT_INFO_RESP: u32 = 8904;
-pub const EMSG_CLIENT_GET_DEPOT_KEY: u32 = 5516;
-pub const EMSG_CLIENT_GET_DEPOT_KEY_RESP: u32 = 5517;
+pub const EMSG_CLIENT_GET_DEPOT_KEY: u32 = 5438;
+pub const EMSG_CLIENT_GET_DEPOT_KEY_RESP: u32 = 5439;
 pub const EMSG_SERVICE_METHOD_CALL_FROM_CLIENT: u32 = 151;
 pub const EMSG_SERVICE_METHOD_RESPONSE: u32 = 147;
 
@@ -576,9 +576,16 @@ impl BeginAuthViaCredentialsResponse {
 }
 
 pub fn encode_begin_auth_qr_req(device_name: &str) -> Vec<u8> {
+    let mut details = ProtoWriter::new();
+    details.write_string(1, device_name); // device_friendly_name
+    details.write_uint32_always(2, 1); // platform_type: SteamClient
+    details.write_uint32(4, 1); // gaming_device_type
+
     let mut w = ProtoWriter::new();
     w.write_string(1, device_name);
     w.write_uint32_always(2, 1); // EAuthTokenPlatformType::k_EAuthTokenPlatformType_SteamClient
+    w.write_message(3, &details.into_bytes());
+    w.write_string(4, "Client"); // website_id
     w.into_bytes()
 }
 
@@ -712,10 +719,9 @@ pub fn encode_pics_product_info_req(app_id: u32, access_token: Option<u64>) -> V
     if let Some(tok) = access_token {
         app_msg.write_uint64(2, tok);
     }
-    app_msg.write_bool(3, true);
     let mut w = ProtoWriter::new();
     w.write_message(2, &app_msg.into_bytes());
-    w.write_bool(4, true); // single_response
+    w.write_bool(7, true); // single_response
     w.into_bytes()
 }
 
@@ -726,12 +732,63 @@ pub fn decode_pics_product_info_vdf(data: &[u8]) -> Result<Option<String>, Steam
             if let Some(sub) = val.as_bytes() {
                 let mut sr = ProtoReader::new(sub);
                 while let Some((sn, sv)) = sr.next_field()? {
-                    if sn == 6 {
+                    if sn == 5 {
                         if let Some(buf) = sv.as_bytes() {
-                            return Ok(Some(String::from_utf8_lossy(buf).into_owned()));
+                            let text = String::from_utf8_lossy(buf)
+                                .trim_end_matches('\0')
+                                .to_string();
+                            if !text.is_empty() {
+                                return Ok(Some(text));
+                            }
                         }
                     }
                 }
+            }
+        }
+    }
+    Ok(None)
+}
+
+pub fn encode_get_manifest_request_code_req(
+    app_id: u32,
+    depot_id: u32,
+    manifest_id: u64,
+    app_branch: &str,
+) -> Vec<u8> {
+    let mut w = ProtoWriter::new();
+    w.write_uint32(1, app_id);
+    w.write_uint32(2, depot_id);
+    w.write_uint64(3, manifest_id);
+    w.write_string(4, app_branch);
+    w.into_bytes()
+}
+
+pub fn decode_get_manifest_request_code_resp(data: &[u8]) -> Result<Option<u64>, SteamError> {
+    let mut r = ProtoReader::new(data);
+    while let Some((num, val)) = r.next_field()? {
+        if num == 1 {
+            let code = val.as_u64().unwrap_or(0);
+            return Ok((code != 0).then_some(code));
+        }
+    }
+    Ok(None)
+}
+
+pub fn encode_get_cdn_auth_token_req(app_id: u32, depot_id: u32, host_name: &str) -> Vec<u8> {
+    let mut w = ProtoWriter::new();
+    w.write_uint32(1, depot_id);
+    w.write_string(2, host_name);
+    w.write_uint32(3, app_id);
+    w.into_bytes()
+}
+
+pub fn decode_get_cdn_auth_token_resp(data: &[u8]) -> Result<Option<String>, SteamError> {
+    let mut r = ProtoReader::new(data);
+    while let Some((num, val)) = r.next_field()? {
+        if num == 1 {
+            let tok = val.as_str().unwrap_or_default();
+            if !tok.is_empty() {
+                return Ok(Some(tok));
             }
         }
     }

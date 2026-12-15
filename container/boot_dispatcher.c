@@ -45,6 +45,45 @@ static void json_escape_str(const char *src, char *dst, size_t cap) {
     dst[j] = '\0';
 }
 
+static int parse_hex4(const char *p, uint32_t *out) {
+    uint32_t v = 0;
+    for (int i = 0; i < 4; i++) {
+        unsigned char c = (unsigned char)p[i];
+        v <<= 4;
+        if (c >= '0' && c <= '9') v |= (uint32_t)(c - '0');
+        else if (c >= 'a' && c <= 'f') v |= (uint32_t)(c - 'a' + 10);
+        else if (c >= 'A' && c <= 'F') v |= (uint32_t)(c - 'A' + 10);
+        else return -1;
+    }
+    *out = v;
+    return 0;
+}
+
+static size_t append_utf8(char *out, size_t j, size_t out_n, uint32_t cp) {
+    if (cp < 0x80) {
+        if (j + 1 < out_n) out[j++] = (char)cp;
+    } else if (cp < 0x800) {
+        if (j + 2 < out_n) {
+            out[j++] = (char)(0xC0 | (cp >> 6));
+            out[j++] = (char)(0x80 | (cp & 0x3F));
+        }
+    } else if (cp < 0x10000) {
+        if (j + 3 < out_n) {
+            out[j++] = (char)(0xE0 | (cp >> 12));
+            out[j++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            out[j++] = (char)(0x80 | (cp & 0x3F));
+        }
+    } else if (cp <= 0x10FFFF) {
+        if (j + 4 < out_n) {
+            out[j++] = (char)(0xF0 | (cp >> 18));
+            out[j++] = (char)(0x80 | ((cp >> 12) & 0x3F));
+            out[j++] = (char)(0x80 | ((cp >> 6) & 0x3F));
+            out[j++] = (char)(0x80 | (cp & 0x3F));
+        }
+    }
+    return j;
+}
+
 static int parse_str_field(const char *json, const char *key, char *out, size_t out_n) {
     if (!json || !key || !out || out_n == 0) return -1;
     out[0] = '\0';
@@ -62,7 +101,18 @@ static int parse_str_field(const char *json, const char *key, char *out, size_t 
     while (*q && *q != '"' && j + 1 < out_n) {
         if (*q == '\\' && q[1]) {
             q++;
-            out[j++] = *q++;
+            if (*q == 'u' && q[1] && q[2] && q[3] && q[4]) {
+                uint32_t cp = 0;
+                if (parse_hex4(q + 1, &cp) == 0) {
+                    j = append_utf8(out, j, out_n, cp);
+                    q += 5;
+                    continue;
+                }
+            }
+            if (*q == 'n') { out[j++] = '\n'; q++; }
+            else if (*q == 'r') { out[j++] = '\r'; q++; }
+            else if (*q == 't') { out[j++] = '\t'; q++; }
+            else { out[j++] = *q++; }
         } else {
             out[j++] = *q++;
         }

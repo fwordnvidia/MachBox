@@ -14,11 +14,14 @@
 #endif
 
 NSString *const MCUnifiedHUDToggleNotification = @"MCUnifiedHUDToggleNotification";
+NSString *const MCGameKeyboardToggleNotification = @"MCGameKeyboardToggleNotification";
+NSString *const MCGameKeyboardSetVisibleNotification = @"MCGameKeyboardSetVisibleNotification";
 
 @class MCUnifiedHUDViewController;
 
 @interface MCUnifiedHUDPassThroughWindow : UIWindow
 @property (nonatomic, weak, nullable) UIView *pillView;
+@property (nonatomic, weak, nullable) UIView *kbdPillView;
 @property (nonatomic) BOOL hudExpanded;
 @end
 
@@ -27,6 +30,9 @@ NSString *const MCUnifiedHUDToggleNotification = @"MCUnifiedHUDToggleNotificatio
     UIView *hit = [super hitTest:point withEvent:event];
     if (self.hudExpanded) return hit;
     if (self.pillView && hit && ([hit isEqual:self.pillView] || [hit isDescendantOfView:self.pillView])) {
+        return hit;
+    }
+    if (self.kbdPillView && hit && ([hit isEqual:self.kbdPillView] || [hit isDescendantOfView:self.kbdPillView])) {
         return hit;
     }
     return nil;
@@ -42,6 +48,7 @@ NSString *const MCUnifiedHUDToggleNotification = @"MCUnifiedHUDToggleNotificatio
 @property (nonatomic, copy) void (^onVisibilityChanged)(BOOL expanded);
 
 @property (nonatomic, strong) UIButton *pillButton;
+@property (nonatomic, strong) UIButton *kbdPillButton;
 @property (nonatomic, strong) UIView *backdropView;
 @property (nonatomic, strong) UIView *panelView;
 @property (nonatomic, strong) UILabel *metricsLabel;
@@ -51,6 +58,7 @@ NSString *const MCUnifiedHUDToggleNotification = @"MCUnifiedHUDToggleNotificatio
 @property (nonatomic, strong) UISwitch *hdrSwitch;
 @property (nonatomic, strong) UISegmentedControl *rcasSeg;
 @property (nonatomic, strong) UISwitch *hapticsSwitch;
+@property (nonatomic, strong) UIButton *keyboardPanelBtn;
 @property (nonatomic, strong) UIButton *snapshotBtn;
 @property (nonatomic, strong) UIButton *exitBtn;
 @property (nonatomic, strong) UILabel *toastLabel;
@@ -79,6 +87,19 @@ NSString *const MCUnifiedHUDToggleNotification = @"MCUnifiedHUDToggleNotificatio
     [pill addTarget:self action:@selector(toggleExpanded) forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:pill];
     self.pillButton = pill;
+
+    UIButton *kbdPill = [UIButton buttonWithType:UIButtonTypeSystem];
+    kbdPill.translatesAutoresizingMaskIntoConstraints = NO;
+    kbdPill.backgroundColor = [UIColor colorWithRed:0.06 green:0.08 blue:0.12 alpha:0.65];
+    kbdPill.layer.cornerRadius = 14;
+    kbdPill.layer.borderWidth = 1.0;
+    kbdPill.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.16].CGColor;
+    UIImageSymbolConfiguration *kbdCfg = [UIImageSymbolConfiguration configurationWithPointSize:12 weight:UIImageSymbolWeightSemibold];
+    [kbdPill setImage:[UIImage systemImageNamed:@"keyboard" withConfiguration:kbdCfg] forState:UIControlStateNormal];
+    kbdPill.tintColor = [UIColor colorWithWhite:0.95 alpha:0.92];
+    [kbdPill addTarget:self action:@selector(onTapKeyboardPill) forControlEvents:UIControlEventTouchUpInside];
+    [self.view addSubview:kbdPill];
+    self.kbdPillButton = kbdPill;
 
     // 2-finger downward swipe trigger from top edge
     UISwipeGestureRecognizer *swipe = [[UISwipeGestureRecognizer alloc] initWithTarget:self action:@selector(onTwoFingerSwipe:)];
@@ -182,7 +203,19 @@ NSString *const MCUnifiedHUDToggleNotification = @"MCUnifiedHUDToggleNotificatio
     [hapSw addTarget:self action:@selector(onHapticsChanged:) forControlEvents:UIControlEventValueChanged];
     [rootStack addArrangedSubview:[self rowLabeled:MCLoc(@"低频自适应音频触感", @"Adaptive Audio Haptics") control:hapSw]];
 
-    // Row 5: Save Vault quick snapshot + Clean Exit
+    // Row 5: On-screen keyboard toggle
+    UIButton *kbdPanelBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    kbdPanelBtn.backgroundColor = [UIColor colorWithRed:0.16 green:0.22 blue:0.32 alpha:1.0];
+    kbdPanelBtn.layer.cornerRadius = 12;
+    [kbdPanelBtn.heightAnchor constraintEqualToConstant:38].active = YES;
+    [kbdPanelBtn setTitle:MCLoc(@"弹出 / 收起 iPhone 键盘", @"Toggle iPhone Keyboard") forState:UIControlStateNormal];
+    [kbdPanelBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    kbdPanelBtn.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
+    [kbdPanelBtn addTarget:self action:@selector(onTapKeyboardFromPanel) forControlEvents:UIControlEventTouchUpInside];
+    self.keyboardPanelBtn = kbdPanelBtn;
+    [rootStack addArrangedSubview:kbdPanelBtn];
+
+    // Row 6: Save Vault quick snapshot + Clean Exit
     UIStackView *btnRow = [UIStackView new];
     btnRow.axis = UILayoutConstraintAxisHorizontal;
     btnRow.spacing = 10;
@@ -212,7 +245,7 @@ NSString *const MCUnifiedHUDToggleNotification = @"MCUnifiedHUDToggleNotificatio
     [btnRow addArrangedSubview:exitBtn];
     [rootStack addArrangedSubview:btnRow];
 
-    self.focusableRows = @[fpsSeg, thSw, hdrSw, rcasSeg, hapSw, snapBtn, exitBtn];
+    self.focusableRows = @[fpsSeg, thSw, hdrSw, rcasSeg, hapSw, kbdPanelBtn, snapBtn, exitBtn];
 
     UILabel *toast = [UILabel new];
     toast.translatesAutoresizingMaskIntoConstraints = NO;
@@ -231,6 +264,11 @@ NSString *const MCUnifiedHUDToggleNotification = @"MCUnifiedHUDToggleNotificatio
         [pill.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-14],
         [pill.widthAnchor constraintGreaterThanOrEqualToConstant:68],
         [pill.heightAnchor constraintEqualToConstant:28],
+
+        [kbdPill.centerYAnchor constraintEqualToAnchor:pill.centerYAnchor],
+        [kbdPill.trailingAnchor constraintEqualToAnchor:pill.leadingAnchor constant:-8],
+        [kbdPill.widthAnchor constraintEqualToConstant:36],
+        [kbdPill.heightAnchor constraintEqualToConstant:28],
 
         [backdrop.topAnchor constraintEqualToAnchor:self.view.topAnchor],
         [backdrop.leadingAnchor constraintEqualToAnchor:self.view.leadingAnchor],
@@ -432,6 +470,17 @@ NSString *const MCUnifiedHUDToggleNotification = @"MCUnifiedHUDToggleNotificatio
     });
 }
 
+- (void)onTapKeyboardPill {
+    [NSNotificationCenter.defaultCenter postNotificationName:MCGameKeyboardToggleNotification object:nil];
+}
+
+- (void)onTapKeyboardFromPanel {
+    [self collapseHUD];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [NSNotificationCenter.defaultCenter postNotificationName:MCGameKeyboardToggleNotification object:nil];
+    });
+}
+
 - (void)onTapCleanExit {
     MCCloudTriggerActiveGamePushIfNeeded("hudCleanExit");
     const char *home = getenv("HOME");
@@ -611,6 +660,15 @@ NSString *const MCUnifiedHUDToggleNotification = @"MCUnifiedHUDToggleNotificatio
                  workingDir:(NSString *)workingDir
                     modeStr:(NSString *)modeStr {
     dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.window) {
+            [self.comboPollTimer invalidate];
+            self.comboPollTimer = nil;
+            [self.hudVC.perfTimer invalidate];
+            self.hudVC.perfTimer = nil;
+            self.window.hidden = YES;
+            self.window = nil;
+            self.hudVC = nil;
+        }
         MCUnifiedHUDViewController *vc = [MCUnifiedHUDViewController new];
         vc.engineKind = engineKind;
         vc.gameId = gameId ?: @"game";
@@ -635,6 +693,7 @@ NSString *const MCUnifiedHUDToggleNotification = @"MCUnifiedHUDToggleNotificatio
         };
         [vc loadViewIfNeeded];
         win.pillView = vc.pillButton;
+        win.kbdPillView = vc.kbdPillButton;
 
         self.window = win;
         self.hudVC = vc;
@@ -645,5 +704,18 @@ NSString *const MCUnifiedHUDToggleNotification = @"MCUnifiedHUDToggleNotificatio
 - (void)showHUD { self.hudVC.expanded = YES; }
 - (void)hideHUD { self.hudVC.expanded = NO; }
 - (void)toggleHUD { [self.hudVC toggleExpanded]; }
+
+- (void)detachHUD {
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self.comboPollTimer invalidate];
+        self.comboPollTimer = nil;
+        [self.hudVC.perfTimer invalidate];
+        self.hudVC.perfTimer = nil;
+        self.window.hidden = YES;
+        [self.window resignKeyWindow];
+        self.window = nil;
+        self.hudVC = nil;
+    });
+}
 
 @end

@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """Build and sign the unified MacContainer.app shell with universal base shims."""
 import argparse
+from datetime import datetime, timezone
 import glob
 import json
 import os
@@ -54,6 +55,76 @@ def ensure_machbox_core_lib(simulator: bool) -> str:
     return lib_path
 
 
+def ensure_rppairing_lib():
+    """Return path to libmadeira_rppairing.a, building it if needed."""
+    lib_path = os.path.join(ROOT, "upstream", "madeira", "app", "Madeira", "libmadeira_rppairing.a")
+    if os.path.isfile(lib_path):
+        return lib_path
+    build_sh = os.path.join(ROOT, "upstream", "madeira", "build", "rppairing-ios", "build.sh")
+    if os.path.isfile(build_sh):
+        env = os.environ.copy()
+        env.setdefault("IPHONEOS_DEPLOYMENT_TARGET", "17.0")
+        run("bash", build_sh, env=env)
+        if os.path.isfile(lib_path):
+            return lib_path
+    return None
+
+
+def _parse_mobileprovision(path):
+    r = subprocess.run(["security", "cms", "-D", "-i", path], capture_output=True)
+    if r.returncode != 0 or not r.stdout:
+        return None
+    try:
+        return plistlib.loads(r.stdout)
+    except Exception:
+        return None
+
+
+def find_jit_helper_profile(team, bundle_id, explicit_path):
+    """Find a valid provisioning profile for <bundle_id>.jithelper (or team wildcard)."""
+    target_helper_bid = f"{bundle_id}.jithelper"
+    if explicit_path:
+        if not os.path.isfile(explicit_path):
+            sys.exit(f"FAILED: --jit-helper-profile not found: {explicit_path}")
+        prof = _parse_mobileprovision(explicit_path)
+        app_id = (prof or {}).get("Entitlements", {}).get("application-identifier", "")
+        if app_id.startswith(f"{team}.") and not app_id.endswith(".*"):
+            return explicit_path, app_id[len(team) + 1 :]
+        return explicit_path, target_helper_bid
+
+    prof_dirs = [
+        os.path.expanduser("~/Library/Developer/Xcode/UserData/Provisioning Profiles"),
+        os.path.expanduser("~/Library/MobileDevice/Provisioning Profiles"),
+    ]
+    exact_match = None
+    wildcard_match = None
+    now_utc = datetime.now(timezone.utc)
+    for d in prof_dirs:
+        if not os.path.isdir(d):
+            continue
+        for fn in sorted(os.listdir(d)):
+            if not fn.endswith(".mobileprovision"):
+                continue
+            p = os.path.join(d, fn)
+            prof = _parse_mobileprovision(p)
+            if not prof:
+                continue
+            exp = prof.get("ExpirationDate")
+            if isinstance(exp, datetime):
+                exp_utc = exp if exp.tzinfo else exp.replace(tzinfo=timezone.utc)
+                if exp_utc <= now_utc:
+                    continue
+            app_id = prof.get("Entitlements", {}).get("application-identifier", "")
+            if app_id == f"{team}.{target_helper_bid}":
+                exact_match = (p, target_helper_bid)
+                break
+            if app_id == f"{team}.*" and not wildcard_match:
+                wildcard_match = (p, target_helper_bid)
+        if exact_match:
+            break
+    return exact_match or wildcard_match or (None, None)
+
+
 def overrides(name):
     d = os.path.join(SHIM_DIR, "overrides")
     return sorted(os.path.join(d, f) for f in os.listdir(d)
@@ -86,6 +157,19 @@ def package_ipa(app_dir, ipa_path):
                     zf.writestr(zinfo, f.read())
 
 
+def _collect_nested_dylibs(out_app: str) -> list:
+    dylibs = []
+    for sub in ("d3d12", "gl", "vulkan", "x86_64-opengl"):
+        base = os.path.join(out_app, sub)
+        if not os.path.isdir(base):
+            continue
+        for root_dir, _, files in os.walk(base):
+            for fn in sorted(files):
+                if fn.endswith(".dylib"):
+                    dylibs.append(os.path.join(root_dir, fn))
+    return dylibs
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("out_app")
@@ -102,6 +186,7 @@ def main():
     ap.add_argument("--no-increased-memory-limit", action="store_true")
     ap.add_argument("--overflow-margin-mb", type=int, default=512)
     ap.add_argument("--madeira-prebuilt", default=None, help="Optional directory containing prebuilt libMadeiraEngine.dylib + Wine/FEX payload")
+    ap.add_argument("--jit-helper-profile", default=None, help="Optional .mobileprovision for PlugIns/MachBoxJITHelper.appex")
     a = ap.parse_args()
 
     if not a.version:
@@ -184,6 +269,9 @@ def main():
         print(f"base shim {name}: {len(syms)} exports")
 
     json.dump({"shims": exported}, open(os.path.join(out, "base_shims.json"), "w"), indent=2)
+    sdk_idx_src = os.path.join(HERE, "ios_sdk_index.txt.xz")
+    if os.path.isfile(sdk_idx_src):
+        shutil.copy2(sdk_idx_src, os.path.join(out, "ios_sdk_index.txt.xz"))
 
     # Pre-bundle native ARM64 engine hosts & offline Steam stub into MacContainer.app/Frameworks/
     run(
@@ -234,9 +322,14 @@ def main():
         os.path.join(ROOT, "LICENSE-THIRD-PARTY.md"),
         os.path.join(ROOT, "upstream", "madeira", "LICENSE-EXCEPTION.md"),
         os.path.join(ROOT, "upstream", "madeira", "THIRD-PARTY-NOTICES.md"),
+        os.path.join(ROOT, "upstream", "madeira", "app", "Madeira", "legal", "LICENSES-rppairing-crates.txt"),
     ):
         if os.path.isfile(lic_src):
             shutil.copy2(lic_src, os.path.join(licenses_dir, os.path.basename(lic_src)))
+
+    madeira_jit_js = os.path.join(ROOT, "upstream", "madeira", "app", "Madeira", "madeira-jit.js")
+    if os.path.isfile(madeira_jit_js):
+        shutil.copy2(madeira_jit_js, os.path.join(out, "madeira-jit.js"))
 
     madeira_info = build_madeira_engine.build_madeira_engine(
         out_dylib=os.path.join(fw_dir, "libMadeiraEngine.dylib"),
@@ -247,6 +340,90 @@ def main():
     )
     print(f"madeira engine ({madeira_info['mode']}): {madeira_info['output']}")
 
+    # Embed StikJIT.framework (on device / unsigned IPA) and compile PlugIns/MachBoxJITHelper.appex
+    stikjit_xcfw_ios = os.path.join(
+        ROOT, "upstream", "madeira", "app", "Frameworks", "StikJIT.xcframework", "ios-arm64"
+    )
+    stikjit_src_fw = os.path.join(stikjit_xcfw_ios, "StikJIT.framework")
+    if not a.simulator and os.path.isdir(stikjit_src_fw):
+        stikjit_dst_fw = os.path.join(fw_dir, "StikJIT.framework")
+        shutil.rmtree(stikjit_dst_fw, ignore_errors=True)
+        os.makedirs(stikjit_dst_fw, exist_ok=True)
+        for asset in ("StikJIT", "universal.js", "legacy.js"):
+            src_asset = os.path.join(stikjit_src_fw, asset)
+            if os.path.isfile(src_asset):
+                shutil.copy2(src_asset, os.path.join(stikjit_dst_fw, asset))
+        stik_plist = {
+            "CFBundleExecutable": "StikJIT",
+            "CFBundleIdentifier": f"{a.bundle_id}.StikJIT",
+            "CFBundleName": "StikJIT",
+            "CFBundlePackageType": "FMWK",
+            "CFBundleInfoDictionaryVersion": "6.0",
+            "CFBundleShortVersionString": "1.0",
+            "CFBundleVersion": "1",
+            "MinimumOSVersion": "17.4",
+            "CFBundleSupportedPlatforms": ["iPhoneOS"],
+        }
+        plistlib.dump(stik_plist, open(os.path.join(stikjit_dst_fw, "Info.plist"), "wb"))
+        print(f"embedded framework StikJIT.framework -> {stikjit_dst_fw}")
+
+    helper_src = os.path.join(CONTAINER_DIR, "jit_helper", "MachBoxJITHelper.swift")
+    helper_profile = None
+    helper_bid = f"{a.bundle_id}.jithelper"
+    embed_helper = False
+    if os.path.isfile(helper_src):
+        if a.simulator or a.unsigned:
+            embed_helper = True
+        else:
+            helper_profile, matched_bid = find_jit_helper_profile(a.team, a.bundle_id, a.jit_helper_profile)
+            if helper_profile and matched_bid:
+                helper_bid = matched_bid
+                embed_helper = True
+            else:
+                print(
+                    f"WARNING: no provisioning profile found for {a.bundle_id}.jithelper; "
+                    "skipping PlugIns/MachBoxJITHelper.appex (built-in StikJIT extension disabled in this signed build)"
+                )
+
+    appex_dir = None
+    if embed_helper:
+        appex_dir = os.path.join(out, "PlugIns", "MachBoxJITHelper.appex")
+        os.makedirs(appex_dir, exist_ok=True)
+        swift_target = "arm64-apple-ios17.4-simulator" if a.simulator else "arm64-apple-ios17.4"
+        swift_cmd = [
+            "xcrun", "-sdk", sdk_name, "swiftc",
+            "-O", "-target", swift_target,
+            "-application-extension",
+            "-framework", "Foundation",
+            "-Xlinker", "-e", "-Xlinker", "_NSExtensionMain",
+            "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../../Frameworks",
+        ]
+        if not a.simulator and os.path.isdir(stikjit_src_fw):
+            swift_cmd.extend(["-F", stikjit_xcfw_ios, "-framework", "StikJIT"])
+        swift_cmd.extend([helper_src, "-o", os.path.join(appex_dir, "MachBoxJITHelper")])
+        run(*swift_cmd)
+        helper_plist = {
+            "CFBundleExecutable": "MachBoxJITHelper",
+            "CFBundleIdentifier": helper_bid,
+            "CFBundleName": "MachBoxJITHelper",
+            "CFBundleDisplayName": "MachBoxJITHelper",
+            "CFBundlePackageType": "XPC!",
+            "CFBundleInfoDictionaryVersion": "6.0",
+            "CFBundleShortVersionString": a.version,
+            "CFBundleVersion": "22",
+            "MinimumOSVersion": "17.4",
+            "CFBundleSupportedPlatforms": ["iPhoneSimulator" if a.simulator else "iPhoneOS"],
+            "NSExtension": {
+                "NSExtensionPointIdentifier": "com.apple.ar.viewer",
+                "NSExtensionPrincipalClass": "MachBoxJITHelperHandler",
+            },
+            "XPCService": {
+                "_MultipleInstances": True,
+            },
+        }
+        plistlib.dump(helper_plist, open(os.path.join(appex_dir, "Info.plist"), "wb"))
+        print(f"built built-in JIT helper extension ({helper_bid}) -> {appex_dir}")
+
     cxx_alloc_o = os.path.join(tmp, "mc_cxx_alloc.o")
     run(
         "xcrun", "-sdk", sdk_name, "clang++", "-std=c++17", "-fobjc-arc", "-target", target_triple,
@@ -256,13 +433,52 @@ def main():
     )
 
     machbox_core_lib = ensure_machbox_core_lib(a.simulator)
+    rppairing_lib = None if a.simulator else ensure_rppairing_lib()
+    rppairing_inc = os.path.join(ROOT, "upstream", "madeira", "app", "Madeira")
+    has_rppairing = bool(rppairing_lib and os.path.isfile(os.path.join(rppairing_inc, "MadeiraRPPairing.h")))
+    rppairing_dylib = None
+    if has_rppairing:
+        rp_exports_path = os.path.join(tmp, "mc_rppairing_exports.txt")
+        with open(rp_exports_path, "w", encoding="utf-8") as ef:
+            ef.write("\n".join([
+                "_madeira_rppairing_new",
+                "_madeira_rppairing_port",
+                "_madeira_rppairing_service_name",
+                "_madeira_rppairing_txt_count",
+                "_madeira_rppairing_txt_key",
+                "_madeira_rppairing_txt_value",
+                "_madeira_rppairing_accept",
+                "_madeira_rppairing_cancel",
+                "_madeira_rppairing_free",
+                "_madeira_rppairing_bytes_free",
+                "_madeira_rppairing_string_free",
+                "",
+            ]))
+        rppairing_dylib = os.path.join(fw_dir, "libMadeiraRPPairing.dylib")
+        run(
+            "xcrun", "-sdk", sdk_name, "clang", "-target", target_triple,
+            "-dynamiclib", "-dead_strip",
+            "-install_name", "@rpath/libMadeiraRPPairing.dylib",
+            f"-Wl,-exported_symbols_list,{rp_exports_path}",
+            rppairing_lib,
+            "-framework", "Foundation",
+            "-framework", "Security",
+            "-framework", "CoreFoundation",
+            "-framework", "SystemConfiguration",
+            "-lresolv",
+            "-o", rppairing_dylib,
+        )
+        run("strip", "-x", rppairing_dylib)
+        print(f"built rppairing framework dylib -> {rppairing_dylib}")
 
     exe_path = os.path.join(out, "MacContainer")
-    run(
+    link_cmd = [
         "xcrun", "-sdk", sdk_name, "clang", "-fobjc-arc", "-target", target_triple,
         "-O2", "-Wall", "-Werror",
+        f"-DMACHBOX_HAS_RPPAIRING={1 if has_rppairing else 0}",
         "-I", CONTAINER_DIR,
         "-I", os.path.join(CONTAINER_DIR, "include"),
+        *(["-I", rppairing_inc] if has_rppairing else []),
         os.path.join(CONTAINER_DIR, "main.m"),
         os.path.join(CONTAINER_DIR, "cloud_saves.m"),
         os.path.join(CONTAINER_DIR, "lan_import.m"),
@@ -273,6 +489,8 @@ def main():
         os.path.join(CONTAINER_DIR, "ondevice_packager.m"),
         os.path.join(CONTAINER_DIR, "steam_store_ui.m"),
         os.path.join(CONTAINER_DIR, "shim_loader.m"),
+        os.path.join(CONTAINER_DIR, "builtin_jit.m"),
+        os.path.join(CONTAINER_DIR, "p2p_jit.m"),
         os.path.join(CONTAINER_DIR, "preflight_guard.m"),
         os.path.join(CONTAINER_DIR, "aot_optimizer.m"),
         os.path.join(CONTAINER_DIR, "thermal_guard.m"),
@@ -284,18 +502,21 @@ def main():
         os.path.join(CONTAINER_DIR, "selfsign.c"),
         cxx_alloc_o,
         machbox_core_lib,
+        *([rppairing_dylib] if rppairing_dylib else []),
         "-Wl,-export_dynamic",
         "-Wl,-rpath,@executable_path/Frameworks",
         "-lc++",
         "-lz",
         "-lSystem",
         "-lresolv",
-        "-framework", "Foundation", "-framework", "UIKit", "-framework", "CoreGraphics", "-framework", "Security",
+        "-framework", "Foundation", "-framework", "UIKit", "-framework", "CoreGraphics", "-framework", "Security", "-framework", "CFNetwork",
         "-framework", "UniformTypeIdentifiers", "-framework", "QuartzCore",
         "-framework", "AVFoundation", "-framework", "CoreImage",
+        "-framework", "UserNotifications", "-framework", "BackgroundTasks", "-framework", "Network",
         "-framework", "Metal", *([] if a.simulator else ["-framework", "MetalFX"]), "-framework", "GameController",
         "-o", exe_path,
-    )
+    ]
+    run(*link_cmd)
 
     plist = plistlib.load(open(os.path.join(SHIM_DIR, "Info-ios.plist"), "rb"))
     if a.iphone:
@@ -334,11 +555,23 @@ def main():
             "CFBundleURLName": a.bundle_id,
             "CFBundleURLSchemes": ["machbox"],
         }],
+        LSApplicationQueriesSchemes=[
+            "stikdebug",
+            "stikjit",
+            "wireguard",
+            "sing-box",
+            "singbox",
+            "localdevvpn",
+            "sidestore",
+            "altstore",
+        ],
         MCReleaseChannel=a.channel,
         MCUpdateRepo="fwordnvidia/MachBox",
         UIFileSharingEnabled=True,
         LSSupportsOpeningDocumentsInPlace=True,
-        NSLocalNetworkUsageDescription="Receive packed game bundles, signing certificates, and presets over your local network from the Companion app.",
+        NSBonjourServices=["_remotepairing-pairable-host._tcp", "_machbox-jit-peer._tcp"],
+        BGTaskSchedulerPermittedIdentifiers=[f"{a.bundle_id}.pairing.*"],
+        NSLocalNetworkUsageDescription="用于从 Companion 桌面伴侣接收游戏包与签名证书、iOS 27 本机免电脑 JIT 配对，以及双机局域网互助开启 JIT。",
         NSBluetoothAlwaysUsageDescription="连接 Nintendo Switch 2 Joy-Con 2 与 Pro 2 蓝牙手柄（支持单只横握、双只自动拼对、HD 震动与贴桌光学鼠标）。",
         UIBackgroundModes=["bluetooth-central", "audio"],
         LSSupportsGameMode=True,
@@ -360,6 +593,10 @@ def main():
     if a.simulator:
         for f in sorted(os.listdir(fw_dir)):
             run("codesign", "-f", "-s", "-", os.path.join(fw_dir, f))
+        for d in _collect_nested_dylibs(out):
+            run("codesign", "-f", "-s", "-", d)
+        if appex_dir:
+            run("codesign", "-f", "-s", "-", appex_dir)
         run("codesign", "-f", "-s", "-", out)
         print(f"built simulator (ad-hoc) {out}")
     elif a.unsigned:
@@ -373,6 +610,16 @@ def main():
         plistlib.dump(ents, open(ent_path, "wb"))
         for f in sorted(os.listdir(fw_dir)):
             run("codesign", "-f", "-s", "-", os.path.join(fw_dir, f))
+        for d in _collect_nested_dylibs(out):
+            run("codesign", "-f", "-s", "-", d)
+        if appex_dir:
+            helper_ent_path = os.path.join(tmp, "mc_helper_entitlements.plist")
+            helper_ents = {
+                "application-identifier": f"UNSIGNED.{helper_bid}",
+                "get-task-allow": True,
+            }
+            plistlib.dump(helper_ents, open(helper_ent_path, "wb"))
+            run("codesign", "-f", "-s", "-", "--entitlements", helper_ent_path, appex_dir)
         run("codesign", "-f", "-s", "-", "--entitlements", ent_path, out)
         print(f"built unsigned (ad-hoc) {out}")
     else:
@@ -396,6 +643,19 @@ def main():
 
         for f in sorted(os.listdir(fw_dir)):
             run("codesign", "-f", "-s", a.identity, os.path.join(fw_dir, f))
+        for d in _collect_nested_dylibs(out):
+            run("codesign", "-f", "-s", a.identity, d)
+        if appex_dir and helper_profile:
+            shutil.copy(helper_profile, os.path.join(appex_dir, "embedded.mobileprovision"))
+            helper_ent_path = os.path.join(tmp, "mc_helper_entitlements.plist")
+            helper_ents = {
+                "application-identifier": f"{a.team}.{helper_bid}",
+                "com.apple.developer.team-identifier": a.team,
+                "get-task-allow": True,
+                "keychain-access-groups": [f"{a.team}.*"],
+            }
+            plistlib.dump(helper_ents, open(helper_ent_path, "wb"))
+            run("codesign", "-f", "-s", a.identity, "--entitlements", helper_ent_path, appex_dir)
         run("codesign", "-f", "-s", a.identity, "--entitlements", ent_path, out)
         print(f"built and signed {out}")
 

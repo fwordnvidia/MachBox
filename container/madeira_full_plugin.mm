@@ -1,0 +1,775 @@
+// SPDX-License-Identifier: GPL-3.0-or-later WITH MachBox-Linking-Runtime-Exception
+#import "include/madeira_bridge.h"
+
+#import <Foundation/Foundation.h>
+#import <QuartzCore/QuartzCore.h>
+#import <dlfcn.h>
+#import <mach/mach.h>
+#import <pthread.h>
+#import <stdbool.h>
+#import <stdint.h>
+#import <stdio.h>
+#import <stdlib.h>
+#import <string.h>
+#import <sys/mman.h>
+#import <unistd.h>
+
+#import "FEXBridge.h"
+#ifdef __cplusplus
+extern "C" {
+#endif
+#import "IOSDisplayShim.h"
+#ifdef __cplusplus
+}
+#endif
+#import "JITAllocator.h"
+#import "WineProcessBridge.h"
+#import "WineServerBridge.h"
+#import "Winios/Winios.h"
+#import "madeira_text_input.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#import "Winios/WiniosCursor.h"
+
+typedef struct {
+    uint32_t cbSize;
+    uint32_t flags;
+    void *hwndActive;
+    void *hwndFocus;
+    void *hwndCapture;
+    void *hwndMenuOwner;
+    void *hwndMoveSize;
+    void *hwndCaret;
+    int32_t rcCaret[4];
+} MBWineGuiThreadInfo;
+
+typedef struct {
+    uint16_t Length;
+    uint16_t MaximumLength;
+    uint16_t *Buffer;
+} MBWineUnicodeString;
+
+int32_t NtUserGetGUIThreadInfo(uint32_t id, MBWineGuiThreadInfo *info);
+int32_t NtUserGetClassName(void *hwnd, int32_t real, MBWineUnicodeString *name);
+
+void wine_log_set_file(const char *path);
+uint64_t madeira_frame_count(void);
+
+extern "C" uint64_t machbox_madeira_frame_count(void) {
+    return madeira_frame_count();
+}
+
+int winios_mouse_routing_enabled(void) {
+    return 0;
+}
+
+void wine_ui_log(const char *message) {
+    if (message && message[0]) {
+        NSLog(@"[MadeiraWine] %s", message);
+    }
+}
+
+#ifdef __cplusplus
+}
+#endif
+
+static bool g_early_pool_released = false;
+static bool g_jit_pool_ready = false;
+static void *g_pool_rx = NULL;
+static void *g_pool_rw = NULL;
+static size_t g_pool_size = 0;
+static void *g_fallback_probe = NULL;
+static size_t g_fallback_probe_len = 0;
+
+static pthread_mutex_t g_text_cb_lock = PTHREAD_MUTEX_INITIALIZER;
+static MachBoxMadeiraTextInputCallback g_text_input_cb = NULL;
+static void *g_text_input_ctx = NULL;
+static int g_in_text_probe = 0;
+static unsigned int g_last_cursor_serial = 0;
+static bool g_cursor_is_ibeam = false;
+static bool g_last_text_active = false;
+static double g_last_probe_time = 0.0;
+static double g_last_retrigger_time = 0.0;
+static double g_last_touch_up_time = -10.0;
+static int32_t g_last_touch_x = 0;
+static int32_t g_last_touch_y = 0;
+static uint32_t g_cursor_bgra_buf[WINIOS_CURSOR_MAX * WINIOS_CURSOR_MAX];
+
+static void mc_madeira_cursor_notify(void) {
+    if (__atomic_exchange_n(&g_in_text_probe, 1, __ATOMIC_ACQ_REL) != 0) {
+        return;
+    }
+
+    struct winios_direct_cursor_state st;
+    memset(&st, 0, sizeof(st));
+    winios_direct_cursor_get(&st);
+
+    if (wine_process_is_running() == 0) {
+        __atomic_store_n(&g_in_text_probe, 0, __ATOMIC_RELEASE);
+        return;
+    }
+
+    double now = CACurrentMediaTime();
+    double touchTime = g_last_touch_up_time;
+    double dtTap = now - touchTime;
+    bool serialChanged = (st.image_serial != 0 && st.image_serial != g_last_cursor_serial);
+    if (!serialChanged && !(dtTap >= 0.0 && dtTap < 0.45) && (now - g_last_probe_time) < 0.08) {
+        __atomic_store_n(&g_in_text_probe, 0, __ATOMIC_RELEASE);
+        return;
+    }
+    g_last_probe_time = now;
+
+    if (serialChanged) {
+        struct winios_direct_cursor_state img;
+        memset(&img, 0, sizeof(img));
+        unsigned int copied = winios_direct_cursor_copy_image(g_cursor_bgra_buf, sizeof(g_cursor_bgra_buf), &img);
+        if (copied != 0) {
+            g_cursor_is_ibeam = mc_is_ibeam_cursor_bgra(g_cursor_bgra_buf, img.w, img.h, img.hot_x, img.hot_y);
+            g_last_cursor_serial = copied;
+        }
+    }
+
+    MBWineGuiThreadInfo gui;
+    memset(&gui, 0, sizeof(gui));
+    gui.cbSize = sizeof(gui);
+    bool haveGui = (NtUserGetGUIThreadInfo(0, &gui) != 0);
+    bool hasCaret = haveGui && ((gui.hwndCaret != NULL) || ((gui.flags & 0x1u) != 0));
+    bool isEditClass = false;
+
+    if (haveGui && gui.hwndFocus != NULL) {
+        uint16_t wbuf[64];
+        memset(wbuf, 0, sizeof(wbuf));
+        MBWineUnicodeString ustr;
+        ustr.Length = 0;
+        ustr.MaximumLength = (uint16_t)sizeof(wbuf);
+        ustr.Buffer = wbuf;
+        int32_t nchars = NtUserGetClassName(gui.hwndFocus, 0, &ustr);
+        if (nchars > 0) {
+            if (nchars > 63) nchars = 63;
+            char cls[64];
+            for (int32_t i = 0; i < nchars; i++) {
+                uint16_t ch = wbuf[i];
+                cls[i] = (ch > 0 && ch < 0x80) ? (char)ch : '?';
+            }
+            cls[nchars] = '\0';
+            isEditClass = mc_is_win32_text_input_class(cls);
+        }
+    }
+
+    bool active = hasCaret || isEditClass || (g_cursor_is_ibeam && dtTap >= 0.0 && dtTap < 0.9);
+    const char *reason = hasCaret ? "win32_caret" : (isEditClass ? "win32_edit" : (active ? "ibeam_cursor" : "none"));
+    bool changed = (active != g_last_text_active);
+    bool retrigger = (active && dtTap >= 0.0 && dtTap < 0.45 && (now - g_last_retrigger_time) > 0.6);
+
+    if (changed || retrigger) {
+        g_last_text_active = active;
+        if (retrigger) g_last_retrigger_time = now;
+
+        MachBoxMadeiraTextInputCallback cb = NULL;
+        void *ctx = NULL;
+        pthread_mutex_lock(&g_text_cb_lock);
+        cb = g_text_input_cb;
+        ctx = g_text_input_ctx;
+        pthread_mutex_unlock(&g_text_cb_lock);
+
+        if (cb) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                cb(active, reason, ctx);
+            });
+        }
+    }
+
+    __atomic_store_n(&g_in_text_probe, 0, __ATOMIC_RELEASE);
+}
+
+static void write_err(char *buf, size_t len, const char *msg) {
+    if (!buf || len == 0 || !msg) return;
+    snprintf(buf, len, "%s", msg);
+}
+
+static bool is_all_digits(const char *s) {
+    if (!s || !s[0]) return false;
+    for (const char *p = s; *p; p++) {
+        if (*p < '0' || *p > '9') return false;
+    }
+    return true;
+}
+
+static bool is_pe64_executable(const char *path) {
+    if (!path || !path[0]) return false;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return false;
+    uint8_t dos[0x40];
+    if (fread(dos, 1, sizeof(dos), fp) != sizeof(dos) || dos[0] != 'M' || dos[1] != 'Z') {
+        fclose(fp);
+        return false;
+    }
+    uint32_t pe_off = (uint32_t)dos[0x3c] | ((uint32_t)dos[0x3d] << 8) |
+                      ((uint32_t)dos[0x3e] << 16) | ((uint32_t)dos[0x3f] << 24);
+    if (fseeko(fp, (off_t)pe_off, SEEK_SET) != 0) {
+        fclose(fp);
+        return false;
+    }
+    uint8_t pe_hdr[6];
+    if (fread(pe_hdr, 1, sizeof(pe_hdr), fp) != sizeof(pe_hdr)) {
+        fclose(fp);
+        return false;
+    }
+    fclose(fp);
+    if (pe_hdr[0] != 'P' || pe_hdr[1] != 'E' || pe_hdr[2] != 0 || pe_hdr[3] != 0) {
+        return false;
+    }
+    uint16_t machine = (uint16_t)pe_hdr[4] | ((uint16_t)pe_hdr[5] << 8);
+    return machine == 0x8664;
+}
+
+static bool overlaps_exe_window(vm_address_t base, vm_address_t len) {
+    const vm_address_t winBase = 0x140000000ULL;
+    const vm_address_t winSize = 0x8000000ULL;
+    return base < (winBase + winSize) && (base + len) > winBase;
+}
+
+static bool ensure_jit_pool(bool low_mem, char *err_buf, size_t err_buf_len) {
+    if (g_jit_pool_ready && g_pool_rx && g_pool_rw && g_pool_size > 0) {
+        return true;
+    }
+
+    if (!jit_check_debugged()) {
+        write_err(err_buf, err_buf_len,
+                  "JIT not active (CS_DEBUGGED == 0); attach StikDebug or wireless debugger before launching Madeira x86 games.");
+        return false;
+    }
+
+    jit_arm_trap_fallback();
+
+    const vm_address_t exeWinBase = 0x140000000ULL;
+    const vm_address_t exeWinSize = 0x8000000ULL;
+    bool windowHeld = (madeira_early_window_base == exeWinBase && madeira_early_window_size == exeWinSize);
+    if (!windowHeld) {
+        vm_address_t winAddr = exeWinBase;
+        if (vm_allocate(mach_task_self(), &winAddr, (vm_size_t)exeWinSize, 0 /* VM_FLAGS_FIXED */) == KERN_SUCCESS &&
+            winAddr == exeWinBase) {
+            vm_protect(mach_task_self(), winAddr, (vm_size_t)exeWinSize, 0, VM_PROT_NONE);
+            windowHeld = true;
+        }
+    }
+    if (windowHeld) {
+        char winStr[64];
+        snprintf(winStr, sizeof(winStr), "%lx:%lx", (unsigned long)exeWinBase, (unsigned long)exeWinSize);
+        setenv("WINE_IOS_EXE_WINDOW", winStr, 1);
+    }
+
+    vm_address_t earlyPoolBase = (vm_address_t)madeira_early_pool_base;
+    vm_size_t earlyPoolSize = (vm_size_t)madeira_early_pool_size;
+    if (earlyPoolBase != 0 && !g_early_pool_released) {
+        vm_deallocate(mach_task_self(), earlyPoolBase, earlyPoolSize);
+        g_early_pool_released = true;
+    }
+
+    const vm_address_t goodLow = 0x119000000ULL;
+    // Pin any free gaps below 0x119000000 so first-fit debugger allocation lands >= goodLow.
+    {
+        const vm_size_t pinChunk = 16ULL << 20;
+        int pinned = 0;
+        for (int i = 0; i < 32; i++) {
+            vm_address_t paddr = 0;
+            if (vm_allocate(mach_task_self(), &paddr, pinChunk, VM_FLAGS_ANYWHERE) != KERN_SUCCESS) {
+                break;
+            }
+            if (paddr >= goodLow) {
+                vm_deallocate(mach_task_self(), paddr, pinChunk);
+                break;
+            }
+            vm_protect(mach_task_self(), paddr, pinChunk, FALSE, VM_PROT_NONE);
+            pinned++;
+            if (paddr + pinChunk >= goodLow) {
+                break;
+            }
+        }
+        if (pinned > 0) {
+            NSLog(@"[Madeira] Pinned %d x 16MB chunks below 0x119000000", pinned);
+        }
+    }
+    const vm_address_t guestLo = 0x7000000000ULL;
+    const vm_address_t guestHi = 0x8000000000ULL;
+
+    typedef struct {
+        vm_address_t base;
+        vm_address_t size;
+    } VAHole;
+    VAHole holes[256];
+    size_t holeCount = 0;
+
+    vm_address_t scanAddr = goodLow;
+    vm_address_t prevEnd = goodLow;
+    vm_address_t maxHole = 0;
+    bool aboveFits = false;
+
+    while (scanAddr < guestLo) {
+        vm_size_t rsize = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj = MACH_PORT_NULL;
+        kern_return_t kr = vm_region_64(mach_task_self(), &scanAddr, &rsize,
+                                        VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj);
+        if (obj != MACH_PORT_NULL) {
+            mach_port_deallocate(mach_task_self(), obj);
+        }
+        if (kr != KERN_SUCCESS) {
+            vm_address_t endGap = guestLo - prevEnd;
+            if (endGap >= (64ULL << 20) && holeCount < 256) {
+                holes[holeCount++] = (VAHole){prevEnd, endGap};
+                if (endGap > maxHole) maxHole = endGap;
+            }
+            break;
+        }
+        if (scanAddr > prevEnd) {
+            vm_address_t gap = (scanAddr < guestLo ? scanAddr : guestLo) - prevEnd;
+            if (gap >= (64ULL << 20) && holeCount < 256) {
+                holes[holeCount++] = (VAHole){prevEnd, gap};
+                if (gap > maxHole) maxHole = gap;
+            }
+        }
+        if (rsize == 0) break;
+        prevEnd = scanAddr + rsize;
+        scanAddr = prevEnd;
+    }
+
+    size_t desiredMax = low_mem ? (256ULL << 20) : (512ULL << 20);
+    const char *poolMbEnv = getenv("MADEIRA_JIT_POOL_MB");
+    if (poolMbEnv && poolMbEnv[0]) {
+        long mb = strtol(poolMbEnv, NULL, 10);
+        if (mb >= 64 && mb <= 512) {
+            desiredMax = ((size_t)mb) << 20;
+        }
+    }
+    size_t poolSize = desiredMax;
+    if (maxHole > 0) {
+        vm_address_t alignedHole = (maxHole / (16ULL << 20)) * (16ULL << 20);
+        if (alignedHole >= (64ULL << 20) && alignedHole < poolSize) {
+            poolSize = (size_t)alignedHole;
+        }
+    }
+
+    size_t candidates[4] = {
+        poolSize,
+        poolSize > (256ULL << 20) ? (256ULL << 20) : (128ULL << 20),
+        (128ULL << 20),
+        (64ULL << 20),
+    };
+
+    void *rxPtr = NULL;
+    size_t chosenSize = 0;
+
+    for (size_t c = 0; c < 4 && !rxPtr; c++) {
+        size_t reqSize = candidates[c];
+        if (reqSize == 0) continue;
+        if (c > 0 && reqSize == candidates[c - 1]) continue;
+
+        aboveFits = false;
+        for (size_t i = 0; i < holeCount; i++) {
+            if ((holes[i].base + holes[i].size) > earlyPoolBase && holes[i].size >= reqSize) {
+                aboveFits = true;
+                break;
+            }
+        }
+
+        VAHole plugs[128];
+        size_t plugCount = 0;
+        if (earlyPoolBase != 0 && windowHeld && aboveFits) {
+            for (size_t i = 0; i < holeCount && plugCount < 128; i++) {
+                if ((holes[i].base + holes[i].size) <= earlyPoolBase && holes[i].size >= reqSize) {
+                    vm_address_t a = holes[i].base;
+                    if (vm_allocate(mach_task_self(), &a, (vm_size_t)holes[i].size, 0 /* FIXED */) == KERN_SUCCESS &&
+                        a == holes[i].base) {
+                        plugs[plugCount++] = holes[i];
+                    } else if (a != holes[i].base) {
+                        vm_deallocate(mach_task_self(), a, (vm_size_t)holes[i].size);
+                    }
+                }
+            }
+        }
+
+        for (int attempt = 0; attempt < 3; attempt++) {
+            void *p = jit26_prepare_region(NULL, reqSize);
+            if (!p) break;
+            vm_address_t a = (vm_address_t)p;
+            bool inGuestWindow = (a + reqSize) > guestLo && a < guestHi;
+            bool hitsExe = overlaps_exe_window(a, reqSize);
+            if (a >= goodLow && !inGuestWindow && !hitsExe) {
+                rxPtr = p;
+                chosenSize = reqSize;
+                break;
+            }
+            vm_deallocate(mach_task_self(), a, (vm_size_t)reqSize);
+        }
+
+        for (size_t i = 0; i < plugCount; i++) {
+            vm_deallocate(mach_task_self(), plugs[i].base, (vm_size_t)plugs[i].size);
+        }
+    }
+
+    if (!rxPtr || chosenSize == 0) {
+        write_err(err_buf, err_buf_len,
+                  "Failed to allocate TXM dual-mapped JIT pool in valid virtual address window.");
+        return false;
+    }
+
+    vm_address_t rwAddr = 0;
+    vm_prot_t curProt = 0, maxProt = 0;
+    kern_return_t kr = vm_remap(mach_task_self(), &rwAddr, (vm_size_t)chosenSize, 0,
+                                VM_FLAGS_ANYWHERE, mach_task_self(),
+                                (vm_address_t)rxPtr, FALSE, &curProt, &maxProt, VM_INHERIT_NONE);
+    if (kr != KERN_SUCCESS) {
+        vm_deallocate(mach_task_self(), (vm_address_t)rxPtr, (vm_size_t)chosenSize);
+        write_err(err_buf, err_buf_len, "vm_remap RW mirror for JIT pool failed");
+        return false;
+    }
+    kr = vm_protect(mach_task_self(), rwAddr, (vm_size_t)chosenSize, FALSE, VM_PROT_READ | VM_PROT_WRITE);
+    if (kr != KERN_SUCCESS) {
+        vm_deallocate(mach_task_self(), rwAddr, (vm_size_t)chosenSize);
+        vm_deallocate(mach_task_self(), (vm_address_t)rxPtr, (vm_size_t)chosenSize);
+        write_err(err_buf, err_buf_len, "vm_protect RW mirror for JIT pool failed");
+        return false;
+    }
+
+    (void)jit_make_region_no_footprint((void *)rwAddr, chosenSize, "pool-RW-alias");
+
+    char buf[64];
+    snprintf(buf, sizeof(buf), "%lx", (unsigned long)(uintptr_t)rxPtr);
+    setenv("WINE_IOS_JIT_RX", buf, 1);
+    snprintf(buf, sizeof(buf), "%lx", (unsigned long)rwAddr);
+    setenv("WINE_IOS_JIT_RW", buf, 1);
+    snprintf(buf, sizeof(buf), "%lx", (unsigned long)chosenSize);
+    setenv("WINE_IOS_JIT_SIZE", buf, 1);
+    unsetenv("WINE_IOS_JIT_HOLE");
+    unsetenv("WINE_IOS_JIT_HOLE2");
+    unsetenv("WINE_IOS_JIT_TAIL_REGION");
+
+    g_pool_rx = rxPtr;
+    g_pool_rw = (void *)rwAddr;
+    g_pool_size = chosenSize;
+    g_jit_pool_ready = true;
+
+    NSLog(@"[Madeira] TXM JIT pool ready: RX=%p RW=%p size=%zu MB",
+          g_pool_rx, g_pool_rw, g_pool_size >> 20);
+
+    // Detach early while VM map is small (avoid StikDebug CPU-budget stall).
+    jit26_detach();
+    setenv("MADEIRA_DETACHED", "1", 1);
+
+    return true;
+}
+
+uint32_t machbox_madeira_abi_version(void) {
+    return MACHBOX_MADEIRA_ABI_VERSION;
+}
+
+bool machbox_madeira_is_full_runtime(void) {
+    return true;
+}
+
+int32_t machbox_madeira_reserve_early_va(uint64_t *reserved_bytes_out,
+                                         char *err_buf,
+                                         size_t err_buf_len) {
+    if (reserved_bytes_out) *reserved_bytes_out = 0;
+
+    if (madeira_early_window_base != 0 && madeira_early_window_size != 0) {
+        char winStr[64];
+        snprintf(winStr, sizeof(winStr), "%lx:%lx",
+                 madeira_early_window_base, madeira_early_window_size);
+        setenv("WINE_IOS_EXE_WINDOW", winStr, 1);
+    }
+
+    uint64_t total = (uint64_t)madeira_early_window_size + (uint64_t)madeira_early_pool_size;
+    if (total > 0) {
+        if (reserved_bytes_out) *reserved_bytes_out = total;
+        if (err_buf && err_buf_len > 0) err_buf[0] = '\0';
+        return MACHBOX_MADEIRA_OK;
+    }
+
+    if (g_fallback_probe && g_fallback_probe_len > 0) {
+        munmap(g_fallback_probe, g_fallback_probe_len);
+        g_fallback_probe = NULL;
+        g_fallback_probe_len = 0;
+    }
+    const size_t fallbackSz = (size_t)16ULL * 1024ULL * 1024ULL;
+    void *p = mmap(NULL, fallbackSz, PROT_NONE, MAP_ANON | MAP_PRIVATE, -1, 0);
+    if (p != MAP_FAILED) {
+        g_fallback_probe = p;
+        g_fallback_probe_len = fallbackSz;
+        if (reserved_bytes_out) *reserved_bytes_out = (uint64_t)fallbackSz;
+        if (err_buf && err_buf_len > 0) err_buf[0] = '\0';
+        return MACHBOX_MADEIRA_OK;
+    }
+
+    write_err(err_buf, err_buf_len, "Early VA reservation failed in Madeira runtime");
+    return MACHBOX_MADEIRA_ERR_VA_RESERVE;
+}
+
+void machbox_madeira_set_metal_layer(void *ca_metal_layer) {
+    if (!ca_metal_layer) return;
+    CAMetalLayer *layer = (__bridge CAMetalLayer *)ca_metal_layer;
+    madeira_display_set_layer(layer);
+}
+
+void machbox_madeira_set_screen_size(int32_t width, int32_t height) {
+    if (width <= 0 || height <= 0) return;
+    char wbuf[16], hbuf[16];
+    snprintf(wbuf, sizeof(wbuf), "%d", width);
+    snprintf(hbuf, sizeof(hbuf), "%d", height);
+    setenv("MADEIRA_SCREEN_W", wbuf, 1);
+    setenv("MADEIRA_SCREEN_H", hbuf, 1);
+    winios_display_mode_changed(width, height);
+}
+
+void machbox_madeira_touch_event(int32_t kind, int32_t x, int32_t y) {
+    g_last_touch_x = x;
+    g_last_touch_y = y;
+    if (kind == 0) {
+        winios_post_touch_down(x, y);
+    } else if (kind == 1) {
+        winios_post_touch_move(x, y);
+    } else if (kind == 2) {
+        winios_post_touch_up(x, y);
+        g_last_touch_up_time = CACurrentMediaTime();
+        int32_t tapX = x;
+        int32_t tapY = y;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.14 * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            if (wine_process_is_running() != 0) {
+                winios_pointer(tapX, tapY, 0x8001u /* MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE */, 0);
+            }
+        });
+    }
+}
+
+void machbox_madeira_key_event(int32_t vk, bool down) {
+    winios_post_key(vk, down ? 1 : 0);
+}
+
+void machbox_madeira_text_event(const char *utf8_text) {
+    if (!utf8_text || !utf8_text[0]) return;
+    @autoreleasepool {
+        NSString *str = [NSString stringWithUTF8String:utf8_text];
+        if (!str.length) return;
+        NSUInteger maxBytes = str.length * 4;
+        uint32_t *cps = (uint32_t *)malloc(maxBytes);
+        if (!cps) return;
+        NSUInteger usedBytes = 0;
+        if ([str getBytes:cps
+                maxLength:maxBytes
+               usedLength:&usedBytes
+                 encoding:NSUTF32LittleEndianStringEncoding
+                  options:0
+                    range:NSMakeRange(0, str.length)
+           remainingRange:NULL]) {
+            NSUInteger count = usedBytes / 4;
+            for (NSUInteger i = 0; i < count; i++) {
+                uint32_t cp = cps[i];
+                uint16_t vk = 0;
+                bool shift = false;
+                if (cp == '\n' || cp == '\r' || cp == '\t' || cp == '\b' || cp == 0x7F || cp == 0x1B) {
+                    if (mc_ascii_to_win_vk(cp, &vk, &shift)) {
+                        winios_post_key(vk, 1);
+                        winios_post_key(vk, 0);
+                    }
+                } else if (cp <= 0x7E && mc_ascii_to_win_vk(cp, &vk, &shift)) {
+                    if (winios_try_post_text(cp, vk, shift ? 1 : 0, 4) == 0) {
+                        if (shift) winios_post_key(0x10, 1);
+                        winios_post_key(vk, 1);
+                        winios_post_key(vk, 0);
+                        if (shift) winios_post_key(0x10, 0);
+                    }
+                } else if (cp >= 0x20) {
+                    winios_try_post_text(cp, 0, 0, 4);
+                }
+            }
+        }
+        free(cps);
+    }
+}
+
+void machbox_madeira_set_text_input_callback(MachBoxMadeiraTextInputCallback cb, void *ctx) {
+    pthread_mutex_lock(&g_text_cb_lock);
+    g_text_input_cb = cb;
+    g_text_input_ctx = ctx;
+    pthread_mutex_unlock(&g_text_cb_lock);
+}
+
+bool machbox_madeira_is_running(void) {
+    return wine_process_is_running() != 0;
+}
+
+int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
+                                    char *err_buf,
+                                    size_t err_buf_len) {
+    if (!cfg || cfg->struct_size < sizeof(MachBoxMadeiraLaunchConfig) ||
+        !cfg->exe_path || cfg->exe_path[0] == '\0' ||
+        !cfg->wine_prefix_dir || cfg->wine_prefix_dir[0] == '\0') {
+        write_err(err_buf, err_buf_len, "Invalid Madeira launch config: missing exe_path or wine_prefix_dir");
+        return MACHBOX_MADEIRA_ERR_LAUNCH_FAILED;
+    }
+
+    if (access(cfg->exe_path, F_OK) != 0) {
+        write_err(err_buf, err_buf_len, "Target Windows executable does not exist on disk");
+        return MACHBOX_MADEIRA_ERR_LAUNCH_FAILED;
+    }
+
+    if (!jit_check_debugged()) {
+        write_err(err_buf, err_buf_len,
+                  "JIT not active (CS_DEBUGGED == 0); attach StikDebug or wireless debugger before launching Madeira x86 games.");
+        return MACHBOX_MADEIRA_ERR_JIT_MISSING;
+    }
+
+    @autoreleasepool {
+        NSFileManager *fm = [NSFileManager defaultManager];
+        NSString *exePath = [[NSString stringWithUTF8String:cfg->exe_path] stringByStandardizingPath];
+        NSString *workDir = (cfg->working_dir && cfg->working_dir[0])
+            ? [[NSString stringWithUTF8String:cfg->working_dir] stringByStandardizingPath]
+            : [exePath stringByDeletingLastPathComponent];
+        NSString *prefixDir = [[NSString stringWithUTF8String:cfg->wine_prefix_dir] stringByStandardizingPath];
+
+        NSError *dirErr = nil;
+        if (![fm createDirectoryAtPath:prefixDir withIntermediateDirectories:YES attributes:nil error:&dirErr]) {
+            write_err(err_buf, err_buf_len, dirErr.localizedDescription.UTF8String);
+            return MACHBOX_MADEIRA_ERR_LAUNCH_FAILED;
+        }
+
+        setenv("MADEIRA_NLS_EXTRA", "1", 1);
+        if (cfg->shift_jis_locale) {
+            setenv("MADEIRA_JAPANESE", "1", 1);
+        } else {
+            unsetenv("MADEIRA_JAPANESE");
+            unsetenv("LC_ALL");
+        }
+
+        // Seed bundled Wine prefix template before configuring game symlink & launching wineserver.
+        madeira_seed_prefix_if_needed(prefixDir.fileSystemRepresentation);
+
+        // Allocate TXM dual-mapped JIT pool & detach debugger early.
+        if (!ensure_jit_pool(cfg->low_memory_mode, err_buf, err_buf_len)) {
+            return MACHBOX_MADEIRA_ERR_JIT_MISSING;
+        }
+
+        // Map game folder into drive_c/MachBoxGame so Windows paths resolve cleanly.
+        NSString *driveC = [prefixDir stringByAppendingPathComponent:@"drive_c"];
+        [fm createDirectoryAtPath:driveC withIntermediateDirectories:YES attributes:nil error:nil];
+        NSString *gameLink = [driveC stringByAppendingPathComponent:@"MachBoxGame"];
+        [fm removeItemAtPath:gameLink error:nil];
+        NSError *linkErr = nil;
+        if (![fm createSymbolicLinkAtPath:gameLink withDestinationPath:workDir error:&linkErr]) {
+            write_err(err_buf, err_buf_len, linkErr.localizedDescription.UTF8String);
+            return MACHBOX_MADEIRA_ERR_LAUNCH_FAILED;
+        }
+
+        NSString *relExe = nil;
+        NSString *workSlash = [workDir hasSuffix:@"/"] ? workDir : [workDir stringByAppendingString:@"/"];
+        if ([exePath hasPrefix:workSlash]) {
+            relExe = [exePath substringFromIndex:workSlash.length];
+        } else {
+            relExe = [exePath lastPathComponent];
+        }
+        NSString *winRelExe = [relExe stringByReplacingOccurrencesOfString:@"/" withString:@"\\"];
+        NSString *winExePath = [NSString stringWithFormat:@"C:\\MachBoxGame\\%@", winRelExe];
+        NSRange lastBackslash = [winExePath rangeOfString:@"\\" options:NSBackwardsSearch];
+        NSString *winExeDir = (lastBackslash.location != NSNotFound)
+            ? [winExePath substringToIndex:lastBackslash.location]
+            : @"C:\\MachBoxGame";
+
+        setenv("MADEIRA_EXE", winExePath.UTF8String, 1);
+        setenv("MADEIRA_WORKDIR", winExeDir.UTF8String, 1);
+        setenv("MADEIRA_FAST_SERVER_START", "1", 1);
+        setenv("DXMT_CENSUS_THROTTLE", "1", 1);
+        if (is_pe64_executable(exePath.fileSystemRepresentation)) {
+            setenv("MADEIRA_EC_HOOK_TRACE", "0", 0);
+            setenv("MADEIRA_X64_IMAGE_NOCOPY", "1", 0);
+        }
+        NSString *exeDir = [exePath stringByDeletingLastPathComponent];
+        if ([fm fileExistsAtPath:[exeDir stringByAppendingPathComponent:@"jre/bin/server/jvm.dll"]] ||
+            [fm fileExistsAtPath:[exeDir stringByAppendingPathComponent:@"jre/bin/java.exe"]]) {
+            // Avoid HotSpot x86_64 C1/C2 SMC invalidation deadlocks under FEX while letting FEX JIT HotSpot.
+            setenv("_JAVA_OPTIONS", "-Xint -XX:+UseSerialGC", 0);
+        }
+        if (!getenv("MADEIRA_SCREEN_W")) setenv("MADEIRA_SCREEN_W", "1280", 1);
+        if (!getenv("MADEIRA_SCREEN_H")) setenv("MADEIRA_SCREEN_H", "720", 1);
+
+        NSString *resolvedAppId = nil;
+        if (is_all_digits(cfg->game_id)) {
+            resolvedAppId = @(cfg->game_id);
+        } else {
+            NSString *manifestPath = [workDir stringByAppendingPathComponent:@"game_manifest.json"];
+            NSData *manifestData = [NSData dataWithContentsOfFile:manifestPath];
+            if (manifestData) {
+                id obj = [NSJSONSerialization JSONObjectWithData:manifestData options:0 error:nil];
+                if ([obj isKindOfClass:NSDictionary.class]) {
+                    id sid = ((NSDictionary *)obj)[@"steam_app_id"];
+                    if ([sid isKindOfClass:NSString.class] && is_all_digits([((NSString *)sid) UTF8String])) {
+                        resolvedAppId = (NSString *)sid;
+                    } else if ([sid isKindOfClass:NSNumber.class]) {
+                        NSString *s = [((NSNumber *)sid) stringValue];
+                        if (is_all_digits(s.UTF8String)) resolvedAppId = s;
+                    }
+                }
+            }
+            if (!resolvedAppId.length) {
+                NSString *folderName = [workDir lastPathComponent];
+                if ([folderName hasPrefix:@"steam_"]) {
+                    NSString *suffix = [folderName substringFromIndex:6];
+                    if (is_all_digits(suffix.UTF8String)) {
+                        resolvedAppId = suffix;
+                    }
+                }
+            }
+        }
+
+        if (resolvedAppId.length) {
+            setenv("MADEIRA_STEAM_APPID", resolvedAppId.UTF8String, 1);
+            setenv("MADEIRA_STEAM_APPPATH", winExeDir.UTF8String, 1);
+            unsetenv("MADEIRA_NO_STEAM_IDENTITY");
+        } else {
+            unsetenv("MADEIRA_STEAM_APPID");
+            unsetenv("MADEIRA_STEAM_APPPATH");
+            setenv("MADEIRA_NO_STEAM_IDENTITY", "1", 1);
+        }
+
+        NSString *logPath = [prefixDir stringByAppendingPathComponent:@"madeira_wine.log"];
+        wine_log_set_file(logPath.fileSystemRepresentation);
+
+        winios_session_reset();
+        wine_exit_status_reset();
+        g_last_cursor_serial = 0;
+        g_cursor_is_ibeam = false;
+        g_last_text_active = false;
+        g_last_probe_time = 0.0;
+        g_last_retrigger_time = 0.0;
+        winios_direct_cursor_enable(mc_madeira_cursor_notify);
+        winios_direct_cursor_track(1);
+
+        if (wineserver_start(prefixDir.fileSystemRepresentation) != 0) {
+            write_err(err_buf, err_buf_len, "wineserver_start failed");
+            return MACHBOX_MADEIRA_ERR_LAUNCH_FAILED;
+        }
+
+        for (int i = 0; i < 500; i++) {
+            if (wineserver_is_ready() != 0) break;
+            if (wineserver_is_running() == 0) break;
+            usleep(10000);
+        }
+        if (wineserver_is_ready() == 0) {
+            write_err(err_buf, err_buf_len, "wineserver did not become ready within 5s");
+            return MACHBOX_MADEIRA_ERR_LAUNCH_FAILED;
+        }
+
+        if (wine_process_start(prefixDir.fileSystemRepresentation) != 0) {
+            write_err(err_buf, err_buf_len, "wine_process_start failed");
+            return MACHBOX_MADEIRA_ERR_LAUNCH_FAILED;
+        }
+    }
+
+    if (err_buf && err_buf_len > 0) err_buf[0] = '\0';
+    return MACHBOX_MADEIRA_OK;
+}

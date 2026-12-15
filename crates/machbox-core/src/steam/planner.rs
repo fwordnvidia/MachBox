@@ -80,9 +80,9 @@ fn find_mac_main_executable<'a>(
     manifest: &'a DepotManifest,
     launch_hints: &[String],
 ) -> Option<&'a ManifestFile> {
-    // 1. Try PICS launch executable hints first
+    // 1. Try PICS launch executable hints first (supports both exact exe paths and `.app` bundle hints)
     for hint in launch_hints {
-        let low_hint = hint.to_ascii_lowercase();
+        let low_hint = hint.trim_end_matches('/').to_ascii_lowercase();
         if let Some(f) = manifest.files.iter().find(|f| {
             !f.is_directory
                 && !f.chunks.is_empty()
@@ -90,6 +90,26 @@ fn find_mac_main_executable<'a>(
                     || f.filename.to_ascii_lowercase().ends_with(&low_hint))
         }) {
             return Some(f);
+        }
+        if low_hint.ends_with(".app") {
+            let macos_prefix = format!("{low_hint}/contents/macos/");
+            if let Some(f) = manifest
+                .files
+                .iter()
+                .filter(|f| {
+                    let low = f.filename.to_ascii_lowercase();
+                    !f.is_directory
+                        && !f.chunks.is_empty()
+                        && low.contains(&macos_prefix)
+                        && !low.ends_with(".dylib")
+                        && !low.ends_with(".so")
+                        && !low.ends_with(".bundle")
+                        && !low.ends_with(".plist")
+                })
+                .max_by_key(|f| f.size)
+            {
+                return Some(f);
+            }
         }
     }
 
@@ -292,6 +312,8 @@ pub async fn plan_install(
 
     let mut mac_depots: Vec<LoadedDepot> = Vec::new();
     let mut win_depots: Vec<LoadedDepot> = Vec::new();
+    let mut notes = Vec::new();
+    let mut depot_errors = Vec::new();
 
     for d in &app_info.depots {
         if cancel.load(Ordering::SeqCst) {
@@ -300,12 +322,36 @@ pub async fn plan_install(
         let Some(gid) = d.public_manifest_id else {
             continue;
         };
+        if d.dlc_app_id.is_some() {
+            continue;
+        }
+        if d.shared_install || d.depot_from_app == Some(228980) {
+            continue;
+        }
+        if let Some(lang) = d.language.as_deref() {
+            if !lang.is_empty() && !lang.eq_ignore_ascii_case("english") {
+                continue;
+            }
+        }
         let target_app = d.depot_from_app.unwrap_or(app_id);
         if is_mac_depot(d) {
-            let key = backend.fetch_depot_key(target_app, d.depot_id).await?;
-            let manifest = backend
+            let key = match backend.fetch_depot_key(target_app, d.depot_id).await {
+                Ok(k) => k,
+                Err(e) => {
+                    depot_errors.push(format!("mac depot {} key: {e}", d.depot_id));
+                    continue;
+                }
+            };
+            let manifest = match backend
                 .fetch_depot_manifest(target_app, d.depot_id, gid, Some(&key))
-                .await?;
+                .await
+            {
+                Ok(m) => m,
+                Err(e) => {
+                    depot_errors.push(format!("mac depot {} manifest: {e}", d.depot_id));
+                    continue;
+                }
+            };
             mac_depots.push(LoadedDepot {
                 info: d.clone(),
                 os_tag: "macos",
@@ -313,10 +359,23 @@ pub async fn plan_install(
                 manifest,
             });
         } else if is_win_depot(d) {
-            let key = backend.fetch_depot_key(target_app, d.depot_id).await?;
-            let manifest = backend
+            let key = match backend.fetch_depot_key(target_app, d.depot_id).await {
+                Ok(k) => k,
+                Err(e) => {
+                    depot_errors.push(format!("win depot {} key: {e}", d.depot_id));
+                    continue;
+                }
+            };
+            let manifest = match backend
                 .fetch_depot_manifest(target_app, d.depot_id, gid, Some(&key))
-                .await?;
+                .await
+            {
+                Ok(m) => m,
+                Err(e) => {
+                    depot_errors.push(format!("win depot {} manifest: {e}", d.depot_id));
+                    continue;
+                }
+            };
             win_depots.push(LoadedDepot {
                 info: d.clone(),
                 os_tag: "windows",
@@ -325,6 +384,33 @@ pub async fn plan_install(
             });
         }
     }
+
+    if mac_depots.is_empty() && win_depots.is_empty() {
+        let detail = if depot_errors.is_empty() {
+            format!("no eligible Mac or Windows depots found in PICS for AppID {app_id}")
+        } else {
+            format!(
+                "failed loading depots for AppID {app_id}: {}",
+                depot_errors.join("; ")
+            )
+        };
+        return Err(SteamError::Protocol(detail));
+    }
+    notes.extend(depot_errors);
+
+    // Prefer largest primary content depot first within each OS bucket.
+    mac_depots.sort_by(|a, b| {
+        b.info
+            .public_size_bytes
+            .max(b.manifest.total_original_bytes)
+            .cmp(&a.info.public_size_bytes.max(a.manifest.total_original_bytes))
+    });
+    win_depots.sort_by(|a, b| {
+        b.info
+            .public_size_bytes
+            .max(b.manifest.total_original_bytes)
+            .cmp(&a.info.public_size_bytes.max(a.manifest.total_original_bytes))
+    });
 
     // 1. L5 Kernel Anti-Cheat pre-block across all candidate manifests
     for d in mac_depots.iter().chain(win_depots.iter()) {
@@ -356,7 +442,6 @@ pub async fn plan_install(
         }
     }
 
-    let mut notes = Vec::new();
     let mut first_chunk_probed = false;
     let mut mac_arm64_verified: Option<bool> = None;
 
@@ -371,7 +456,9 @@ pub async fn plan_install(
     for md in &mac_depots {
         if let Some(main_exe) = find_mac_main_executable(&md.manifest, &mac_hints) {
             first_chunk_probed = true;
-            let bytes = fetch_and_decrypt_first_chunk(
+            let key_app = md.info.depot_from_app.unwrap_or(app_id);
+            super::cm::prefetch_cdn_auth_tokens(key_app, md.manifest.depot_id, &cdn_servers, backend, cdn).await;
+            let bytes = match fetch_and_decrypt_first_chunk(
                 &md.manifest,
                 main_exe,
                 &md.key,
@@ -379,7 +466,15 @@ pub async fn plan_install(
                 cdn,
                 cancel,
             )
-            .await?;
+            .await
+            {
+                Ok(b) => b,
+                Err(SteamError::Cancelled) => return Err(SteamError::Cancelled),
+                Err(e) => {
+                    notes.push(format!("Mac depot {} first-chunk probe failed: {e}", md.info.depot_id));
+                    continue;
+                }
+            };
             let arches = macho::inspect_macho_arches_from_bytes(&bytes);
             let has_arm64 = arches.iter().any(|a| a.starts_with("arm64"));
             if has_arm64 {
@@ -511,6 +606,8 @@ pub async fn plan_install(
                         || b.eq_ignore_ascii_case("game.unx")
                 }) {
                     first_chunk_probed = true;
+                    let key_app = d.info.depot_from_app.unwrap_or(app_id);
+                    super::cm::prefetch_cdn_auth_tokens(key_app, d.manifest.depot_id, &cdn_servers, backend, cdn).await;
                     let chunk_bytes = fetch_and_decrypt_first_chunk(
                         &d.manifest,
                         data_win,

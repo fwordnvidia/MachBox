@@ -21,13 +21,21 @@ enum { kShimDisplay = 1 };
 static CGSize gPixels = {2752, 2064};
 static CGFloat gDisplayScale = 2.0;
 static double gHz = 120;
-__attribute__((constructor)) static void MeasureScreen(void) {
+static void ShimMeasureScreenNow(void) {
     CGSize s = UIScreen.mainScreen.nativeBounds.size;
     if (s.width > 0) gPixels = s.width >= s.height ? s : CGSizeMake(s.height, s.width);  // games run landscape
     CGFloat sc = UIScreen.mainScreen.scale;
     if (sc <= 0.1) sc = UIScreen.mainScreen.nativeScale;
     if (sc > 0.1) gDisplayScale = sc;
     if (UIScreen.mainScreen.maximumFramesPerSecond > 0) gHz = UIScreen.mainScreen.maximumFramesPerSecond;
+}
+__attribute__((constructor)) static void MeasureScreen(void) {
+    NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+    [nc addObserverForName:UIApplicationDidFinishLaunchingNotification object:nil queue:NSOperationQueue.mainQueue
+                usingBlock:^(__unused NSNotification *n) { ShimMeasureScreenNow(); }];
+    [nc addObserverForName:UISceneDidActivateNotification object:nil queue:NSOperationQueue.mainQueue
+                usingBlock:^(__unused NSNotification *n) { ShimMeasureScreenNow(); }];
+    dispatch_async(dispatch_get_main_queue(), ^{ ShimMeasureScreenNow(); });
 }
 static CGSize ScreenPixels(void) { return gPixels; }
 

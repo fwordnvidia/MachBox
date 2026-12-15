@@ -42,8 +42,10 @@ use machbox_core::steam::manifest::{
 };
 use machbox_core::steam::planner::plan_install;
 use machbox_core::steam::proto::{
-    AllowedConfirmation, BeginAuthViaCredentialsResponse, BeginAuthViaQrResponse,
-    PasswordRsaPublicKey, PollAuthStatusResponse, ProtoReader,
+    decode_get_manifest_request_code_resp, decode_pics_product_info_vdf,
+    encode_get_manifest_request_code_req, encode_pics_product_info_req, AllowedConfirmation,
+    BeginAuthViaCredentialsResponse, BeginAuthViaQrResponse, PasswordRsaPublicKey,
+    PollAuthStatusResponse, ProtoReader, ProtoWriter,
 };
 use machbox_core::steam::{
     cancel_task, register_task, shared_runtime, SteamError, TaskRegistrationGuard,
@@ -1380,9 +1382,19 @@ fn auth_qr_start_and_poll_transitions() {
                         account_name: String::new(),
                     }
                     .encode())
+                } else if n == 1 {
+                    Ok(PollAuthStatusResponse {
+                        new_client_id: 987655,
+                        new_challenge_url: "https://s.team/q/1/987655".to_string(),
+                        refresh_token: String::new(),
+                        access_token: String::new(),
+                        had_remote_interaction: true,
+                        account_name: String::new(),
+                    }
+                    .encode())
                 } else {
                     Ok(PollAuthStatusResponse {
-                        new_client_id: 987654,
+                        new_client_id: 987655,
                         new_challenge_url: String::new(),
                         refresh_token: jwt.clone(),
                         access_token: "acc-token-qr-ok".to_string(),
@@ -1405,12 +1417,26 @@ fn auth_qr_start_and_poll_transitions() {
         .block_on(poll_qr_login(&transport, ch.client_id, &ch.request_id))
         .unwrap();
     assert_eq!(p1.status, "pending");
+    assert!(!p1.had_remote_interaction);
+    assert_eq!(p1.new_client_id, None);
     assert!(p1.session.is_none());
 
-    let p2 = rt
+    let p_rot = rt
         .block_on(poll_qr_login(&transport, ch.client_id, &ch.request_id))
         .unwrap();
+    assert_eq!(p_rot.status, "pending");
+    assert!(p_rot.had_remote_interaction);
+    assert_eq!(p_rot.new_client_id, Some(987655));
+    assert_eq!(
+        p_rot.new_challenge_url.as_deref(),
+        Some("https://s.team/q/1/987655")
+    );
+
+    let p2 = rt
+        .block_on(poll_qr_login(&transport, 987655, &ch.request_id))
+        .unwrap();
     assert_eq!(p2.status, "authenticated");
+    assert!(p2.had_remote_interaction);
     let sess = p2.session.unwrap();
     assert_eq!(sess.steam_id, 76561198012345678);
     assert_eq!(sess.account_name, "kurosaki_qr");
@@ -1652,4 +1678,97 @@ fn shared_runtime_concurrent_access_and_task_guard_cleanup() {
         unsafe { machbox_steam_cancel_task(tid) },
         MACHBOX_ERR_OPERATION_FAILED
     );
+}
+
+#[test]
+fn pics_product_info_protobuf_fields_match_valve_schema() {
+    let req_bytes = encode_pics_product_info_req(1091500, Some(424242));
+    let mut r = ProtoReader::new(&req_bytes);
+    let mut app_entry: Option<&[u8]> = None;
+    let mut has_single_response = false;
+    let mut has_legacy_field4 = false;
+    while let Some((num, val)) = r.next_field().unwrap() {
+        match num {
+            2 => app_entry = val.as_bytes(),
+            4 => has_legacy_field4 = true,
+            7 => has_single_response = val.as_u64() == Some(1),
+            _ => {}
+        }
+    }
+    assert!(has_single_response, "CMsgClientPICSProductInfoRequest single_response must be field 7");
+    assert!(!has_legacy_field4, "field 4 is num_prev_failed, not single_response");
+
+    let mut ar = ProtoReader::new(app_entry.expect("missing AppInfo field 2"));
+    let mut got_appid = None;
+    let mut got_tok = None;
+    let mut has_only_public_obsolete = false;
+    while let Some((num, val)) = ar.next_field().unwrap() {
+        match num {
+            1 => got_appid = val.as_u32(),
+            2 => got_tok = val.as_u64(),
+            3 => has_only_public_obsolete = true,
+            _ => {}
+        }
+    }
+    assert_eq!(got_appid, Some(1091500));
+    assert_eq!(got_tok, Some(424242));
+    assert!(!has_only_public_obsolete, "AppInfo.only_public_obsolete (field 3) must not be set");
+
+    // Encode realistic CMsgClientPICSProductInfoResponse with buffer=field 5 (NUL-terminated VDF) and only_public=field 6 (bool varint).
+    let mut app_resp = ProtoWriter::new();
+    app_resp.write_uint32(1, 1091500);
+    app_resp.write_uint32(2, 999);
+    app_resp.write_bytes(5, b"\"appinfo\"\n{\n\t\"common\"\n\t{\n\t\t\"name\" \"Cyberpunk 2077\"\n\t}\n}\0");
+    app_resp.write_bool(6, true);
+    let mut resp = ProtoWriter::new();
+    resp.write_message(1, &app_resp.into_bytes());
+
+    let decoded = decode_pics_product_info_vdf(&resp.into_bytes())
+        .unwrap()
+        .expect("should read buffer from AppInfo field 5");
+    assert!(decoded.contains("Cyberpunk 2077"));
+    assert!(!decoded.ends_with('\0'), "trailing NUL should be stripped");
+}
+
+#[test]
+fn manifest_request_code_protobuf_round_trip() {
+    let req = encode_get_manifest_request_code_req(1091500, 1091501, 888877776666, "public");
+    let mut r = ProtoReader::new(&req);
+    let mut fields = Vec::new();
+    while let Some((num, val)) = r.next_field().unwrap() {
+        match num {
+            1 => fields.push((1, val.as_u64().unwrap())),
+            2 => fields.push((2, val.as_u64().unwrap())),
+            3 => fields.push((3, val.as_u64().unwrap())),
+            4 => assert_eq!(val.as_str().as_deref(), Some("public")),
+            _ => {}
+        }
+    }
+    assert_eq!(fields, vec![(1, 1091500), (2, 1091501), (3, 888877776666)]);
+
+    let mut resp_w = ProtoWriter::new();
+    resp_w.write_uint64(1, 123456789012345);
+    assert_eq!(
+        decode_get_manifest_request_code_resp(&resp_w.into_bytes()).unwrap(),
+        Some(123456789012345)
+    );
+
+    let zero_w = ProtoWriter::new();
+    assert_eq!(
+        decode_get_manifest_request_code_resp(&zero_w.into_bytes()).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn decrypt_manifest_filename_handles_mime_wrapped_base64() {
+    use machbox_core::steam::crypto::{decrypt_manifest_filename, encrypt_manifest_filename};
+    let key = test_depot_key();
+    let iv = [0x3Au8; 16];
+    let long_name = "Balatro.app/Contents/Frameworks/SomeVeryLongNestedFramework.framework/Versions/A/Resources/English.lproj/Main.nib";
+    let b64 = encrypt_manifest_filename(long_name, &key, &iv).unwrap();
+    assert!(b64.len() > 72);
+    let wrapped = format!("{}\r\n{}\n", &b64[..72], &b64[72..]);
+    let decoded = decrypt_manifest_filename(&wrapped, &key).unwrap();
+    assert_eq!(decoded, long_name);
 }

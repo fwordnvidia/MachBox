@@ -98,8 +98,12 @@ pub fn decrypt_manifest_filename(
     encrypted_b64: &str,
     depot_key: &[u8; 32],
 ) -> Result<String, SteamError> {
+    let cleaned: String = encrypted_b64
+        .chars()
+        .filter(|c| !c.is_ascii_whitespace())
+        .collect();
     let cipher = base64::engine::general_purpose::STANDARD
-        .decode(encrypted_b64.trim())
+        .decode(&cleaned)
         .map_err(|e| SteamError::Crypto(format!("base64 filename decode failed: {e}")))?;
     let mut plain = symmetric_decrypt_depot_chunk(&cipher, depot_key)?;
     while plain.last() == Some(&0) {

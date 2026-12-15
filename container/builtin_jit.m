@@ -1,0 +1,1137 @@
+// SPDX-License-Identifier: GPL-3.0-or-later WITH MachBox-Linking-Runtime-Exception
+#import "builtin_jit.h"
+#import "jit_probe.h"
+#import "keychain_vault.h"
+#import "mc_i18n.h"
+
+#import <UIKit/UIKit.h>
+#import <arpa/inet.h>
+#import <dlfcn.h>
+#import <errno.h>
+#import <fcntl.h>
+#import <ifaddrs.h>
+#import <netinet/in.h>
+#import <poll.h>
+#import <sys/socket.h>
+#import <unistd.h>
+
+#if defined(MACHBOX_HAS_RPPAIRING) && MACHBOX_HAS_RPPAIRING && !TARGET_OS_SIMULATOR
+#define MC_RPPAIRING_ACTIVE 1
+#import "MadeiraRPPairing.h"
+#import <BackgroundTasks/BackgroundTasks.h>
+#import <UserNotifications/UserNotifications.h>
+#import <dns_sd.h>
+#else
+#define MC_RPPAIRING_ACTIVE 0
+#endif
+
+static NSString *const kMCJitReqKey = @"machbox-jit-request";
+static NSString *const kMCJitRespKey = @"machbox-jit-response";
+static NSString *const kMCHelperDirName = @"MachBoxJITHelper.appex";
+
+@interface NSObject (MCNSExtensionPrivateSPI)
++ (nullable id)extensionWithIdentifier:(NSString *)identifier error:(NSError **)error;
+- (void)beginExtensionRequestWithInputItems:(NSArray *)inputItems
+                                 completion:(void (^ _Nullable)(NSUUID * _Nullable requestIdentifier))completion;
+- (int32_t)pidForRequestIdentifier:(NSUUID *)requestIdentifier;
+- (void)setRequestCompletionBlock:(void (^ _Nullable)(NSUUID * _Nullable requestIdentifier,
+                                                      NSArray * _Nullable extensionItems))block;
+- (void)setRequestCancellationBlock:(void (^ _Nullable)(NSUUID * _Nullable requestIdentifier,
+                                                        NSError * _Nullable error))block;
+- (void)setRequestInterruptionBlock:(void (^ _Nullable)(NSUUID * _Nullable requestIdentifier))block;
+@end
+
+#if MC_RPPAIRING_ACTIVE
+@interface NSObject (MCBGContinuedPrivateSPI)
+- (instancetype)initWithIdentifier:(NSString *)identifier
+                          title:(NSString *)title
+                       subtitle:(NSString *)subtitle;
+- (void)setStrategy:(NSInteger)strategy;
+- (void)mc_updateProgress:(id)sender;
+@end
+
+@interface NSObject (MCBGContinuedTaskMethods)
+- (void)updateTitle:(NSString *)title subtitle:(NSString *)subtitle;
+@end
+#endif
+
+static NSString * _Nullable mc_helper_bundle_identifier(void) {
+    NSURL *plugInsURL = NSBundle.mainBundle.builtInPlugInsURL;
+    if (!plugInsURL) return nil;
+    NSURL *appexURL = [plugInsURL URLByAppendingPathComponent:kMCHelperDirName isDirectory:YES];
+    NSBundle *extBundle = [NSBundle bundleWithURL:appexURL];
+    return extBundle.bundleIdentifier;
+}
+
+BOOL MCBuiltinJITHelperIsEmbedded(void) {
+    return mc_helper_bundle_identifier().length > 0;
+}
+
+BOOL MCBuiltinJITOnDevicePairingSupported(void) {
+#if MC_RPPAIRING_ACTIVE
+    NSOperatingSystemVersion v = NSProcessInfo.processInfo.operatingSystemVersion;
+    return v.majorVersion >= 27;
+#else
+    return NO;
+#endif
+}
+
+@interface MCActiveHelperCall : NSObject
+@property (nonatomic, strong) id extensionObj;
+@property (nonatomic, copy) NSString *operation;
+@property (nonatomic, strong, nullable) NSTimer *jitPollTimer;
+@property (nonatomic, copy, nullable) void (^completion)(BOOL ok, NSString *message);
+@property (nonatomic, assign) BOOL finished;
+@end
+
+@implementation MCActiveHelperCall
+@end
+
+@interface MCBuiltinJITManager ()
+@property (nonatomic, strong) NSMutableArray<MCActiveHelperCall *> *activeCalls;
+@property (nonatomic, readwrite) MCPairingState pairingState;
+@property (nonatomic, readwrite, copy, nullable) NSString *currentPairingPin;
+@property (nonatomic, copy, nullable) void (^pairingHandler)(MCPairingState state,
+                                                           NSString * _Nullable pin,
+                                                           NSString * _Nullable detail);
+#if MC_RPPAIRING_ACTIVE
+@property (nonatomic, assign, nullable) MadeiraRPPairing *rpSession;
+@property (nonatomic, assign, nullable) DNSServiceRef rpDnsRef;
+@property (nonatomic, assign) UIBackgroundTaskIdentifier rpBgGrace;
+@property (nonatomic, strong, nullable) id rpContinuedTask;
+@property (nonatomic, copy, nullable) NSString *rpRegisteredId;
+@property (nonatomic, strong, nullable) NSTimer *rpDeadlineTimer;
+@property (nonatomic, assign) BOOL rpBgLimited;
+@property (nonatomic, copy, nullable) NSString *rpSavePeerId;
+#endif
+@end
+
+@implementation MCBuiltinJITManager
+
++ (instancetype)shared {
+    static MCBuiltinJITManager *inst = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        inst = [[MCBuiltinJITManager alloc] init];
+    });
+    return inst;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        _activeCalls = [NSMutableArray array];
+        _pairingState = MCPairingStateIdle;
+#if MC_RPPAIRING_ACTIVE
+        _rpBgGrace = UIBackgroundTaskInvalid;
+#endif
+    }
+    return self;
+}
+
+- (BOOL)isPairingActive {
+    return self.pairingState == MCPairingStateWaiting || self.pairingState == MCPairingStatePin;
+}
+
+#pragma mark - Helper Extension IPC
+
+- (void)sendHelperRequestDict:(NSDictionary *)reqDict
+                     operation:(NSString *)operation
+                      onStatus:(void (^ _Nullable)(NSString *status))onStatus
+               watchJitBecome1:(BOOL)watchJit
+                    completion:(void (^)(BOOL ok, NSString *message))completion {
+    dispatch_block_t work = ^{
+        NSString *identifier = mc_helper_bundle_identifier();
+        if (!identifier.length) {
+            if (completion) {
+                completion(NO, MCLoc(@"未在当前安装包中检测到内置 JIT 助手扩展 (MachBoxJITHelper.appex)。若使用外部工具重签，请确认未移除 App Extensions，或改用外部 StikDebug。",
+                                     @"Built-in JIT helper extension (MachBoxJITHelper.appex) is missing from this bundle. Reinstall keeping extensions or use external StikDebug."));
+            }
+            return;
+        }
+
+        if (!NSClassFromString(@"NSExtension")) {
+            dlopen("/System/Library/Frameworks/ExtensionFoundation.framework/ExtensionFoundation", RTLD_NOW);
+        }
+        Class extClass = NSClassFromString(@"NSExtension");
+        if (!extClass || ![extClass respondsToSelector:@selector(extensionWithIdentifier:error:)]) {
+            if (completion) {
+                completion(NO, MCLoc(@"当前 iOS 运行时未提供 NSExtension 扩展接口。",
+                                     @"NSExtension API is unavailable in this iOS runtime."));
+            }
+            return;
+        }
+
+        NSError *lookupErr = nil;
+        id extObj = [extClass extensionWithIdentifier:identifier error:&lookupErr];
+        if (!extObj) {
+            NSString *msg = [NSString stringWithFormat:
+                MCLoc(@"无法加载内置 JIT 扩展 (%@): %@", @"Failed to load built-in JIT helper (%@): %@"),
+                identifier, lookupErr.localizedDescription ?: @"unknown error"];
+            if (completion) completion(NO, msg);
+            return;
+        }
+
+        NSError *jsonErr = nil;
+        NSData *reqData = [NSJSONSerialization dataWithJSONObject:reqDict options:0 error:&jsonErr];
+        if (!reqData) {
+            if (completion) {
+                completion(NO, jsonErr.localizedDescription ?: @"JSON encoding failed.");
+            }
+            return;
+        }
+
+        MCActiveHelperCall *call = [MCActiveHelperCall new];
+        call.extensionObj = extObj;
+        call.operation = operation;
+        call.completion = completion;
+        [self.activeCalls addObject:call];
+
+        __weak typeof(self) weakSelf = self;
+        __weak typeof(call) weakCall = call;
+
+        void (^finishCall)(BOOL, NSString *, BOOL) = ^(BOOL ok, NSString *msg, BOOL releaseCall) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                MCBuiltinJITManager *strongSelf = weakSelf;
+                MCActiveHelperCall *strongCall = weakCall;
+                if (!strongCall) return;
+                [strongCall.jitPollTimer invalidate];
+                strongCall.jitPollTimer = nil;
+                if (!strongCall.finished) {
+                    strongCall.finished = YES;
+                    void (^cb)(BOOL, NSString *) = strongCall.completion;
+                    strongCall.completion = nil;
+                    if (cb) cb(ok, msg);
+                }
+                if (releaseCall && strongSelf) {
+                    [strongSelf.activeCalls removeObject:strongCall];
+                }
+            });
+        };
+
+        [extObj setRequestCompletionBlock:^(__unused NSUUID *reqId, NSArray *items) {
+            NSExtensionItem *first = ([items.firstObject isKindOfClass:NSExtensionItem.class]) ? items.firstObject : nil;
+            NSData *respData = [first.userInfo objectForKey:kMCJitRespKey];
+            NSDictionary *resp = nil;
+            if ([respData isKindOfClass:NSData.class]) {
+                resp = [NSJSONSerialization JSONObjectWithData:respData options:0 error:nil];
+            }
+            if (![resp isKindOfClass:NSDictionary.class]) {
+                finishCall(NO, MCLoc(@"内置 JIT 助手返回了无效响应。", @"Built-in JIT helper returned an invalid response."), YES);
+                return;
+            }
+            BOOL ok = [resp[@"success"] boolValue];
+            NSString *msg = [resp[@"message"] isKindOfClass:NSString.class] ? resp[@"message"] : (ok ? @"OK" : @"Failed");
+            finishCall(ok, msg, YES);
+        }];
+
+        [extObj setRequestCancellationBlock:^(__unused NSUUID *reqId, NSError *err) {
+            NSString *msg = err.localizedDescription.length
+                ? err.localizedDescription
+                : MCLoc(@"内置 JIT 助手请求被系统取消。", @"Built-in JIT helper request was cancelled.");
+            finishCall(NO, msg, YES);
+        }];
+
+        [extObj setRequestInterruptionBlock:^(__unused NSUUID *reqId) {
+            finishCall(NO, MCLoc(@"内置 JIT 助手扩展意外中断，请重试。", @"Built-in JIT helper extension was interrupted."), YES);
+        }];
+
+        NSExtensionItem *item = [[NSExtensionItem alloc] init];
+        item.userInfo = @{kMCJitReqKey: reqData};
+
+        if (watchJit) {
+            NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:25.0];
+            call.jitPollTimer = [NSTimer scheduledTimerWithTimeInterval:0.15 repeats:YES block:^(NSTimer * _Nonnull timer) {
+                MCActiveHelperCall *sc = weakCall;
+                if (!sc || sc.finished) {
+                    [timer invalidate];
+                    return;
+                }
+                if (machbox_is_jit_enabled()) {
+                    [timer invalidate];
+                    sc.jitPollTimer = nil;
+                    // Keep `sc` in `activeCalls` so the debugging helper extension stays alive.
+                    finishCall(YES, MCLoc(@"内置 StikJIT 已成功激活 (CS_DEBUGGED=1)！",
+                                          @"Built-in StikJIT activated (CS_DEBUGGED=1)!"), NO);
+                    return;
+                }
+                if ([NSDate.date compare:deadline] == NSOrderedDescending) {
+                    [timer invalidate];
+                    sc.jitPollTimer = nil;
+                    finishCall(NO, MCLoc(@"激活 JIT 超时（25秒）。请检查：1) 是否已开启 LocalDevVPN 回环通道；2) 系统「开发者模式」是否已打开；3) 配对文件是否与本机当前系统匹配。",
+                                         @"JIT activation timed out (25s). Verify LocalDevVPN loopback is ON, Developer Mode is enabled, and the pairing file matches this device."), YES);
+                }
+            }];
+        }
+
+        [extObj beginExtensionRequestWithInputItems:@[item] completion:^(NSUUID * _Nullable requestIdentifier) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                MCActiveHelperCall *sc = weakCall;
+                if (!sc) return;
+                if (!requestIdentifier) {
+                    finishCall(NO, MCLoc(@"无法启动 MachBoxJITHelper 扩展进程。请确认未使用禁止多扩展的重签工具，或改用外部 StikDebug。",
+                                         @"Failed to start MachBoxJITHelper extension process."), YES);
+                    return;
+                }
+                int32_t extPid = [extObj pidForRequestIdentifier:requestIdentifier];
+                NSLog(@"[builtin-jit] %@ started %@ (pid=%d)", operation, identifier, extPid);
+                if (onStatus) {
+                    onStatus([NSString stringWithFormat:
+                        MCLoc(@"内置 StikJIT 助手运行中 (PID %d)，正在连接回环 VPN 并挂载 DDI...",
+                              @"Built-in StikJIT helper running (PID %d), connecting via loopback VPN..."),
+                        extPid]);
+                }
+            });
+        }];
+    };
+
+    if (NSThread.isMainThread) {
+        work();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), work);
+    }
+}
+
+- (void)prepareDeviceWithCompletion:(void (^)(BOOL ok, NSString *message))completion {
+    NSData *pairingData = MCKeychainLoadJitPairingData();
+    if (!pairingData.length) {
+        if (completion) {
+            completion(NO, MCLoc(@"尚未保存配对文件，请先完成「iOS 27 本机配对」或「导入配对文件」。",
+                                 @"No pairing file saved in Keychain. Pair on-device (iOS 27) or import pairingFile.plist first."));
+        }
+        return;
+    }
+    NSDictionary *req = @{
+        @"operation": @"prepare",
+        @"pairingData": [pairingData base64EncodedStringWithOptions:0],
+    };
+    [self sendHelperRequestDict:req operation:@"prepare" onStatus:nil watchJitBecome1:NO completion:completion];
+}
+
+- (void)resetCachedDDIWithCompletion:(void (^)(BOOL ok, NSString *message))completion {
+    NSDictionary *req = @{
+        @"operation": @"resetDDI",
+    };
+    [self sendHelperRequestDict:req operation:@"resetDDI" onStatus:nil watchJitBecome1:NO completion:completion];
+}
+
+- (void)enableJITForCurrentProcessWithStatus:(void (^ _Nullable)(NSString *status))onStatus
+                                  completion:(void (^)(BOOL ok, NSString *message))completion {
+    if (machbox_is_jit_enabled()) {
+        if (completion) {
+            completion(YES, MCLoc(@"当前进程已处于 JIT 就绪状态 (CS_DEBUGGED=1)。",
+                                  @"JIT is already active on this process (CS_DEBUGGED=1)."));
+        }
+        return;
+    }
+    NSData *pairingData = MCKeychainLoadJitPairingData();
+    if (!pairingData.length) {
+        if (completion) {
+            completion(NO, MCLoc(@"尚未保存配对文件，请先完成本机配对或导入 pairingFile.plist。",
+                                 @"Missing pairing file. Please pair on-device or import pairingFile.plist first."));
+        }
+        return;
+    }
+
+    NSMutableDictionary *req = [@{
+        @"operation": @"enable",
+        @"targetPID": @((int32_t)getpid()),
+        @"pairingData": [pairingData base64EncodedStringWithOptions:0],
+    } mutableCopy];
+
+    NSString *jsPath = [NSBundle.mainBundle pathForResource:@"madeira-jit" ofType:@"js"];
+    if (jsPath.length) {
+        NSData *jsData = [NSData dataWithContentsOfFile:jsPath];
+        if (jsData.length) {
+            req[@"scriptBase64"] = [jsData base64EncodedStringWithOptions:0];
+        }
+    }
+
+    if (onStatus) {
+        onStatus(MCLoc(@"正在拉起内置 StikJIT 扩展...", @"Launching built-in StikJIT extension..."));
+    }
+    [self sendHelperRequestDict:req operation:@"enable" onStatus:onStatus watchJitBecome1:YES completion:completion];
+}
+
+- (void)prepareRemoteDeviceAtAddress:(NSString *)ipAddress
+                             rsdPort:(uint16_t)rsdPort
+                         pairingData:(NSData *)pairingData
+                          completion:(void (^)(BOOL ok, NSString *message))completion {
+    if (!ipAddress.length || !pairingData.length) {
+        if (completion) {
+            completion(NO, MCLoc(@"缺少对端设备 IP 或配对文件。", @"Missing peer IP address or pairing data."));
+        }
+        return;
+    }
+    NSDictionary *req = @{
+        @"operation": @"prepare",
+        @"pairingData": [pairingData base64EncodedStringWithOptions:0],
+        @"deviceAddress": ipAddress,
+        @"rsdPort": @(rsdPort ?: 49152),
+    };
+    [self sendHelperRequestDict:req operation:@"prepare_peer" onStatus:nil watchJitBecome1:NO completion:completion];
+}
+
+- (void)enableJITForRemotePID:(int32_t)pid
+                      address:(NSString *)ipAddress
+                      rsdPort:(uint16_t)rsdPort
+                  pairingData:(NSData *)pairingData
+                     onStatus:(void (^ _Nullable)(NSString *status))onStatus
+                   completion:(void (^)(BOOL ok, NSString *message))completion {
+    if (pid <= 0 || !ipAddress.length || !pairingData.length) {
+        if (completion) {
+            completion(NO, MCLoc(@"对端 PID、IP 或配对文件无效。", @"Invalid peer PID, IP address, or pairing file."));
+        }
+        return;
+    }
+    NSMutableDictionary *req = [@{
+        @"operation": @"enable",
+        @"targetPID": @(pid),
+        @"pairingData": [pairingData base64EncodedStringWithOptions:0],
+        @"deviceAddress": ipAddress,
+        @"rsdPort": @(rsdPort ?: 49152),
+    } mutableCopy];
+    NSString *jsPath = [NSBundle.mainBundle pathForResource:@"madeira-jit" ofType:@"js"];
+    if (jsPath.length) {
+        NSData *jsData = [NSData dataWithContentsOfFile:jsPath];
+        if (jsData.length) {
+            req[@"scriptBase64"] = [jsData base64EncodedStringWithOptions:0];
+        }
+    }
+    if (onStatus) {
+        onStatus([NSString stringWithFormat:
+            MCLoc(@"正在通过局域网 (%@) 拉起内置 StikJIT 助手 (目标 PID %d)...",
+                  @"Attaching remote PID %d over LAN (%@)..."),
+            ipAddress, pid]);
+    }
+    [self sendHelperRequestDict:req operation:@"enable_peer" onStatus:onStatus watchJitBecome1:NO completion:completion];
+}
+
+- (nullable NSData *)readValidatedPairingDataFromURL:(NSURL *)url error:(NSError * _Nullable * _Nullable)outError {
+    if (!url) {
+        if (outError) {
+            *outError = [NSError errorWithDomain:@"MCBuiltinJIT" code:1 userInfo:@{
+                NSLocalizedDescriptionKey: MCLoc(@"无效的文件路径。", @"Invalid file URL.")
+            }];
+        }
+        return nil;
+    }
+    BOOL accessed = [url startAccessingSecurityScopedResource];
+    NSError *readErr = nil;
+    NSData *data = [NSData dataWithContentsOfURL:url options:NSDataReadingMappedIfSafe error:&readErr];
+    if (accessed) {
+        [url stopAccessingSecurityScopedResource];
+    }
+    if (!data.length) {
+        if (outError) *outError = readErr ?: [NSError errorWithDomain:@"MCBuiltinJIT" code:2 userInfo:@{
+            NSLocalizedDescriptionKey: MCLoc(@"无法读取配对文件内容。", @"Could not read pairing file.")
+        }];
+        return nil;
+    }
+    NSError *plistErr = nil;
+    id parsed = [NSPropertyListSerialization propertyListWithData:data
+                                                          options:NSPropertyListImmutable
+                                                           format:NULL
+                                                            error:&plistErr];
+    if (![parsed isKindOfClass:NSDictionary.class]) {
+        if (outError) {
+            *outError = plistErr ?: [NSError errorWithDomain:@"MCBuiltinJIT" code:3 userInfo:@{
+                NSLocalizedDescriptionKey: MCLoc(@"所选文件不是合法的 Apple 配对文件 (.plist / .mobiledevicepairing)。",
+                                                 @"Selected file is not a valid Apple pairing property list.")
+            }];
+        }
+        return nil;
+    }
+    return data;
+}
+
+- (BOOL)importPairingFileFromURL:(NSURL *)url error:(NSError * _Nullable * _Nullable)outError {
+    NSData *data = [self readValidatedPairingDataFromURL:url error:outError];
+    if (!data.length) return NO;
+    if (!MCKeychainSaveJitPairingData(data)) {
+        if (outError) {
+            *outError = [NSError errorWithDomain:@"MCBuiltinJIT" code:4 userInfo:@{
+                NSLocalizedDescriptionKey: MCLoc(@"无法将配对文件保存到系统钥匙串。",
+                                                 @"Failed to save pairing file in Keychain.")
+            }];
+        }
+        return NO;
+    }
+    return YES;
+}
+
+#pragma mark - iOS 27 On-Device Pairing
+
+#if MC_RPPAIRING_ACTIVE
+
+static void mc_rppairing_pin_cb(const char *pin, void *ctx) {
+    (void)ctx;
+    if (!pin) return;
+    NSString *code = [NSString stringWithUTF8String:pin];
+    if (!code.length) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [[MCBuiltinJITManager shared] handlePairingPin:code];
+    });
+}
+
+static void mc_rppairing_dns_cb(DNSServiceRef sdRef,
+                                DNSServiceFlags flags,
+                                DNSServiceErrorType errorCode,
+                                const char *name,
+                                const char *regtype,
+                                const char *domain,
+                                void *context) {
+    (void)sdRef; (void)flags; (void)name; (void)regtype; (void)domain; (void)context;
+    if (errorCode != kDNSServiceErr_NoError) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [[MCBuiltinJITManager shared] handleDnsAdvertisingError:errorCode];
+        });
+    }
+}
+
+static NSString * _Nullable mc_take_rppairing_string(char *cstr) {
+    if (!cstr) return nil;
+    NSString *s = [NSString stringWithUTF8String:cstr];
+    madeira_rppairing_string_free(cstr);
+    return s;
+}
+
+- (void)emitPairingState:(MCPairingState)state pin:(nullable NSString *)pin detail:(nullable NSString *)detail {
+    self.pairingState = state;
+    self.currentPairingPin = pin;
+    if (self.pairingHandler) {
+        self.pairingHandler(state, pin, detail);
+    }
+}
+
+- (void)requestPairingNotifications {
+    [[UNUserNotificationCenter currentNotificationCenter]
+        requestAuthorizationWithOptions:(UNAuthorizationOptionAlert | UNAuthorizationOptionSound)
+                      completionHandler:^(__unused BOOL granted, __unused NSError * _Nullable err) {}];
+}
+
+- (void)postPairingNotificationWithTitle:(NSString *)title body:(NSString *)body {
+    UNMutableNotificationContent *content = [UNMutableNotificationContent new];
+    content.title = title;
+    content.body = body;
+    content.sound = [UNNotificationSound defaultSound];
+    NSString *ident = [NSString stringWithFormat:@"machbox.pairing.%@", NSUUID.UUID.UUIDString];
+    UNNotificationRequest *req = [UNNotificationRequest requestWithIdentifier:ident content:content trigger:nil];
+    [[UNUserNotificationCenter currentNotificationCenter] addNotificationRequest:req withCompletionHandler:nil];
+}
+
+- (NSString * _Nullable)bgPairingTaskIdentifier {
+    NSArray *permitted = [NSBundle.mainBundle objectForInfoDictionaryKey:@"BGTaskSchedulerPermittedIdentifiers"];
+    if (![permitted isKindOfClass:NSArray.class]) return nil;
+    for (id item in permitted) {
+        if ([item isKindOfClass:NSString.class] && [item hasSuffix:@".pairing.*"]) {
+            NSString *prefix = [item substringToIndex:[item length] - 1];
+            return [prefix stringByAppendingString:@"session"];
+        }
+    }
+    return nil;
+}
+
+- (void)beginPairingBackground {
+    __weak typeof(self) weakSelf = self;
+    self.rpBgGrace = [UIApplication.sharedApplication beginBackgroundTaskWithName:@"MachBox pairing"
+                                                               expirationHandler:^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            MCBuiltinJITManager *ss = weakSelf;
+            if (!ss) return;
+            if (!ss.rpContinuedTask && ss.isPairingActive) {
+                [ss cancelOnDevicePairingWithFailureReason:
+                    MCLoc(@"后台配对等待时间耗尽。请点击本机配对后立即前往设置完成配对。",
+                          @"Background pairing time expired. Open Settings promptly after starting pairing.")];
+            }
+            [ss endPairingGrace];
+        });
+    }];
+
+    self.rpBgLimited = NO;
+    Class reqCls = NSClassFromString(@"BGContinuedProcessingTaskRequest");
+    NSString *ident = [self bgPairingTaskIdentifier];
+    BOOL ios26Plus = NO;
+    if (@available(iOS 26.0, *)) {
+        ios26Plus = YES;
+    }
+    if (!reqCls || !ident.length || !ios26Plus) {
+        self.rpBgLimited = YES;
+        return;
+    }
+
+    if (![self.rpRegisteredId isEqualToString:ident]) {
+        BOOL ok = [[BGTaskScheduler sharedScheduler] registerForTaskWithIdentifier:ident
+                                                                        usingQueue:dispatch_get_main_queue()
+                                                                     launchHandler:^(BGTask * _Nonnull task) {
+            MCBuiltinJITManager *ss = weakSelf;
+            if (!ss || !ss.isPairingActive) {
+                [task setTaskCompletedWithSuccess:NO];
+                return;
+            }
+            ss.rpContinuedTask = task;
+            if ([task respondsToSelector:@selector(updateTitle:subtitle:)] && ss.currentPairingPin.length) {
+                [task updateTitle:[NSString stringWithFormat:@"MachBox 配对码 %@", ss.currentPairingPin]
+                         subtitle:@"请在「设置 › 开发者模式」中输入此配对码"];
+            }
+            task.expirationHandler = ^{
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    ss.rpContinuedTask = nil;
+                    [ss cancelOnDevicePairingWithFailureReason:
+                        MCLoc(@"iOS 在后台结束了配对保活任务，请重试。",
+                              @"iOS ended the background pairing task. Please try again.")];
+                });
+            };
+        }];
+        if (!ok) {
+            self.rpBgLimited = YES;
+            return;
+        }
+        self.rpRegisteredId = ident;
+    }
+
+    id request = [[reqCls alloc] initWithIdentifier:ident
+                                              title:MCLoc(@"正在等待 MachBox 本机配对", @"Waiting for MachBox Pairing")
+                                           subtitle:MCLoc(@"设置 › 隐私与安全性 › 开发者模式", @"Settings › Privacy & Security › Developer Mode")];
+    if ([request respondsToSelector:@selector(setStrategy:)]) {
+        [request setStrategy:1]; // fail strategy
+    }
+    NSError *submitErr = nil;
+    if (![[BGTaskScheduler sharedScheduler] submitTaskRequest:request error:&submitErr]) {
+        self.rpBgLimited = YES;
+        NSLog(@"[jit-pairing] BGContinuedProcessingTask submit skipped: %@", submitErr.localizedDescription);
+    }
+}
+
+- (void)endPairingBackgroundSuccess:(BOOL)success {
+    if (self.rpContinuedTask) {
+        if ([self.rpContinuedTask respondsToSelector:@selector(setTaskCompletedWithSuccess:)]) {
+            [(BGTask *)self.rpContinuedTask setTaskCompletedWithSuccess:success];
+        }
+        self.rpContinuedTask = nil;
+    }
+    [self endPairingGrace];
+}
+
+- (void)endPairingGrace {
+    if (self.rpBgGrace != UIBackgroundTaskInvalid) {
+        [UIApplication.sharedApplication endBackgroundTask:self.rpBgGrace];
+        self.rpBgGrace = UIBackgroundTaskInvalid;
+    }
+}
+
+- (BOOL)publishPairingService:(MadeiraRPPairing *)session {
+    TXTRecordRef txt;
+    TXTRecordCreate(&txt, 0, NULL);
+    size_t count = madeira_rppairing_txt_count(session);
+    for (size_t i = 0; i < count; i++) {
+        const char *k = madeira_rppairing_txt_key(session, i);
+        const char *v = madeira_rppairing_txt_value(session, i);
+        if (k && v) {
+            size_t len = strlen(v);
+            uint8_t ulen = (len > 255) ? 255 : (uint8_t)len;
+            TXTRecordSetValue(&txt, k, ulen, v);
+        }
+    }
+
+    DNSServiceRef dnsRef = NULL;
+    uint16_t netPort = htons(madeira_rppairing_port(session));
+    DNSServiceErrorType err = DNSServiceRegister(
+        &dnsRef,
+        0,
+        0,
+        madeira_rppairing_service_name(session),
+        "_remotepairing-pairable-host._tcp",
+        NULL,
+        NULL,
+        netPort,
+        TXTRecordGetLength(&txt),
+        TXTRecordGetBytesPtr(&txt),
+        mc_rppairing_dns_cb,
+        NULL);
+    TXTRecordDeallocate(&txt);
+
+    if (err != kDNSServiceErr_NoError || !dnsRef) {
+        [self handleDnsAdvertisingError:err];
+        return NO;
+    }
+    DNSServiceSetDispatchQueue(dnsRef, dispatch_get_main_queue());
+    self.rpDnsRef = dnsRef;
+    return YES;
+}
+
+- (void)stopPairingAdvertising {
+    if (self.rpDnsRef) {
+        DNSServiceRefDeallocate(self.rpDnsRef);
+        self.rpDnsRef = NULL;
+    }
+}
+
+- (void)handleDnsAdvertisingError:(DNSServiceErrorType)err {
+    if (!self.isPairingActive) return;
+    NSString *msg = (err == kDNSServiceErr_PolicyDenied)
+        ? MCLoc(@"需要授予「本地网络」权限以发布本机配对广播，请在系统设置 › App › MachBox 中开启后重试。",
+                @"Local Network permission is required. Enable it in Settings › Apps › MachBox and retry.")
+        : [NSString stringWithFormat:
+            MCLoc(@"无法广播本机配对服务 (dns_sd=%d)。请确保已开启 Wi-Fi 后重试。",
+                  @"Could not advertise pairing service (dns_sd=%d). Ensure Wi-Fi is ON and retry."), (int)err];
+    [self cancelOnDevicePairingWithFailureReason:msg];
+}
+
+- (void)handlePairingPin:(NSString *)pin {
+    if (!self.isPairingActive) return;
+    NSString *detail = MCLoc(@"请在弹出的配对框或开发者模式中输入此 6 位 PIN 码",
+                             @"Enter this 6-digit PIN code in Settings to finish pairing.");
+    [self emitPairingState:MCPairingStatePin pin:pin detail:detail];
+
+    if ([self.rpContinuedTask respondsToSelector:@selector(updateTitle:subtitle:)]) {
+        [self.rpContinuedTask updateTitle:[NSString stringWithFormat:@"MachBox 配对码 %@", pin]
+                                 subtitle:MCLoc(@"请在「开发者模式」中输入此 PIN 码", @"Enter this PIN in Developer Mode")];
+    }
+    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
+        [self postPairingNotificationWithTitle:[NSString stringWithFormat:@"MachBox 配对码: %@", pin]
+                                          body:MCLoc(@"回到系统设置输入该 6 位数字即可完成免电脑配对。",
+                                                     @"Enter this 6-digit code in Settings to complete pairing.")];
+    }
+}
+
+- (void)finishPairingWithStatus:(int32_t)status
+                           data:(nullable NSData *)data
+                     deviceName:(nullable NSString *)deviceName
+                   errorMessage:(nullable NSString *)errMsg {
+    if (self.rpSession) {
+        madeira_rppairing_free(self.rpSession);
+        self.rpSession = NULL;
+    }
+    [self stopPairingAdvertising];
+    [self.rpDeadlineTimer invalidate];
+    self.rpDeadlineTimer = nil;
+
+    if (status == 0 && data.length) {
+        NSString *peerId = self.rpSavePeerId;
+        self.rpSavePeerId = nil;
+        BOOL saved = peerId.length ? MCKeychainSavePeerJitPairingData(peerId, data) : MCKeychainSaveJitPairingData(data);
+        if (saved) {
+            NSString *dev = deviceName.length ? deviceName : MCLoc(@"目标设备", @"device");
+            [self postPairingNotificationWithTitle:MCLoc(@"MachBox 无线配对成功", @"MachBox Paired")
+                                              body:(peerId.length
+                                                    ? MCLoc(@"已保存对端设备配对证书，现在可一键为对方开启 JIT。",
+                                                            @"Saved peer pairing in Keychain. Ready to enable JIT for peer.")
+                                                    : MCLoc(@"已保存配对证书到钥匙串，请切回 MachBox 开启 JIT。",
+                                                            @"Pairing saved to Keychain. Return to MachBox to enable JIT."))];
+            [self endPairingBackgroundSuccess:YES];
+            [self emitPairingState:MCPairingStatePaired
+                               pin:nil
+                            detail:[NSString stringWithFormat:MCLoc(@"已完成配对 (%@)", @"Paired with %@"), dev]];
+        } else {
+            [self endPairingBackgroundSuccess:NO];
+            [self emitPairingState:MCPairingStateFailed
+                               pin:nil
+                            detail:MCLoc(@"配对成功但写入钥匙串失败。", @"Pairing succeeded but saving to Keychain failed.")];
+        }
+    } else if (status == 2) {
+        self.rpSavePeerId = nil;
+        [self endPairingBackgroundSuccess:NO];
+        if (self.pairingState != MCPairingStateFailed) {
+            [self emitPairingState:MCPairingStateIdle pin:nil detail:MCLoc(@"已取消配对", @"Pairing cancelled")];
+        }
+    } else {
+        self.rpSavePeerId = nil;
+        [self endPairingBackgroundSuccess:NO];
+        NSString *msg = errMsg.length
+            ? [NSString stringWithFormat:MCLoc(@"配对失败：%@", @"Pairing failed: %@"), errMsg]
+            : MCLoc(@"配对失败，请确认 Wi-Fi 开启并重试。", @"Pairing failed. Check Wi-Fi and try again.");
+        [self emitPairingState:MCPairingStateFailed pin:nil detail:msg];
+    }
+}
+
+- (void)cancelOnDevicePairingWithFailureReason:(nullable NSString *)reason {
+    if (!self.rpSession) {
+        self.rpSavePeerId = nil;
+        if (reason.length) {
+            [self emitPairingState:MCPairingStateFailed pin:nil detail:reason];
+        } else {
+            [self emitPairingState:MCPairingStateIdle pin:nil detail:nil];
+        }
+        return;
+    }
+    madeira_rppairing_cancel(self.rpSession);
+    [self stopPairingAdvertising];
+    if (reason.length) {
+        [self emitPairingState:MCPairingStateFailed pin:nil detail:reason];
+    } else {
+        [self emitPairingState:MCPairingStateIdle pin:nil detail:MCLoc(@"已取消配对", @"Pairing cancelled")];
+    }
+}
+
+- (void)startOnDevicePairingWithStateHandler:(void (^)(MCPairingState state,
+                                                        NSString * _Nullable pin,
+                                                        NSString * _Nullable detail))handler {
+    [self startOnDevicePairingWithHostName:@"MachBox" saveAsPeerId:nil stateHandler:handler];
+}
+
+- (void)startOnDevicePairingWithHostName:(NSString *)hostName
+                            saveAsPeerId:(nullable NSString *)peerId
+                            stateHandler:(void (^)(MCPairingState state,
+                                                   NSString * _Nullable pin,
+                                                   NSString * _Nullable detail))handler {
+    self.pairingHandler = handler;
+    if (!MCBuiltinJITOnDevicePairingSupported()) {
+        [self emitPairingState:MCPairingStateFailed
+                           pin:nil
+                        detail:MCLoc(@"免电脑本机配对仅支持运行 iOS 27+ 的真机。iOS 26 及以下或无权限请使用「导入配对文件」。",
+                                     @"On-device pairing requires iOS 27+. On earlier iOS versions, import pairingFile.plist.")];
+        return;
+    }
+    if (self.isPairingActive || self.rpSession != NULL) {
+        return;
+    }
+
+    NSString *effectiveHost = hostName.length ? hostName : @"MachBox";
+    char *newErr = NULL;
+    MadeiraRPPairing *sess = madeira_rppairing_new(effectiveHost.UTF8String, &newErr);
+    if (!sess) {
+        NSString *errStr = mc_take_rppairing_string(newErr)
+            ?: MCLoc(@"无法启动本机配对监听端口。", @"Failed to start on-device pairing listener.");
+        [self emitPairingState:MCPairingStateFailed pin:nil detail:errStr];
+        return;
+    }
+
+    self.rpSavePeerId = [peerId copy];
+    self.rpSession = sess;
+    [self requestPairingNotifications];
+    if (![self publishPairingService:sess]) {
+        madeira_rppairing_free(sess);
+        self.rpSession = NULL;
+        self.rpSavePeerId = nil;
+        return;
+    }
+
+    [self beginPairingBackground];
+    NSString *waitDetail = peerId.length
+        ? [NSString stringWithFormat:
+            MCLoc(@"请在【另一台目标手机】的「设置 › 隐私与安全性 › 开发者模式」下拉，点击「与 %@ 配对」，并输入本机显示的 6 位 PIN 码。",
+                  @"On the TARGET device: open Settings › Privacy & Security › Developer Mode and tap Pair with %@, then enter the 6-digit PIN shown here."),
+            effectiveHost]
+        : (self.rpBgLimited
+            ? [NSString stringWithFormat:
+                MCLoc(@"打开「设置 › 隐私与安全性 › 开发者模式」，下拉点击「与 %@ 配对」（后台等待窗口约 30 秒，请立即前往设置）。",
+                      @"Open Settings › Privacy & Security › Developer Mode and tap Pair with %@ (~30s background grace)."),
+                effectiveHost]
+            : [NSString stringWithFormat:
+                MCLoc(@"打开「设置 › 隐私与安全性 › 开发者模式」，下拉点击「与 %@ 配对」，系统弹窗会要求输入下方显示的 6 位 PIN 码。",
+                      @"Open Settings › Privacy & Security › Developer Mode and tap Pair with %@, then enter the 6-digit PIN."),
+                effectiveHost]);
+    [self emitPairingState:MCPairingStateWaiting pin:nil detail:waitDetail];
+
+    __weak typeof(self) weakSelf = self;
+    self.rpDeadlineTimer = [NSTimer scheduledTimerWithTimeInterval:300.0 repeats:NO block:^(__unused NSTimer *t) {
+        [weakSelf cancelOnDevicePairingWithFailureReason:
+            MCLoc(@"本机配对超时（5 分钟）。请点击重试并立即打开设置完成配对。",
+                  @"On-device pairing timed out after 5 minutes.")];
+    }];
+
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        uint8_t *bytes = NULL;
+        size_t len = 0;
+        char *devC = NULL;
+        char *failC = NULL;
+        int32_t status = madeira_rppairing_accept(sess, mc_rppairing_pin_cb, NULL,
+                                                  &bytes, &len, &devC, &failC);
+        NSData *plistData = (bytes && len > 0) ? [NSData dataWithBytes:bytes length:len] : nil;
+        if (bytes) {
+            madeira_rppairing_bytes_free(bytes, len);
+        }
+        NSString *devName = mc_take_rppairing_string(devC);
+        NSString *failStr = mc_take_rppairing_string(failC);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf finishPairingWithStatus:status data:plistData deviceName:devName errorMessage:failStr];
+        });
+    });
+}
+
+- (void)cancelOnDevicePairing {
+    [self cancelOnDevicePairingWithFailureReason:nil];
+}
+
+#else
+
+- (void)startOnDevicePairingWithStateHandler:(void (^)(MCPairingState state,
+                                                        NSString * _Nullable pin,
+                                                        NSString * _Nullable detail))handler {
+    [self startOnDevicePairingWithHostName:@"MachBox" saveAsPeerId:nil stateHandler:handler];
+}
+
+- (void)startOnDevicePairingWithHostName:(NSString *)hostName
+                            saveAsPeerId:(nullable NSString *)peerId
+                            stateHandler:(void (^)(MCPairingState state,
+                                                   NSString * _Nullable pin,
+                                                   NSString * _Nullable detail))handler {
+    (void)hostName; (void)peerId;
+    self.pairingHandler = handler;
+    self.pairingState = MCPairingStateFailed;
+    if (handler) {
+        handler(MCPairingStateFailed, nil,
+                MCLoc(@"iOS 27 本机免电脑配对仅支持真机（模拟器未链接 libmadeira_rppairing）。请使用真机或直接导入配对文件。",
+                      @"On-device pairing is only available on physical devices (not Simulator). Import a pairing file instead."));
+    }
+}
+
+- (void)cancelOnDevicePairing {
+    self.pairingState = MCPairingStateIdle;
+    self.currentPairingPin = nil;
+    if (self.pairingHandler) {
+        self.pairingHandler(MCPairingStateIdle, nil, nil);
+    }
+}
+
+#endif
+
+#pragma mark - LocalDevVPN Loopback Probe
+
+BOOL MCLocalDevVPNIsInstalled(void) {
+    NSURL *u = [NSURL URLWithString:@"localdevvpn://"];
+    return u ? [[UIApplication sharedApplication] canOpenURL:u] : NO;
+}
+
+NSURL *MCLocalDevVPNConnectURL(void) {
+    return [NSURL URLWithString:@"localdevvpn://enable?scheme=machbox"];
+}
+
+NSURL *MCLocalDevVPNAppStoreURL(void) {
+    return [NSURL URLWithString:@"https://apps.apple.com/app/localdevvpn/id6755608044"];
+}
+
+NSString *MCSingBoxLoopbackProfileJSON(void) {
+    return @"{\n"
+            "  \"log\": {\n"
+            "    \"level\": \"info\",\n"
+            "    \"timestamp\": true\n"
+            "  },\n"
+            "  \"inbounds\": [\n"
+            "    {\n"
+            "      \"type\": \"tun\",\n"
+            "      \"tag\": \"loopback-in\",\n"
+            "      \"address\": [\n"
+            "        \"10.7.0.1/24\"\n"
+            "      ],\n"
+            "      \"auto_route\": true,\n"
+            "      \"strict_route\": false,\n"
+            "      \"stack\": \"system\",\n"
+            "      \"route_address\": [\n"
+            "        \"10.7.0.1/32\"\n"
+            "      ]\n"
+            "    }\n"
+            "  ],\n"
+            "  \"outbounds\": [\n"
+            "    {\n"
+            "      \"type\": \"direct\",\n"
+            "      \"tag\": \"direct\"\n"
+            "    }\n"
+            "  ],\n"
+            "  \"route\": {\n"
+            "    \"final\": \"direct\",\n"
+            "    \"auto_detect_interface\": true\n"
+            "  }\n"
+            "}\n";
+}
+
+NSURL * _Nullable MCWriteSingBoxLoopbackProfileTempFile(void) {
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"machbox-singbox-loopback.json"];
+    NSData *data = [MCSingBoxLoopbackProfileJSON() dataUsingEncoding:NSUTF8StringEncoding];
+    if (!data.length) return nil;
+    if (![data writeToFile:path options:NSDataWritingAtomic error:nil]) return nil;
+    return [NSURL fileURLWithPath:path];
+}
+
+BOOL MCWireGuardIsInstalled(void) {
+    NSURL *u = [NSURL URLWithString:@"wireguard://"];
+    return u ? [[UIApplication sharedApplication] canOpenURL:u] : NO;
+}
+
+NSURL *MCWireGuardAppStoreURL(void) {
+    return [NSURL URLWithString:@"https://apps.apple.com/app/wireguard/id1441195209"];
+}
+
+NSURL * _Nullable MCWriteWireGuardConfTempFile(NSString *confText) {
+    if (!confText.length) return nil;
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"machbox-jit-loopback.conf"];
+    NSData *data = [confText dataUsingEncoding:NSUTF8StringEncoding];
+    if (![data writeToFile:path options:NSDataWritingAtomic error:nil]) return nil;
+    return [NSURL fileURLWithPath:path];
+}
+
+- (void)provisionWireGuardRelayFromURL:(NSString *)baseURL
+                            completion:(void (^)(BOOL ok, NSString * _Nullable confText, NSString *message))completion {
+    NSString *trimmed = [baseURL stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    while ([trimmed hasSuffix:@"/"]) {
+        trimmed = [trimmed substringToIndex:trimmed.length - 1];
+    }
+    if (!trimmed.length) {
+        if (completion) {
+            completion(NO, nil, MCLoc(@"请输入有效的 WireGuard 中继 HTTP 地址。", @"Enter a valid WireGuard relay URL."));
+        }
+        return;
+    }
+    if (![trimmed hasPrefix:@"http://"] && ![trimmed hasPrefix:@"https://"]) {
+        trimmed = [@"http://" stringByAppendingString:trimmed];
+    }
+    NSString *endpointStr = [trimmed containsString:@"/api/"]
+        ? trimmed
+        : [trimmed stringByAppendingString:@"/api/v1/provision"];
+    NSURL *url = [NSURL URLWithString:endpointStr];
+    if (!url) {
+        if (completion) {
+            completion(NO, nil, MCLoc(@"URL 格式无效。", @"Invalid URL format."));
+        }
+        return;
+    }
+
+    NSMutableURLRequest *req = [NSMutableURLRequest requestWithURL:url
+                                                       cachePolicy:NSURLRequestReloadIgnoringLocalCacheData
+                                                   timeoutInterval:8.0];
+    req.HTTPMethod = @"GET";
+    [[NSURLSession.sharedSession dataTaskWithRequest:req completionHandler:^(NSData * _Nullable data,
+                                                                           NSURLResponse * _Nullable response,
+                                                                           NSError * _Nullable error) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (error || !data.length) {
+                if (completion) {
+                    completion(NO, nil, error.localizedDescription ?: MCLoc(@"中继服务器无响应。", @"Relay server did not respond."));
+                }
+                return;
+            }
+            NSInteger status = [(NSHTTPURLResponse *)response statusCode];
+            NSDictionary *json = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            if (![json isKindOfClass:NSDictionary.class] || ![json[@"wg_conf"] isKindOfClass:NSString.class]) {
+                NSString *err = [json isKindOfClass:NSDictionary.class] ? [json[@"error"] description] : nil;
+                if (completion) {
+                    completion(NO, nil, [NSString stringWithFormat:@"HTTP %ld: %@", (long)status, err ?: @"invalid JSON response"]);
+                }
+                return;
+            }
+            NSString *conf = json[@"wg_conf"];
+            NSString *addr = [json[@"client_address"] isKindOfClass:NSString.class] ? json[@"client_address"] : @"10.7.x.x";
+            NSString *ep = [json[@"endpoint"] isKindOfClass:NSString.class] ? json[@"endpoint"] : @"";
+            if (completion) {
+                completion(YES, conf, [NSString stringWithFormat:
+                    MCLoc(@"已获取零凭据 WireGuard 配置 (%@ · %@)", @"Provisioned WireGuard config (%@ · %@)"), addr, ep]);
+            }
+        });
+    }] resume];
+}
+
+static NSString * _Nullable mc_ifname_for_ipv4(in_addr_t ip) {
+    struct ifaddrs *list = NULL;
+    if (getifaddrs(&list) != 0 || !list) return nil;
+    NSString *found = nil;
+    for (struct ifaddrs *cur = list; cur != NULL; cur = cur->ifa_next) {
+        if (!cur->ifa_addr || cur->ifa_addr->sa_family != AF_INET || !cur->ifa_name) continue;
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)cur->ifa_addr;
+        if (sin->sin_addr.s_addr == ip) {
+            found = [NSString stringWithUTF8String:cur->ifa_name];
+            break;
+        }
+    }
+    freeifaddrs(list);
+    return found;
+}
+
+- (void)probeLoopbackWithCompletion:(void (^)(MCLoopbackStatus status, NSString *detail))completion {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        MCLoopbackStatus outStatus = MCLoopbackStatusNotConnected;
+        NSString *outDetail = MCLoc(@"LocalDevVPN 未连接", @"LocalDevVPN not connected");
+
+        struct sockaddr_in addr;
+        memset(&addr, 0, sizeof(addr));
+        addr.sin_len = (uint8_t)sizeof(addr);
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(62078);
+        inet_pton(AF_INET, "10.7.0.1", &addr.sin_addr);
+
+        int ufd = socket(AF_INET, SOCK_DGRAM, IPPROTO_UDP);
+        if (ufd < 0) {
+            outStatus = MCLoopbackStatusUnreachable;
+            outDetail = MCLoc(@"无法探测本地路由", @"Route probe failed");
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (completion) completion(outStatus, outDetail);
+            });
+            return;
+        }
+
+        NSString *ifname = nil;
+        NSString *localIP = nil;
+        if (connect(ufd, (const struct sockaddr *)&addr, sizeof(addr)) == 0) {
+            struct sockaddr_in local;
+            socklen_t len = sizeof(local);
+            if (getsockname(ufd, (struct sockaddr *)&local, &len) == 0) {
+                char ipbuf[INET_ADDRSTRLEN] = "";
+                inet_ntop(AF_INET, &local.sin_addr, ipbuf, sizeof(ipbuf));
+                localIP = [NSString stringWithUTF8String:ipbuf];
+                ifname = mc_ifname_for_ipv4(local.sin_addr.s_addr);
+            }
+        }
+        close(ufd);
+
+        BOOL isVPN = ([ifname hasPrefix:@"utun"] || [ifname hasPrefix:@"ipsec"] || [ifname hasPrefix:@"ppp"]);
+        BOOL isLoopbackVPNSubnet = ([localIP hasPrefix:@"10.7."] || [localIP hasPrefix:@"172.18."]);
+        if (!isVPN) {
+            outStatus = MCLoopbackStatusNotConnected;
+            outDetail = ifname.length
+                ? [NSString stringWithFormat:MCLoc(@"当前经由 %@ 路由，回环 VPN 未连接",
+                                                   @"Routed via %@, loopback VPN not connected"), ifname]
+                : MCLoc(@"回环 VPN 未连接", @"Loopback VPN not connected");
+        } else if (!isLoopbackVPNSubnet) {
+            outStatus = MCLoopbackStatusOtherVPN;
+            outDetail = [NSString stringWithFormat:
+                MCLoc(@"检测到其他 VPN (%@ %@)，请切换为 sing-box 本地回环配置或 LocalDevVPN",
+                      @"Other VPN active (%@ %@); switch to sing-box loopback profile or LocalDevVPN"),
+                ifname ?: @"vpn", localIP ?: @""];
+        } else {
+            int tfd = socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+            if (tfd < 0) {
+                outStatus = MCLoopbackStatusUnreachable;
+                outDetail = MCLoc(@"TCP 探测初始化失败", @"TCP probe failed");
+            } else {
+                int one = 1;
+                setsockopt(tfd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+                int fl = fcntl(tfd, F_GETFL, 0);
+                if (fl >= 0) fcntl(tfd, F_SETFL, fl | O_NONBLOCK);
+                int rc = connect(tfd, (const struct sockaddr *)&addr, sizeof(addr));
+                BOOL connected = NO;
+                if (rc == 0) {
+                    connected = YES;
+                } else if (errno == EINPROGRESS) {
+                    struct pollfd pfd;
+                    pfd.fd = tfd;
+                    pfd.events = POLLOUT;
+                    pfd.revents = 0;
+                    int ready = poll(&pfd, 1, 400);
+                    if (ready > 0) {
+                        int soerr = 0;
+                        socklen_t slen = sizeof(soerr);
+                        if (getsockopt(tfd, SOL_SOCKET, SO_ERROR, &soerr, &slen) == 0 && soerr == 0) {
+                            connected = YES;
+                        }
+                    }
+                }
+                close(tfd);
+                if (connected) {
+                    outStatus = MCLoopbackStatusConnected;
+                    outDetail = [NSString stringWithFormat:MCLoc(@"已连通 (%@ %@)", @"Connected (%@ %@)"),
+                                 ifname ?: @"utun", localIP ?: @"10.7.0.x"];
+                } else {
+                    outStatus = MCLoopbackStatusUnreachable;
+                    outDetail = MCLoc(@"隧道未响应（蜂窝数据下不可用，请连 Wi-Fi 后重试）",
+                                      @"Tunnel unreachable (connect Wi-Fi if on cellular)");
+                }
+            }
+        }
+
+        dispatch_async(dispatch_get_main_queue(), ^{
+            if (completion) completion(outStatus, outDetail);
+        });
+    });
+}
+
+@end

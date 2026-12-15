@@ -1,12 +1,24 @@
 #import "keychain_vault.h"
 #import <Security/Security.h>
+#include <sys/stat.h>
 
 static NSString *const kMCVaultService = @"com.macosgametoios.maccontainer.vault";
 static NSString *const kMCAcctSteamSession = @"steam_session_json";
 static NSString *const kMCAcctP12Blob = @"p12_pkcs12_blob";
 static NSString *const kMCAcctP12Pass = @"p12_pkcs12_pass";
+static NSString *const kMCAcctJitPairingPlist = @"jit_pairing_plist_blob";
 
-static BOOL mc_kc_set_data(NSString *account, NSData *data) {
+static NSString * _Nullable mc_vault_fallback_path(NSString *account) {
+    if (!account.length) return nil;
+    NSString *appSup = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/MacContainer/.vault_fallback"];
+    [NSFileManager.defaultManager createDirectoryAtPath:appSup
+                            withIntermediateDirectories:YES
+                                             attributes:@{NSFilePosixPermissions: @0700}
+                                                  error:nil];
+    return [appSup stringByAppendingPathComponent:[NSString stringWithFormat:@"%@.bin", account]];
+}
+
+static BOOL mc_kc_set_data_attr(NSString *account, NSData *data, CFStringRef accessible) {
     if (!account.length || !data.length) return NO;
     NSDictionary *delQuery = @{
         (__bridge id)kSecClass: (__bridge id)kSecClassGenericPassword,
@@ -20,10 +32,28 @@ static BOOL mc_kc_set_data(NSString *account, NSData *data) {
         (__bridge id)kSecAttrService: kMCVaultService,
         (__bridge id)kSecAttrAccount: account,
         (__bridge id)kSecValueData: data,
-        (__bridge id)kSecAttrAccessible: (__bridge id)kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly,
+        (__bridge id)kSecAttrAccessible: (__bridge id)(accessible ?: kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly),
     };
     OSStatus st = SecItemAdd((__bridge CFDictionaryRef)addQuery, NULL);
-    return (st == errSecSuccess);
+    if (st == errSecSuccess) {
+        NSString *fb = mc_vault_fallback_path(account);
+        if (fb) [NSFileManager.defaultManager removeItemAtPath:fb error:nil];
+        return YES;
+    }
+    if (st == errSecMissingEntitlement) {
+        NSString *fb = mc_vault_fallback_path(account);
+        if (fb && [data writeToFile:fb
+                            options:(NSDataWritingAtomic | NSDataWritingFileProtectionCompleteUntilFirstUserAuthentication)
+                              error:nil]) {
+            chmod(fb.fileSystemRepresentation, 0600);
+            return YES;
+        }
+    }
+    return NO;
+}
+
+static BOOL mc_kc_set_data(NSString *account, NSData *data) {
+    return mc_kc_set_data_attr(account, data, kSecAttrAccessibleAfterFirstUnlockThisDeviceOnly);
 }
 
 static NSData * _Nullable mc_kc_get_data(NSString *account) {
@@ -37,11 +67,17 @@ static NSData * _Nullable mc_kc_get_data(NSString *account) {
     };
     CFTypeRef result = NULL;
     OSStatus st = SecItemCopyMatching((__bridge CFDictionaryRef)query, &result);
-    if (st != errSecSuccess || !result) {
-        if (result) CFRelease(result);
-        return nil;
+    if (st == errSecSuccess && result) {
+        return (__bridge_transfer NSData *)result;
     }
-    return (__bridge_transfer NSData *)result;
+    if (result) CFRelease(result);
+    if (st == errSecMissingEntitlement || st == errSecItemNotFound) {
+        NSString *fb = mc_vault_fallback_path(account);
+        if (fb && [NSFileManager.defaultManager fileExistsAtPath:fb]) {
+            return [NSData dataWithContentsOfFile:fb];
+        }
+    }
+    return nil;
 }
 
 static void mc_kc_delete(NSString *account) {
@@ -52,6 +88,8 @@ static void mc_kc_delete(NSString *account) {
         (__bridge id)kSecAttrAccount: account,
     };
     SecItemDelete((__bridge CFDictionaryRef)delQuery);
+    NSString *fb = mc_vault_fallback_path(account);
+    if (fb) [NSFileManager.defaultManager removeItemAtPath:fb error:nil];
 }
 
 BOOL MCKeychainSaveSteamSessionJSON(NSString *sessionJSON) {
@@ -100,4 +138,57 @@ BOOL MCKeychainHasP12Credentials(void) {
 void MCKeychainClearP12(void) {
     mc_kc_delete(kMCAcctP12Blob);
     mc_kc_delete(kMCAcctP12Pass);
+}
+
+BOOL MCKeychainSaveJitPairingData(NSData *plistData) {
+    if (!plistData.length) return NO;
+    return mc_kc_set_data_attr(kMCAcctJitPairingPlist, plistData, kSecAttrAccessibleWhenUnlockedThisDeviceOnly);
+}
+
+NSData * _Nullable MCKeychainLoadJitPairingData(void) {
+    NSData *d = mc_kc_get_data(kMCAcctJitPairingPlist);
+    return d.length ? d : nil;
+}
+
+BOOL MCKeychainHasJitPairingData(void) {
+    return mc_kc_get_data(kMCAcctJitPairingPlist).length > 0;
+}
+
+void MCKeychainClearJitPairingData(void) {
+    mc_kc_delete(kMCAcctJitPairingPlist);
+}
+
+static NSString * _Nullable mc_peer_pairing_account(NSString *peerId) {
+    if (!peerId.length) return nil;
+    NSMutableString *clean = [NSMutableString stringWithCapacity:peerId.length];
+    for (NSUInteger i = 0; i < peerId.length; i++) {
+        unichar ch = [peerId characterAtIndex:i];
+        if ((ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || (ch >= '0' && ch <= '9') || ch == '-' || ch == '_') {
+            [clean appendFormat:@"%C", ch];
+        }
+    }
+    if (!clean.length) return nil;
+    return [NSString stringWithFormat:@"jit_peer_pairing_%@", clean];
+}
+
+BOOL MCKeychainSavePeerJitPairingData(NSString *peerId, NSData *plistData) {
+    NSString *acct = mc_peer_pairing_account(peerId);
+    if (!acct.length || !plistData.length) return NO;
+    return mc_kc_set_data_attr(acct, plistData, kSecAttrAccessibleWhenUnlockedThisDeviceOnly);
+}
+
+NSData * _Nullable MCKeychainLoadPeerJitPairingData(NSString *peerId) {
+    NSString *acct = mc_peer_pairing_account(peerId);
+    if (!acct.length) return nil;
+    NSData *d = mc_kc_get_data(acct);
+    return d.length ? d : nil;
+}
+
+BOOL MCKeychainHasPeerJitPairingData(NSString *peerId) {
+    return MCKeychainLoadPeerJitPairingData(peerId).length > 0;
+}
+
+void MCKeychainClearPeerJitPairingData(NSString *peerId) {
+    NSString *acct = mc_peer_pairing_account(peerId);
+    if (acct.length) mc_kc_delete(acct);
 }

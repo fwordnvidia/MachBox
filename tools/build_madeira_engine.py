@@ -58,6 +58,16 @@ def build_madeira_engine(
             dst = os.path.join(fw_dir, fn)
             if os.path.isfile(src) and fn.endswith(".dylib"):
                 shutil.copy2(src, dst)
+        bundle_res = os.path.join(prebuilt_dir, "bundle_resources")
+        if os.path.isdir(bundle_res):
+            app_root = os.path.dirname(fw_dir)
+            for item in sorted(os.listdir(bundle_res)):
+                src_item = os.path.join(bundle_res, item)
+                dst_item = os.path.join(app_root, "LICENSES" if item == "licenses" else item)
+                if os.path.isdir(src_item):
+                    subprocess.run(["ditto", src_item, dst_item], check=True)
+                elif os.path.isfile(src_item):
+                    shutil.copy2(src_item, dst_item)
         mode = "prebuilt"
     else:
         src = os.path.join(CONTAINER_DIR, "madeira_stub_plugin.c")

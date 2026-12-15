@@ -142,6 +142,13 @@ pub fn parse_depot_manifest(
         let is_directory = (m.flags & 0x40) != 0; // EDepotFileFlag::Directory (64)
         let is_executable = (m.flags & 0x100) != 0; // EDepotFileFlag::Executable (256)
         let is_symlink = (m.flags & 0x80) != 0 || !m.linktarget.is_empty();
+        let linktarget_raw = if meta.filenames_encrypted && !m.linktarget.is_empty() {
+            depot_key
+                .and_then(|key| decrypt_manifest_filename(&m.linktarget, key).ok())
+                .unwrap_or(m.linktarget)
+        } else {
+            m.linktarget
+        };
         let chunks = m
             .chunks
             .into_iter()
@@ -160,7 +167,7 @@ pub fn parse_depot_manifest(
             is_directory,
             is_executable,
             is_symlink,
-            linktarget: normalize_manifest_relpath(&m.linktarget),
+            linktarget: normalize_manifest_relpath(&linktarget_raw),
             chunks,
         });
     }
@@ -266,6 +273,10 @@ pub struct PicsDepotInfo {
     pub public_size_bytes: u64,
     pub shared_install: bool,
     pub depot_from_app: Option<u32>,
+    #[serde(default)]
+    pub dlc_app_id: Option<u32>,
+    #[serde(default)]
+    pub language: Option<String>,
 }
 
 /// Launch entry extracted from PICS `config.launch`.
@@ -366,6 +377,16 @@ pub fn parse_pics_appinfo_vdf(app_id: u32, vdf_text: &str) -> PicsAppInfo {
             let depot_from_app = find_key_ci(dm, "depotfromapp")
                 .and_then(|s| s.as_str())
                 .and_then(|s| s.parse::<u32>().ok());
+            let dlc_app_id = find_key_ci(dm, "dlcappid")
+                .or_else(|| cfg_map.and_then(|cm| find_key_ci(cm, "dlcappid")))
+                .and_then(|s| s.as_str())
+                .and_then(|s| s.parse::<u32>().ok())
+                .filter(|&id| id != 0);
+            let language = cfg_map
+                .and_then(|cm| find_key_ci(cm, "language"))
+                .and_then(|s| s.as_str())
+                .map(|s| s.trim().to_ascii_lowercase())
+                .filter(|s| !s.is_empty());
 
             let public_map = find_key_ci(dm, "manifests")
                 .and_then(|m| m.as_map())
@@ -389,6 +410,8 @@ pub fn parse_pics_appinfo_vdf(app_id: u32, vdf_text: &str) -> PicsAppInfo {
                 public_size_bytes,
                 shared_install,
                 depot_from_app,
+                dlc_app_id,
+                language,
             });
         }
     }

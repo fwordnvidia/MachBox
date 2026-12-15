@@ -4256,7 +4256,7 @@ __attribute__((constructor)) static void ShimMetalEnhancerInit(void) {
         return;
     }
 
-    double maxHz = ShimEffectiveDisplayHz(UIScreen.mainScreen.maximumFramesPerSecond);
+    double maxHz = ShimEffectiveDisplayHz(120);
     gMaxHz = maxHz;
     gVsync = 1.0 / maxHz;
 
@@ -4348,7 +4348,12 @@ __attribute__((constructor)) static void ShimMetalEnhancerInit(void) {
         ShimRefreshScreenSnapshotOnMain();
     }];
 
-    ShimRefreshScreenSnapshotOnMain();
+    dispatch_async(dispatch_get_main_queue(), ^{
+        double liveHz = ShimEffectiveDisplayHz(UIScreen.mainScreen.maximumFramesPerSecond);
+        gMaxHz = liveHz;
+        gVsync = 1.0 / liveHz;
+        ShimRefreshScreenSnapshotOnMain();
+    });
     ShimEnhancerReloadSettings();
     NSLog(@"SHIM ENHANCE initialized (%@, maxHz=%.0f)", ShimEnhancerSummary(), gMaxHz);
 }

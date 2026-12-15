@@ -27,9 +27,12 @@ static const void *const kCVQueueSpecificKey = &kCVQueueSpecificKey;
 
 static void ShimCVUpdatePausedState(BOOL paused);
 
-__attribute__((constructor)) static void MeasureCVHz(void) {
+static void ShimRefreshCVHz(void) {
     NSInteger hz = UIScreen.mainScreen.maximumFramesPerSecond;
     if (hz > 0) gCVHz = hz;
+}
+
+__attribute__((constructor)) static void MeasureCVHz(void) {
     gCVLock = [NSLock new];
     gCVLinks = [NSHashTable weakObjectsHashTable];
     dispatch_queue_attr_t attr = dispatch_queue_attr_make_with_qos_class(
@@ -41,14 +44,15 @@ __attribute__((constructor)) static void MeasureCVHz(void) {
                 usingBlock:^(__unused NSNotification *n) { ShimCVUpdatePausedState(YES); }];
     [nc addObserverForName:UIApplicationWillEnterForegroundNotification object:nil queue:nil
                 usingBlock:^(__unused NSNotification *n) { ShimCVUpdatePausedState(NO); }];
-    [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:nil
-                usingBlock:^(__unused NSNotification *n) { ShimCVUpdatePausedState(NO); }];
+    [nc addObserverForName:UIApplicationDidBecomeActiveNotification object:nil queue:NSOperationQueue.mainQueue
+                usingBlock:^(__unused NSNotification *n) { ShimRefreshCVHz(); ShimCVUpdatePausedState(NO); }];
     [nc addObserverForName:UISceneDidEnterBackgroundNotification object:nil queue:nil
                 usingBlock:^(__unused NSNotification *n) { ShimCVUpdatePausedState(YES); }];
     [nc addObserverForName:UISceneWillEnterForegroundNotification object:nil queue:nil
                 usingBlock:^(__unused NSNotification *n) { ShimCVUpdatePausedState(NO); }];
-    [nc addObserverForName:UISceneDidActivateNotification object:nil queue:nil
-                usingBlock:^(__unused NSNotification *n) { ShimCVUpdatePausedState(NO); }];
+    [nc addObserverForName:UISceneDidActivateNotification object:nil queue:NSOperationQueue.mainQueue
+                usingBlock:^(__unused NSNotification *n) { ShimRefreshCVHz(); ShimCVUpdatePausedState(NO); }];
+    dispatch_async(dispatch_get_main_queue(), ^{ ShimRefreshCVHz(); });
 }
 
 @interface ShimCVDisplayLink : NSObject {

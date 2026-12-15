@@ -3,6 +3,7 @@
 
 #include <CommonCrypto/CommonDigest.h>
 #include <CommonCrypto/CommonHMAC.h>
+#include <TargetConditionals.h>
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
@@ -324,6 +325,7 @@ static int build_ents(const char *appid, const char *team, mc_buf *xml, mc_buf *
 
 static int build_cd(const uint8_t *code, uint32_t limit,
                     const char *ident, const char *team,
+                    uint32_t cd_flags,
                     const uint8_t req_hash[32],
                     const uint8_t *ent_hash, const uint8_t *ent_der_hash,
                     uint64_t exec_base, uint64_t exec_limit, uint64_t exec_flags,
@@ -342,7 +344,7 @@ static int build_cd(const uint8_t *code, uint32_t limit,
     be32(h + 0, 0xfade0c02);
     be32(h + 4, (uint32_t)total);
     be32(h + 8, 0x20400);
-    be32(h + 12, 0);
+    be32(h + 12, cd_flags);
     be32(h + 16, (uint32_t)hash_off);
     be32(h + 20, (uint32_t)ident_off);
     be32(h + 24, nspecial);
@@ -1235,7 +1237,14 @@ int mc_resign_macho_file(const char *path,
     uint8_t *in = NULL, *code = NULL;
     mc_buf cd = {0}, cms = {0}, req = {0}, sb = {0}, ex = {0}, ed = {0};
     if (why && why_n) why[0] = 0;
-    if (!path || !key || !chain || CFArrayGetCount(chain) < 1) FAIL("Invalid signing arguments");
+    int is_adhoc = 0;
+#if TARGET_OS_SIMULATOR
+    if (!key || !chain || CFArrayGetCount(chain) < 1) {
+        is_adhoc = 1;
+        team = NULL;
+    }
+#endif
+    if (!path || (!is_adhoc && (!key || !chain || CFArrayGetCount(chain) < 1))) FAIL("Invalid signing arguments");
 
     size_t n = 0;
     in = slurp_file(path, &n);
@@ -1344,7 +1353,7 @@ int mc_resign_macho_file(const char *path,
     uint8_t req_hash[32];
     CC_SHA256(rq, 12, req_hash);
 
-    int has_ents = (appid && appid[0]);
+    int has_ents = (!is_adhoc && appid && appid[0]);
     uint8_t ent_hash[32], ent_der_hash[32];
     if (has_ents) {
         if (!team || !team[0]) FAIL("Team ID required when embedding entitlements");
@@ -1368,14 +1377,16 @@ int mc_resign_macho_file(const char *path,
             l2->filesize = (uint64_t)limit + est - l2->fileoff;
             l2->vmsize = (l2->filesize + CS_PAGE - 1) & ~(uint64_t)(CS_PAGE - 1);
         }
-        if (build_cd(code, limit, ident, team, req_hash,
+        if (build_cd(code, limit, ident, team, is_adhoc ? 0x2u : 0u, req_hash,
                      has_ents ? ent_hash : NULL, has_ents ? ent_der_hash : NULL,
                      text_off, text_size, mh->filetype == MC_MH_EXECUTE ? 1 : 0, &cd)) {
             FAIL("Failed building CodeDirectory");
         }
-        uint8_t h[32];
-        CC_SHA256(cd.p, (CC_LONG)cd.n, h);
-        if (build_cms(h, key, chain, &cms)) FAIL("Failed building CMS signature");
+        if (!is_adhoc) {
+            uint8_t h[32];
+            CC_SHA256(cd.p, (CC_LONG)cd.n, h);
+            if (build_cms(h, key, chain, &cms)) FAIL("Failed building CMS signature");
+        }
         uint32_t need = (uint32_t)(12 + nblob * 8 + cd.n + req.n + ents_n + cms.n + 8);
         if (pass == 0) est = (need + 1024 + 15) & ~15u;
         else if (need > est) FAIL("Signature exceeded reserved size (%u > %u)", need, est);

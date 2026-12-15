@@ -3,7 +3,7 @@
 
 use std::ffi::{CStr, CString};
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use serde_json::json;
@@ -697,4 +697,123 @@ fn aot_manifest_validation_marks_modified_dll_as_stale() {
     let v = validate_aot_cache_manifest(&game_dir);
     assert!(v.valid_entries.is_empty());
     assert_eq!(v.stale_assemblies, vec!["Celeste.exe".to_string()]);
+}
+
+#[test]
+fn stage_l0_rewrites_flattened_framework_rpath_deps() {
+    let td = TempDir::new("stage_l0_fw_rpath");
+    let raw_dir = td.path.join("raw");
+    let contents = raw_dir.join("MockLove.app/Contents");
+    let macos = contents.join("MacOS");
+    let fw_ver = contents.join("Frameworks/love.framework/Versions/A");
+    fs::create_dir_all(&macos).unwrap();
+    fs::create_dir_all(&fw_ver).unwrap();
+
+    fs::write(
+        contents.join("Info.plist"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>love</string>
+<key>CFBundleIdentifier</key><string>org.love2d.mock</string>
+<key>CFBundleName</key><string>MockLove</string>
+</dict></plist>"#,
+    )
+    .unwrap();
+
+    let exe_path = macos.join("love");
+    fs::write(
+        &exe_path,
+        build_synthetic_arm64_macho(
+            2,
+            &[
+                "@rpath/love.framework/Versions/A/love",
+                "/System/Library/Frameworks/Foundation.framework/Versions/C/Foundation",
+                "/usr/lib/libSystem.B.dylib",
+            ],
+        ),
+    )
+    .unwrap();
+
+    let fw_bin = fw_ver.join("love");
+    fs::write(
+        &fw_bin,
+        build_synthetic_arm64_macho(6, &["/usr/lib/libSystem.B.dylib"]),
+    )
+    .unwrap();
+
+    let host_fw_dir = td.path.join("HostFrameworks");
+    fs::create_dir_all(&host_fw_dir).unwrap();
+    fs::write(host_fw_dir.join("libShim_AppKit.dylib"), b"stub").unwrap();
+
+    let staged_dir = td.path.join("staged/mocklove");
+    let plan = base_plan("L0", ExecutionMode::ArmNative, "macos_arm64_native");
+    let res = stage_game_for_ios(&raw_dir, &staged_dir, Some(&host_fw_dir), &plan).unwrap();
+
+    // Known iOS syslibs must not generate fake libGameShim stubs even without ios_sdk_index.txt.xz
+    assert!(
+        res.generated_shims.iter().all(|s| !s.contains("Foundation") && !s.contains("libSystem")),
+        "unexpected syslib shims: {:?}",
+        res.generated_shims
+    );
+
+    let main_item = res.files_to_sign.iter().find(|f| f.is_main_executable).unwrap();
+    let deps = machbox_core::macho::get_dependents(Path::new(&main_item.tmp_unsigned_path)).unwrap();
+    assert!(
+        deps.iter().any(|d| d == "@rpath/love.framework/love"),
+        "expected flattened framework rpath dep, got: {deps:?}"
+    );
+    assert!(
+        !deps.iter().any(|d| d.contains("/Versions/")),
+        "flattened framework dep still contained /Versions/: {deps:?}"
+    );
+}
+
+#[test]
+fn stage_l0_patches_love_framework_jit_warmup_loops() {
+    let td = TempDir::new("stage_l0_love_nojit");
+    let raw_dir = td.path.join("raw");
+    let contents = raw_dir.join("MockBalatro.app/Contents");
+    let macos = contents.join("MacOS");
+    let fw_ver = contents.join("Frameworks/love.framework/Versions/A");
+    fs::create_dir_all(&macos).unwrap();
+    fs::create_dir_all(&fw_ver).unwrap();
+
+    fs::write(
+        contents.join("Info.plist"),
+        r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+<key>CFBundleExecutable</key><string>love</string>
+<key>CFBundleIdentifier</key><string>com.mock.balatro</string>
+<key>CFBundleName</key><string>MockBalatro</string>
+</dict></plist>"#,
+    )
+    .unwrap();
+
+    fs::write(
+        macos.join("love"),
+        build_synthetic_arm64_macho(2, &["/usr/lib/libSystem.B.dylib"]),
+    )
+    .unwrap();
+    let mut fw_bytes = build_synthetic_arm64_macho(6, &["/usr/lib/libSystem.B.dylib"]);
+    fw_bytes.extend_from_slice(b"for i=1, 100 do end\nfor i=1, 100 do end\n");
+    fs::write(fw_ver.join("love"), &fw_bytes).unwrap();
+
+    let host_fw_dir = td.path.join("HostFrameworks");
+    fs::create_dir_all(&host_fw_dir).unwrap();
+    fs::write(host_fw_dir.join("libShim_AppKit.dylib"), b"stub").unwrap();
+
+    let staged_dir = td.path.join("staged/balatro");
+    let plan = base_plan("L0", ExecutionMode::ArmNative, "macos_arm64_native");
+    let res = stage_game_for_ios(&raw_dir, &staged_dir, Some(&host_fw_dir), &plan).unwrap();
+
+    let love_fw_item = res
+        .files_to_sign
+        .iter()
+        .find(|f| f.final_target_path.ends_with("love.framework/love"))
+        .unwrap();
+    let patched = fs::read(&love_fw_item.tmp_unsigned_path).unwrap();
+    assert!(!patched.windows(b"for i=1, 100 do end".len()).any(|w| w == b"for i=1, 100 do end"));
+    assert!(patched.windows(b"jit.off()          ".len()).any(|w| w == b"jit.off()          "));
 }

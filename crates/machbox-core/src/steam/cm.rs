@@ -3,10 +3,11 @@
 //! Abstracted behind `SteamBackend` and `CdnTransport` traits so planning and streaming
 //! downloads run identically against real Steam servers and deterministic offline mocks.
 
+use std::collections::HashMap;
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
 
 use futures_util::{SinkExt, StreamExt};
@@ -19,13 +20,16 @@ use tokio_tungstenite::tungstenite::Message;
 use super::auth::SteamSession;
 use super::manifest::{parse_depot_manifest, parse_pics_appinfo_vdf, DepotManifest, PicsAppInfo};
 use super::proto::{
-    decode_client_logon_resp, decode_get_depot_key_resp, decode_pics_access_token_resp,
-    decode_pics_product_info_vdf, encode_client_logon, encode_get_depot_key_req,
-    encode_pics_access_token_req, encode_pics_product_info_req, unpack_cmsg_multi,
-    CMsgProtoBufHeader, ProtoPacket, EMSG_CLIENT_GET_DEPOT_KEY, EMSG_CLIENT_GET_DEPOT_KEY_RESP,
-    EMSG_CLIENT_LOGON, EMSG_CLIENT_LOGON_RESPONSE, EMSG_CLIENT_PICS_ACCESS_TOKEN_REQ,
+    decode_client_logon_resp, decode_get_cdn_auth_token_resp, decode_get_depot_key_resp,
+    decode_get_manifest_request_code_resp, decode_pics_access_token_resp,
+    decode_pics_product_info_vdf, encode_client_logon, encode_get_cdn_auth_token_req,
+    encode_get_depot_key_req, encode_get_manifest_request_code_req, encode_pics_access_token_req,
+    encode_pics_product_info_req, unpack_cmsg_multi, CMsgProtoBufHeader, ProtoPacket,
+    EMSG_CLIENT_GET_DEPOT_KEY, EMSG_CLIENT_GET_DEPOT_KEY_RESP, EMSG_CLIENT_LOGON,
+    EMSG_CLIENT_LOGON_RESPONSE, EMSG_CLIENT_PICS_ACCESS_TOKEN_REQ,
     EMSG_CLIENT_PICS_ACCESS_TOKEN_RESP, EMSG_CLIENT_PICS_PRODUCT_INFO_REQ,
-    EMSG_CLIENT_PICS_PRODUCT_INFO_RESP, EMSG_MULTI,
+    EMSG_CLIENT_PICS_PRODUCT_INFO_RESP, EMSG_MULTI, EMSG_SERVICE_METHOD_CALL_FROM_CLIENT,
+    EMSG_SERVICE_METHOD_RESPONSE,
 };
 use super::SteamError;
 
@@ -58,6 +62,15 @@ pub trait SteamBackend: Send + Sync {
     ) -> BoxFuture<'a, Result<DepotManifest, SteamError>>;
 
     fn fetch_cdn_servers<'a>(&'a self) -> BoxFuture<'a, Result<Vec<CdnServer>, SteamError>>;
+
+    fn fetch_cdn_auth_token<'a>(
+        &'a self,
+        _app_id: u32,
+        _depot_id: u32,
+        _host_name: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>, SteamError>> {
+        Box::pin(async move { Ok(None) })
+    }
 }
 
 /// Abstract CDN transport for downloading encrypted chunk blobs.
@@ -69,26 +82,77 @@ pub trait CdnTransport: Send + Sync {
         chunk_sha_hex: &'a str,
         cancel: &'a AtomicBool,
     ) -> BoxFuture<'a, Result<Vec<u8>, SteamError>>;
+
+    fn register_auth_token(&self, _depot_id: u32, _host: &str, _token: &str) {}
+}
+
+pub(crate) fn append_cdn_token(base_url: &str, token: Option<&str>) -> String {
+    let Some(tok) = token.map(str::trim).filter(|t| !t.is_empty()) else {
+        return base_url.to_string();
+    };
+    if tok.starts_with('?') || tok.starts_with('&') {
+        format!("{base_url}{tok}")
+    } else {
+        format!("{base_url}?{tok}")
+    }
+}
+
+/// Best-effort pre-population of CDN auth tokens for top CDN hosts before chunk fetches.
+pub async fn prefetch_cdn_auth_tokens(
+    app_id: u32,
+    depot_id: u32,
+    servers: &[CdnServer],
+    backend: &dyn SteamBackend,
+    cdn: &dyn CdnTransport,
+) {
+    for srv in servers.iter().take(4) {
+        if let Ok(Some(tok)) = backend.fetch_cdn_auth_token(app_id, depot_id, &srv.host).await {
+            cdn.register_auth_token(depot_id, &srv.host, &tok);
+        }
+    }
 }
 
 /// Live `reqwest` (`rustls` + `ring`) CDN chunk downloader with instant cancellation support.
 pub struct HttpCdnTransport {
-    client: reqwest::Client,
+    clients: Vec<(&'static str, reqwest::Client)>,
+    tokens: StdMutex<HashMap<(u32, String), String>>,
 }
 
 impl HttpCdnTransport {
     pub fn new() -> Result<Self, SteamError> {
         super::ensure_crypto_provider();
-        let client = reqwest::Client::builder()
-            .user_agent("Valve/Steam HTTP Client 1.0")
-            .timeout(Duration::from_secs(30))
-            .build()
-            .map_err(|e| SteamError::Network(format!("cdn http client init: {e}")))?;
-        Ok(Self { client })
+        let mut clients = Vec::new();
+        if let Ok(c) = super::build_steam_http_client(30, true, false) {
+            clients.push(("direct_v4", c));
+        }
+        if let Ok(c) = super::build_steam_http_client(30, false, false) {
+            clients.push(("direct_dual", c));
+        }
+        if let Ok(c) = super::build_steam_http_client(30, false, true) {
+            clients.push(("env_proxy", c));
+        }
+        if clients.is_empty() {
+            return Err(SteamError::Network(
+                "cdn http client init: all transport modes failed".to_string(),
+            ));
+        }
+        Ok(Self {
+            clients,
+            tokens: StdMutex::new(HashMap::new()),
+        })
     }
 }
 
 impl CdnTransport for HttpCdnTransport {
+    fn register_auth_token(&self, depot_id: u32, host: &str, token: &str) {
+        if token.is_empty() {
+            return;
+        }
+        if let Ok(mut guard) = self.tokens.lock() {
+            guard.insert((depot_id, host.to_string()), token.to_string());
+        }
+    }
+
     fn fetch_chunk<'a>(
         &'a self,
         server: &'a CdnServer,
@@ -101,7 +165,13 @@ impl CdnTransport for HttpCdnTransport {
                 return Err(SteamError::Cancelled);
             }
             let scheme = if server.https_supported { "https" } else { "http" };
-            let url = format!("{scheme}://{}/depot/{depot_id}/chunk/{chunk_sha_hex}", server.host);
+            let base_url = format!("{scheme}://{}/depot/{depot_id}/chunk/{chunk_sha_hex}", server.host);
+            let tok = self
+                .tokens
+                .lock()
+                .ok()
+                .and_then(|g| g.get(&(depot_id, server.host.clone())).cloned());
+            let url = append_cdn_token(&base_url, tok.as_deref());
 
             let cancel_fut = async {
                 loop {
@@ -112,26 +182,50 @@ impl CdnTransport for HttpCdnTransport {
                 }
             };
 
+            let is_cdn_host = !server.host.ends_with("steampowered.com");
+            let ordered: Vec<&(&'static str, reqwest::Client)> = if super::has_env_proxy() && !is_cdn_host {
+                let mut v: Vec<_> = self.clients.iter().filter(|(m, _)| *m == "env_proxy").collect();
+                v.extend(self.clients.iter().filter(|(m, _)| *m != "env_proxy"));
+                v
+            } else {
+                self.clients.iter().collect()
+            };
+
             tokio::select! {
                 _ = cancel_fut => Err(SteamError::Cancelled),
                 res = async {
-                    let resp = self.client
-                        .get(&url)
-                        .send()
-                        .await
-                        .map_err(|e| SteamError::Network(format!("CDN chunk GET failed ({}): {e}", server.host)))?;
-                    if !resp.status().is_success() {
-                        return Err(SteamError::Network(format!(
-                            "CDN {} returned HTTP {}",
-                            server.host,
-                            resp.status()
-                        )));
+                    let mut last_err = format!("CDN chunk GET failed ({})", server.host);
+                    for (mode, client) in ordered {
+                        match client.get(&url).send().await {
+                            Ok(resp) => {
+                                if !resp.status().is_success() {
+                                    return Err(SteamError::Network(format!(
+                                        "CDN {} returned HTTP {}",
+                                        server.host,
+                                        resp.status()
+                                    )));
+                                }
+                                match resp.bytes().await {
+                                    Ok(bytes) => return Ok(bytes.to_vec()),
+                                    Err(e) => {
+                                        last_err = format!(
+                                            "CDN body read failed ({}/{mode}): {}",
+                                            server.host,
+                                            super::format_reqwest_error(&e)
+                                        );
+                                    }
+                                }
+                            }
+                            Err(e) => {
+                                last_err = format!(
+                                    "CDN chunk GET failed ({}/{mode}): {}",
+                                    server.host,
+                                    super::format_reqwest_error(&e)
+                                );
+                            }
+                        }
                     }
-                    let bytes = resp
-                        .bytes()
-                        .await
-                        .map_err(|e| SteamError::Network(format!("CDN body read failed ({}): {e}", server.host)))?;
-                    Ok(bytes.to_vec())
+                    Err(SteamError::Network(last_err))
                 } => res
             }
         })
@@ -150,36 +244,95 @@ struct CmConnectionState {
 /// Live Steam CM WebSocket + WebAPI client using pure-Rust `tokio-rustls` (`ring`).
 pub struct LiveSteamCmBackend {
     session: SteamSession,
-    http: reqwest::Client,
+    http_clients: Vec<(&'static str, reqwest::Client)>,
     conn: Mutex<Option<CmConnectionState>>,
+    cdn_tokens: StdMutex<HashMap<(u32, String), String>>,
 }
 
 impl LiveSteamCmBackend {
     pub fn new(session: SteamSession) -> Result<Self, SteamError> {
         super::ensure_crypto_provider();
-        let http = reqwest::Client::builder()
-            .user_agent("MachBox/0.4.0 (iOS/macOS)")
-            .timeout(Duration::from_secs(20))
-            .build()
-            .map_err(|e| SteamError::Network(format!("cm http client init: {e}")))?;
+        let mut http_clients = Vec::new();
+        if let Ok(c) = super::build_steam_http_client(10, true, false) {
+            http_clients.push(("direct_v4", c));
+        }
+        if let Ok(c) = super::build_steam_http_client(10, false, false) {
+            http_clients.push(("direct_dual", c));
+        }
+        if let Ok(c) = super::build_steam_http_client(10, false, true) {
+            http_clients.push(("env_proxy", c));
+        }
+        if http_clients.is_empty() {
+            return Err(SteamError::Network(
+                "cm http client init: all transport modes failed".to_string(),
+            ));
+        }
         Ok(Self {
             session,
-            http,
+            http_clients,
             conn: Mutex::new(None),
+            cdn_tokens: StdMutex::new(HashMap::new()),
         })
+    }
+
+    async fn http_get_bytes(&self, url: &str, label: &str) -> Result<Vec<u8>, SteamError> {
+        let candidate_urls: Vec<String> = match super::steam_api_fallback_url(url) {
+            Some(alt) => vec![url.to_string(), alt],
+            None => vec![url.to_string()],
+        };
+
+        let mut last_err = format!("{label} failed: no HTTP client");
+        for cand_url in &candidate_urls {
+            let prefer_proxy = super::has_env_proxy() && cand_url.contains("api.steampowered.com");
+            let ordered: Vec<&(&'static str, reqwest::Client)> = if prefer_proxy {
+                let mut v: Vec<_> = self.http_clients.iter().filter(|(m, _)| *m == "env_proxy").collect();
+                v.extend(self.http_clients.iter().filter(|(m, _)| *m != "env_proxy"));
+                v
+            } else {
+                self.http_clients.iter().collect()
+            };
+            for (mode, client) in ordered {
+                match client.get(cand_url).send().await {
+                    Ok(resp) => {
+                        let status = resp.status();
+                        if !status.is_success() {
+                            if status.is_server_error() || status.as_u16() == 429 {
+                                last_err = format!("{label} ({mode}) HTTP {status}");
+                                continue;
+                            }
+                            return Err(SteamError::Network(format!("{label} HTTP {status}")));
+                        }
+                        match resp.bytes().await {
+                            Ok(b) => return Ok(b.to_vec()),
+                            Err(e) => {
+                                last_err = format!(
+                                    "{label} ({mode}) body read failed: {}",
+                                    super::format_reqwest_error(&e)
+                                );
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        last_err = format!(
+                            "{label} ({mode}) failed: {}",
+                            super::format_reqwest_error(&e)
+                        );
+                    }
+                }
+            }
+        }
+        Err(SteamError::Network(last_err))
+    }
+
+    async fn http_get_json(&self, url: &str, label: &str) -> Result<serde_json::Value, SteamError> {
+        let bytes = self.http_get_bytes(url, label).await?;
+        serde_json::from_slice(&bytes)
+            .map_err(|e| SteamError::Protocol(format!("{label} JSON parse: {e}")))
     }
 
     async fn get_cm_hosts(&self) -> Result<Vec<String>, SteamError> {
         let url = "https://api.steampowered.com/ISteamDirectory/GetCMListForConnect/v1/?cmtype=websockets&maxcount=5";
-        let val: serde_json::Value = self
-            .http
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| SteamError::Network(format!("GetCMListForConnect failed: {e}")))?
-            .json()
-            .await
-            .map_err(|e| SteamError::Protocol(format!("GetCMListForConnect JSON parse: {e}")))?;
+        let val = self.http_get_json(url, "GetCMListForConnect").await?;
 
         let list = val
             .get("response")
@@ -232,20 +385,28 @@ impl LiveSteamCmBackend {
                 (endpoint.clone(), 443)
             };
 
-            let Ok(tcp) = TcpStream::connect((host.as_str(), port)).await else {
+            let Ok(Ok(tcp)) =
+                tokio::time::timeout(Duration::from_secs(6), TcpStream::connect((host.as_str(), port)))
+                    .await
+            else {
                 last_err = format!("TCP connect failed to {endpoint}");
                 continue;
             };
             let Ok(server_name) = rustls::pki_types::ServerName::try_from(host.clone()) else {
                 continue;
             };
-            let Ok(tls) = connector.connect(server_name, tcp).await else {
+            let Ok(Ok(tls)) =
+                tokio::time::timeout(Duration::from_secs(6), connector.connect(server_name, tcp)).await
+            else {
                 last_err = format!("TLS handshake failed to {endpoint}");
                 continue;
             };
 
             let ws_url = format!("wss://{endpoint}/cmsocket/");
-            let Ok((mut ws, _)) = tokio_tungstenite::client_async(ws_url, tls).await else {
+            let Ok(Ok((mut ws, _))) =
+                tokio::time::timeout(Duration::from_secs(6), tokio_tungstenite::client_async(ws_url, tls))
+                    .await
+            else {
                 last_err = format!("WebSocket upgrade failed to {endpoint}");
                 continue;
             };
@@ -331,20 +492,28 @@ impl LiveSteamCmBackend {
                 for sub_raw in unpack_cmsg_multi(&pkt.body)? {
                     let sub_pkt = ProtoPacket::decode(&sub_raw)?;
                     if sub_pkt.emsg == target_emsg
-                        && target_job.map_or(true, |j| sub_pkt.header.jobid_target == j)
+                        && target_job.map_or(true, |j| {
+                            sub_pkt.header.jobid_target == j || sub_pkt.header.jobid_target == 0
+                        })
                     {
                         return Ok(sub_pkt);
                     }
                 }
             } else if pkt.emsg == target_emsg
-                && target_job.map_or(true, |j| pkt.header.jobid_target == j)
+                && target_job.map_or(true, |j| pkt.header.jobid_target == j || pkt.header.jobid_target == 0)
             {
                 return Ok(pkt);
             }
         }
     }
 
-    async fn rpc_packet(&self, emsg: u32, resp_emsg: u32, body: Vec<u8>) -> Result<ProtoPacket, SteamError> {
+    async fn rpc_packet_inner(
+        &self,
+        emsg: u32,
+        resp_emsg: u32,
+        target_job_name: Option<&str>,
+        body: Vec<u8>,
+    ) -> Result<ProtoPacket, SteamError> {
         let mut guard = self.conn.lock().await;
         let state = self.ensure_connected(&mut guard).await?;
         let job_id = state.job_seq;
@@ -356,6 +525,7 @@ impl LiveSteamCmBackend {
                 steamid: state.steam_id,
                 client_sessionid: state.client_session_id,
                 jobid_source: job_id,
+                target_job_name: target_job_name.unwrap_or_default().to_string(),
                 ..Default::default()
             },
             body,
@@ -367,7 +537,7 @@ impl LiveSteamCmBackend {
 
         match tokio::time::timeout(
             Duration::from_secs(15),
-            Self::wait_for_emsg(&mut state.ws, resp_emsg, None),
+            Self::wait_for_emsg(&mut state.ws, resp_emsg, Some(job_id)),
         )
         .await
         {
@@ -381,6 +551,20 @@ impl LiveSteamCmBackend {
                 Err(SteamError::Network(format!("Steam CM RPC timed out (emsg={emsg})")))
             }
         }
+    }
+
+    async fn rpc_packet(&self, emsg: u32, resp_emsg: u32, body: Vec<u8>) -> Result<ProtoPacket, SteamError> {
+        self.rpc_packet_inner(emsg, resp_emsg, None, body).await
+    }
+
+    async fn rpc_service_method(&self, method_name: &str, body: Vec<u8>) -> Result<ProtoPacket, SteamError> {
+        self.rpc_packet_inner(
+            EMSG_SERVICE_METHOD_CALL_FROM_CLIENT,
+            EMSG_SERVICE_METHOD_RESPONSE,
+            Some(method_name),
+            body,
+        )
+        .await
     }
 }
 
@@ -437,24 +621,54 @@ impl SteamBackend for LiveSteamCmBackend {
         depot_key: Option<&'a [u8; 32]>,
     ) -> BoxFuture<'a, Result<DepotManifest, SteamError>> {
         Box::pin(async move {
-            let code_url = format!(
-                "https://api.steampowered.com/IContentServerDirectoryService/GetManifestRequestCode/v1/?app_id={app_id}&depot_id={depot_id}&manifest_id={manifest_id}"
-            );
             let mut manifest_req_code: Option<u64> = None;
-            if let Ok(resp) = self.http.get(&code_url).send().await {
-                if let Ok(v) = resp.json::<serde_json::Value>().await {
-                    manifest_req_code = v
-                        .get("response")
-                        .and_then(|r| r.get("manifest_request_code"))
-                        .and_then(|c| c.as_u64());
+            let mut rpc_errs = Vec::new();
+            for branch in ["public", ""] {
+                match self
+                    .rpc_service_method(
+                        "ContentServerDirectory.GetManifestRequestCode#1",
+                        encode_get_manifest_request_code_req(app_id, depot_id, manifest_id, branch),
+                    )
+                    .await
+                {
+                    Ok(pkt) => {
+                        if pkt.header.eresult != 0 && pkt.header.eresult != 1 {
+                            rpc_errs.push(format!(
+                                "branch={branch:?} eresult={} msg={}",
+                                pkt.header.eresult, pkt.header.error_message
+                            ));
+                            continue;
+                        }
+                        match decode_get_manifest_request_code_resp(&pkt.body) {
+                            Ok(Some(code)) => {
+                                manifest_req_code = Some(code);
+                                break;
+                            }
+                            Ok(None) => {
+                                rpc_errs.push(format!(
+                                    "branch={branch:?} returned zero code (body_len={}, eresult={})",
+                                    pkt.body.len(),
+                                    pkt.header.eresult
+                                ));
+                            }
+                            Err(e) => rpc_errs.push(format!("branch={branch:?} decode: {e}")),
+                        }
+                    }
+                    Err(e) => rpc_errs.push(format!("branch={branch:?} rpc: {e}")),
                 }
+            }
+            if manifest_req_code.is_none() && !rpc_errs.is_empty() {
+                return Err(SteamError::Protocol(format!(
+                    "GetManifestRequestCode({app_id}/{depot_id}/{manifest_id}) failed: {}",
+                    rpc_errs.join("; ")
+                )));
             }
 
             let servers = self.fetch_cdn_servers().await?;
             let mut last_err = "no CDN server returned manifest".to_string();
-            for srv in servers.iter().take(3) {
+            for srv in servers.iter().take(5) {
                 let scheme = if srv.https_supported { "https" } else { "http" };
-                let url = match manifest_req_code {
+                let base_url = match manifest_req_code {
                     Some(code) => format!(
                         "{scheme}://{}/depot/{depot_id}/manifest/{manifest_id}/5/{code}",
                         srv.host
@@ -464,13 +678,19 @@ impl SteamBackend for LiveSteamCmBackend {
                         srv.host
                     ),
                 };
-                if let Ok(resp) = self.http.get(&url).send().await {
-                    if resp.status().is_success() {
-                        if let Ok(bytes) = resp.bytes().await {
-                            return parse_depot_manifest(&bytes, depot_key);
-                        }
-                    } else {
-                        last_err = format!("manifest HTTP {} from {}", resp.status(), srv.host);
+                let token = self
+                    .fetch_cdn_auth_token(app_id, depot_id, &srv.host)
+                    .await
+                    .ok()
+                    .flatten();
+                let url = append_cdn_token(&base_url, token.as_deref());
+                match self
+                    .http_get_bytes(&url, &format!("manifest({depot_id}) from {}", srv.host))
+                    .await
+                {
+                    Ok(bytes) => return parse_depot_manifest(&bytes, depot_key),
+                    Err(e) => {
+                        last_err = e.to_string();
                     }
                 }
             }
@@ -478,18 +698,44 @@ impl SteamBackend for LiveSteamCmBackend {
         })
     }
 
+    fn fetch_cdn_auth_token<'a>(
+        &'a self,
+        app_id: u32,
+        depot_id: u32,
+        host_name: &'a str,
+    ) -> BoxFuture<'a, Result<Option<String>, SteamError>> {
+        Box::pin(async move {
+            if let Ok(guard) = self.cdn_tokens.lock() {
+                if let Some(tok) = guard.get(&(depot_id, host_name.to_string())) {
+                    return Ok(Some(tok.clone()));
+                }
+            }
+            let pkt = self
+                .rpc_service_method(
+                    "ContentServerDirectory.GetCDNAuthToken#1",
+                    encode_get_cdn_auth_token_req(app_id, depot_id, host_name),
+                )
+                .await?;
+            if pkt.header.eresult != 0 && pkt.header.eresult != 1 {
+                return Err(SteamError::Protocol(format!(
+                    "GetCDNAuthToken({app_id}/{depot_id}/{host_name}) rejected (EResult={})",
+                    pkt.header.eresult
+                )));
+            }
+            let tok = decode_get_cdn_auth_token_resp(&pkt.body)?;
+            if let Some(ref t) = tok {
+                if let Ok(mut guard) = self.cdn_tokens.lock() {
+                    guard.insert((depot_id, host_name.to_string()), t.clone());
+                }
+            }
+            Ok(tok)
+        })
+    }
+
     fn fetch_cdn_servers<'a>(&'a self) -> BoxFuture<'a, Result<Vec<CdnServer>, SteamError>> {
         Box::pin(async move {
-            let url = "https://api.steampowered.com/IContentServerDirectoryService/GetServersForSteamPipe/v1/?cell_id=0&max_servers=8";
-            let val: serde_json::Value = self
-                .http
-                .get(url)
-                .send()
-                .await
-                .map_err(|e| SteamError::Network(format!("GetServersForSteamPipe failed: {e}")))?
-                .json()
-                .await
-                .map_err(|e| SteamError::Protocol(format!("CDN server JSON parse: {e}")))?;
+            let url = "https://api.steampowered.com/IContentServerDirectoryService/GetServersForSteamPipe/v1/?cell_id=0&max_servers=12";
+            let val = self.http_get_json(url, "GetServersForSteamPipe").await?;
 
             let list = val
                 .get("response")
@@ -499,7 +745,26 @@ impl SteamBackend for LiveSteamCmBackend {
 
             let mut out = Vec::new();
             for item in list {
-                let Some(host) = item.get("host").and_then(|v| v.as_str()) else {
+                if item
+                    .get("steam_china_only")
+                    .and_then(|v| v.as_bool())
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                if item
+                    .get("allowed_app_ids")
+                    .and_then(|v| v.as_array())
+                    .map(|a| !a.is_empty())
+                    .unwrap_or(false)
+                {
+                    continue;
+                }
+                let Some(host) = item
+                    .get("host")
+                    .and_then(|v| v.as_str())
+                    .or_else(|| item.get("vhost").and_then(|v| v.as_str()))
+                else {
                     continue;
                 };
                 let https_supported = item

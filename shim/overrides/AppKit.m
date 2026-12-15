@@ -10,6 +10,7 @@
 #import <objc/runtime.h>
 #import <objc/message.h>
 #import <crt_externs.h>
+#import <dlfcn.h>
 #import <mach-o/dyld.h>
 
 @class NSWindow, NSView, NSViewController;
@@ -457,6 +458,10 @@ static void ShimSyncRootLayerGeometry(BOOL isRootHost, CGRect viewFrame, CALayer
     CGFloat s = [self _shimBackingScale];
     return s > 0 ? CGRectMake(r.origin.x / s, r.origin.y / s, r.size.width / s, r.size.height / s) : r;
 }
+- (id)inputContext {
+    Class cls = NSClassFromString(@"NSTextInputContext");
+    return cls ? [cls performSelector:@selector(currentInputContext)] : nil;
+}
 @end
 
 @interface NSViewController : NSResponder
@@ -479,6 +484,22 @@ SHIM_RESOLVE
 static void ShimNotify(NSWindow *w, NSString *name);
 static NSTimeInterval gLastTouchClickTime;
 static BOOL gTouchMouseDown;
+static BOOL gCurrentCursorIsIBeam;
+
+static void ShimCallSetSoftKeyboardVisible(BOOL visible, BOOL isAuto) {
+    typedef void (*fn_t)(BOOL, BOOL);
+    static fn_t fn = NULL;
+    if (!fn) fn = (fn_t)dlsym(RTLD_DEFAULT, "ShimSetSoftKeyboardVisible");
+    if (fn) {
+        fn(visible, isAuto);
+    } else {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [NSNotificationCenter.defaultCenter postNotificationName:@"MCGameKeyboardSetVisibleNotification"
+                                                              object:nil
+                                                            userInfo:@{@"visible": @(visible), @"auto": @(isAuto)}];
+        });
+    }
+}
 
 static const NSTimeInterval kShimMinClickHoldSeconds = 0.055;
 
@@ -538,6 +559,9 @@ static const NSTimeInterval kShimMinClickHoldSeconds = 0.055;
     _mouseUpPending = NO;
     gTouchMouseDown = NO;
     ShimDispatch(e);
+    if (button == 0 && gCurrentCursorIsIBeam) {
+        ShimCallSetSoftKeyboardVisible(YES, YES);
+    }
 }
 - (void)flushPendingMouseUpIfNeeded {
     if (_mouseUpPending) {
@@ -2011,17 +2035,54 @@ SHIM_RESOLVE
 - (BOOL)isValid { return YES; }
 @end
 
+@interface NSTextInputContext : NSObject
++ (instancetype)currentInputContext;
+- (void)activate;
+- (void)deactivate;
+- (void)invalidateCharacterCoordinates;
+- (BOOL)handleEvent:(NSEvent *)event;
+@end
+@implementation NSTextInputContext
+SHIM_RESOLVE
++ (instancetype)currentInputContext {
+    static NSTextInputContext *ctx;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{ ctx = [NSTextInputContext new]; });
+    return ctx;
+}
+- (void)activate {
+    ShimCallSetSoftKeyboardVisible(YES, YES);
+}
+- (void)deactivate {
+    ShimCallSetSoftKeyboardVisible(NO, YES);
+}
+- (void)invalidateCharacterCoordinates {}
+- (BOOL)handleEvent:(NSEvent *)event {
+    (void)event;
+    return NO;
+}
+@end
+
 @interface NSCursor : NSObject
 @property (nonatomic, strong) NSImage *image;
 @property (nonatomic) CGPoint hotSpot;
+@property (nonatomic) BOOL shimIsIBeam;
 @end
 @implementation NSCursor
 SHIM_RESOLVE
 + (NSCursor *)arrowCursor { static NSCursor *c; if (!c) c = [NSCursor new]; return c; }
++ (NSCursor *)IBeamCursor {
+    static NSCursor *c;
+    if (!c) {
+        c = [NSCursor new];
+        c.shimIsIBeam = YES;
+    }
+    return c;
+}
 + (void)hide {}
 + (void)unhide {}
 + (void)setHiddenUntilMouseMoves:(BOOL)flag {}
-+ (void)pop {}
++ (void)pop { gCurrentCursorIsIBeam = NO; }
 - (instancetype)initWithImage:(NSImage *)newImage hotSpot:(CGPoint)aPoint {
     if ((self = [super init])) { _image = newImage; _hotSpot = aPoint; }
     return self;
@@ -2029,8 +2090,8 @@ SHIM_RESOLVE
 - (instancetype)initWithImage:(NSImage *)newImage foregroundColorHint:(id)fg backgroundColorHint:(id)bg hotSpot:(CGPoint)aPoint {
     return [self initWithImage:newImage hotSpot:aPoint];
 }
-- (void)set {}
-- (void)push {}
+- (void)set { gCurrentCursorIsIBeam = self.shimIsIBeam; }
+- (void)push { gCurrentCursorIsIBeam = self.shimIsIBeam; }
 @end
 
 @interface NSTrackingArea : NSObject

@@ -309,6 +309,7 @@
     SecKeyRef key = NULL;
     CFArrayRef chain = NULL;
     char team[64] = "", cn[256] = "";
+    BOOL adhocSim = NO;
     if (![self ensureIdentityLoadedFromAppSupport:appSupportDir
                                            outKey:&key
                                          outChain:&chain
@@ -316,13 +317,17 @@
                                          teamSize:sizeof(team)
                                             outCN:cn
                                            cnSize:sizeof(cn)]) {
+#if TARGET_OS_SIMULATOR
+        adhocSim = YES;
+#else
         if (outError) *outError = MCLoc(@"该游戏包含原生 ARM64 模块，需先导入个人 .p12 证书完成签名。", @"This title includes native ARM64 modules and requires a .p12 certificate for on-device signing.");
         return MCStageSignStatusNeedsP12;
+#endif
     }
 
     char hostTeam[64] = "";
     mc_read_profile_team(NSBundle.mainBundle.bundlePath.fileSystemRepresentation, hostTeam, sizeof(hostTeam));
-    const char *signTeam = hostTeam[0] ? hostTeam : team;
+    const char *signTeam = adhocSim ? "" : (hostTeam[0] ? hostTeam : team);
 
     NSInteger signedCnt = 0;
     BOOL ok = YES;
@@ -348,8 +353,8 @@
         signedCnt++;
     }
 
-    CFRelease(key);
-    CFRelease(chain);
+    if (key) CFRelease(key);
+    if (chain) CFRelease(chain);
 
     if (!ok) {
         for (NSDictionary *item in filesToSign) {

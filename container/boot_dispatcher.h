@@ -25,9 +25,9 @@ typedef struct {
     char game_title[192];
     char mode_str[32];
     MachBoxBootMode mode;
-    char entry_path[512];
-    char working_dir[512];
-    char runner_dylib[512];
+    char entry_path[1024];
+    char working_dir[1024];
+    char runner_dylib[1024];
     bool requires_jit;
     bool bypass_mem_guard;
     uint64_t created_at_unix;

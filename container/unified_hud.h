@@ -6,6 +6,8 @@
 NS_ASSUME_NONNULL_BEGIN
 
 extern NSString *const MCUnifiedHUDToggleNotification;
+extern NSString *const MCGameKeyboardToggleNotification;
+extern NSString *const MCGameKeyboardSetVisibleNotification;
 
 /// Engine-agnostic, console-grade in-game overlay HUD window active in both
 /// `BOOT_MODE_ARM` and `BOOT_MODE_X86`. Mounts on an independent pass-through
@@ -28,6 +30,7 @@ extern NSString *const MCUnifiedHUDToggleNotification;
 - (void)showHUD;
 - (void)hideHUD;
 - (void)toggleHUD;
+- (void)detachHUD;
 
 @end
 

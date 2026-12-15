@@ -99,3 +99,36 @@ int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
               "Madeira x86 runtime payload not bundled in this lightweight build; drop prebuilt Madeira bundle or build with --madeira-prebuilt");
     return MACHBOX_MADEIRA_ERR_PAYLOAD_MISSING;
 }
+
+void machbox_madeira_set_metal_layer(void *ca_metal_layer) {
+    (void)ca_metal_layer;
+}
+
+void machbox_madeira_set_screen_size(int32_t width, int32_t height) {
+    (void)width;
+    (void)height;
+}
+
+void machbox_madeira_touch_event(int32_t kind, int32_t x, int32_t y) {
+    (void)kind;
+    (void)x;
+    (void)y;
+}
+
+void machbox_madeira_key_event(int32_t vk, bool down) {
+    (void)vk;
+    (void)down;
+}
+
+void machbox_madeira_text_event(const char *utf8_text) {
+    (void)utf8_text;
+}
+
+void machbox_madeira_set_text_input_callback(MachBoxMadeiraTextInputCallback cb, void *ctx) {
+    (void)cb;
+    (void)ctx;
+}
+
+bool machbox_madeira_is_running(void) {
+    return false;
+}
