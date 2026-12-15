@@ -315,8 +315,10 @@ BOOL MCBuiltinJITOnDevicePairingSupported(void) {
     [self sendHelperRequestDict:req operation:@"resetDDI" onStatus:nil watchJitBecome1:NO completion:completion];
 }
 
-- (void)enableJITForCurrentProcessWithStatus:(void (^ _Nullable)(NSString *status))onStatus
-                                  completion:(void (^)(BOOL ok, NSString *message))completion {
+- (void)enableJITForCurrentProcessAttempt:(NSInteger)attempt
+                              maxAttempts:(NSInteger)maxAttempts
+                               withStatus:(void (^ _Nullable)(NSString *status))onStatus
+                               completion:(void (^)(BOOL ok, NSString *message))completion {
     if (machbox_is_jit_enabled()) {
         if (completion) {
             completion(YES, MCLoc(@"当前进程已处于 JIT 就绪状态 (CS_DEBUGGED=1)。",
@@ -348,9 +350,38 @@ BOOL MCBuiltinJITOnDevicePairingSupported(void) {
     }
 
     if (onStatus) {
-        onStatus(MCLoc(@"正在拉起内置 StikJIT 扩展...", @"Launching built-in StikJIT extension..."));
+        onStatus([NSString stringWithFormat:
+            MCLoc(@"正在拉起内置 StikJIT 扩展 (尝试 %ld/%ld)...", @"Launching built-in StikJIT extension (attempt %ld/%ld)..."),
+            (long)attempt, (long)maxAttempts]);
     }
-    [self sendHelperRequestDict:req operation:@"enable" onStatus:onStatus watchJitBecome1:YES completion:completion];
+    __weak typeof(self) weakSelf = self;
+    [self sendHelperRequestDict:req operation:@"enable" onStatus:onStatus watchJitBecome1:YES completion:^(BOOL ok, NSString *message) {
+        if (ok || machbox_is_jit_enabled()) {
+            if (completion) completion(YES, message);
+            return;
+        }
+        if (attempt < maxAttempts) {
+            double delaySec = 0.6 * (double)(1 << (attempt - 1));
+            if (onStatus) {
+                onStatus([NSString stringWithFormat:
+                    MCLoc(@"内置 JIT 隧道重试中 (%.1fs 后第 %ld/%ld 次)...", @"Retrying JIT tunnel in %.1fs (attempt %ld/%ld)..."),
+                    delaySec, (long)(attempt + 1), (long)maxAttempts]);
+            }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySec * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [weakSelf enableJITForCurrentProcessAttempt:(attempt + 1)
+                                                maxAttempts:maxAttempts
+                                                 withStatus:onStatus
+                                                 completion:completion];
+            });
+            return;
+        }
+        if (completion) completion(NO, message);
+    }];
+}
+
+- (void)enableJITForCurrentProcessWithStatus:(void (^ _Nullable)(NSString *status))onStatus
+                                  completion:(void (^)(BOOL ok, NSString *message))completion {
+    [self enableJITForCurrentProcessAttempt:1 maxAttempts:3 withStatus:onStatus completion:completion];
 }
 
 - (void)prepareRemoteDeviceAtAddress:(NSString *)ipAddress

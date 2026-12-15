@@ -125,7 +125,7 @@ static MachBoxTouchMouseMode mc_sanitize_touch_mode(NSInteger raw) {
             id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
             if ([obj isKindOfClass:NSDictionary.class]) {
                 id raw = ((NSDictionary *)obj)[@"touch_mouse_mode"];
-                if ([raw respondsToSelector:@selector(integerValue)]) {
+                if ([raw isKindOfClass:NSNumber.class]) {
                     return mc_sanitize_touch_mode([raw integerValue]);
                 }
             }
@@ -134,7 +134,7 @@ static MachBoxTouchMouseMode mc_sanitize_touch_mode(NSInteger raw) {
     if (gameId.length) {
         NSDictionary *map = [NSUserDefaults.standardUserDefaults dictionaryForKey:kMCPerGameTouchModesKey];
         id raw = map[gameId];
-        if ([raw respondsToSelector:@selector(integerValue)]) {
+        if ([raw isKindOfClass:NSNumber.class]) {
             return mc_sanitize_touch_mode([raw integerValue]);
         }
     }

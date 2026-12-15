@@ -264,6 +264,28 @@ static void test_render_view_mapping_and_dynamic_resolutions(void) {
     machbox_touch_mouse_cancel_active(&st, &out);
     assert(out.count == 1 && out.events[0].kind == MACHBOX_MOUSE_EV_LEFT_UP);
     assert(st.left_is_down == false && st.finger_down == false);
+
+    // Portrait (420x912) -> Landscape (912x420) centered 16:9 frame & 1:1 guest pixel check
+    MachBoxViewportRect port_vp, land_vp, view_vp;
+    machbox_touch_compute_aspect_fit_rect(420.0f, 912.0f, 1920.0f, 1080.0f, &port_vp);
+    assert(fabsf((port_vp.w / port_vp.h) - (16.0f / 9.0f)) < 0.01f);
+
+    machbox_touch_compute_aspect_fit_rect(912.0f, 420.0f, 1920.0f, 1080.0f, &land_vp);
+    float vpW = floorf(land_vp.w + 0.5f);
+    float vpH = floorf(land_vp.h + 0.5f);
+    float vpX = floorf((912.0f - vpW) * 0.5f);
+    float vpY = floorf((420.0f - vpH) * 0.5f);
+    assert(vpX > 0.0f);
+    assert(fabsf((912.0f - (vpX + vpW)) - vpX) <= 1.0f);
+    assert(fabsf((vpW / vpH) - (16.0f / 9.0f)) < 0.01f);
+    assert(vpY >= 0.0f && vpY <= 1.0f);
+
+    // Clicking inside the centered metalView maps with <= 1px error (never 0.613x left-skewed)
+    machbox_touch_viewport_for_render_view(vpW, vpH, 0.0f, 0.0f, 1.0f, 1.0f, 1920.0f, 1080.0f, &view_vp);
+    int32_t qx = 0, qy = 0, gpx = 0, gpy = 0;
+    machbox_touch_map_to_norm65535(&view_vp, vpW * 0.75f, vpH * 0.25f, &qx, &qy, &gpx, &gpy);
+    assert(abs(gpx - 1439) <= 1);
+    assert(abs(gpy - 270) <= 1);
 }
 
 int main(void) {
@@ -396,6 +418,9 @@ class TouchMouseTests(unittest.TestCase):
         with open(os.path.join(CONTAINER, "main.m"), "r", encoding="utf-8") as f:
             main_src = f.read()
 
+        with open(os.path.join(CONTAINER, "builtin_jit.m"), "r", encoding="utf-8") as f:
+            jit_src = f.read()
+
         for tok in (
             "MCHudPassthroughWindow",
             "- (BOOL)canBecomeKeyWindow",
@@ -403,16 +428,28 @@ class TouchMouseTests(unittest.TestCase):
             "initWithWindowScene:",
             "hitTest:(CGPoint)point withEvent:(UIEvent *)event",
             "machbox_hud_passthrough_should_intercept",
+            "unifiedCapsuleView",
+            "⚙︎ HUD",
             "⌨️",
             "显示触点准星",
+            "NSLineBreakByClipping",
         ):
-            self.assertIn(tok, hud_src, f"Missing passthrough contract token: {tok}")
+            self.assertIn(tok, hud_src, f"Missing passthrough/capsule contract token: {tok}")
 
         self.assertNotIn("makeKeyWindow", hud_src)
         self.assertNotIn("makeKeyAndVisible", hud_src)
+        self.assertNotIn("pillButton", hud_src)
+        self.assertNotIn("@\"HUD · %@", hud_src)
         self.assertIn("inView:self.metalView", main_src)
         self.assertNotIn("forwardTouch:", main_src)
+        self.assertNotIn("ml.frame = self.metalView.bounds", main_src)
+        self.assertIn("kCAGravityResize", main_src)
+        self.assertIn("MCReserveHostEarlyVA()", main_src)
+        self.assertIn("MCReleaseHostEarlyVA()", main_src)
+        self.assertIn("launchX86InCurrentPIDForGame:", main_src)
+        self.assertIn("launchArmInCurrentPIDForGame:", main_src)
         self.assertIn("[self.view.window makeKeyWindow]", main_src)
+        self.assertIn("maxAttempts:3", jit_src)
 
 
 if __name__ == "__main__":

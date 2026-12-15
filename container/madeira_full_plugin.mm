@@ -144,9 +144,15 @@ static bool mc_query_game_rect(int *cx_out, int *cy_out, int *cw_out, int *ch_ou
     if (!gotClient) {
         cx = 0;
         cy = 0;
-        winios_screen_size(&cw, &ch);
-        if (cw <= 0) cw = 1280;
-        if (ch <= 0) ch = 720;
+        const char *envW = getenv("MADEIRA_SCREEN_W");
+        const char *envH = getenv("MADEIRA_SCREEN_H");
+        if (envW && envW[0] && envH && envH[0]) {
+            winios_screen_size(&cw, &ch);
+        }
+        if (cw <= 0 || ch <= 0) {
+            cw = (envW && atoi(envW) > 0) ? atoi(envW) : 1280;
+            ch = (envH && atoi(envH) > 0) ? atoi(envH) : 720;
+        }
     }
     if (cx_out) *cx_out = cx;
     if (cy_out) *cy_out = cy;
