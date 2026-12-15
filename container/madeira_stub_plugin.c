@@ -225,3 +225,12 @@ void machbox_madeira_set_gamepad_enabled(bool enabled, bool dinput_enabled) {
     (void)enabled;
     (void)dinput_enabled;
 }
+
+void machbox_madeira_set_rumble_enabled(bool enabled) {
+    (void)enabled;
+}
+
+void machbox_madeira_bind_gamepad_slot(int32_t slot, void *gc_controller_ptr) {
+    (void)slot;
+    (void)gc_controller_ptr;
+}

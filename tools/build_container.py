@@ -186,7 +186,8 @@ def main():
     ap.add_argument("--channel", choices=["stable", "beta"], default=None, help="Release channel (stable or beta)")
     ap.add_argument("--no-increased-memory-limit", action="store_true")
     ap.add_argument("--overflow-margin-mb", type=int, default=512)
-    ap.add_argument("--madeira-prebuilt", default=None, help="Optional directory containing prebuilt libMadeiraEngine.dylib + Wine/FEX payload")
+    ap.add_argument("--madeira-prebuilt", default=os.environ.get("MADEIRA_PREBUILT_DIR"), help="Optional directory containing prebuilt libMadeiraEngine.dylib + Wine/FEX payload")
+    ap.add_argument("--allow-lightweight-madeira", action="store_true", help="Explicitly allow building a signed device bundle with the lightweight Madeira stub")
     ap.add_argument("--jit-helper-profile", default=None, help="Optional .mobileprovision for PlugIns/MachBoxJITHelper.appex")
     ap.add_argument("--qa-build", action="store_true", help="Compile isolated #if MACHBOX_QA_BUILD harness for automated QA only (stripped in release builds)")
     a = ap.parse_args()
@@ -200,6 +201,18 @@ def main():
 
     if not a.unsigned and not a.simulator and (not a.profile or not a.identity or not a.team):
         sys.exit("Pass --profile, --identity (or env IDENTITY), and --team (or env TEAM), or pass --unsigned / --simulator")
+
+    if not a.unsigned and not a.simulator and not a.madeira_prebuilt:
+        default_prebuilt = os.path.join(ROOT, "build", "madeira-prebuilt")
+        if os.path.isfile(os.path.join(default_prebuilt, "libMadeiraEngine.dylib")):
+            a.madeira_prebuilt = default_prebuilt
+            print(f"auto-detected prebuilt Madeira bundle -> {a.madeira_prebuilt}")
+        elif not a.allow_lightweight_madeira:
+            sys.exit(
+                "FAILED: signed physical-device builds require a prebuilt Madeira runtime "
+                "(--madeira-prebuilt build/madeira-prebuilt). Run `python3 tools/build_madeira_prebuilt.py` first "
+                "or pass --allow-lightweight-madeira if a stub-only diagnostic build is truly intended."
+            )
 
     sdk_name = "iphonesimulator" if a.simulator else "iphoneos"
     target_triple = "arm64-apple-ios17.0-simulator" if a.simulator else "arm64-apple-ios17.0"

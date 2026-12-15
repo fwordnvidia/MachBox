@@ -6,6 +6,7 @@
 use std::fmt;
 use std::future::Future;
 use std::pin::Pin;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use base64::Engine as _;
@@ -377,6 +378,9 @@ impl AuthApiTransport for HttpAuthApiTransport {
                             "auth session expired (EResult={eresult})"
                         ))),
                         84 => Err(SteamError::Network("Steam auth rate limited (try later)".to_string())),
+                        118 => Err(SteamError::AuthRequired(
+                            "Steam region/SSA agreement mismatch (EResult=118 MustAgreeToSSA)".to_string(),
+                        )),
                         _ => Err(SteamError::AuthRequired(format!(
                             "Steam authentication rejected (EResult={eresult})"
                         ))),
@@ -401,10 +405,11 @@ impl AuthApiTransport for HttpAuthApiTransport {
 
 /// Hybrid international transport: prefers Valve international CM WebSockets
 /// (`CmAuthTransport`) so auth is never GeoIP-routed to Steam China (`store.steamchina.com`),
-/// and falls back to `api.steampowered.com` HTTPS only if CM endpoints are unreachable.
+/// and locks QR poll affinity to the international CM channel once QR begins over CM.
 pub struct HybridAuthTransport {
     cm: std::sync::Arc<super::cm::CmAuthTransport>,
     http: HttpAuthApiTransport,
+    qr_cm_affinity: AtomicBool,
 }
 
 static SHARED_HYBRID_AUTH_TRANSPORT: std::sync::OnceLock<std::sync::Arc<HybridAuthTransport>> =
@@ -417,7 +422,11 @@ impl HybridAuthTransport {
         }
         let cm = super::cm::CmAuthTransport::shared()?;
         let http = HttpAuthApiTransport::new()?;
-        let created = std::sync::Arc::new(Self { cm, http });
+        let created = std::sync::Arc::new(Self {
+            cm,
+            http,
+            qr_cm_affinity: AtomicBool::new(true),
+        });
         let _ = SHARED_HYBRID_AUTH_TRANSPORT.set(std::sync::Arc::clone(&created));
         Ok(std::sync::Arc::clone(
             SHARED_HYBRID_AUTH_TRANSPORT.get().expect("hybrid auth transport"),
@@ -426,6 +435,41 @@ impl HybridAuthTransport {
 
     pub async fn reset_cm_connection(&self) {
         self.cm.reset_connection().await;
+    }
+}
+
+pub async fn start_qr_with_affinity(
+    cm: &dyn AuthApiTransport,
+    http: &dyn AuthApiTransport,
+    cm_affinity: &AtomicBool,
+) -> Result<QrChallenge, SteamError> {
+    match start_qr_login(cm).await {
+        Ok(ch) => {
+            cm_affinity.store(true, Ordering::SeqCst);
+            Ok(ch)
+        }
+        Err(SteamError::Network(_)) => {
+            let ch = start_qr_login(http).await?;
+            cm_affinity.store(false, Ordering::SeqCst);
+            Ok(ch)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+pub async fn poll_qr_with_affinity(
+    cm: &dyn AuthApiTransport,
+    http: &dyn AuthApiTransport,
+    cm_affinity: &AtomicBool,
+    client_id: u64,
+    request_id_b64: &str,
+) -> Result<QrPollResult, SteamError> {
+    if cm_affinity.load(Ordering::SeqCst) {
+        // Strict international CM session affinity: NEVER downgrade an active CM QR session
+        // to domestic GeoIP HTTP WebAPI on transient WebSocket reconnects.
+        poll_qr_login(cm, client_id, request_id_b64).await
+    } else {
+        poll_qr_login(http, client_id, request_id_b64).await
     }
 }
 
@@ -540,7 +584,13 @@ pub async fn start_international_qr_login(
 ) -> Result<QrChallenge, SteamError> {
     let mut last_err = None;
     for _ in 0..3 {
-        match start_qr_login(transport).await {
+        match start_qr_with_affinity(
+            transport.cm.as_ref(),
+            &transport.http,
+            &transport.qr_cm_affinity,
+        )
+        .await
+        {
             Ok(ch) => return Ok(ch),
             Err(e) => {
                 transport.reset_cm_connection().await;
@@ -549,6 +599,22 @@ pub async fn start_international_qr_login(
         }
     }
     Err(last_err.unwrap_or_else(|| SteamError::Network("failed starting international QR login".to_string())))
+}
+
+/// Polls an active international QR login session with strict CM session affinity.
+pub async fn poll_international_qr_login(
+    transport: &HybridAuthTransport,
+    client_id: u64,
+    request_id_b64: &str,
+) -> Result<QrPollResult, SteamError> {
+    poll_qr_with_affinity(
+        transport.cm.as_ref(),
+        &transport.http,
+        &transport.qr_cm_affinity,
+        client_id,
+        request_id_b64,
+    )
+    .await
 }
 
 /// Polls an active QR or Steam Guard authentication session.

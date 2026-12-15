@@ -59,6 +59,28 @@ pub fn filter_international_cm_hosts(hosts: Vec<String>) -> Vec<String> {
     out
 }
 
+pub fn parse_international_cm_serverlist(val: &serde_json::Value) -> Vec<String> {
+    let Some(list) = val
+        .get("response")
+        .and_then(|r| r.get("serverlist"))
+        .and_then(|s| s.as_array())
+    else {
+        return Vec::new();
+    };
+    let raw: Vec<String> = list
+        .iter()
+        .filter(|item| {
+            if let Some(realm) = item.get("realm").and_then(|r| r.as_str()) {
+                realm.trim().eq_ignore_ascii_case("steamglobal")
+            } else {
+                true
+            }
+        })
+        .filter_map(|item| item.get("endpoint").and_then(|e| e.as_str()).map(|s| s.to_string()))
+        .collect();
+    filter_international_cm_hosts(raw)
+}
+
 const CM_IDLE_TIMEOUT: Duration = Duration::from_secs(180);
 const CM_POOL_TTL: Duration = Duration::from_secs(300);
 static LOGON_INSTANCE_SEQ: AtomicU32 = AtomicU32::new(1);
@@ -574,21 +596,11 @@ impl LiveSteamCmBackend {
     }
 
     async fn get_cm_hosts(&self) -> Result<Vec<String>, SteamError> {
-        let url = "https://api.steampowered.com/ISteamDirectory/GetCMListForConnect/v1/?cmtype=websockets&maxcount=12";
+        let url = "https://api.steampowered.com/ISteamDirectory/GetCMListForConnect/v1/?cmtype=websockets&maxcount=20&realm=steamglobal";
         let mut filtered = Vec::new();
         if let Ok(bytes) = self.http_get_bytes_with_clients(url, "GetCMListForConnect").await {
             if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
-                if let Some(list) = val
-                    .get("response")
-                    .and_then(|r| r.get("serverlist"))
-                    .and_then(|s| s.as_array())
-                {
-                    let raw: Vec<String> = list
-                        .iter()
-                        .filter_map(|item| item.get("endpoint").and_then(|e| e.as_str()).map(|s| s.to_string()))
-                        .collect();
-                    filtered = filter_international_cm_hosts(raw);
-                }
+                filtered = parse_international_cm_serverlist(&val);
             }
         }
         for &fb in FALLBACK_INTERNATIONAL_CM_HOSTS {
@@ -1589,6 +1601,9 @@ impl AuthApiTransport for CmAuthTransport {
                                 84 => Err(SteamError::Network(
                                     "Steam auth rate limited (EResult=84)".to_string(),
                                 )),
+                                118 => Err(SteamError::AuthRequired(
+                                    "Steam region/SSA agreement mismatch (EResult=118 MustAgreeToSSA)".to_string(),
+                                )),
                                 _ => Err(SteamError::AuthRequired(format!(
                                     "Steam CM {job_name} rejected (EResult={eresult})"
                                 ))),
@@ -1630,19 +1645,23 @@ pub struct LiveInternationalQrReport {
     pub challenge_url: String,
     pub poll_status: String,
     pub poll_rotated_client_id: Option<u64>,
+    pub second_poll_status: String,
 }
 
-/// Read-only live international QR challenge + first poll probe over `CmAuthTransport`.
+/// Read-only live international QR challenge + two consecutive polls probe over `CmAuthTransport`.
 pub async fn probe_live_international_qr_and_poll() -> Result<LiveInternationalQrReport, SteamError> {
     let cm = CmAuthTransport::new()?;
     let qr = super::auth::start_qr_login(&cm).await?;
     let endpoint = cm.current_endpoint().await.unwrap_or_default();
-    let poll = super::auth::poll_qr_login(&cm, qr.client_id, &qr.request_id).await?;
+    let poll1 = super::auth::poll_qr_login(&cm, qr.client_id, &qr.request_id).await?;
+    let next_cid = poll1.new_client_id.unwrap_or(qr.client_id);
+    let poll2 = super::auth::poll_qr_login(&cm, next_cid, &qr.request_id).await?;
     Ok(LiveInternationalQrReport {
         endpoint,
         client_id: qr.client_id,
         challenge_url: qr.challenge_url,
-        poll_status: poll.status,
-        poll_rotated_client_id: poll.new_client_id,
+        poll_status: poll1.status,
+        poll_rotated_client_id: poll2.new_client_id.or(poll1.new_client_id),
+        second_poll_status: poll2.status,
     })
 }

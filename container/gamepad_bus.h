@@ -40,6 +40,14 @@ void machbox_gamepad_merge_states(const MachBoxGamepadState *a,
                                   const MachBoxGamepadState *b,
                                   MachBoxGamepadState *out_merged);
 
+/// Enforces Player 1 (Slot 0) residency rules for Wine XInput/DirectInput so JInput/DirectInput
+/// never loses the controller during startup or idle ticks when Control Mode + Native mode is active.
+void machbox_gamepad_enforce_slot0_residency(bool control_enabled,
+                                             bool native_mode,
+                                             bool hud_open,
+                                             MachBoxGamepadState *slots,
+                                             bool *out_present);
+
 typedef void (*MachBoxKbmKeyEmitFn)(int32_t vk, bool down, void *ctx);
 typedef void (*MachBoxKbmMouseEmitFn)(uint32_t kind, int32_t x_val, int32_t y_val, void *ctx);
 
@@ -61,6 +69,8 @@ void machbox_gamepad_kbm_tick(MCGamepadKbmTracker *tracker,
 /// Starts scanning `GCController.controllers` and publishing to Madeira x86 (if `madeiraHandle != NULL`).
 - (void)startForMadeiraHandle:(void * _Nullable)madeiraHandle;
 - (void)stopSession;
+- (void)setHudModalOpen:(BOOL)open;
+- (void)reloadRumbleSettings;
 
 /// Updates the Player 1 on-screen Virtual Gamepad snapshot (merged cleanly with physical/NS2 controllers).
 - (void)setVirtualPadState:(MachBoxGamepadState)state connected:(BOOL)connected;
@@ -75,6 +85,8 @@ void machbox_gamepad_kbm_tick(MCGamepadKbmTracker *tracker,
 - (BOOL)ns2Connected;
 - (void)ns2ScanNow;
 - (NSString *)ns2StatusSummary;
+- (BOOL)ns2SplitPlayers;
+- (void)setNs2SplitPlayers:(BOOL)splitPlayers;
 - (BOOL)ns2OpticalMouseEnabled;
 - (void)setNs2OpticalMouseEnabled:(BOOL)enabled;
 - (BOOL)ns2SwapABXY;

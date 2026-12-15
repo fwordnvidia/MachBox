@@ -1,4 +1,5 @@
 #import "steam_store_ui.h"
+#import "diag_ring.h"
 #import "include/machbox_core.h"
 #import "keychain_vault.h"
 #import "mc_i18n.h"
@@ -17,7 +18,10 @@
 @property (nonatomic, strong) NSDictionary *activeSession;
 @property (nonatomic, copy, nullable) NSString *qrClientId;
 @property (nonatomic, copy, nullable) NSString *qrRequestId;
+@property (nonatomic, copy, nullable) NSString *qrChallengeUrl;
 @property (nonatomic, strong, nullable) NSTimer *qrPollTimer;
+@property (nonatomic) UIBackgroundTaskIdentifier qrBgTaskId;
+@property (nonatomic) BOOL qrNeedsImmediateForegroundPoll;
 
 @property (nonatomic, copy) NSArray<NSDictionary *> *appResults;
 @property (nonatomic, copy) NSArray<NSDictionary *> *allOwnedApps;
@@ -37,6 +41,8 @@
 @property (nonatomic, strong) UIImageView *qrImageView;
 @property (nonatomic, strong) UIActivityIndicatorView *qrSpinner;
 @property (nonatomic, strong) UILabel *qrStatusLabel;
+@property (nonatomic, strong) MCGlassButton *qrOpenSteamBtn;
+@property (nonatomic, strong) MCGlassButton *qrCopyLinkBtn;
 @property (nonatomic, strong) MCGlassButton *qrGenerateBtn;
 @property (nonatomic) BOOL isFetchingQr;
 @property (nonatomic) BOOL isPollingQr;
@@ -190,11 +196,17 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     self.appResults = @[];
     self.allOwnedApps = @[];
     self.bgTaskId = UIBackgroundTaskInvalid;
+    self.qrBgTaskId = UIBackgroundTaskInvalid;
     self.tableFocusRow = 0;
     self.view.backgroundColor = [UIColor colorWithRed:0.05 green:0.07 blue:0.11 alpha:1.0];
 
     [self buildUI];
     [self tryAutoRestoreSession];
+
+    NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+    [nc addObserver:self selector:@selector(onAppDidEnterBackgroundForQr:) name:UIApplicationDidEnterBackgroundNotification object:nil];
+    [nc addObserver:self selector:@selector(onAppWillEnterForegroundForQr:) name:UIApplicationWillEnterForegroundNotification object:nil];
+    [nc addObserver:self selector:@selector(onAppWillEnterForegroundForQr:) name:UIApplicationDidBecomeActiveNotification object:nil];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
@@ -209,6 +221,7 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     [[MCGamepadNavigator shared] popTarget:self];
     [self.qrPollTimer invalidate];
     self.qrPollTimer = nil;
+    [self endQrBackgroundTask];
 }
 
 - (void)viewDidDisappear:(BOOL)animated {
@@ -232,8 +245,10 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
 }
 
 - (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
     [_qrPollTimer invalidate];
     _qrPollTimer = nil;
+    [self endQrBackgroundTask];
     [self stopSilentAudioKeepalive];
 }
 
@@ -454,32 +469,59 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     qrLbl.text = MCLoc(@"点击“生成二维码”后，用手机 Steam App 扫码一键登录", @"Tap Generate QR, then scan with the Steam mobile app");
     self.qrStatusLabel = qrLbl;
 
-    MCGlassButton *qrBtn = [MCGlassButton buttonWithTitle:MCLoc(@"生成 / 刷新 Steam 二维码", @"Generate / Refresh QR")
+    MCGlassButton *openSteamBtn = [MCGlassButton buttonWithTitle:MCLoc(@"📱 跳转本机 Steam App 确认", @"Open Steam App to Confirm")
+                                                      symbolName:@"arrow.up.forward.app.fill"
+                                                           style:MCGlassButtonStylePrimary];
+    openSteamBtn.accentColor = accent;
+    openSteamBtn.enabled = NO;
+    openSteamBtn.alpha = 0.5;
+    [openSteamBtn addTarget:self action:@selector(openSteamAppTapped) forControlEvents:UIControlEventTouchUpInside];
+    self.qrOpenSteamBtn = openSteamBtn;
+
+    MCGlassButton *qrBtn = [MCGlassButton buttonWithTitle:MCLoc(@"刷新二维码", @"Refresh QR")
                                                symbolName:@"qrcode"
-                                                    style:MCGlassButtonStylePrimary];
+                                                    style:MCGlassButtonStyleGlass];
     qrBtn.accentColor = accent;
     [qrBtn addTarget:self action:@selector(startQrTapped) forControlEvents:UIControlEventTouchUpInside];
     self.qrGenerateBtn = qrBtn;
 
-    UIStackView *qrStack = [[UIStackView alloc] initWithArrangedSubviews:@[qrImg, qrLbl, qrBtn]];
+    MCGlassButton *copyBtn = [MCGlassButton buttonWithTitle:MCLoc(@"复制链接", @"Copy Link")
+                                                 symbolName:@"doc.on.doc"
+                                                      style:MCGlassButtonStyleGlass];
+    copyBtn.accentColor = accent;
+    copyBtn.enabled = NO;
+    copyBtn.alpha = 0.5;
+    [copyBtn addTarget:self action:@selector(copyQrLinkTapped) forControlEvents:UIControlEventTouchUpInside];
+    self.qrCopyLinkBtn = copyBtn;
+
+    UIStackView *qrSecondaryRow = [[UIStackView alloc] initWithArrangedSubviews:@[qrBtn, copyBtn]];
+    qrSecondaryRow.axis = UILayoutConstraintAxisHorizontal;
+    qrSecondaryRow.distribution = UIStackViewDistributionFillEqually;
+    qrSecondaryRow.spacing = 8;
+
+    UIStackView *qrStack = [[UIStackView alloc] initWithArrangedSubviews:@[qrImg, qrLbl, openSteamBtn, qrSecondaryRow]];
     qrStack.axis = UILayoutConstraintAxisVertical;
     qrStack.alignment = UIStackViewAlignmentCenter;
-    qrStack.spacing = 8;
+    qrStack.spacing = 7;
     qrStack.translatesAutoresizingMaskIntoConstraints = NO;
     [qrCard.contentContainer addSubview:qrStack];
 
-    NSLayoutConstraint *prefQrH = [qrImg.heightAnchor constraintEqualToConstant:138];
+    NSLayoutConstraint *prefQrH = [qrImg.heightAnchor constraintEqualToConstant:118];
     prefQrH.priority = UILayoutPriorityDefaultHigh;
     [NSLayoutConstraint activateConstraints:@[
         [qrImg.widthAnchor constraintEqualToAnchor:qrImg.heightAnchor],
-        [qrImg.heightAnchor constraintLessThanOrEqualToConstant:146],
-        [qrImg.heightAnchor constraintGreaterThanOrEqualToConstant:104],
+        [qrImg.heightAnchor constraintLessThanOrEqualToConstant:128],
+        [qrImg.heightAnchor constraintGreaterThanOrEqualToConstant:88],
         prefQrH,
-        [qrBtn.heightAnchor constraintEqualToConstant:34],
-        [qrStack.topAnchor constraintEqualToAnchor:qrCard.contentContainer.topAnchor constant:10],
-        [qrStack.leadingAnchor constraintEqualToAnchor:qrCard.contentContainer.leadingAnchor constant:14],
-        [qrStack.trailingAnchor constraintEqualToAnchor:qrCard.contentContainer.trailingAnchor constant:-14],
-        [qrStack.bottomAnchor constraintLessThanOrEqualToAnchor:qrCard.contentContainer.bottomAnchor constant:-10],
+        [openSteamBtn.widthAnchor constraintEqualToAnchor:qrStack.widthAnchor],
+        [openSteamBtn.heightAnchor constraintEqualToConstant:34],
+        [qrSecondaryRow.widthAnchor constraintEqualToAnchor:qrStack.widthAnchor],
+        [qrBtn.heightAnchor constraintEqualToConstant:30],
+        [copyBtn.heightAnchor constraintEqualToConstant:30],
+        [qrStack.topAnchor constraintEqualToAnchor:qrCard.contentContainer.topAnchor constant:8],
+        [qrStack.leadingAnchor constraintEqualToAnchor:qrCard.contentContainer.leadingAnchor constant:12],
+        [qrStack.trailingAnchor constraintEqualToAnchor:qrCard.contentContainer.trailingAnchor constant:-12],
+        [qrStack.bottomAnchor constraintLessThanOrEqualToAnchor:qrCard.contentContainer.bottomAnchor constant:-8],
     ]];
 
     // Right: Credentials + 2FA Card
@@ -801,11 +843,60 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     });
 }
 
+- (void)beginQrBackgroundTask {
+    if (self.qrBgTaskId != UIBackgroundTaskInvalid) return;
+    __weak typeof(self) weakSelf = self;
+    self.qrBgTaskId = [UIApplication.sharedApplication beginBackgroundTaskWithName:@"MachBoxSteamQR"
+                                                                  expirationHandler:^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf endQrBackgroundTask];
+        });
+    }];
+}
+
+- (void)endQrBackgroundTask {
+    if (self.qrBgTaskId != UIBackgroundTaskInvalid) {
+        UIBackgroundTaskIdentifier tid = self.qrBgTaskId;
+        self.qrBgTaskId = UIBackgroundTaskInvalid;
+        [UIApplication.sharedApplication endBackgroundTask:tid];
+    }
+}
+
+- (void)onAppDidEnterBackgroundForQr:(NSNotification *)n {
+    (void)n;
+    if (!self.viewDismissed && !self.activeSession && self.qrClientId.length && self.qrRequestId.length) {
+        [self beginQrBackgroundTask];
+        machbox_diag_log(MB_DIAG_INFO, "STEAM_QR", "background keepalive started during active QR session");
+    }
+}
+
+- (void)triggerImmediateForegroundQrPoll {
+    if (self.viewDismissed || self.activeSession != nil) return;
+    if (!self.qrClientId.length || !self.qrRequestId.length) return;
+    if (self.isFetchingQr || self.isPollingQr) {
+        self.qrNeedsImmediateForegroundPoll = YES;
+        return;
+    }
+    self.qrNeedsImmediateForegroundPoll = NO;
+    [self pollQrTick];
+}
+
+- (void)onAppWillEnterForegroundForQr:(NSNotification *)n {
+    (void)n;
+    [self endQrBackgroundTask];
+    if (!self.viewDismissed && !self.activeSession && self.qrClientId.length && self.qrRequestId.length) {
+        machbox_diag_log(MB_DIAG_INFO, "STEAM_QR", "foreground resume -> immediate PollAuthSessionStatus");
+        [self triggerImmediateForegroundQrPoll];
+    }
+}
+
 - (void)activateSession:(NSDictionary *)session {
     self.activeSession = session;
     sMCRecentSteamSession = session;
     [self.qrPollTimer invalidate];
     self.qrPollTimer = nil;
+    self.qrChallengeUrl = nil;
+    [self endQrBackgroundTask];
 
     NSData *d = [NSJSONSerialization dataWithJSONObject:session options:0 error:nil];
     if (d.length) {
@@ -822,26 +913,79 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
 }
 
 - (UIImage *)renderQRCodeImage:(NSString *)text size:(CGFloat)px {
+    NSString *trimmed = [text stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!trimmed.length) return nil;
     CIFilter *f = [CIFilter filterWithName:@"CIQRCodeGenerator"];
-    [f setValue:[text dataUsingEncoding:NSUTF8StringEncoding] forKey:@"inputMessage"];
+    [f setValue:[trimmed dataUsingEncoding:NSUTF8StringEncoding] forKey:@"inputMessage"];
     [f setValue:@"M" forKey:@"inputCorrectionLevel"];
     CIImage *ci = f.outputImage;
     if (!ci) return nil;
-    CGFloat scale = px / MAX(1.0, ci.extent.size.width);
+    CGFloat quietPad = 16.0;
+    CGFloat innerPx = MAX(32.0, px - quietPad * 2.0);
+    CGFloat scale = innerPx / MAX(1.0, ci.extent.size.width);
     CIContext *ctx = [CIContext contextWithOptions:nil];
     CGImageRef cg = [ctx createCGImage:ci fromRect:ci.extent];
     if (!cg) return nil;
-    CGSize outSize = CGSizeMake(ci.extent.size.width * scale, ci.extent.size.height * scale);
-    UIGraphicsBeginImageContextWithOptions(outSize, YES, 1.0);
+    CGFloat qrW = ci.extent.size.width * scale;
+    CGFloat qrH = ci.extent.size.height * scale;
+    CGSize canvasSize = CGSizeMake(qrW + quietPad * 2.0, qrH + quietPad * 2.0);
+    UIGraphicsBeginImageContextWithOptions(canvasSize, YES, 1.0);
     CGContextRef g = UIGraphicsGetCurrentContext();
+    CGContextSetFillColorWithColor(g, UIColor.whiteColor.CGColor);
+    CGContextFillRect(g, CGRectMake(0, 0, canvasSize.width, canvasSize.height));
     CGContextSetInterpolationQuality(g, kCGInterpolationNone);
-    CGContextTranslateCTM(g, 0, outSize.height);
+    CGContextTranslateCTM(g, 0, canvasSize.height);
     CGContextScaleCTM(g, 1.0, -1.0);
-    CGContextDrawImage(g, CGRectMake(0, 0, outSize.width, outSize.height), cg);
+    CGContextDrawImage(g, CGRectMake(quietPad, quietPad, qrW, qrH), cg);
     UIImage *img = UIGraphicsGetImageFromCurrentImageContext();
     UIGraphicsEndImageContext();
     CGImageRelease(cg);
     return img;
+}
+
+- (void)setQrActionButtonsReady:(BOOL)ready {
+    self.qrOpenSteamBtn.enabled = ready;
+    self.qrOpenSteamBtn.alpha = ready ? 1.0 : 0.5;
+    self.qrCopyLinkBtn.enabled = ready;
+    self.qrCopyLinkBtn.alpha = ready ? 1.0 : 0.5;
+}
+
+- (void)openSteamAppTapped {
+    NSString *rawUrl = [self.qrChallengeUrl stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    NSURL *url = rawUrl.length ? [NSURL URLWithString:rawUrl] : nil;
+    if (!url) {
+        [self showAlert:MCLoc(@"二维码尚未就绪", @"QR Challenge Not Ready")
+              message:MCLoc(@"请先等待二维码生成完成后再跳转本机 Steam App。", @"Wait until the QR challenge finishes loading before opening the Steam App.")];
+        return;
+    }
+    [self beginQrBackgroundTask];
+    machbox_diag_log(MB_DIAG_INFO, "STEAM_QR", "openURL to Steam Mobile url=%s", rawUrl.UTF8String ?: "");
+    __weak typeof(self) weakSelf = self;
+    [UIApplication.sharedApplication openURL:url
+                                   options:@{}
+                         completionHandler:^(BOOL success) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) ss = weakSelf;
+            if (!ss) return;
+            if (success) {
+                ss.qrStatusLabel.text = MCLoc(@"已唤起本机 Steam App，请点击确认后切回 MachBox...",
+                                              @"Opened Steam Mobile App; approve login then return to MachBox...");
+            } else {
+                UIPasteboard.generalPasteboard.string = rawUrl;
+                ss.qrStatusLabel.text = MCLoc(@"未检测到本机 Steam 唤起支持，已复制确认链接；可直接用另台设备扫码或粘贴打开",
+                                              @"Could not open Steam App directly; confirmation link copied to clipboard");
+                machbox_diag_log(MB_DIAG_WARN, "STEAM_QR", "openURL failed for %s; copied link fallback", rawUrl.UTF8String ?: "");
+            }
+        });
+    }];
+}
+
+- (void)copyQrLinkTapped {
+    NSString *rawUrl = [self.qrChallengeUrl stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+    if (!rawUrl.length) return;
+    UIPasteboard.generalPasteboard.string = rawUrl;
+    self.qrStatusLabel.text = MCLoc(@"已复制登录确认链接到剪贴板，可在浏览器/Steam 内打开确认",
+                                    @"Copied Steam sign-in URL to clipboard");
 }
 
 - (void)startQrTapped {
@@ -849,10 +993,13 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     mc_sync_system_proxy_env();
     self.isFetchingQr = YES;
     self.isPollingQr = NO;
+    self.qrNeedsImmediateForegroundPoll = NO;
     self.qrPollConsecutiveErrors = 0;
+    self.qrChallengeUrl = nil;
+    [self setQrActionButtonsReady:NO];
     self.qrGenerateBtn.enabled = NO;
     [self.qrSpinner startAnimating];
-    self.qrStatusLabel.text = MCLoc(@"正在连接 Steam 申请二维码...", @"Requesting QR challenge from Steam...");
+    self.qrStatusLabel.text = MCLoc(@"正在连接国际服 Steam CM 申请二维码...", @"Requesting international Steam QR challenge...");
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSDictionary *res = mc_parse_rust_json(machbox_steam_qr_start_json());
@@ -864,7 +1011,9 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
             [ss.qrSpinner stopAnimating];
             if (ss.viewDismissed || ss.activeSession != nil) return;
             if (![res[@"ok"] boolValue]) {
-                ss.qrStatusLabel.text = res[@"error"] ?: MCLoc(@"二维码申请失败，请点击重试", @"QR request failed, tap to retry");
+                NSString *errMsg = res[@"error"] ?: MCLoc(@"二维码申请失败，请点击重试", @"QR request failed, tap to retry");
+                ss.qrStatusLabel.text = errMsg;
+                machbox_diag_log(MB_DIAG_WARN, "STEAM_QR", "startQr failed: %s", errMsg.UTF8String ?: "");
                 return;
             }
             NSString *cidStr = [res[@"client_id_str"] isKindOfClass:NSString.class]
@@ -872,9 +1021,12 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
                 : [res[@"client_id"] description];
             ss.qrClientId = cidStr;
             ss.qrRequestId = [res[@"request_id"] description];
-            NSString *url = [res[@"challenge_url"] description];
+            NSString *url = [[res[@"challenge_url"] description] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            ss.qrChallengeUrl = url;
             ss.qrImageView.image = [ss renderQRCodeImage:url size:352.0];
-            ss.qrStatusLabel.text = MCLoc(@"请使用手机 Steam App 扫码并确认登录", @"Scan this QR code with the Steam Mobile App");
+            [ss setQrActionButtonsReady:(url.length > 0)];
+            machbox_diag_log(MB_DIAG_INFO, "STEAM_QR", "startQr ok cid=%s url=%s", cidStr.UTF8String ?: "", url.UTF8String ?: "");
+            ss.qrStatusLabel.text = MCLoc(@"请用手机 Steam 扫码，或点上方「跳转本机 Steam App 确认」", @"Scan with Steam Mobile App or tap Open Steam App above");
             [ss.qrPollTimer invalidate];
             ss.qrPollTimer = [NSTimer scheduledTimerWithTimeInterval:2.5 repeats:YES block:^(__unused NSTimer *t) {
                 [weakSelf pollQrTick];
@@ -908,6 +1060,8 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
             if (![res[@"ok"] boolValue]) {
                 ss.qrPollConsecutiveErrors += 1;
                 NSString *errStr = [res[@"error"] isKindOfClass:NSString.class] ? res[@"error"] : @"";
+                machbox_diag_log(MB_DIAG_WARN, "STEAM_QR", "pollQr error (count=%ld cid=%s): %s",
+                                 (long)ss.qrPollConsecutiveErrors, cidStr.UTF8String ?: "", errStr.UTF8String ?: "");
                 if ([errStr rangeOfString:@"expired" options:NSCaseInsensitiveSearch].location != NSNotFound ||
                     [errStr rangeOfString:@"EResult=27" options:NSCaseInsensitiveSearch].location != NSNotFound ||
                     [errStr rangeOfString:@"EResult=42" options:NSCaseInsensitiveSearch].location != NSNotFound) {
@@ -936,10 +1090,19 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
                 }
             }
             if ([res[@"new_challenge_url"] isKindOfClass:NSString.class] && [res[@"new_challenge_url"] length]) {
-                ss.qrImageView.image = [ss renderQRCodeImage:res[@"new_challenge_url"] size:352.0];
+                NSString *newUrl = [[res[@"new_challenge_url"] description] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+                if (newUrl.length) {
+                    ss.qrChallengeUrl = newUrl;
+                    ss.qrImageView.image = [ss renderQRCodeImage:newUrl size:352.0];
+                    [ss setQrActionButtonsReady:YES];
+                }
             }
             if ([res[@"had_remote_interaction"] boolValue]) {
                 ss.qrStatusLabel.text = MCLoc(@"已检测到扫码，请在手机 Steam App 点击确认登录...", @"QR scanned! Confirm sign-in in the Steam Mobile App...");
+            }
+            if (ss.qrNeedsImmediateForegroundPoll) {
+                ss.qrNeedsImmediateForegroundPoll = NO;
+                [ss triggerImmediateForegroundQrPoll];
             }
         });
     });
@@ -1003,6 +1166,8 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     MCKeychainClearSteamSession();
     sMCRecentSteamSession = nil;
     self.activeSession = nil;
+    self.qrChallengeUrl = nil;
+    [self setQrActionButtonsReady:NO];
     self.authContainer.hidden = NO;
     self.storeContainer.hidden = YES;
     self.accountStatusLabel.text = MCLoc(@"未登录", @"Not Signed In");

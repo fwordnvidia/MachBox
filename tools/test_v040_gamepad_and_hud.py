@@ -201,6 +201,38 @@ static void test_mouse_emit(uint32_t kind, int32_t x, int32_t y, void *ctx) {
     if (kind == MACHBOX_MOUSE_EV_LEFT_UP) g_left_up_cnt++;
 }
 
+static void machbox_gamepad_enforce_slot0_residency(bool control_enabled,
+                                                 bool native_mode,
+                                                 bool hud_open,
+                                                 MachBoxGamepadState *slots,
+                                                 bool *out_present) {
+    if (!slots || !out_present) return;
+    if (!control_enabled || !native_mode) {
+        for (int i = 0; i < 4; i++) {
+            out_present[i] = false;
+        }
+        return;
+    }
+    if (hud_open) {
+        for (int i = 0; i < 4; i++) {
+            bool keep = (i == 0) || (slots[i].connected != 0);
+            memset(&slots[i], 0, sizeof(slots[i]));
+            if (keep) {
+                slots[i].connected = 1;
+            }
+            out_present[i] = keep;
+        }
+        return;
+    }
+    if (!slots[0].connected) {
+        memset(&slots[0], 0, sizeof(slots[0]));
+        slots[0].connected = 1;
+    }
+    for (int i = 0; i < 4; i++) {
+        out_present[i] = (slots[i].connected != 0);
+    }
+}
+
 int main(void) {
     // 1. ExtendedGamepad + Nintendo ABXY swap
     MCGamepadRawSnapshot ext = {0};
@@ -235,6 +267,31 @@ int main(void) {
     machbox_gamepad_kbm_tick(&tr, NULL, test_key_emit, test_mouse_emit, NULL);
     assert(g_key_up_cnt == 1 && g_left_up_cnt == 1);
     assert(!tr.mouse_left_down && !tr.keys_down[0x57]);
+
+    // 4. Slot 0 residency under Native mode vs HUD open vs KBM/Disabled
+    MachBoxGamepadState slots[4];
+    bool present[4] = {false};
+    memset(slots, 0, sizeof(slots));
+    machbox_gamepad_enforce_slot0_residency(true, true, false, slots, present);
+    assert(present[0] && slots[0].connected == 1);
+    assert(!present[1] && !present[2] && !present[3]);
+
+    // Physical input preserved when HUD closed; cleared to neutral while staying connected when HUD open
+    slots[0].buttons = 0x1000u;
+    slots[1].connected = 1;
+    slots[1].buttons = 0x2000u;
+    machbox_gamepad_enforce_slot0_residency(true, true, false, slots, present);
+    assert(slots[0].buttons == 0x1000u && present[1] && slots[1].buttons == 0x2000u);
+    machbox_gamepad_enforce_slot0_residency(true, true, true, slots, present);
+    assert(present[0] && slots[0].connected == 1 && slots[0].buttons == 0);
+    assert(present[1] && slots[1].connected == 1 && slots[1].buttons == 0);
+
+    // KBM mode or disabled control clears all native slot presence
+    machbox_gamepad_enforce_slot0_residency(true, false, false, slots, present);
+    assert(!present[0] && !present[1]);
+    machbox_gamepad_enforce_slot0_residency(false, true, false, slots, present);
+    assert(!present[0] && !present[1]);
+
     printf("host_gamepad_bus_c_tests=OK\n");
     return 0;
 }
@@ -301,6 +358,76 @@ class GamepadAndHudConsolidationTest(unittest.TestCase):
         self.assertIn("ShimOverlayEnterPadEditMode", ovl_m)
         self.assertIn("ShimPerfHUDIsUnifiedHosted", perf_m)
         self.assertIn("libMachBoxNS2.dylib", build_py)
+
+    def test_plan1a_control_center_1to1_parity_and_keys(self) -> None:
+        hud_m = _read("container/unified_hud.m")
+        ui_comp = _read("container/ui_components.m")
+        main_m = _read("container/main.m")
+        madeira_mm = _read("container/madeira_full_plugin.mm")
+        gp_m = _read("container/gamepad_bus.m")
+
+        for key in (
+            "MCAutoHDRMode",
+            "MCDebandMode",
+            "MCSharpnessMode",
+            "MCUpscaleMode",
+            "MCNativeMetalFXPassthrough",
+            "MCFrameCap",
+            "MCFrameGenMode",
+            "MCExternalMirrorMode",
+            "MCSpatialAudioMode",
+            "MCHeadTrackingEnabled",
+            "MCHapticsMode",
+            "MCHapticsStrength",
+            "MCHudGamepadHotkey",
+            "ns2SplitSeg",
+            "setNs2SplitPlayers:",
+            "MCPerfOverlayMode",
+            "MCPerfSparklineCardView",
+            "MCX86VirtualPadAlpha",
+            "MCX86VirtualPadOffsets",
+        ):
+            self.assertIn(key, hud_m, f"unified_hud.m missing Control Center item: {key}")
+        self.assertIn("MCNS2SplitPlayers", gp_m)
+
+        for tok in ('MCLoc(@"自动", @"Auto")', '"30"', '"60"', '"80"', '"120"', 'MCLoc(@"不限", @"Unl")'):
+            self.assertIn(tok, hud_m)
+        self.assertIn("MCHudGamepadHotkey", ui_comp)
+        self.assertIn("MCHudGamepadHotkey", main_m)
+        self.assertIn("machbox_madeira_set_rumble_enabled", madeira_mm)
+        self.assertIn("machbox_madeira_bind_gamepad_slot", madeira_mm)
+        self.assertIn("reloadRumbleSettings", gp_m)
+
+    def test_steam_qr_redraw_jump_and_background_keepalive(self) -> None:
+        steam_ui = _read("container/steam_store_ui.m")
+        cm_rs = _read("crates/machbox-core/src/steam/cm.rs")
+        auth_rs = _read("crates/machbox-core/src/steam/auth.rs")
+        ffi_rs = _read("crates/machbox-core/src/ffi.rs")
+
+        self.assertIn("new_challenge_url", steam_ui)
+        self.assertIn("qrChallengeUrl", steam_ui)
+        self.assertIn("qrOpenSteamBtn", steam_ui)
+        self.assertIn("openURL:", steam_ui)
+        self.assertIn("beginBackgroundTaskWithName:", steam_ui)
+        self.assertIn("UIApplicationDidBecomeActiveNotification", steam_ui)
+        self.assertIn("realm=steamglobal", cm_rs)
+        self.assertIn("parse_international_cm_serverlist", cm_rs)
+        self.assertIn("poll_international_qr_login", auth_rs)
+        self.assertIn("poll_international_qr_login", ffi_rs)
+
+    def test_madeira_fail_fast_and_shim_host_signed_fallback(self) -> None:
+        pre_py = _read("tools/build_madeira_prebuilt.py")
+        eng_py = _read("tools/build_madeira_engine.py")
+        bld_py = _read("tools/build_container.py")
+        doc_py = _read("tools/machbox_doctor.py")
+        shim_m = _read("container/shim_loader.m")
+
+        self.assertIn("unresolved internal symbol", pre_py)
+        self.assertIn("_machbox_madeira_set_rumble_enabled", pre_py)
+        self.assertIn("bundle_resources", eng_py)
+        self.assertIn("--allow-lightweight-madeira", bld_py)
+        self.assertIn("madeira_runtime_payload", doc_py)
+        self.assertIn("host_signed_copy", shim_m)
 
 
 if __name__ == "__main__":

@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import argparse
 import os
+import re
+import shutil
 import subprocess
 import sys
 
@@ -194,10 +196,46 @@ def main():
         "_machbox_madeira_get_live_perf",
         "_machbox_madeira_set_gamepad_state",
         "_machbox_madeira_set_gamepad_enabled",
+        "_machbox_madeira_set_rumble_enabled",
+        "_machbox_madeira_bind_gamepad_slot",
         "_macdrv_functions",
     ):
         if sym not in exports:
             sys.exit(f"ERROR: expected symbol {sym} missing from {out_dylib}")
+
+    undef = run(["xcrun", "nm", "-u", out_dylib])
+    bad_undef = [
+        ln.strip()
+        for ln in undef.splitlines()
+        if re.search(r"_(winios|madeira|wine|fex|machbox)_", ln)
+    ]
+    if bad_undef:
+        sys.exit(f"ERROR: unresolved internal symbols in {out_dylib}:\n  " + "\n  ".join(bad_undef[:20]))
+
+    bundle_res = os.path.join(out_dir, "bundle_resources")
+    required_res = (
+        "prefix-template.tar.gz",
+        "arm64ec-windows",
+        "i386-windows",
+        "d3d12",
+        "nls",
+        "cacert.pem",
+    )
+    if not os.path.isdir(bundle_res):
+        os.makedirs(bundle_res, exist_ok=True)
+    for item in required_res:
+        dst_item = os.path.join(bundle_res, item)
+        if not os.path.exists(dst_item):
+            cand = os.path.join(app_madeira, item)
+            if os.path.isdir(cand):
+                subprocess.run(["ditto", cand, dst_item], check=True)
+            elif os.path.isfile(cand):
+                shutil.copy2(cand, dst_item)
+        if not os.path.exists(dst_item):
+            sys.exit(
+                f"ERROR: Madeira prebuilt directory '{bundle_res}' missing required runtime payload '{item}'. "
+                f"Ensure upstream/madeira/app/Madeira runtime resources are staged."
+            )
 
     print(f"built and verified prebuilt Madeira engine -> {out_dylib}")
 

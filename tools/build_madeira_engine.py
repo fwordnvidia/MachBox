@@ -50,6 +50,17 @@ def build_madeira_engine(
         candidate = os.path.join(prebuilt_dir, "libMadeiraEngine.dylib")
         if not os.path.isfile(candidate):
             sys.exit(f"FAILED: --madeira-prebuilt '{prebuilt_dir}' missing libMadeiraEngine.dylib")
+        exports = run("xcrun", "dyld_info", "-exports", candidate)
+        if "_machbox_madeira_is_full_runtime" not in exports or os.path.getsize(candidate) < 1024 * 1024:
+            sys.exit(f"FAILED: '{candidate}' does not look like a full prebuilt libMadeiraEngine.dylib")
+        bundle_res = os.path.join(prebuilt_dir, "bundle_resources")
+        required_res = ("prefix-template.tar.gz", "arm64ec-windows", "i386-windows", "d3d12")
+        missing_res = [r for r in required_res if not os.path.exists(os.path.join(bundle_res, r))]
+        if missing_res:
+            sys.exit(
+                f"FAILED: --madeira-prebuilt '{prebuilt_dir}/bundle_resources' missing required Wine/FEX payload: "
+                + ", ".join(missing_res)
+            )
         shutil.copy2(candidate, out_dylib)
         for fn in sorted(os.listdir(prebuilt_dir)):
             src = os.path.join(prebuilt_dir, fn)
@@ -58,7 +69,6 @@ def build_madeira_engine(
             dst = os.path.join(fw_dir, fn)
             if os.path.isfile(src) and fn.endswith(".dylib"):
                 shutil.copy2(src, dst)
-        bundle_res = os.path.join(prebuilt_dir, "bundle_resources")
         if os.path.isdir(bundle_res):
             app_root = os.path.dirname(fw_dir)
             for item in sorted(os.listdir(bundle_res)):

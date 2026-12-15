@@ -2,6 +2,7 @@
 #import "include/madeira_bridge.h"
 
 #import <Foundation/Foundation.h>
+#import <GameController/GameController.h>
 #import <QuartzCore/QuartzCore.h>
 #import <dlfcn.h>
 #import <mach/mach.h>
@@ -63,6 +64,9 @@ void winios_screen_size(int *w, int *h);
 
 void wine_log_set_file(const char *path);
 uint64_t madeira_frame_count(void);
+void madeira_pad_output_configure(int xinput, int hid);
+void madeira_pad_output_set_slot(int slot, GCController *controller);
+void madeira_pad_output_set_active(int active);
 
 extern "C" uint64_t machbox_madeira_frame_count(void) {
     return madeira_frame_count();
@@ -133,7 +137,21 @@ extern "C" void machbox_madeira_set_gamepad_enabled(bool enabled, bool dinput_en
         for (int i = 0; i < WINIOS_GAMEPAD_MAX; i++) {
             winios_gamepad_set_state(i, NULL);
         }
+        madeira_pad_output_set_active(0);
+    } else {
+        madeira_pad_output_set_active(1);
     }
+}
+
+extern "C" void machbox_madeira_set_rumble_enabled(bool enabled) {
+    madeira_pad_output_configure(enabled ? 1 : 0, 0);
+    madeira_pad_output_set_active(enabled ? 1 : 0);
+}
+
+extern "C" void machbox_madeira_bind_gamepad_slot(int32_t slot, void *gc_controller_ptr) {
+    if (slot < 0 || slot >= WINIOS_GAMEPAD_MAX) return;
+    GCController *ctrl = gc_controller_ptr ? (__bridge GCController *)gc_controller_ptr : nil;
+    madeira_pad_output_set_slot((int)slot, ctrl);
 }
 
 int winios_mouse_routing_enabled(void) {

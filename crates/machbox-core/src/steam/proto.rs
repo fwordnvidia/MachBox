@@ -611,17 +611,18 @@ pub fn is_steam_china_endpoint(endpoint: &str) -> bool {
     if host.is_empty() {
         return false;
     }
-    if host.contains("steamchina") {
+    if host.contains("steamchina") || host.ends_with(".cn") {
         return true;
     }
-    let prefixes = [
-        "cmp1-sha", "cmp2-sha", "ext1-sha", "ext2-sha",
-        "cmp1-pvg", "cmp2-pvg", "ext1-pvg", "ext2-pvg",
-        "ext1-can", "ext2-can", "cmp1-can", "cmp2-can",
-        "ext1-tsn", "ext2-tsn", "cmp1-tsn", "cmp2-tsn",
-        "ext1-bjs", "ext2-bjs", "cmp1-bjs", "cmp2-bjs",
+    if host.starts_with("pw-") || host.starts_with("stcn-") {
+        return true;
+    }
+    let first_label = host.split('.').next().unwrap_or("");
+    let cn_city_markers = [
+        "-sha", "-pvg", "-can", "-tsn", "-bjs", "-ctu", "-wuh", "-szx",
+        "-hgh", "-pek", "-csx", "-nkg", "-xmn", "-tao", "-dlc", "-ckg",
     ];
-    prefixes.iter().any(|p| host.starts_with(p))
+    cn_city_markers.iter().any(|m| first_label.contains(m))
 }
 
 pub fn is_steam_china_challenge_url(url: &str) -> bool {

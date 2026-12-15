@@ -90,6 +90,8 @@ uint64_t machbox_madeira_frame_count(void);
 void machbox_madeira_get_live_perf(float *fps_out, float *frame_ms_out);
 void machbox_madeira_set_gamepad_state(int32_t slot, const MachBoxGamepadState *state);
 void machbox_madeira_set_gamepad_enabled(bool enabled, bool dinput_enabled);
+void machbox_madeira_set_rumble_enabled(bool enabled);
+void machbox_madeira_bind_gamepad_slot(int32_t slot, void *gc_controller_ptr);
 
 #ifdef __cplusplus
 }

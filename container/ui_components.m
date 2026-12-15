@@ -1568,6 +1568,7 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
 @property (nonatomic, strong) UISegmentedControl *ns2MouseSeg;
 @property (nonatomic, strong) UISegmentedControl *ns2AbxySeg;
 @property (nonatomic, strong) UISwitch *perfHudSwitch;
+@property (nonatomic, strong) UISegmentedControl *hudHotkeySeg;
 @property (nonatomic, strong) UISegmentedControl *vpadLayoutSeg;
 @property (nonatomic, strong) UILabel *vpadProfileStatusLabel;
 @property (nonatomic, strong) MCGlassButton *vpadResetGlobalBtn;
@@ -1602,6 +1603,7 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
 + (NSArray<NSString *> *)vpadKeys { return @[@"xbox", @"ps", @"ns"]; }
 + (NSArray<NSString *> *)hapticsModeKeys { return @[@"auto", @"native", @"audio", @"off"]; }
 + (NSArray<NSString *> *)hapticsStrengthKeys { return @[@"low", @"medium", @"high"]; }
++ (NSArray<NSString *> *)hudHotkeyKeys { return @[@"l3r3", @"rb", @"lbrb", @"home", @"off"]; }
 + (NSArray<NSString *> *)langKeys { return @[@"auto", @"zh", @"en"]; }
 
 - (void)dealloc {
@@ -2306,6 +2308,37 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
     UIView *pRow = [self wrapGlassRow:pStack];
     [page2 addArrangedSubview:pRow];
 
+    UILabel *hkTitle = [UILabel new];
+    hkTitle.text = MCLoc(@"手柄呼出控制中心快捷键", @"Gamepad HUD Shortcut");
+    hkTitle.font = [UIFont systemFontOfSize:15 weight:UIFontWeightSemibold];
+    hkTitle.textColor = UIColor.whiteColor;
+    UISegmentedControl *hkSeg = [[UISegmentedControl alloc] initWithItems:@[
+        @"L3+R3",
+        @"RB",
+        @"LB+RB",
+        @"Home",
+        MCLoc(@"关闭", @"Off"),
+    ]];
+    hkSeg.selectedSegmentTintColor = [self effectiveAccent];
+    [hkSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:0.86 alpha:1.0]} forState:UIControlStateNormal];
+    [hkSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: UIColor.blackColor} forState:UIControlStateSelected];
+    NSString *curHk = ([ud stringForKey:@"MCHudGamepadHotkey"] ?: @"l3r3").lowercaseString;
+    NSUInteger hkIdx = [[self.class hudHotkeyKeys] indexOfObject:curHk];
+    hkSeg.selectedSegmentIndex = (hkIdx != NSNotFound) ? (NSInteger)hkIdx : 0;
+    [hkSeg addTarget:self action:@selector(settingsChanged) forControlEvents:UIControlEventValueChanged];
+    self.hudHotkeySeg = hkSeg;
+    UILabel *hkDesc = [UILabel new];
+    hkDesc.text = MCLoc(@"与游戏内 HUD 胶囊面板「操控手柄」分页双向同步；隐藏 HUD 时亦可用三指轻点屏幕恢复。",
+                        @"Syncs with in-game HUD Controls tab; 3-finger tap also wakes HUD anytime.");
+    hkDesc.font = [UIFont systemFontOfSize:12];
+    hkDesc.textColor = [UIColor colorWithWhite:0.68 alpha:1.0];
+    hkDesc.numberOfLines = 0;
+    UIStackView *hkStack = [[UIStackView alloc] initWithArrangedSubviews:@[hkTitle, hkSeg, hkDesc]];
+    hkStack.axis = UILayoutConstraintAxisVertical;
+    hkStack.spacing = 7;
+    UIView *hkRow = [self wrapGlassRow:hkStack];
+    [page2 addArrangedSubview:hkRow];
+
     // Global Virtual Gamepad Layout (Xbox / PlayStation / Switch) + Per-Game Profiles
     UILabel *vpTitle = [UILabel new];
     vpTitle.text = MCLoc(@"全局默认虚拟手柄布局 (未单独配置的游戏均继承)", @"Global Default Gamepad Layout (Inherited by Default)");
@@ -2522,6 +2555,7 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
             [MCFocusRow segmentRowWithId:@"ns2_mouse" card:ns2Row segment:ns2Mouse firstInCard:NO],
             [MCFocusRow segmentRowWithId:@"ns2_abxy" card:ns2Row segment:ns2Abxy firstInCard:NO],
             [MCFocusRow switchRowWithId:@"perf_hud" card:pRow toggle:pSwitch firstInCard:YES],
+            [MCFocusRow segmentRowWithId:@"hud_hotkey" card:hkRow segment:hkSeg firstInCard:YES],
             [MCFocusRow segmentRowWithId:@"vpad_layout" card:vpRow segment:vpSeg firstInCard:YES],
             [MCFocusRow buttonsRowWithId:@"vpad_actions" card:vpRow buttons:@[vpResetBtn, vpManageBtn] firstInCard:NO defaultSub:nil],
             [MCFocusRow segmentRowWithId:@"haptics_mode" card:hapRow segment:hapSeg firstInCard:YES],
@@ -3357,6 +3391,7 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
     NSArray<NSString *> *vKeys = [self.class vpadKeys];
     NSArray<NSString *> *hapKeys = [self.class hapticsModeKeys];
     NSArray<NSString *> *hsKeys = [self.class hapticsStrengthKeys];
+    NSArray<NSString *> *hkKeys = [self.class hudHotkeyKeys];
     NSInteger ui = MAX(0, MIN((NSInteger)uKeys.count - 1, self.upscaleSeg.selectedSegmentIndex));
     NSInteger si = MAX(0, MIN((NSInteger)sKeys.count - 1, self.sharpnessSeg.selectedSegmentIndex));
     NSInteger ci = MAX(0, MIN((NSInteger)cKeys.count - 1, self.frameCapSeg.selectedSegmentIndex));
@@ -3368,6 +3403,7 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
     NSInteger vi = MAX(0, MIN((NSInteger)vKeys.count - 1, self.vpadLayoutSeg.selectedSegmentIndex));
     NSInteger hmi = MAX(0, MIN((NSInteger)hapKeys.count - 1, self.hapticsModeSeg.selectedSegmentIndex));
     NSInteger hsi = MAX(0, MIN((NSInteger)hsKeys.count - 1, self.hapticsStrengthSeg.selectedSegmentIndex));
+    NSInteger hki = MAX(0, MIN((NSInteger)hkKeys.count - 1, self.hudHotkeySeg.selectedSegmentIndex));
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
     [ud setObject:uKeys[(NSUInteger)ui] forKey:@"MCUpscaleMode"];
     [ud setObject:sKeys[(NSUInteger)si] forKey:@"MCSharpnessMode"];
@@ -3381,16 +3417,25 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
     [ud setBool:self.headTrackingSwitch.isOn forKey:@"MCHeadTrackingEnabled"];
     [ud setObject:hapKeys[(NSUInteger)hmi] forKey:@"MCHapticsMode"];
     [ud setObject:hsKeys[(NSUInteger)hsi] forKey:@"MCHapticsStrength"];
+    [ud setObject:hkKeys[(NSUInteger)hki] forKey:@"MCHudGamepadHotkey"];
     [ud synchronize];
     [MCGamepadBus shared].controlEnabled = self.gamepadControlSwitch.isOn;
     [MCGamepadBus shared].workMode = (self.gamepadWorkModeSeg.selectedSegmentIndex == 1)
         ? MCGamepadWorkModeKBM
         : MCGamepadWorkModeNative;
+    [[MCGamepadBus shared] reloadRumbleSettings];
     ShimVirtualPadSetGlobalLayout(vKeys[(NSUInteger)vi]);
     ShimEnhancerReloadSettings();
     ShimAudioReloadSettings();
     ShimHapticsReloadSettings();
     ShimPerfHUDSetEnabled(self.perfHudSwitch.isOn);
+    if (!self.perfHudSwitch.isOn) {
+        [ud setObject:@"off" forKey:@"MCPerfOverlayMode"];
+        [ud setBool:NO forKey:@"MCShowMiniPerfBar"];
+    } else if ([[ud stringForKey:@"MCPerfOverlayMode"] isEqualToString:@"off"]) {
+        [ud setObject:@"full" forKey:@"MCPerfOverlayMode"];
+    }
+    [ud synchronize];
     [self refreshPreviewAndPresetHighlight];
     if (self.onSettingsChanged) self.onSettingsChanged();
 }

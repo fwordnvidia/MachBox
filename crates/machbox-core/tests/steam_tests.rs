@@ -2553,6 +2553,142 @@ fn consecutive_poll_new_client_id_above_2_pow_53_rotates_losslessly() {
 }
 
 #[test]
+fn test_parse_international_cm_serverlist_filters_steamchina_realm_and_cn_cities() {
+    use machbox_core::steam::cm::parse_international_cm_serverlist;
+
+    let sample = serde_json::json!({
+        "response": {
+            "serverlist": [
+                { "endpoint": "cmp1-ctu1.steamserver.net:27018", "realm": "steamchina" },
+                { "endpoint": "cm1-wuh1.steamserver.net:27018", "realm": "steamglobal" },
+                { "endpoint": "cm2-szx1.steamserver.net:27018" },
+                { "endpoint": "cm1-hgh1.steamserver.net:27018", "realm": "steamchina" },
+                { "endpoint": "cmp1-pek1.steamserver.net:27018", "realm": "steamglobal" },
+                { "endpoint": "cm1-sha1.dl.steam.cn:27018", "realm": "steamglobal" },
+                { "endpoint": "cmp2-tyo3.steamserver.net:27018", "realm": "steamglobal" },
+                { "endpoint": "cmp1-hkg2.steamserver.net:443", "realm": "steamglobal" },
+                { "endpoint": "ext1-iad1.steamserver.net:27018" },
+                { "endpoint": "stcn-pw-node.steamserver.net:27018", "realm": "steamglobal" },
+                { "endpoint": "cmp1-lax1.steamserver.net:27018", "realm": "steamchina" }
+            ]
+        }
+    });
+    let filtered = parse_international_cm_serverlist(&sample);
+    assert_eq!(
+        filtered,
+        vec![
+            "cmp2-tyo3.steamserver.net:27018",
+            "cmp1-hkg2.steamserver.net:443",
+            "ext1-iad1.steamserver.net:27018",
+        ]
+    );
+}
+
+#[test]
+fn test_qr_cm_affinity_never_falls_back_to_http_and_forwards_new_challenge_url() {
+    use machbox_core::steam::auth::{poll_qr_with_affinity, start_qr_with_affinity};
+    use std::sync::Mutex as StdMutex;
+
+    struct ScriptedCmAuth {
+        poll_count: StdMutex<usize>,
+    }
+    impl AuthApiTransport for ScriptedCmAuth {
+        fn call_service<'a>(
+            &'a self,
+            interface_method: &'a str,
+            _use_post: bool,
+            _input_protobuf: &'a [u8],
+        ) -> AuthBoxFuture<'a, Result<Vec<u8>, SteamError>> {
+            Box::pin(async move {
+                if interface_method.contains("BeginAuthSessionViaQR") {
+                    return Ok(BeginAuthViaQrResponse {
+                        client_id: 2_727_004_476_507_452_432,
+                        request_id: vec![0xaa; 16],
+                        challenge_url: "https://s.team/q/1/init".to_string(),
+                        interval: 2.5,
+                        allowed_confirmations: Vec::new(),
+                    }
+                    .encode());
+                }
+                let mut cnt = self.poll_count.lock().unwrap();
+                *cnt += 1;
+                if *cnt == 1 {
+                    return Err(SteamError::Network("simulated CM WS drop".to_string()));
+                }
+                Ok(PollAuthStatusResponse {
+                    new_client_id: 2_727_004_476_507_999_001,
+                    new_challenge_url: "https://s.team/q/1/refreshed".to_string(),
+                    had_remote_interaction: true,
+                    ..Default::default()
+                }
+                .encode())
+            })
+        }
+    }
+
+    struct BombHttpAuth {
+        http_calls: AtomicUsize,
+    }
+    impl AuthApiTransport for BombHttpAuth {
+        fn call_service<'a>(
+            &'a self,
+            _interface_method: &'a str,
+            _use_post: bool,
+            _input_protobuf: &'a [u8],
+        ) -> AuthBoxFuture<'a, Result<Vec<u8>, SteamError>> {
+            self.http_calls.fetch_add(1, Ordering::SeqCst);
+            Box::pin(async { Ok(Vec::new()) })
+        }
+    }
+
+    let cm = ScriptedCmAuth {
+        poll_count: StdMutex::new(0),
+    };
+    let http = BombHttpAuth {
+        http_calls: AtomicUsize::new(0),
+    };
+    let affinity = AtomicBool::new(false);
+    let rt = shared_runtime().unwrap();
+
+    let ch = rt
+        .block_on(start_qr_with_affinity(&cm, &http, &affinity))
+        .unwrap();
+    assert!(affinity.load(Ordering::SeqCst));
+    assert_eq!(http.http_calls.load(Ordering::SeqCst), 0);
+
+    // First poll hits transient CM network drop -> MUST NOT fall back to domestic GeoIP HTTP.
+    let err = rt
+        .block_on(poll_qr_with_affinity(
+            &cm,
+            &http,
+            &affinity,
+            ch.client_id,
+            &ch.request_id,
+        ))
+        .unwrap_err();
+    assert!(matches!(err, SteamError::Network(_)));
+    assert_eq!(http.http_calls.load(Ordering::SeqCst), 0);
+
+    // Next poll succeeds on reconnected CM and passes through both new_client_id & new_challenge_url.
+    let res = rt
+        .block_on(poll_qr_with_affinity(
+            &cm,
+            &http,
+            &affinity,
+            ch.client_id,
+            &ch.request_id,
+        ))
+        .unwrap();
+    assert_eq!(res.new_client_id, Some(2_727_004_476_507_999_001));
+    assert_eq!(
+        res.new_challenge_url.as_deref(),
+        Some("https://s.team/q/1/refreshed")
+    );
+    assert!(res.had_remote_interaction);
+    assert_eq!(http.http_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
 #[ignore]
 fn live_international_qr_start_and_poll_probe() {
     use machbox_core::steam::cm::probe_live_international_qr_and_poll;
@@ -2560,14 +2696,16 @@ fn live_international_qr_start_and_poll_probe() {
     let rt = shared_runtime().unwrap();
     let report = rt.block_on(probe_live_international_qr_and_poll()).unwrap();
     println!(
-        "[LIVE_INTL_QR] endpoint={} client_id={} challenge_url={} poll_status={} poll_eresult=1 rotated_cid={:?}",
+        "[LIVE_INTL_QR] endpoint={} client_id={} challenge_url={} poll_status={} second_poll_status={} rotated_cid={:?}",
         report.endpoint,
         report.client_id,
         report.challenge_url,
         report.poll_status,
+        report.second_poll_status,
         report.poll_rotated_client_id
     );
     assert!(report.challenge_url.starts_with("https://s.team/q/1/"));
     assert!(!report.challenge_url.contains("steamchina.com"));
     assert_eq!(report.poll_status, "pending");
+    assert_eq!(report.second_poll_status, "pending");
 }

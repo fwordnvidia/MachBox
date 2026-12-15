@@ -392,7 +392,7 @@ fn qr_poll_impl(client_id: u64, req_id: &str) -> Result<serde_json::Value, Strin
     let rt = steam::shared_runtime().map_err(|e| e.to_string())?;
     let transport = HybridAuthTransport::shared().map_err(|e| e.to_string())?;
     let poll = rt
-        .block_on(auth::poll_qr_login(transport.as_ref(), client_id, req_id))
+        .block_on(auth::poll_international_qr_login(&transport, client_id, req_id))
         .map_err(|e| e.to_string())?;
     let new_cid_str = poll.new_client_id.map(|cid| cid.to_string());
     let mut val = serde_json::to_value(&poll).map_err(|e| e.to_string())?;

@@ -1992,7 +1992,14 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     self.engPacingValue.text = [NSString stringWithFormat:@"%@ · %@",
         capDisp,
         (fgOn ? MCLoc(@"光流2×", @"OF 2×") : MCLoc(@"无插帧", @"No FG"))];
-    self.engHudValue.text = ShimPerfHUDIsEnabled() ? MCLoc(@"开启 (RB)", @"On (RB)") : MCLoc(@"关闭 (RB)", @"Off (RB)");
+    NSString *hkRaw = ([ud stringForKey:@"MCHudGamepadHotkey"] ?: @"l3r3").lowercaseString;
+    NSString *hkTag = [hkRaw isEqualToString:@"rb"] ? @"RB"
+        : ([hkRaw isEqualToString:@"lbrb"] ? @"LB+RB"
+        : ([hkRaw isEqualToString:@"home"] ? @"Home"
+        : ([hkRaw isEqualToString:@"off"] ? MCLoc(@"触控", @"Touch") : @"L3+R3")));
+    self.engHudValue.text = ShimPerfHUDIsEnabled()
+        ? [NSString stringWithFormat:MCLoc(@"开启 (%@)", @"On (%@)"), hkTag]
+        : [NSString stringWithFormat:MCLoc(@"关闭 (%@)", @"Off (%@)"), hkTag];
     self.engHudValue.textColor = ShimPerfHUDIsEnabled()
         ? [UIColor colorWithRed:0.46 green:0.94 blue:0.88 alpha:1.0]
         : [UIColor colorWithWhite:0.72 alpha:1.0];

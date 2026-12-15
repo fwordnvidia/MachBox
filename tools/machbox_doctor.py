@@ -558,6 +558,52 @@ def check_app_bundle_hygiene(repo_root: str, explicit_app: Optional[str]) -> Lis
                 detail=f"has_licenses={has_licenses}, has_machbox_scheme={has_scheme}",
             ))
 
+        # Madeira x86 payload & non-stub verification (mandatory for signed / prebuilt bundles)
+        madeira_dylib = os.path.join(fw_dir, "libMadeiraEngine.dylib")
+        madeira_mode_file = os.path.join(licenses_dir, "madeira_mode.txt")
+        madeira_mode = read_text(madeira_mode_file).strip() if os.path.isfile(madeira_mode_file) else "unknown"
+        has_prov = os.path.isfile(os.path.join(app_dir, "embedded.mobileprovision"))
+        if os.path.isfile(madeira_dylib) and (madeira_mode == "prebuilt" or has_prov):
+            required_payload = ("prefix-template.tar.gz", "arm64ec-windows", "i386-windows", "d3d12")
+            missing_payload = [p for p in required_payload if not os.path.exists(os.path.join(app_dir, p))]
+            _, str_out, _ = _run_cmd(["strings", madeira_dylib])
+            is_stub = "Madeira x86 runtime payload not bundled" in str_out
+            _, nm_out, _ = _run_cmd(["xcrun", "nm", "-u", madeira_dylib])
+            bad_syms = [
+                ln.strip()
+                for ln in nm_out.splitlines()
+                if re.search(r"_(winios|madeira|wine|fex|machbox)_", ln)
+            ]
+            if not is_stub and not missing_payload and not bad_syms:
+                mb_sz = os.path.getsize(madeira_dylib) / (1024 * 1024)
+                results.append(CheckResult(
+                    id="madeira_runtime_payload",
+                    title="Madeira x86 full runtime & Wine/FEX payload completeness",
+                    status="OK",
+                    detail=f"mode={madeira_mode} ({mb_sz:.1f} MB), 0 unresolved internal symbols, Wine/FEX payload verified",
+                ))
+            else:
+                parts = []
+                if is_stub:
+                    parts.append("libMadeiraEngine.dylib contains lightweight stub sentinel")
+                if missing_payload:
+                    parts.append("missing app payload: " + ", ".join(missing_payload))
+                if bad_syms:
+                    parts.append("unresolved symbols: " + ", ".join(bad_syms[:8]))
+                results.append(CheckResult(
+                    id="madeira_runtime_payload",
+                    title="Madeira x86 full runtime & Wine/FEX payload completeness",
+                    status="FAIL",
+                    detail="; ".join(parts),
+                ))
+        elif os.path.isfile(madeira_dylib):
+            results.append(CheckResult(
+                id="madeira_runtime_payload",
+                title="Madeira x86 full runtime & Wine/FEX payload completeness",
+                status="OK",
+                detail=f"CI/unsigned bundle using mode={madeira_mode}",
+            ))
+
         return results
     finally:
         if tmp_dir is not None:

@@ -70,6 +70,8 @@ NSUInteger MCSyncGameLocalShimsIfNeeded(NSString *gameDir, NSString **outSummary
         [gameDir stringByAppendingPathComponent:@"Shims"],
         [gameDir stringByAppendingPathComponent:@"Mac/Contents/Frameworks"],
         [gameDir stringByAppendingPathComponent:@"Frameworks"],
+        [gameDir stringByAppendingPathComponent:@"Mac/Contents/MacOS"],
+        gameDir,
     ];
 
     NSString *appSup = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/MacContainer"];
@@ -114,6 +116,7 @@ NSUInteger MCSyncGameLocalShimsIfNeeded(NSString *gameDir, NSString **outSummary
                 continue;
             }
             BOOL replaced = NO;
+            const char *syncMethod = "host_signed_copy";
             if (hasSavedIdentity) {
                 char why[256] = "";
                 if (mc_sign_new_inode_atomic(tmpPath.fileSystemRepresentation,
@@ -127,9 +130,12 @@ NSUInteger MCSyncGameLocalShimsIfNeeded(NSString *gameDir, NSString **outSummary
                                              why,
                                              sizeof(why)) == 0) {
                     replaced = YES;
+                    syncMethod = "p12_resign";
                 }
             }
             if (!replaced) {
+                // No local .p12 imported (or resign skipped): host Frameworks/libShim_*.dylib is already
+                // signed by Xcode/Apple Development certificate; install it onto a fresh inode cleanly.
                 chmod(tmpPath.fileSystemRepresentation, 0755);
                 unlink(localCopy.fileSystemRepresentation);
                 if (rename(tmpPath.fileSystemRepresentation, localCopy.fileSystemRepresentation) == 0) {
@@ -140,7 +146,7 @@ NSUInteger MCSyncGameLocalShimsIfNeeded(NSString *gameDir, NSString **outSummary
             }
             if (replaced) {
                 updated += 1;
-                [updatedNames addObject:fn];
+                [updatedNames addObject:[NSString stringWithFormat:@"%@(%s)", fn, syncMethod]];
             }
         }
     }
