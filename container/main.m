@@ -26,6 +26,7 @@
 #include "jit_probe.h"
 #include "include/madeira_bridge.h"
 #include "include/bb_machbox_bridge.h"
+#include "bb_fingerprint.h"
 #if defined(__APPLE__) && TARGET_OS_IPHONE && __has_include(<os/proc.h>)
 #include <os/proc.h>
 #endif
@@ -51,6 +52,7 @@
 #import "touch_mouse_controller.h"
 #import "touch_mouse_core.h"
 #import "unified_hud.h"
+#import "bb_hud_overlay.h"
 
 #define SURROUND_AUDIO_PROBE_EMBEDDED 1
 #include "../tools/surround_audio_probe.c"
@@ -68,7 +70,12 @@ static uint64_t gMadeiraEarlyVABytes = 0;
 static char gMadeiraEarlyBootErr[512] = "";
 static void *gBBEngineHandle = NULL;
 static bb_machbox_start_game_fn gBBStartGameFn = NULL;
+static bb_machbox_get_telemetry_fn gBBTelemetryFn = NULL;
+static bb_machbox_set_live_effects_fn gBBSetEffectsFn = NULL;
+static bb_machbox_send_action_fn gBBSendActionFn = NULL;
 static struct bb_machbox_launch_config gBBLaunchConfig;
+static BBMachBoxProfile gBBActiveProfile;
+static BOOL gBBHighMemAvailable = NO;
 static char gBBDataDirBuf[1024] = "";
 static char gBBGameDirBuf[1024] = "";
 static char gBBUserDirBuf[1024] = "";
@@ -2241,14 +2248,11 @@ static dispatch_queue_t mc_library_scan_queue(void) {
             NSData *md = [NSData dataWithContentsOfFile:mp];
             NSDictionary *rawManifest = md ? [NSJSONSerialization JSONObjectWithData:md options:0 error:nil] : nil;
 
+            BBFingerprintResult bbFp;
             NSString *bbGameDir = nil;
-            if ([fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"eboot.bin"]]) {
-                bbGameDir = dir;
-            } else if ([fm fileExistsAtPath:[dir stringByAppendingPathComponent:@"CUSA03173/eboot.bin"]]) {
-                bbGameDir = [dir stringByAppendingPathComponent:@"CUSA03173"];
-            }
             NSString *bbRecompPath = nil;
-            if (bbGameDir && hasBBEngine) {
+            if (hasBBEngine && bb_fingerprint_scan_dir(dir.fileSystemRepresentation, &bbFp)) {
+                bbGameDir = @(bbFp.app0_dir);
                 NSArray<NSString *> *recompCandidates = @[
                     [dir stringByAppendingPathComponent:@"librecomp.dylib"],
                     [bbGameDir stringByAppendingPathComponent:@"librecomp.dylib"],
@@ -2266,12 +2270,16 @@ static dispatch_queue_t mc_library_scan_queue(void) {
                 NSMutableDictionary *mMut = [rawManifest isKindOfClass:NSDictionary.class]
                     ? [rawManifest mutableCopy]
                     : [NSMutableDictionary dictionary];
-                if (!mMut[@"id"]) mMut[@"id"] = sub;
+                if (!mMut[@"id"]) mMut[@"id"] = bbFp.title_id[0] ? @(bbFp.title_id) : sub;
                 if (!mMut[@"name"]) {
                     NSString *lowSub = sub.lowercaseString;
-                    mMut[@"name"] = ([lowSub containsString:@"bloodborne"] || [lowSub containsString:@"cusa03173"])
-                        ? @"Bloodborne"
-                        : sub;
+                    if (bbFp.title[0]) {
+                        mMut[@"name"] = @(bbFp.title);
+                    } else {
+                        mMut[@"name"] = ([lowSub containsString:@"bloodborne"] || [lowSub containsString:@"cusa03173"])
+                            ? @"Bloodborne"
+                            : sub;
+                    }
                 }
                 mMut[@"execution_mode"] = @"bb_native";
                 mMut[@"engine"] = @"bloodborne-native";
@@ -2279,6 +2287,14 @@ static dispatch_queue_t mc_library_scan_queue(void) {
                 mMut[@"bb_game_dir"] = bbGameDir;
                 mMut[@"bb_engine_dylib"] = bbEnginePath;
                 mMut[@"bb_recomp_dylib"] = bbRecompPath;
+                mMut[@"bb_eboot_compat"] = @(bbFp.eboot_compat);
+                mMut[@"bb_title_id"] = @(bbFp.title_id);
+                mMut[@"bb_match_layer"] = @(bbFp.match_layer);
+                mMut[@"bb_stripped_shell"] = @(bbFp.stripped_pc_launcher_shell);
+                mMut[@"bb_compat_reason"] = @(bbFp.compat_reason);
+                if (bbFp.has_savedata && bbFp.detected_user_dir[0]) {
+                    mMut[@"bb_user_dir"] = @(bbFp.detected_user_dir);
+                }
 
                 MCGameEntry *e = [MCGameEntry new];
                 e.gameId = [mMut[@"id"] isKindOfClass:NSString.class] ? mMut[@"id"] : sub;
@@ -2379,10 +2395,13 @@ static dispatch_queue_t mc_library_scan_queue(void) {
         BOOL isX86Cell = ([[g.manifest[@"execution_mode"] description] isEqualToString:@"x86_madeira"] ||
                           [g.manifest[@"requires_jit"] boolValue]);
         BOOL isBBCell = [[g.manifest[@"execution_mode"] description] isEqualToString:@"bb_native"];
+        NSInteger bbCompat = (isBBCell && g.manifest[@"bb_eboot_compat"] != nil)
+            ? [g.manifest[@"bb_eboot_compat"] integerValue]
+            : BB_EBOOT_OK_109;
         NSString *badge = g.needsResign
             ? MCLoc(@"待签", @"Sign")
             : (isBBCell
-               ? @"PS4 · Native"
+               ? (bbCompat == BB_EBOOT_OK_109 ? @"PS4 · Native" : MCLoc(@"需 1.09 eboot", @"Need 1.09 eboot"))
                : (isX86Cell
                   ? @"x86 · JIT"
                   : (g.artwork.versionString.length ? [NSString stringWithFormat:@"v%@", g.artwork.versionString] : @"ARM64")));
@@ -2897,6 +2916,21 @@ static dispatch_queue_t mc_library_scan_queue(void) {
                             destructive:NO
                                 handler:^{ [weakSelf resignGame:g force:YES completion:nil]; }],
     ]];
+    if ([[g.manifest[@"execution_mode"] description] isEqualToString:@"bb_native"]) {
+        [items insertObject:[MCActionMenuItem itemWithTitle:MCLoc(@"《血源》视网膜画质与比例预设", @"Bloodborne Retina & Aspect Preset")
+                                                   subtitle:MCLoc(@"配置 1080p / 1260p MetalFX 超分、16:9 或全屏超宽比例", @"Configure 1080p / 1260p MetalFX scaling and aspect ratio")
+                                                 symbolName:@"sparkles.tv"
+                                                destructive:NO
+                                                    handler:^{
+            BOOL highMem = NO;
+#if defined(__APPLE__) && TARGET_OS_IPHONE && __has_include(<os/proc.h>)
+            highMem = (os_proc_available_memory() >= (4608ULL << 20));
+#endif
+            BBMachBoxPresentProfileSheet(weakSelf, g.dirPath, highMem, ^{
+                [weakSelf reloadLibrary];
+            });
+        }] atIndex:1];
+    }
     if (MCCloudIsConfigured()) {
         [items addObject:[MCActionMenuItem itemWithTitle:MCLoc(@"立即上传该游戏存档到云端", @"Push Saves for This Game to Cloud")
                                                 subtitle:MCCloudFolderDisplayName() ?: @"iCloud Drive"
@@ -3609,6 +3643,17 @@ static void MCPopulateBootTicketInMemory(MCGameEntry *g,
     };
 
     if ([[g.manifest[@"execution_mode"] description] isEqualToString:@"bb_native"]) {
+        if (g.manifest[@"bb_eboot_compat"] != nil &&
+            [g.manifest[@"bb_eboot_compat"] integerValue] != BB_EBOOT_OK_109) {
+            NSString *reason = [g.manifest[@"bb_compat_reason"] isKindOfClass:NSString.class]
+                ? g.manifest[@"bb_compat_reason"] : @"";
+            [self showAlert:MCLoc(@"需要纯净 1.09 版 eboot.bin", @"Clean v1.09 eboot.bin Required")
+                    message:[NSString stringWithFormat:
+                        MCLoc(@"已识别到《血源诅咒》，但当前 eboot.bin 不是受支持的纯净 v1.09（%@）。\n\ndvdroot_ps4/ 下的汉化与资源 Mod 可完整保留，仅需将 eboot.bin 替换为未离线硬改的纯净 v1.09 版本即可启动。",
+                              @"Bloodborne was recognized, but eboot.bin is not clean v1.09 (%@).\n\nMods under dvdroot_ps4/ can remain untouched; replace only eboot.bin with an unmodified v1.09 binary."),
+                        reason]];
+            return;
+        }
         NSString *bbEnginePath = [g.manifest[@"bb_engine_dylib"] isKindOfClass:NSString.class]
             ? g.manifest[@"bb_engine_dylib"]
             : [MCBootHome() stringByAppendingPathComponent:@"Documents/Runners/Bloodborne/libBloodborneEngine.dylib"];
@@ -4142,6 +4187,7 @@ static void MCBBLifecycleCallback(int event_code, int exit_status, void *userdat
         gBootTicket.created_at_unix = (uint64_t)time(NULL);
         machbox_boot_write_ticket(home, &gBootTicket, NULL, 0);
         MCRecordBlackboxWithTicket(home, MB_STAGE_06_CLEAN_EXIT, &gBootTicket, 0, 0, false, "bb_native restart");
+        MCSaveMarkGameSessionCleanExit(gBootTicket.game_id[0] ? @(gBootTicket.game_id) : nil);
     } else if (event_code == BB_MACHBOX_EVENT_EXIT) {
         char tpath[1024];
         if (machbox_boot_ticket_path(home, tpath, sizeof(tpath)) == 0) {
@@ -5393,11 +5439,11 @@ static void MCFinishMadeiraLaunchAfterJitReady(UIViewController *presenter) {
     (void)options;
 }
 - (void)sceneDidBecomeActive:(UIScene *)scene {
-    (void)scene;
     if (gBootMode == BOOT_MODE_BB) {
         static bool sBBGameLaunched = false;
         if (!sBBGameLaunched && gBBLaunchReady && gBBStartGameFn != NULL) {
             sBBGameLaunched = true;
+            UIWindowScene *ws = [scene isKindOfClass:UIWindowScene.class] ? (UIWindowScene *)scene : nil;
             dispatch_async(dispatch_get_main_queue(), ^{
                 int rc = gBBStartGameFn(&gBBLaunchConfig);
                 fprintf(stderr, "[BOOT_MODE_BB] bb_machbox_start_game returned %d\n", rc);
@@ -5408,8 +5454,34 @@ static void MCFinishMadeiraLaunchAfterJitReady(UIViewController *presenter) {
                                                MB_STAGE_04_ENGINE_DLOPEN_OK,
                                                &gBootTicket, 0, 0, false,
                                                "bb_machbox_start_game failed");
+                } else if (ws) {
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        [[BBMachBoxHUDController shared] attachToWindowScene:ws
+                                                                     dataDir:@(gBBDataDirBuf)
+                                                         highMemoryAvailable:gBBHighMemAvailable
+                                                               activeProfile:&gBBActiveProfile
+                                                                 telemetryFn:gBBTelemetryFn
+                                                                setEffectsFn:gBBSetEffectsFn
+                                                                sendActionFn:gBBSendActionFn
+                                                              restartHandler:^{
+                            MCBBLifecycleCallback(BB_MACHBOX_EVENT_RESTART, 0, NULL);
+                            fflush(NULL);
+                            _exit(0);
+                        }
+                                                                 exitHandler:^{
+                            MCBBLifecycleCallback(BB_MACHBOX_EVENT_EXIT, 0, NULL);
+                            fflush(NULL);
+                            _exit(0);
+                        }];
+                    });
                 }
             });
+        } else if (sBBGameLaunched && gBootGameActive) {
+            const char *home = getenv("HOME");
+            MCRecordBlackboxWithTicket(home ? home : ".",
+                                       MB_STAGE_04_ENGINE_DLOPEN_OK,
+                                       &gBootTicket, 0, 0, false, "bb_native resumed");
+            MCSaveMarkGameSessionStarted(gBootTicket.game_id[0] ? @(gBootTicket.game_id) : nil);
         }
     } else if (gBootMode == BOOT_MODE_LAUNCHER) {
 #if defined(MACHBOX_QA_BUILD) && MACHBOX_QA_BUILD
@@ -5642,6 +5714,9 @@ int main(int argc, char *argv[]) {
                 bb_machbox_check_early_va_fn vaFn = (bb_machbox_check_early_va_fn)dlsym(gBBEngineHandle, "bb_machbox_check_early_va");
                 bb_machbox_preload_recomp_fn preloadFn = (bb_machbox_preload_recomp_fn)dlsym(gBBEngineHandle, "bb_machbox_preload_recomp");
                 gBBStartGameFn = (bb_machbox_start_game_fn)dlsym(gBBEngineHandle, "bb_machbox_start_game");
+                gBBTelemetryFn = (bb_machbox_get_telemetry_fn)dlsym(gBBEngineHandle, "bb_machbox_get_telemetry");
+                gBBSetEffectsFn = (bb_machbox_set_live_effects_fn)dlsym(gBBEngineHandle, "bb_machbox_set_live_effects");
+                gBBSendActionFn = (bb_machbox_send_action_fn)dlsym(gBBEngineHandle, "bb_machbox_send_action");
 
                 uint32_t abiVer = abiFn ? abiFn() : 0;
                 uint64_t vaBase = 0, vaSize = 0;
@@ -5662,7 +5737,7 @@ int main(int argc, char *argv[]) {
                                  (unsigned long long)vaBase, (unsigned long long)(vaSize >> 20),
                                  availBytes >> 20);
 
-                if (abiVer != BB_MACHBOX_ABI_VERSION || vaRc != BB_MACHBOX_OK || !preloadFn || !gBBStartGameFn) {
+                if ((abiVer != BB_MACHBOX_ABI_VERSION && abiVer != 1u) || vaRc != BB_MACHBOX_OK || !preloadFn || !gBBStartGameFn) {
                     snprintf(gBBEarlyBootErr, sizeof(gBBEarlyBootErr),
                              "BB early VA/ABI check failed (abi=%u vaRc=%d vaBase=0x%llx vaSize=%lluMiB)",
                              (unsigned)abiVer, vaRc, (unsigned long long)vaBase, (unsigned long long)(vaSize >> 20));
@@ -5826,6 +5901,15 @@ int main(int argc, char *argv[]) {
                 }
             }
             snprintf(gBBUserDirBuf, sizeof(gBBUserDirBuf), "%s/user", gBBDataDirBuf);
+            char rootSave[PATH_MAX];
+            snprintf(rootSave, sizeof(rootSave), "%s/savedata", gBBUserDirBuf);
+            if (access(rootSave, F_OK) != 0) {
+                char altUser[PATH_MAX];
+                snprintf(altUser, sizeof(altUser), "%s/../user/savedata", gBBGameDirBuf);
+                if (access(altUser, F_OK) == 0) {
+                    snprintf(gBBUserDirBuf, sizeof(gBBUserDirBuf), "%s/../user", gBBGameDirBuf);
+                }
+            }
             char xmlCand[PATH_MAX];
             snprintf(xmlCand, sizeof(xmlCand), "%s/Documents/Runners/Bloodborne/Bloodborne.xml", home);
             if (access(xmlCand, R_OK) == 0) {
@@ -5839,25 +5923,32 @@ int main(int argc, char *argv[]) {
 #else
             size_t availBytes = 0;
 #endif
-            if (availBytes > (4608ULL << 20)) {
+            gBBHighMemAvailable = (availBytes >= (4608ULL << 20));
+            if (gBBHighMemAvailable) {
                 gBBLaunchConfig.flags |= BB_MACHBOX_FLAG_HIGH_MEM_PROFILE;
             }
+            BBMachBoxLoadProfile(@(gBBDataDirBuf), gBBHighMemAvailable, &gBBActiveProfile);
+
             gBBLaunchConfig.game_dir = gBBGameDirBuf;
             gBBLaunchConfig.data_dir = gBBDataDirBuf;
             gBBLaunchConfig.user_dir = gBBUserDirBuf;
             gBBLaunchConfig.patches_xml_path = gBBPatchesXmlBuf[0] ? gBBPatchesXmlBuf : NULL;
             gBBLaunchConfig.recomp_dylib_path = gBBRecompPathBuf;
-            gBBLaunchConfig.render_width = 640;
-            gBBLaunchConfig.render_height = 360;
-            gBBLaunchConfig.output_width = 960;
-            gBBLaunchConfig.output_height = 540;
+            gBBLaunchConfig.render_width = gBBActiveProfile.render_width;
+            gBBLaunchConfig.render_height = gBBActiveProfile.render_height;
+            gBBLaunchConfig.output_width = gBBActiveProfile.output_width;
+            gBBLaunchConfig.output_height = gBBActiveProfile.output_height;
             gBBLaunchConfig.fps_limit = 30;
             gBBLaunchConfig.dmem_mb = 4608;
             gBBLaunchConfig.dmem_extra_mb = 0;
-            gBBLaunchConfig.touch_controls = 1;
+            gBBLaunchConfig.touch_controls = gBBActiveProfile.touch_controls;
             gBBLaunchConfig.metal_archive = 0;
             gBBLaunchConfig.lifecycle_cb = MCBBLifecycleCallback;
             gBBLaunchConfig.lifecycle_userdata = NULL;
+            gBBLaunchConfig.aspect_mode = gBBActiveProfile.aspect_mode;
+            gBBLaunchConfig.show_native_fps = 0;
+            gBBLaunchConfig.initial_effects_valid = 1;
+            gBBLaunchConfig.initial_effects_mask = gBBActiveProfile.effects_mask;
 
             gBootGameActive = true;
             MCSaveMarkGameSessionStarted(@(gBootTicket.game_id));
