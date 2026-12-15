@@ -19,6 +19,26 @@ typedef NS_ENUM(NSInteger, MCLoopbackStatus) {
     MCLoopbackStatusUnreachable,
 };
 
+FOUNDATION_EXPORT NSString * const MCBuiltinJITDisabledOnDemandVPNsKey;
+
+@protocol MCVPNManagerLike <NSObject>
+@property (nonatomic, getter=isOnDemandEnabled) BOOL onDemandEnabled;
+@property (nonatomic, readonly, copy, nullable) NSArray *onDemandRules;
+@property (nonatomic, readonly, copy, nullable) NSString *localizedDescription;
+@property (nonatomic, readonly) NSInteger vpnConnectionStatus;
+- (void)mc_loadFromPreferencesWithCompletionHandler:(void (^)(NSError * _Nullable error))completionHandler;
+- (void)mc_saveToPreferencesWithCompletionHandler:(void (^)(NSError * _Nullable error))completionHandler;
+- (void)mc_stopVPNTunnel;
+- (BOOL)mc_startVPNTunnelAndReturnError:(NSError * _Nullable * _Nullable)error;
+@end
+
+FOUNDATION_EXPORT void MCStopVPNManagerDisablingOnDemand(id<MCVPNManagerLike> mgr,
+                                                         NSString *mgrKey,
+                                                         void (^ _Nullable completion)(BOOL stopped, BOOL disabledOnDemand));
+FOUNDATION_EXPORT void MCPrepareVPNManagerForJITActivation(id<MCVPNManagerLike> mgr,
+                                                           NSString *mgrKey,
+                                                           void (^ _Nullable completion)(BOOL prepared));
+
 /// Returns YES if Built-in StikJIT helper extension is bundled inside the main app.
 BOOL MCBuiltinJITHelperIsEmbedded(void);
 

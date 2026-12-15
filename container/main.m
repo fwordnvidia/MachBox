@@ -44,6 +44,7 @@
 #import "runtime_doctor.h"
 #import "thermal_guard.h"
 #import "touch_mouse_controller.h"
+#import "touch_mouse_core.h"
 #import "unified_hud.h"
 
 #define SURROUND_AUDIO_PROBE_EMBEDDED 1
@@ -630,10 +631,37 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     MCFocusZoneGameShelf = 2
 };
 
-@interface MCWindow : UIWindow
+@interface MCWindow : UIWindow {
+    MachBoxThreeFingerWakeState _wakeState;
+}
 @end
 
 @implementation MCWindow
+- (void)sendEvent:(UIEvent *)event {
+    if (event.type == UIEventTypeTouches) {
+        NSSet<UITouch *> *all = [event allTouches];
+        float xs[3] = {0}, ys[3] = {0};
+        uint32_t activeCount = 0;
+        for (UITouch *t in all) {
+            if (t.phase != UITouchPhaseEnded && t.phase != UITouchPhaseCancelled) {
+                if (activeCount < 3) {
+                    CGPoint pt = [t locationInView:self];
+                    xs[activeCount] = (float)pt.x;
+                    ys[activeCount] = (float)pt.y;
+                }
+                activeCount++;
+            }
+        }
+        struct timespec ts = {0};
+        clock_gettime(CLOCK_MONOTONIC, &ts);
+        uint64_t nowMs = (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+        if (machbox_three_finger_wake_feed(&_wakeState, activeCount, xs, ys, nowMs)) {
+            [[MCUnifiedHUDController shared] revealFromFullHideIfNeeded];
+        }
+    }
+    [super sendEvent:event];
+}
+
 - (void)pressesBegan:(NSSet<UIPress *> *)presses withEvent:(UIPressesEvent *)event {
     if (![[MCGamepadNavigator shared] isSuspended]) {
         UIViewController *top = self.rootViewController;
@@ -3323,6 +3351,7 @@ static void MCPopulateBootTicketInMemory(MCGameEntry *g,
     [[NSUserDefaults standardUserDefaults] synchronize];
 
     MCReleaseHostEarlyVA();
+    setenv("MACHBOX_UNIFIED_HUD", "1", 1);
     const char *home = MCBootHome().fileSystemRepresentation;
     machbox_diag_log(MB_DIAG_INFO, "BOOT", "same-PID launchArm game=%s mode=%s",
                      g.gameId.UTF8String ?: "", modeStr.UTF8String ?: "");
@@ -5280,6 +5309,7 @@ int main(int argc, char *argv[]) {
         if (gBootMode == BOOT_MODE_ARM) {
             // Branch B: ARM Native / Repack cold boot — dynamically dlopen libMachBoxShim.dylib.
             // NEVER loads libMadeiraEngine.dylib (strict isolation).
+            setenv("MACHBOX_UNIFIED_HUD", "1", 1);
             MCPreflightMemoryStatus memSt = MCPreflightCheckMemoryForMode(@(gBootTicket.mode_str), gBootTicket.bypass_mem_guard);
             NSString *shimErr = nil;
             if (!MCShimEnsureLoaded(&shimErr)) {

@@ -17,20 +17,16 @@ use tokio::sync::Mutex;
 use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::Message;
 
-use super::auth::{
-    parse_jwt_claims, resolve_session_steam_id, restore_session_from_refresh_token,
-    HttpAuthApiTransport, SteamSession,
-};
+use super::auth::{parse_jwt_claims, resolve_session_steam_id, SteamSession};
 use super::manifest::{parse_depot_manifest, parse_pics_appinfo_vdf, DepotManifest, PicsAppInfo};
 use super::proto::{
     decode_client_logon_resp, decode_get_cdn_auth_token_resp, decode_get_depot_key_resp,
     decode_get_manifest_request_code_resp, decode_pics_access_token_resp,
-    decode_pics_product_info_vdf, encode_client_hello, encode_client_logon,
-    encode_client_logon_with_options, encode_get_cdn_auth_token_req, encode_get_depot_key_req,
-    encode_get_manifest_request_code_req, encode_pics_access_token_req,
-    encode_pics_product_info_req, unpack_cmsg_multi, BeginAuthViaQrResponse, ClientLogonOptions,
-    CMsgProtoBufHeader, ProtoPacket, ANON_STEAM_ID, EMSG_CLIENT_GET_DEPOT_KEY,
-    EMSG_CLIENT_GET_DEPOT_KEY_RESP, EMSG_CLIENT_HELLO, EMSG_CLIENT_LOGOFF, EMSG_CLIENT_LOGON,
+    decode_pics_product_info_vdf, encode_client_logon, encode_client_logon_with_options,
+    encode_get_cdn_auth_token_req, encode_get_depot_key_req, encode_get_manifest_request_code_req,
+    encode_pics_access_token_req, encode_pics_product_info_req, unpack_cmsg_multi,
+    BeginAuthViaQrResponse, ClientLogonOptions, CMsgProtoBufHeader, ProtoPacket, ANON_STEAM_ID,
+    EMSG_CLIENT_GET_DEPOT_KEY, EMSG_CLIENT_GET_DEPOT_KEY_RESP, EMSG_CLIENT_LOGON,
     EMSG_CLIENT_LOGON_RESPONSE, EMSG_CLIENT_PICS_ACCESS_TOKEN_REQ,
     EMSG_CLIENT_PICS_ACCESS_TOKEN_RESP, EMSG_CLIENT_PICS_PRODUCT_INFO_REQ,
     EMSG_CLIENT_PICS_PRODUCT_INFO_RESP, EMSG_MULTI, EMSG_SERVICE_METHOD_CALL_FROM_CLIENT,
@@ -50,7 +46,12 @@ pub struct CmTokenPlan {
     pub needs_proactive_refresh: bool,
 }
 
-/// Evaluates `access_token` vs `refresh_token` claims (`sub`, `exp`, `aud`) to pick the best CM token.
+/// Evaluates `refresh_token` vs `access_token` claims (`sub`, `exp`, `aud`) to pick the CM logon token.
+///
+/// Per Steam's JWT architecture, `CMsgClientLogon.access_token` (field 108) takes the long-lived
+/// `refresh_token` whose `aud` includes `"client"` (or `"machine"`), whereas
+/// `IAuthenticationService/GenerateAccessTokenForApp/v1` mints short-lived `"web"`-audience tokens
+/// that CM servers reject. Never overwrite CM credentials via `GenerateAccessTokenForApp/v1`.
 pub fn select_cm_logon_token(session: &SteamSession, now_unix: u64) -> Result<CmTokenPlan, SteamError> {
     let steam_id = resolve_session_steam_id(session);
     let access_trim = session.access_token.trim();
@@ -66,35 +67,49 @@ pub fn select_cm_logon_token(session: &SteamSession, now_unix: u64) -> Result<Cm
         ));
     }
 
-    let access_claims = if !access_trim.is_empty() {
-        parse_jwt_claims(access_trim).ok()
-    } else {
-        None
-    };
     let refresh_claims = if !refresh_trim.is_empty() {
         parse_jwt_claims(refresh_trim).ok()
     } else {
         None
     };
+    let refresh_expired = refresh_claims
+        .as_ref()
+        .map(|c| c.is_expired(now_unix, 0))
+        .unwrap_or(false);
+    let refresh_client_ok = refresh_claims
+        .as_ref()
+        .map(|c| c.aud.is_empty() || c.has_audience("client") || c.has_audience("machine"))
+        .unwrap_or(!refresh_trim.is_empty());
 
+    let access_claims = if !access_trim.is_empty() {
+        parse_jwt_claims(access_trim).ok()
+    } else {
+        None
+    };
     let access_expired = access_claims
         .as_ref()
         .map(|c| c.is_expired(now_unix, 60))
         .unwrap_or(false);
     let access_client_ok = access_claims
         .as_ref()
-        .map(|c| c.aud.is_empty() || c.has_audience("client"))
+        .map(|c| c.aud.is_empty() || c.has_audience("client") || c.has_audience("machine"))
         .unwrap_or(!access_trim.is_empty());
 
-    let refresh_expired = refresh_claims
-        .as_ref()
-        .map(|c| c.is_expired(now_unix, 0))
-        .unwrap_or(false);
-
-    if refresh_expired && (access_trim.is_empty() || access_expired) {
+    if refresh_expired && (access_trim.is_empty() || access_expired || !access_client_ok) {
         return Err(SteamError::AuthRequired(
             "stored refresh_token has expired; please sign in again".to_string(),
         ));
+    }
+
+    if !refresh_trim.is_empty() && !refresh_expired && refresh_client_ok {
+        let fb = (!access_trim.is_empty() && !access_expired && access_client_ok && access_trim != refresh_trim)
+            .then(|| access_trim.to_string());
+        return Ok(CmTokenPlan {
+            steam_id,
+            primary_token: refresh_trim.to_string(),
+            fallback_token: fb,
+            needs_proactive_refresh: false,
+        });
     }
 
     if !access_trim.is_empty() && !access_expired && access_client_ok {
@@ -112,18 +127,14 @@ pub fn select_cm_logon_token(session: &SteamSession, now_unix: u64) -> Result<Cm
         return Ok(CmTokenPlan {
             steam_id,
             primary_token: refresh_trim.to_string(),
-            fallback_token: (!access_trim.is_empty() && !access_expired && refresh_trim != access_trim)
-                .then(|| access_trim.to_string()),
-            needs_proactive_refresh: true,
+            fallback_token: None,
+            needs_proactive_refresh: false,
         });
     }
 
-    Ok(CmTokenPlan {
-        steam_id,
-        primary_token: access_trim.to_string(),
-        fallback_token: None,
-        needs_proactive_refresh: false,
-    })
+    Err(SteamError::AuthRequired(
+        "stored Steam tokens lack client audience or have expired; please sign in again".to_string(),
+    ))
 }
 
 pub type BoxFuture<'a, T> = Pin<Box<dyn Future<Output = T> + Send + 'a>>;
@@ -448,14 +459,17 @@ impl LiveSteamCmBackend {
         if normalized.steam_id == 0 && resolved_id != 0 {
             normalized.steam_id = resolved_id;
         }
-        let tokens_changed = if let Ok(mut guard) = self.session.lock() {
-            let changed = guard.refresh_token != normalized.refresh_token
-                || (guard.access_token != normalized.access_token && !normalized.access_token.is_empty());
+        let cm_token_changed = if let Ok(mut guard) = self.session.lock() {
+            let changed = !normalized.refresh_token.trim().is_empty()
+                && guard.refresh_token.trim() != normalized.refresh_token.trim();
             if !guard.account_name.is_empty() && normalized.account_name.is_empty() {
                 normalized.account_name = guard.account_name.clone();
             }
             if !guard.refresh_token.is_empty() && normalized.refresh_token.is_empty() {
                 normalized.refresh_token = guard.refresh_token.clone();
+            }
+            if guard.access_token != normalized.access_token && !normalized.access_token.is_empty() {
+                guard.access_token = normalized.access_token.clone();
             }
             if changed {
                 *guard = normalized;
@@ -464,7 +478,7 @@ impl LiveSteamCmBackend {
         } else {
             false
         };
-        if tokens_changed {
+        if cm_token_changed {
             if let Ok(mut c) = self.conn.try_lock() {
                 *c = None;
             }
@@ -643,17 +657,6 @@ impl LiveSteamCmBackend {
                 continue;
             };
 
-            let hello_pkt = ProtoPacket {
-                emsg: EMSG_CLIENT_HELLO,
-                header: CMsgProtoBufHeader {
-                    steamid: ANON_STEAM_ID,
-                    client_sessionid: 0,
-                    ..Default::default()
-                },
-                body: encode_client_hello(65580),
-            };
-            let _ = ws.send(Message::Binary(hello_pkt.encode().into())).await;
-
             let logon_pkt = ProtoPacket {
                 emsg: EMSG_CLIENT_LOGON,
                 header: CMsgProtoBufHeader {
@@ -823,30 +826,6 @@ impl LiveSteamCmBackend {
         Ok(TlsConnector::from(Arc::new(cfg)))
     }
 
-    async fn try_refresh_session_tokens(&self) -> Result<SteamSession, SteamError> {
-        let cur = self.current_session();
-        let refresh = cur.refresh_token.trim().to_string();
-        if refresh.is_empty() {
-            return Err(SteamError::AuthRequired(
-                "stored refresh_token is empty; please sign in again".to_string(),
-            ));
-        }
-        let acct_hint = (!cur.account_name.is_empty()).then_some(cur.account_name.as_str());
-        let transport = HttpAuthApiTransport::new()?;
-        let mut refreshed = restore_session_from_refresh_token(&transport, &refresh, acct_hint).await?;
-        if refreshed.account_name.is_empty() && !cur.account_name.is_empty() {
-            refreshed.account_name = cur.account_name.clone();
-        }
-        if refreshed.steam_id == 0 {
-            refreshed.steam_id = resolve_session_steam_id(&cur);
-        }
-        if let Ok(mut guard) = self.session.lock() {
-            *guard = refreshed.clone();
-        }
-        self.session_refreshed.store(true, Ordering::Release);
-        Ok(refreshed)
-    }
-
     async fn connect_once_with_token(
         &self,
         hosts: &[String],
@@ -898,17 +877,7 @@ impl LiveSteamCmBackend {
             let unique_ip = (0x0A00_0000u32 | ((seq ^ now_salt) & 0x00FF_FFFFu32).max(1)) ^ 0xBAAD_F00Du32;
             let machine_id_bytes = format!("machbox-ios-{steam_id:x}-{seq}");
 
-            let hello_pkt = ProtoPacket {
-                emsg: EMSG_CLIENT_HELLO,
-                header: CMsgProtoBufHeader {
-                    steamid: steam_id,
-                    client_sessionid: 0,
-                    ..Default::default()
-                },
-                body: encode_client_hello(65580),
-            };
-            let _ = ws.send(Message::Binary(hello_pkt.encode().into())).await;
-
+            // First frame after WebSocket upgrade must be EMsg::ClientLogon (5514 | 0x80000000).
             let logon_pkt = ProtoPacket {
                 emsg: EMSG_CLIENT_LOGON,
                 header: CMsgProtoBufHeader {
@@ -922,7 +891,7 @@ impl LiveSteamCmBackend {
                     machine_name: "MachBox-iOS",
                     machine_id: machine_id_bytes.as_bytes(),
                     obfuscated_private_ip_v4: unique_ip,
-                    client_os_type: -102,
+                    client_os_type: 16,
                 }),
             };
             if ws.send(Message::Binary(logon_pkt.encode().into())).await.is_err() {
@@ -982,16 +951,9 @@ impl LiveSteamCmBackend {
                 existing.last_used = Instant::now();
                 return Ok(guard.as_mut().expect("active CM state"));
             }
-            let logoff_pkt = ProtoPacket {
-                emsg: EMSG_CLIENT_LOGOFF,
-                header: CMsgProtoBufHeader {
-                    steamid: existing.steam_id,
-                    client_sessionid: existing.client_session_id,
-                    ..Default::default()
-                },
-                body: Vec::new(),
-            };
-            let _ = existing.ws.send(Message::Binary(logoff_pkt.encode().into())).await;
+            // IMPORTANT: Never send EMsg::ClientLogOff (706) during idle recycle / teardown —
+            // Valve servers treat ClientLogOff on a JWT-authenticated CM session as explicit Sign Out
+            // and revoke the refresh_token. Close only the transport WebSocket instead.
             let _ = existing.ws.close(None).await;
             *guard = None;
         }
@@ -1001,32 +963,11 @@ impl LiveSteamCmBackend {
             .map(|d| d.as_secs())
             .unwrap_or(0);
         let cur_sess = self.current_session();
-        let mut plan = select_cm_logon_token(&cur_sess, now_unix)?;
-
-        if plan.needs_proactive_refresh && !cur_sess.refresh_token.trim().is_empty() {
-            match self.try_refresh_session_tokens().await {
-                Ok(refreshed) => {
-                    let next_now = SystemTime::now()
-                        .duration_since(UNIX_EPOCH)
-                        .map(|d| d.as_secs())
-                        .unwrap_or(now_unix);
-                    plan = select_cm_logon_token(&refreshed, next_now)?;
-                }
-                Err(SteamError::AuthRequired(msg)) => {
-                    return Err(SteamError::AuthRequired(format!(
-                        "refresh_token revoked or expired; please sign in again ({msg})"
-                    )));
-                }
-                Err(_) => {
-                    // Best-effort network issue during proactive refresh: still attempt CM logon
-                    // with remaining valid token below.
-                }
-            }
-        }
+        let plan = select_cm_logon_token(&cur_sess, now_unix)?;
 
         let hosts = self.get_cm_hosts().await?;
         let connector = Self::build_rustls_connector()?;
-        let acct_name = self.current_session().account_name;
+        let acct_name = cur_sess.account_name;
 
         match self
             .connect_once_with_token(&hosts, &connector, plan.steam_id, &acct_name, &plan.primary_token)
@@ -1043,41 +984,15 @@ impl LiveSteamCmBackend {
                 Ok(guard.as_mut().expect("connected CM state"))
             }
             Err((true, first_auth_err)) => {
-                // Attempt 2: refresh access_token from refresh_token via GenerateAccessTokenForApp/v1
-                // and retry CM logon once with the freshly minted token (or fallback token).
-                let has_refresh = !self.current_session().refresh_token.trim().is_empty();
-                let mut retry_token = plan.fallback_token.clone();
-                let mut retry_steam_id = plan.steam_id;
-                let mut retry_acct = acct_name;
-
-                if has_refresh {
-                    match self.try_refresh_session_tokens().await {
-                        Ok(refreshed) => {
-                            retry_steam_id = resolve_session_steam_id(&refreshed).max(plan.steam_id);
-                            if !refreshed.account_name.is_empty() {
-                                retry_acct = refreshed.account_name.clone();
-                            }
-                            if !refreshed.access_token.is_empty() && refreshed.access_token != plan.primary_token {
-                                retry_token = Some(refreshed.access_token);
-                            } else if !refreshed.refresh_token.is_empty() && refreshed.refresh_token != plan.primary_token {
-                                retry_token = Some(refreshed.refresh_token);
-                            }
-                        }
-                        Err(SteamError::AuthRequired(msg)) => {
-                            return Err(SteamError::AuthRequired(format!(
-                                "refresh_token revoked or expired; please sign in again ({msg})"
-                            )));
-                        }
-                        Err(_) => {}
-                    }
-                }
-
-                let Some(tok2) = retry_token.filter(|t| !t.is_empty() && t != &plan.primary_token) else {
+                let Some(tok2) = plan
+                    .fallback_token
+                    .filter(|t| !t.is_empty() && t != &plan.primary_token)
+                else {
                     return Err(first_auth_err);
                 };
 
                 match self
-                    .connect_once_with_token(&hosts, &connector, retry_steam_id, &retry_acct, &tok2)
+                    .connect_once_with_token(&hosts, &connector, plan.steam_id, &acct_name, &tok2)
                     .await
                 {
                     Ok((ws, session_id, final_steam_id)) => {

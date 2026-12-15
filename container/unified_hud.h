@@ -19,6 +19,7 @@ extern NSString *const MCGameKeyboardSetVisibleNotification;
 + (BOOL)isAttached;
 
 @property (nonatomic, readonly, getter=isVisible) BOOL visible;
+@property (nonatomic, readonly, getter=isFullHidden) BOOL fullHidden;
 @property (nonatomic, readonly, getter=isBuiltinKeyboardVisible) BOOL builtinKeyboardVisible;
 
 /// Attaches the pass-through HUD overlay window to `scene` for the active game.
@@ -32,6 +33,8 @@ extern NSString *const MCGameKeyboardSetVisibleNotification;
 - (void)showHUD;
 - (void)hideHUD;
 - (void)toggleHUD;
+- (void)setFullHidden:(BOOL)fullHidden;
+- (void)revealFromFullHideIfNeeded;
 - (void)detachHUD;
 
 @end

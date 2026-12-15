@@ -18,6 +18,7 @@
 #if !defined(SHIM_PACING_UNIT_TEST)
 #import <TargetConditionals.h>
 #import <dlfcn.h>
+#import <mach/mach.h>
 #import <Metal/Metal.h>
 #if !TARGET_OS_SIMULATOR
 #import <MetalFX/MetalFX.h>
@@ -1785,7 +1786,10 @@ void ShimApplyRuntimeControlBlock(const MachBoxRuntimeControlBlock *ctrl) {
         return;
     }
     if (ctrl->effective_fps_cap > 0) {
-        atomic_store_explicit(&gFrameCap, (int)ctrl->effective_fps_cap, memory_order_release);
+        int rawSetting = atomic_load_explicit(&gFrameCapRawSetting, memory_order_acquire);
+        if (rawSetting != 0 || ctrl->thermal_level >= MB_THERMAL_SERIOUS) {
+            atomic_store_explicit(&gFrameCap, (int)ctrl->effective_fps_cap, memory_order_release);
+        }
     }
     int permille = (int)ctrl->render_scale_permille;
     if (permille < 500 || permille > 1000) permille = 1000;
@@ -2422,6 +2426,90 @@ void ShimQueryLivePerf(float *outFps, float *outFrameMs) {
     double fps = (m.outFps > 0.5) ? m.outFps : m.renderFps;
     if (outFps) *outFps = (float)fps;
     if (outFrameMs) *outFrameMs = (fps > 0.5) ? (float)(1000.0 / fps) : 0.0f;
+}
+
+__attribute__((visibility("default")))
+void ShimQueryTelemetrySummary(float *outFps,
+                               float *outFrameMs,
+                               uint32_t *outThreads,
+                               uint32_t *outFpsCap,
+                               int *outHdrMode,
+                               int *outRcasMode,
+                               int *outFrameGenMode,
+                               char *outPipelineBuf,
+                               size_t bufLen) {
+    ShimEnhancerMetrics m;
+    memset(&m, 0, sizeof(m));
+    ShimGetEnhancerMetrics(&m);
+    double fps = (m.outFps > 0.5) ? m.outFps : m.renderFps;
+    if (outFps) *outFps = (float)fps;
+    if (outFrameMs) *outFrameMs = (fps > 0.5) ? (float)(1000.0 / fps) : 0.0f;
+
+    if (outThreads) {
+        thread_act_array_t list = NULL;
+        mach_msg_type_number_t count = 0;
+        if (task_threads(mach_task_self(), &list, &count) == KERN_SUCCESS) {
+            *outThreads = (uint32_t)count;
+            vm_deallocate(mach_task_self(), (vm_address_t)list, (vm_size_t)count * sizeof(thread_t));
+        } else {
+            *outThreads = 0;
+        }
+    }
+
+    int rawCap = atomic_load_explicit(&gFrameCapRawSetting, memory_order_acquire);
+    int effCap = atomic_load_explicit(&gFrameCap, memory_order_acquire);
+    if (outFpsCap) *outFpsCap = (uint32_t)(rawCap == 0 ? 0 : (effCap >= 0 ? effCap : 60));
+    if (outHdrMode) *outHdrMode = atomic_load_explicit(&gAutoHDRMode, memory_order_acquire);
+    if (outRcasMode) *outRcasMode = atomic_load_explicit(&gSharpnessMode, memory_order_acquire);
+    if (outFrameGenMode) *outFrameGenMode = atomic_load_explicit(&gFrameGenMode, memory_order_acquire);
+
+    if (outPipelineBuf && bufLen > 0) {
+        const char *hdr = ShimAutoHDRModeName(atomic_load_explicit(&gAutoHDRMode, memory_order_acquire));
+        const char *rcas = ShimSharpnessModeName(atomic_load_explicit(&gSharpnessMode, memory_order_acquire));
+        const char *fg = (atomic_load_explicit(&gFrameGenMode, memory_order_acquire) != ShimFrameGenOff) ? "2x" : "off";
+        snprintf(outPipelineBuf, bufLen, "HDR:%s · RCAS:%s · FG:%s · %s",
+                 hdr, rcas, fg, m.nativeTemporalActive ? "MFX-T" : ShimUpscaleModeName(ShimResolveUpscaleMode(m.upscaleMode, NULL)));
+    }
+}
+
+__attribute__((visibility("default")))
+void ShimSetGraphicsControls(int32_t fpsCap, int hdrMode, int rcasMode, int frameGenMode) {
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    if (fpsCap >= 0) {
+        unsetenv("SHIM_FRAME_CAP");
+        NSString *capStr = (fpsCap == 0) ? @"0" : @(fpsCap).stringValue;
+        pthread_mutex_lock(&gPerfAdvMu);
+        NSString *gid = gActivePerfGameId;
+        pthread_mutex_unlock(&gPerfAdvMu);
+        if (gid.length > 0) {
+            NSMutableDictionary *map = [[ud dictionaryForKey:@"MCPerGameFrameCaps"] mutableCopy] ?: [NSMutableDictionary new];
+            map[gid] = capStr;
+            [ud setObject:map forKey:@"MCPerGameFrameCaps"];
+        }
+        [ud setObject:capStr forKey:@"MCFrameCap"];
+    }
+    if (hdrMode >= 0) {
+        unsetenv("SHIM_AUTO_HDR");
+        NSString *hStr = @"off";
+        if (hdrMode == ShimAutoHDRNHDR) hStr = @"nhdr";
+        else if (hdrMode == ShimAutoHDRPumbo) hStr = @"pumbo";
+        else if (hdrMode == ShimAutoHDRBT2446A) hStr = @"bt2446a";
+        [ud setObject:hStr forKey:@"MCAutoHDRMode"];
+    }
+    if (rcasMode >= 0) {
+        unsetenv("SHIM_SHARPNESS");
+        NSString *sStr = (rcasMode == ShimSharpnessOff) ? @"off"
+            : ((rcasMode == ShimSharpnessHigh) ? @"high" : @"medium");
+        [ud setObject:sStr forKey:@"MCSharpnessMode"];
+    }
+    if (frameGenMode >= 0) {
+        unsetenv("SHIM_FRAMEGEN_MODE");
+        NSString *fgStr = (frameGenMode == ShimFrameGenForce2x) ? @"2x_force"
+            : ((frameGenMode == ShimFrameGenAuto2x) ? @"2x" : @"off");
+        [ud setObject:fgStr forKey:@"MCFrameGenMode"];
+    }
+    [ud synchronize];
+    ShimEnhancerReloadSettings();
 }
 
 __attribute__((visibility("default")))

@@ -554,6 +554,52 @@ bool machbox_hud_passthrough_should_intercept(bool hud_expanded,
     return false;
 }
 
+void machbox_three_finger_wake_init(MachBoxThreeFingerWakeState *st) {
+    if (!st) return;
+    memset(st, 0, sizeof(*st));
+}
+
+bool machbox_three_finger_wake_feed(MachBoxThreeFingerWakeState *st,
+                                    uint32_t active_count,
+                                    const float *xs,
+                                    const float *ys,
+                                    uint64_t now_ms) {
+    if (!st) return false;
+    if (active_count > 0) {
+        if (st->gesture_start_ms == 0) {
+            st->gesture_start_ms = now_ms;
+        }
+        if (active_count >= 3 && st->peak_fingers < 3 && xs && ys) {
+            for (uint32_t i = 0; i < 3; i++) {
+                st->anchor_x[i] = xs[i];
+                st->anchor_y[i] = ys[i];
+            }
+        }
+        if (active_count > st->peak_fingers) {
+            st->peak_fingers = active_count;
+        }
+        if (st->peak_fingers >= 3 && active_count >= 3 && xs && ys) {
+            for (uint32_t i = 0; i < 3; i++) {
+                float dx = xs[i] - st->anchor_x[i];
+                float dy = ys[i] - st->anchor_y[i];
+                if (hypotf(dx, dy) >= 25.0f) {
+                    st->moved_too_far = true;
+                }
+            }
+        }
+        return false;
+    }
+
+    // active_count == 0: gesture completed
+    bool fired = (st->peak_fingers >= 3 &&
+                  !st->moved_too_far &&
+                  st->gesture_start_ms > 0 &&
+                  now_ms >= st->gesture_start_ms &&
+                  (now_ms - st->gesture_start_ms) < 350ULL);
+    machbox_three_finger_wake_init(st);
+    return fired;
+}
+
 const char *machbox_touch_mouse_mode_title_zh(MachBoxTouchMouseMode mode) {
     switch (mode) {
         case MB_TOUCH_MOUSE_TRACKPAD_DRAG: return "拖动光标";

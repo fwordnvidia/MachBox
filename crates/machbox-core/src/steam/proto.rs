@@ -63,6 +63,11 @@ impl ProtoWriter {
         }
     }
 
+    pub fn write_int32_always(&mut self, field: u32, v: i32) {
+        self.write_tag(field, WIRE_VARINT);
+        self.write_varint_raw(v as i64 as u64);
+    }
+
     pub fn write_uint64(&mut self, field: u32, v: u64) {
         if v != 0 {
             self.write_tag(field, WIRE_VARINT);
@@ -89,6 +94,11 @@ impl ProtoWriter {
             self.write_tag(field, WIRE_FIXED64);
             self.buf.extend_from_slice(&v.to_le_bytes());
         }
+    }
+
+    pub fn write_fixed64_always(&mut self, field: u32, v: u64) {
+        self.write_tag(field, WIRE_FIXED64);
+        self.buf.extend_from_slice(&v.to_le_bytes());
     }
 
     pub fn write_float(&mut self, field: u32, v: f32) {
@@ -281,8 +291,8 @@ pub struct CMsgProtoBufHeader {
 impl CMsgProtoBufHeader {
     pub fn encode(&self) -> Vec<u8> {
         let mut w = ProtoWriter::new();
-        w.write_fixed64(1, self.steamid);
-        w.write_int32(2, self.client_sessionid);
+        w.write_fixed64_always(1, self.steamid);
+        w.write_int32_always(2, self.client_sessionid);
         w.write_fixed64(10, self.jobid_source);
         w.write_fixed64(11, self.jobid_target);
         w.write_string(12, &self.target_job_name);
@@ -628,6 +638,11 @@ pub fn encode_begin_auth_credentials_req(
     encrypted_password_b64: &str,
     encryption_timestamp: u64,
 ) -> Vec<u8> {
+    let mut details = ProtoWriter::new();
+    details.write_string(1, device_name); // device_friendly_name
+    details.write_uint32_always(2, 1); // platform_type: k_EAuthTokenPlatformType_SteamClient
+    details.write_uint32(4, 1); // gaming_device_type
+
     let mut w = ProtoWriter::new();
     w.write_string(1, device_name);
     w.write_string(2, account_name);
@@ -637,6 +652,7 @@ pub fn encode_begin_auth_credentials_req(
     w.write_uint32_always(6, 1); // SteamClient
     w.write_uint32_always(7, 1); // Persistent
     w.write_string(8, "Client");
+    w.write_message(9, &details.into_bytes());
     w.into_bytes()
 }
 
@@ -692,7 +708,7 @@ pub struct ClientLogonOptions<'a> {
     pub machine_name: &'a str,
     pub machine_id: &'a [u8],
     pub obfuscated_private_ip_v4: u32,
-    pub client_os_type: i32,
+    pub client_os_type: u32,
 }
 
 impl<'a> Default for ClientLogonOptions<'a> {
@@ -702,9 +718,9 @@ impl<'a> Default for ClientLogonOptions<'a> {
             access_token: "",
             machine_name: "MachBox-iOS",
             machine_id: b"machbox-ios-device",
-            // Non-zero obfuscated IPv4 (10.0.0.1 ^ 0xBAADF00D) so CM does not drop field-11 check.
+            // Non-zero obfuscated IPv4 (10.0.0.1 ^ 0xBAADF00D) per login.proto field 11 CMsgIPAddress.
             obfuscated_private_ip_v4: 0x0A00_0001u32 ^ 0xBAAD_F00Du32,
-            client_os_type: -102, // macOS-compatible client OS type
+            client_os_type: 16, // k_EOSTypeWin10 (positive uint32 matching login.proto)
         }
     }
 }
@@ -714,7 +730,7 @@ pub fn encode_client_logon_with_options(opts: &ClientLogonOptions<'_>) -> Vec<u8
     w.write_uint32(1, 65580); // protocol_version
     w.write_uint32(5, 1771); // client_package_version
     w.write_string(6, "english"); // client_language
-    w.write_uint32_always(7, opts.client_os_type as u32); // client_os_type
+    w.write_uint32_always(7, opts.client_os_type); // client_os_type (uint32)
     w.write_bool(8, true); // should_remember_password
     // obfuscated_private_ip = 11 (CMsgIPAddress submessage with field 1 = fixed32 v4)
     let obf = if opts.obfuscated_private_ip_v4 != 0 {

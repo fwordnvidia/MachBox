@@ -52,6 +52,19 @@ void ShimEnhancerConfigureGame(NSString * _Nullable gameId, NSString * _Nullable
 void ShimNS2BootIfEnabled(void);
 void ShimApplyRuntimeControlBlock(const MachBoxRuntimeControlBlock *ctrl);
 void ShimQueryLivePerf(float *outFps, float *outFrameMs);
+void ShimQueryTelemetrySummary(float * _Nullable outFps,
+                               float * _Nullable outFrameMs,
+                               uint32_t * _Nullable outThreads,
+                               uint32_t * _Nullable outFpsCap,
+                               int * _Nullable outHdrMode,
+                               int * _Nullable outRcasMode,
+                               int * _Nullable outFrameGenMode,
+                               char * _Nullable outPipelineBuf,
+                               size_t bufLen);
+void ShimSetGraphicsControls(int32_t fpsCap, int hdrMode, int rcasMode, int frameGenMode);
+BOOL ShimOverlayIsVirtualPadEnabled(void);
+void ShimOverlaySetVirtualPadEnabled(BOOL enabled);
+void ShimOverlayToggleVirtualPad(void);
 
 NSString *ShimVirtualPadGetLayout(void);
 void ShimVirtualPadSetLayout(NSString *layout);

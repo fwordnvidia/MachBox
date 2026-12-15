@@ -197,6 +197,23 @@ bool machbox_hud_passthrough_should_intercept(bool hud_expanded,
                                               const MachBoxOverlayRect *rects,
                                               uint32_t rect_count);
 
+typedef struct {
+    uint32_t peak_fingers;
+    uint64_t gesture_start_ms;
+    bool moved_too_far;
+    float anchor_x[3];
+    float anchor_y[3];
+} MachBoxThreeFingerWakeState;
+
+void machbox_three_finger_wake_init(MachBoxThreeFingerWakeState *st);
+
+/// Passive 3-finger tap recognizer for MCWindow -sendEvent: (returns true on <350ms, <25pt release).
+bool machbox_three_finger_wake_feed(MachBoxThreeFingerWakeState *st,
+                                    uint32_t active_count,
+                                    const float *xs,
+                                    const float *ys,
+                                    uint64_t now_ms);
+
 const char *machbox_touch_mouse_mode_title_zh(MachBoxTouchMouseMode mode);
 const char *machbox_touch_mouse_mode_hint_zh(MachBoxTouchMouseMode mode);
 

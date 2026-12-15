@@ -1982,18 +1982,27 @@ fn client_hello_logon_wire_fields_and_heartbeat_resp() {
         machine_name: "MachBox-Test",
         machine_id: b"machbox-mid-01",
         obfuscated_private_ip_v4: 0x12345678,
-        client_os_type: -102,
+        client_os_type: 16,
     });
 
     let mut pr = ProtoReader::new(&payload);
+    let mut proto_ver = 0u32;
+    let mut pkg_ver = 0u32;
+    let mut lang = String::new();
+    let mut os_type = 0u32;
     let mut has_remember = false;
     let mut ip_v4 = None;
     let mut has_mid = false;
+    let mut acct = String::new();
     let mut mname = String::new();
     let mut has_rate_limit = false;
     let mut token = String::new();
     while let Some((f, v)) = pr.next_field().unwrap() {
         match f {
+            1 => proto_ver = v.as_u32().unwrap_or(0),
+            5 => pkg_ver = v.as_u32().unwrap_or(0),
+            6 => lang = v.as_str().unwrap_or_default(),
+            7 => os_type = v.as_u32().unwrap_or(0),
             8 => has_remember = v.as_u64() == Some(1),
             11 => {
                 // Must be length-delimited CMsgIPAddress submessage with field 1 = fixed32 v4
@@ -2015,18 +2024,44 @@ fn client_hello_logon_wire_fields_and_heartbeat_resp() {
                     has_mid = b == b"machbox-mid-01";
                 }
             }
+            50 => acct = v.as_str().unwrap_or_default(),
             96 => mname = v.as_str().unwrap_or_default(),
             102 => has_rate_limit = v.as_u64() == Some(1),
             108 => token = v.as_str().unwrap_or_default(),
-            _ => {}
+            other => panic!("unexpected CMsgClientLogon field tag {other}"),
         }
     }
+    assert_eq!(proto_ver, 65580);
+    assert_eq!(pkg_ver, 1771);
+    assert_eq!(lang, "english");
+    assert_eq!(os_type, 16);
     assert!(has_remember);
     assert_eq!(ip_v4, Some(0x12345678));
     assert!(has_mid);
+    assert_eq!(acct, "kurosaki");
     assert_eq!(mname, "MachBox-Test");
     assert!(has_rate_limit);
     assert_eq!(token, "hdr.pl.sig");
+
+    // Verify CMsgProtoBufHeader unconditionally encodes fixed64 steamid=1 and int32 client_sessionid=2 even at 0
+    let hdr_bytes = machbox_core::steam::proto::CMsgProtoBufHeader::default().encode();
+    let mut hr = ProtoReader::new(&hdr_bytes);
+    let mut seen_hdr_steamid = false;
+    let mut seen_hdr_sess = false;
+    while let Some((f, v)) = hr.next_field().unwrap() {
+        match f {
+            1 => {
+                assert!(matches!(v, WireField::Fixed64(0)));
+                seen_hdr_steamid = true;
+            }
+            2 => {
+                assert_eq!(v.as_i32(), Some(0));
+                seen_hdr_sess = true;
+            }
+            _ => {}
+        }
+    }
+    assert!(seen_hdr_steamid && seen_hdr_sess);
 
     let mut resp = ProtoWriter::new();
     resp.write_int32(1, 1);
@@ -2039,40 +2074,48 @@ fn client_hello_logon_wire_fields_and_heartbeat_resp() {
 }
 
 #[test]
-fn select_cm_logon_token_audience_expiry_and_refresh_plan() {
+fn select_cm_logon_token_prefers_client_refresh_over_web_access_and_never_triggers_logoff() {
     use machbox_core::steam::cm::select_cm_logon_token;
 
     let now = 1_900_000_000u64;
-    let valid_client = make_test_jwt_with_aud("76561198000000001", r#"["client"]"#, now + 3600);
-    let web_only_refresh = make_test_jwt_with_aud("76561198000000001", r#"["web","renew","derive"]"#, now + 86400 * 30);
-    let expired_client = make_test_jwt_with_aud("76561198000000001", r#"["client"]"#, now - 10);
+    let client_refresh = make_test_jwt_with_aud(
+        "76561198000000001",
+        r#"["client","web","renew","derive"]"#,
+        now + 86400 * 30,
+    );
+    let web_only_access = make_test_jwt_with_aud("76561198000000001", r#"["web"]"#, now + 3600);
+    let valid_client_access = make_test_jwt_with_aud("76561198000000001", r#"["client"]"#, now + 3600);
 
-    // Valid client access_token + long-lived refresh_token -> use access_token directly
+    // 1) Even when access_token has "web" audience from GenerateAccessTokenForApp,
+    // CM logon selects the "client"-audience refresh_token directly with no proactive refresh.
     let s1 = SteamSession {
         steam_id: 76561198000000001,
         account_name: "u1".to_string(),
-        access_token: valid_client.clone(),
-        refresh_token: web_only_refresh.clone(),
+        access_token: web_only_access.clone(),
+        refresh_token: client_refresh.clone(),
         ..Default::default()
     };
     let plan1 = select_cm_logon_token(&s1, now).unwrap();
-    assert_eq!(plan1.primary_token, valid_client);
+    assert_eq!(plan1.primary_token, client_refresh);
+    assert_eq!(plan1.fallback_token, None);
     assert!(!plan1.needs_proactive_refresh);
 
-    // Expired access_token + valid refresh_token -> needs proactive refresh before ClientLogon
+    // 2) If refresh_token already has valid client token AND access_token also has client audience,
+    // still prefer refresh_token first and never overwrite it.
     let s2 = SteamSession {
         steam_id: 76561198000000001,
         account_name: "u1".to_string(),
-        access_token: expired_client.clone(),
-        refresh_token: web_only_refresh.clone(),
+        access_token: valid_client_access,
+        refresh_token: client_refresh.clone(),
         ..Default::default()
     };
     let plan2 = select_cm_logon_token(&s2, now).unwrap();
-    assert!(plan2.needs_proactive_refresh);
-    assert_eq!(plan2.primary_token, web_only_refresh);
+    assert_eq!(plan2.primary_token, client_refresh);
+    assert!(!plan2.needs_proactive_refresh);
 
-    // Both expired -> explicit AuthRequired error
-    let expired_refresh = make_test_jwt_with_aud("76561198000000001", r#"["renew"]"#, now - 5);
+    // 3) Both expired -> AuthRequired
+    let expired_client = make_test_jwt_with_aud("76561198000000001", r#"["client"]"#, now - 10);
+    let expired_refresh = make_test_jwt_with_aud("76561198000000001", r#"["client","renew"]"#, now - 5);
     let s3 = SteamSession {
         steam_id: 76561198000000001,
         account_name: "u1".to_string(),
@@ -2084,6 +2127,11 @@ fn select_cm_logon_token_audience_expiry_and_refresh_plan() {
         select_cm_logon_token(&s3, now),
         Err(SteamError::AuthRequired(_))
     ));
+
+    // 4) Non-logout paths in cm.rs must NEVER send EMSG_CLIENT_LOGOFF (706) or EMSG_CLIENT_HELLO (9805)
+    let cm_src = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/steam/cm.rs")).unwrap();
+    assert!(!cm_src.contains("EMSG_CLIENT_LOGOFF"), "cm.rs must never send ClientLogOff(706)");
+    assert!(!cm_src.contains("EMSG_CLIENT_HELLO"), "cm.rs must send ClientLogon(5514) directly");
 }
 
 #[test]

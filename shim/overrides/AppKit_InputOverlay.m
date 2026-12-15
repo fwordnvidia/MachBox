@@ -1941,15 +1941,23 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
     return b;
 }
 
+static inline BOOL ShimIsUnifiedHUDHosted(void) {
+    const char *uh = getenv("MACHBOX_UNIFIED_HUD");
+    return (uh && uh[0] && strcmp(uh, "0") != 0) ? YES : NO;
+}
+
 - (void)attachToHostView:(UIView *)hostView {
     if (!hostView) return;
+    BOOL unifiedHosted = ShimIsUnifiedHUDHosted();
     if (self.container && self.container.superview == hostView) {
         [hostView bringSubviewToFront:self.container];
-        ShimPerfHUDAttachToContainer(self.container);
-        [self refreshPerfButtons];
-        [self refreshPadLayoutButtons];
-        [self refreshHdrButtons];
-        [self refreshHapticsButton];
+        if (!unifiedHosted) {
+            ShimPerfHUDAttachToContainer(self.container);
+            [self refreshPerfButtons];
+            [self refreshPadLayoutButtons];
+            [self refreshHdrButtons];
+            [self refreshHapticsButton];
+        }
         [self refreshEditBar];
         return;
     }
@@ -1960,7 +1968,7 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
     [hostView addSubview:c];
     self.container = c;
 
-    // Virtual Gamepad overlay (hidden until Pad: On or SHIM_VIRTUAL_PAD env)
+    // Virtual Gamepad overlay (hidden until toggled or SHIM_VIRTUAL_PAD env)
     ShimVirtualPadView *pv = [[ShimVirtualPadView alloc] initWithFrame:c.bounds];
     pv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
     pv.hidden = YES;
@@ -1970,6 +1978,82 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
     };
     [c addSubview:pv];
     self.padView = pv;
+
+    if (unifiedHosted) {
+        // Unified HUD mode: keep only virtual gamepad + layout editor; suppress legacy green/white pills,
+        // old panel, and legacy PerfHUD window so ARM & x86 render one adaptive HUD.
+        UIView *eb = [UIView new];
+        [self applyGlassChromeToPanel:eb cornerRadius:16];
+        eb.translatesAutoresizingMaskIntoConstraints = NO;
+        eb.hidden = YES;
+        [c addSubview:eb];
+        self.editBar = eb;
+
+        self.editScopeBtn = [self makeChip:ShimOverlayLoc(@"全局默认", @"Global") action:@selector(toggleEditScope)];
+        UILabel *eInfo = [UILabel new];
+        eInfo.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
+        eInfo.textColor = UIColor.whiteColor;
+        eInfo.adjustsFontSizeToFitWidth = YES;
+        eInfo.minimumScaleFactor = 0.72;
+        [eInfo setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+        eInfo.text = ShimOverlayLoc(@"拖动调整按键 · 点击选中调大小", @"Drag to move · Tap to resize");
+        self.editInfoLbl = eInfo;
+        self.editDoneBtn = [self makeChip:ShimOverlayLoc(@"完成", @"Done") action:@selector(exitPadEditMode)];
+        [self refreshChip:self.editDoneBtn active:YES title:ShimOverlayLoc(@"完成", @"Done")];
+
+        UIStackView *ebTop = [[UIStackView alloc] initWithArrangedSubviews:@[self.editScopeBtn, eInfo, self.editDoneBtn]];
+        ebTop.axis = UILayoutConstraintAxisHorizontal;
+        ebTop.alignment = UIStackViewAlignmentCenter;
+        ebTop.spacing = 7;
+
+        self.editCtrlMinusBtn = [self makeChip:ShimOverlayLoc(@"键−", @"Key−") action:@selector(editSelectedSmaller)];
+        self.editCtrlPlusBtn = [self makeChip:ShimOverlayLoc(@"键+", @"Key+") action:@selector(editSelectedLarger)];
+        self.editGlobalMinusBtn = [self makeChip:ShimOverlayLoc(@"全−", @"All−") action:@selector(editGlobalSmaller)];
+        self.editGlobalPlusBtn = [self makeChip:ShimOverlayLoc(@"全+", @"All+") action:@selector(editGlobalLarger)];
+        self.editAlphaBtn = [self makeChip:ShimOverlayLoc(@"透100%", @"100%") action:@selector(editCycleAlpha)];
+        self.editFollowGlobalBtn = [self makeChip:ShimOverlayLoc(@"跟随全局", @"Use Global") action:@selector(editFollowGlobal)];
+        self.editResetBtn = [self makeChip:ShimOverlayLoc(@"重置", @"Reset") action:@selector(editResetLayout)];
+        for (UIButton *b in @[self.editScopeBtn, self.editCtrlMinusBtn, self.editCtrlPlusBtn, self.editGlobalMinusBtn, self.editGlobalPlusBtn, self.editAlphaBtn, self.editFollowGlobalBtn, self.editResetBtn, self.editDoneBtn]) {
+            if (b.configuration) {
+                UIButtonConfiguration *cCfg = b.configuration;
+                cCfg.contentInsets = NSDirectionalEdgeInsetsMake(4, 7, 4, 7);
+                b.configuration = cCfg;
+            }
+        }
+        UIStackView *ebActions = [[UIStackView alloc] initWithArrangedSubviews:@[
+            self.editCtrlMinusBtn, self.editCtrlPlusBtn,
+            self.editGlobalMinusBtn, self.editGlobalPlusBtn,
+            self.editAlphaBtn, self.editFollowGlobalBtn, self.editResetBtn
+        ]];
+        ebActions.axis = UILayoutConstraintAxisHorizontal;
+        ebActions.alignment = UIStackViewAlignmentCenter;
+        ebActions.spacing = 5;
+
+        UIStackView *ebCol = [[UIStackView alloc] initWithArrangedSubviews:@[ebTop, ebActions]];
+        ebCol.axis = UILayoutConstraintAxisVertical;
+        ebCol.alignment = UIStackViewAlignmentCenter;
+        ebCol.spacing = 6;
+        ebCol.translatesAutoresizingMaskIntoConstraints = NO;
+        [eb addSubview:ebCol];
+
+        UILayoutGuide *safe = c.safeAreaLayoutGuide;
+        [NSLayoutConstraint activateConstraints:@[
+            [eb.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8],
+            [eb.centerXAnchor constraintEqualToAnchor:safe.centerXAnchor],
+            [eb.widthAnchor constraintLessThanOrEqualToAnchor:safe.widthAnchor constant:-12],
+            [ebCol.topAnchor constraintEqualToAnchor:eb.topAnchor constant:8],
+            [ebCol.bottomAnchor constraintEqualToAnchor:eb.bottomAnchor constant:-8],
+            [ebCol.leadingAnchor constraintEqualToAnchor:eb.leadingAnchor constant:10],
+            [ebCol.trailingAnchor constraintEqualToAnchor:eb.trailingAnchor constant:-10],
+        ]];
+        [self refreshEditBar];
+        const char *padEnv = getenv("SHIM_VIRTUAL_PAD");
+        if (padEnv && padEnv[0] && strcmp(padEnv, "off") != 0 && strcmp(padEnv, "0") != 0) {
+            if (!self.padOn) [self togglePad];
+        }
+        NSLog(@"SHIM OVERLAY attached (unified HUD mode — legacy pills suppressed)");
+        return;
+    }
 
     // Collapsed spatial glass pills (top-right inside safe area: HUD toggle + input menu)
     UIButton *pill = [self makeSpatialTopPill:@"gamecontroller.fill" action:@selector(togglePanel)];
@@ -3230,6 +3314,41 @@ void ShimDetachOverlayPreview(void) {
 __attribute__((visibility("default")))
 NSDictionary *ShimOverlayDebugSnapshot(void) {
     return [[ShimInputOverlayController shared] debugPanelSnapshot];
+}
+
+__attribute__((visibility("default")))
+BOOL ShimOverlayIsVirtualPadEnabled(void) {
+    return [ShimInputOverlayController shared].padOn;
+}
+
+__attribute__((visibility("default")))
+void ShimOverlaySetVirtualPadEnabled(BOOL enabled) {
+    dispatch_block_t blk = ^{
+        ShimInputOverlayController *ctrl = [ShimInputOverlayController shared];
+        [ctrl attachIfReady];
+        if (enabled != ctrl.padOn) {
+            [ctrl togglePad];
+        }
+    };
+    if (NSThread.isMainThread) {
+        blk();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), blk);
+    }
+}
+
+__attribute__((visibility("default")))
+void ShimOverlayToggleVirtualPad(void) {
+    dispatch_block_t blk = ^{
+        ShimInputOverlayController *ctrl = [ShimInputOverlayController shared];
+        [ctrl attachIfReady];
+        [ctrl togglePad];
+    };
+    if (NSThread.isMainThread) {
+        blk();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), blk);
+    }
 }
 
 __attribute__((visibility("default")))

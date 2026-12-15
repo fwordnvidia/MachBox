@@ -47,7 +47,8 @@ NSString *const MCGameKeyboardForceSystemNotification = @"MCGameKeyboardForceSys
                    foreground:(UIColor *)fg {
     UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
     cfg.title = title;
-    cfg.contentInsets = NSDirectionalEdgeInsetsMake(2, 3, 2, 3);
+    cfg.contentInsets = NSDirectionalEdgeInsetsMake(2, 1.5, 2, 1.5);
+    cfg.titleLineBreakMode = NSLineBreakByClipping;
     cfg.baseForegroundColor = fg;
     cfg.background.backgroundColor = bg;
     cfg.background.cornerRadius = 6.0;
@@ -57,6 +58,10 @@ NSString *const MCGameKeyboardForceSystemNotification = @"MCGameKeyboardForceSys
         return d;
     };
     btn.configuration = cfg;
+    btn.titleLabel.numberOfLines = 1;
+    btn.titleLabel.adjustsFontSizeToFitWidth = YES;
+    btn.titleLabel.minimumScaleFactor = 0.65;
+    btn.titleLabel.lineBreakMode = NSLineBreakByClipping;
 }
 
 - (MCSoftKeyButton *)makeKeyButtonWithId:(NSString *)keyId
@@ -85,7 +90,8 @@ NSString *const MCGameKeyboardForceSystemNotification = @"MCGameKeyboardForceSys
     UIButton *btn = [UIButton buttonWithType:UIButtonTypeSystem];
     UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
     cfg.title = title;
-    cfg.contentInsets = NSDirectionalEdgeInsetsMake(3, 8, 3, 8);
+    cfg.contentInsets = NSDirectionalEdgeInsetsMake(3, 7, 3, 7);
+    cfg.titleLineBreakMode = NSLineBreakByClipping;
     cfg.baseForegroundColor = UIColor.whiteColor;
     cfg.background.backgroundColor = bgColor;
     cfg.background.cornerRadius = 7.0;
@@ -95,6 +101,11 @@ NSString *const MCGameKeyboardForceSystemNotification = @"MCGameKeyboardForceSys
         return d;
     };
     btn.configuration = cfg;
+    btn.titleLabel.numberOfLines = 1;
+    btn.titleLabel.adjustsFontSizeToFitWidth = YES;
+    btn.titleLabel.minimumScaleFactor = 0.65;
+    btn.titleLabel.lineBreakMode = NSLineBreakByClipping;
+    [btn setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     [btn addTarget:self action:sel forControlEvents:UIControlEventTouchUpInside];
     return btn;
 }
@@ -171,34 +182,73 @@ NSString *const MCGameKeyboardForceSystemNotification = @"MCGameKeyboardForceSys
     [hdrRow addArrangedSubview:hideBtn];
     [outer addArrangedSubview:hdr];
 
-    // Row 1: ESC, 1..0, Backspace
-    UIStackView *r1 = [self makeKeyRow];
-    [r1 addArrangedSubview:[self makeKeyButtonWithId:@"esc" normal:@"ESC" shifted:nil accent:YES]];
+    // Row 1: ESC (1.45x), 1..0 (1.0x), Backspace (1.45x)
+    UIStackView *r1 = [UIStackView new];
+    r1.axis = UILayoutConstraintAxisHorizontal;
+    r1.spacing = 3.0;
+    r1.distribution = UIStackViewDistributionFill;
+    MCSoftKeyButton *escBtn = [self makeKeyButtonWithId:@"esc" normal:@"ESC" shifted:nil accent:YES];
+    [r1 addArrangedSubview:escBtn];
     NSArray<NSString *> *digits = @[@"1", @"2", @"3", @"4", @"5", @"6", @"7", @"8", @"9", @"0"];
     NSArray<NSString *> *digitsSh = @[@"!", @"@", @"#", @"$", @"%", @"^", @"&", @"*", @"(", @")"];
+    MCSoftKeyButton *refDigit = nil;
     for (NSUInteger i = 0; i < digits.count; i++) {
-        [r1 addArrangedSubview:[self makeKeyButtonWithId:digits[i] normal:digits[i] shifted:digitsSh[i] accent:NO]];
+        MCSoftKeyButton *db = [self makeKeyButtonWithId:digits[i] normal:digits[i] shifted:digitsSh[i] accent:NO];
+        [r1 addArrangedSubview:db];
+        if (!refDigit) {
+            refDigit = db;
+        } else {
+            [db.widthAnchor constraintEqualToAnchor:refDigit.widthAnchor].active = YES;
+        }
     }
-    [r1 addArrangedSubview:[self makeKeyButtonWithId:@"bksp" normal:@"⌫" shifted:nil accent:YES]];
+    MCSoftKeyButton *bkspBtn = [self makeKeyButtonWithId:@"bksp" normal:@"⌫" shifted:nil accent:YES];
+    [r1 addArrangedSubview:bkspBtn];
+    [escBtn.widthAnchor constraintEqualToAnchor:refDigit.widthAnchor multiplier:1.45].active = YES;
+    [bkspBtn.widthAnchor constraintEqualToAnchor:refDigit.widthAnchor multiplier:1.45].active = YES;
     [outer addArrangedSubview:r1];
 
-    // Row 2: Tab, q..p
-    UIStackView *r2 = [self makeKeyRow];
-    [r2 addArrangedSubview:[self makeKeyButtonWithId:@"tab" normal:@"Tab" shifted:nil accent:YES]];
+    // Row 2: Tab (1.45x), q..p (1.0x)
+    UIStackView *r2 = [UIStackView new];
+    r2.axis = UILayoutConstraintAxisHorizontal;
+    r2.spacing = 3.0;
+    r2.distribution = UIStackViewDistributionFill;
+    MCSoftKeyButton *tabBtn = [self makeKeyButtonWithId:@"tab" normal:@"Tab" shifted:nil accent:YES];
+    [r2 addArrangedSubview:tabBtn];
+    MCSoftKeyButton *refQ = nil;
     for (NSString *k in @[@"q", @"w", @"e", @"r", @"t", @"y", @"u", @"i", @"o", @"p"]) {
-        [r2 addArrangedSubview:[self makeKeyButtonWithId:k normal:k shifted:k.uppercaseString accent:NO]];
+        MCSoftKeyButton *qb = [self makeKeyButtonWithId:k normal:k shifted:k.uppercaseString accent:NO];
+        [r2 addArrangedSubview:qb];
+        if (!refQ) {
+            refQ = qb;
+        } else {
+            [qb.widthAnchor constraintEqualToAnchor:refQ.widthAnchor].active = YES;
+        }
     }
+    [tabBtn.widthAnchor constraintEqualToAnchor:refQ.widthAnchor multiplier:1.45].active = YES;
     [outer addArrangedSubview:r2];
 
-    // Row 3: Shift, a..l, Enter
-    UIStackView *r3 = [self makeKeyRow];
+    // Row 3: Shift (1.45x), a..l (1.0x), Enter (1.55x)
+    UIStackView *r3 = [UIStackView new];
+    r3.axis = UILayoutConstraintAxisHorizontal;
+    r3.spacing = 3.0;
+    r3.distribution = UIStackViewDistributionFill;
     MCSoftKeyButton *shiftBtn = [self makeKeyButtonWithId:@"shift" normal:@"⇧" shifted:@"⇧" accent:YES];
     self.shiftButton = shiftBtn;
     [r3 addArrangedSubview:shiftBtn];
+    MCSoftKeyButton *refA = nil;
     for (NSString *k in @[@"a", @"s", @"d", @"f", @"g", @"h", @"j", @"k", @"l"]) {
-        [r3 addArrangedSubview:[self makeKeyButtonWithId:k normal:k shifted:k.uppercaseString accent:NO]];
+        MCSoftKeyButton *ab = [self makeKeyButtonWithId:k normal:k shifted:k.uppercaseString accent:NO];
+        [r3 addArrangedSubview:ab];
+        if (!refA) {
+            refA = ab;
+        } else {
+            [ab.widthAnchor constraintEqualToAnchor:refA.widthAnchor].active = YES;
+        }
     }
-    [r3 addArrangedSubview:[self makeKeyButtonWithId:@"enter" normal:@"⏎" shifted:nil accent:YES]];
+    MCSoftKeyButton *enterBtn = [self makeKeyButtonWithId:@"enter" normal:@"⏎" shifted:nil accent:YES];
+    [r3 addArrangedSubview:enterBtn];
+    [shiftBtn.widthAnchor constraintEqualToAnchor:refA.widthAnchor multiplier:1.45].active = YES;
+    [enterBtn.widthAnchor constraintEqualToAnchor:refA.widthAnchor multiplier:1.55].active = YES;
     [outer addArrangedSubview:r3];
 
     // Row 4: z..m, -, /, arrows
@@ -227,11 +277,11 @@ NSString *const MCGameKeyboardForceSystemNotification = @"MCGameKeyboardForceSys
     MCSoftKeyButton *lbrBtn = [self makeKeyButtonWithId:@"[" normal:@"[" shifted:@"{" accent:NO];
     MCSoftKeyButton *rbrBtn = [self makeKeyButtonWithId:@"]" normal:@"]" shifted:@"}" accent:NO];
 
-    [commaBtn.widthAnchor constraintEqualToConstant:44].active = YES;
-    [dotBtn.widthAnchor constraintEqualToConstant:44].active = YES;
-    [eqBtn.widthAnchor constraintEqualToConstant:44].active = YES;
-    [lbrBtn.widthAnchor constraintEqualToConstant:44].active = YES;
-    [rbrBtn.widthAnchor constraintEqualToConstant:44].active = YES;
+    [commaBtn.widthAnchor constraintEqualToConstant:40].active = YES;
+    [dotBtn.widthAnchor constraintEqualToConstant:40].active = YES;
+    [eqBtn.widthAnchor constraintEqualToConstant:40].active = YES;
+    [lbrBtn.widthAnchor constraintEqualToConstant:40].active = YES;
+    [rbrBtn.widthAnchor constraintEqualToConstant:40].active = YES;
 
     [r5 addArrangedSubview:commaBtn];
     [r5 addArrangedSubview:dotBtn];
@@ -245,7 +295,7 @@ NSString *const MCGameKeyboardForceSystemNotification = @"MCGameKeyboardForceSys
 - (UIStackView *)makeKeyRow {
     UIStackView *row = [UIStackView new];
     row.axis = UILayoutConstraintAxisHorizontal;
-    row.spacing = 4.0;
+    row.spacing = 3.0;
     row.distribution = UIStackViewDistributionFillEqually;
     return row;
 }

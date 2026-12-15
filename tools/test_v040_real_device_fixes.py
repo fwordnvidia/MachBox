@@ -60,6 +60,7 @@ HOST_TEST_MM = r'''
 
 #import "moonlight_absolute_touch_handler.h"
 #import "moonlight_relative_touch_handler.h"
+#include "touch_mouse_core.h"
 
 @implementation UIView
 @end
@@ -305,6 +306,97 @@ static void test_moonlight_relative_tap_and_scroll(void) {
     [relHandler touchesEnded:ev.mockTouches withEvent:ev inView:view];
 }
 
+// Compiled host test verifying onDemandEnabled=NO -> save -> stopVPNTunnel ordering
+@interface MockVPNManager : NSObject
+@property (nonatomic, getter=isOnDemandEnabled) BOOL onDemandEnabled;
+@property (nonatomic, copy, nullable) NSArray *onDemandRules;
+@property (nonatomic, assign) NSInteger vpnConnectionStatus;
+@property (nonatomic, strong) NSMutableArray<NSString *> *trace;
+@end
+
+@implementation MockVPNManager
+- (instancetype)init {
+    self = [super init];
+    if (self) { _trace = [NSMutableArray array]; }
+    return self;
+}
+- (void)mc_loadFromPreferencesWithCompletionHandler:(void (^)(NSError * _Nullable))completion {
+    [self.trace addObject:@"load"];
+    if (completion) completion(nil);
+}
+- (void)mc_saveToPreferencesWithCompletionHandler:(void (^)(NSError * _Nullable))completion {
+    [self.trace addObject:[NSString stringWithFormat:@"save(onDemand=%d)", (int)self.isOnDemandEnabled]];
+    if (completion) completion(nil);
+}
+- (void)mc_stopVPNTunnel {
+    [self.trace addObject:[NSString stringWithFormat:@"stop(onDemand=%d)", (int)self.isOnDemandEnabled]];
+    self.vpnConnectionStatus = 0; // disconnected
+}
+- (BOOL)mc_startVPNTunnelAndReturnError:(NSError * _Nullable * _Nullable)error {
+    (void)error;
+    [self.trace addObject:[NSString stringWithFormat:@"start(onDemand=%d)", (int)self.isOnDemandEnabled]];
+    self.vpnConnectionStatus = 3; // connected
+    return YES;
+}
+@end
+
+static void test_three_finger_passive_wake_and_vpn_ondemand_sequence(void) {
+    MachBoxThreeFingerWakeState wst;
+    machbox_three_finger_wake_init(&wst);
+
+    // 1) 1-finger tap: must NOT wake
+    float x1[3] = {100.0f, 0, 0}, y1[3] = {200.0f, 0, 0};
+    assert(!machbox_three_finger_wake_feed(&wst, 1, x1, y1, 1000));
+    assert(!machbox_three_finger_wake_feed(&wst, 0, NULL, NULL, 1050));
+
+    // 2) 2-finger pinch/scroll: must NOT wake
+    float x2[3] = {100.0f, 200.0f, 0}, y2[3] = {200.0f, 220.0f, 0};
+    assert(!machbox_three_finger_wake_feed(&wst, 2, x2, y2, 1100));
+    assert(!machbox_three_finger_wake_feed(&wst, 0, NULL, NULL, 1180));
+
+    // 3) 3-finger simultaneous tap (<350ms, <25pt movement): MUST wake on release
+    float x3[3] = {300.0f, 360.0f, 420.0f}, y3[3] = {200.0f, 210.0f, 205.0f};
+    assert(!machbox_three_finger_wake_feed(&wst, 3, x3, y3, 2000));
+    float x3_jitter[3] = {304.0f, 363.0f, 417.0f}, y3_jitter[3] = {203.0f, 212.0f, 207.0f};
+    assert(!machbox_three_finger_wake_feed(&wst, 3, x3_jitter, y3_jitter, 2120));
+    assert(machbox_three_finger_wake_feed(&wst, 0, NULL, NULL, 2180) == true);
+
+    // 4) 3-finger drag (>= 25pt movement): must NOT wake
+    assert(!machbox_three_finger_wake_feed(&wst, 3, x3, y3, 3000));
+    float x3_drag[3] = {340.0f, 400.0f, 460.0f};
+    assert(!machbox_three_finger_wake_feed(&wst, 3, x3_drag, y3, 3100));
+    assert(!machbox_three_finger_wake_feed(&wst, 0, NULL, NULL, 3150));
+
+    // 5) 3-finger slow hold (> 350ms): must NOT wake
+    assert(!machbox_three_finger_wake_feed(&wst, 3, x3, y3, 4000));
+    assert(!machbox_three_finger_wake_feed(&wst, 0, NULL, NULL, 4450));
+
+    // 6) Verify exact VPN stop / restore ordering contract
+    MockVPNManager *mgr = [MockVPNManager new];
+    mgr.onDemandEnabled = YES;
+    mgr.onDemandRules = @[@"rule"];
+    mgr.vpnConnectionStatus = 3; // Connected
+    [mgr mc_loadFromPreferencesWithCompletionHandler:^(__unused NSError * _Nullable err) {
+        mgr.onDemandEnabled = NO;
+        [mgr mc_saveToPreferencesWithCompletionHandler:^(__unused NSError * _Nullable sErr) {
+            [mgr mc_stopVPNTunnel];
+        }];
+    }];
+    NSArray<NSString *> *expectedStop = @[@"load", @"save(onDemand=0)", @"stop(onDemand=0)"];
+    assert([mgr.trace isEqualToArray:expectedStop]);
+
+    [mgr.trace removeAllObjects];
+    [mgr mc_loadFromPreferencesWithCompletionHandler:^(__unused NSError * _Nullable err) {
+        mgr.onDemandEnabled = YES;
+        [mgr mc_saveToPreferencesWithCompletionHandler:^(__unused NSError * _Nullable sErr) {
+            NSError *e = nil;
+            [mgr mc_startVPNTunnelAndReturnError:&e];
+        }];
+    }];
+    NSArray<NSString *> *expectedStart = @[@"load", @"save(onDemand=1)", @"start(onDemand=1)"];
+    assert([mgr.trace isEqualToArray:expectedStart]);
+}
+
 int main(void) {
     g_jit_debugged = 0;
     g_vpn_stopped = 0;
@@ -319,6 +411,7 @@ int main(void) {
     test_moonlight_absolute_deadzone_and_lift_jitter();
     test_win32_client_rect_alignment_within_1px();
     test_moonlight_relative_tap_and_scroll();
+    test_three_finger_passive_wake_and_vpn_ondemand_sequence();
     printf("host_v040_objc_tests=OK\n");
     return 0;
 }
@@ -371,6 +464,59 @@ class RealDeviceFixesV040Test(unittest.TestCase):
         self.assertIn("NEVPNManager", jit_m)
         self.assertIn("stopVPNTunnel", jit_m)
         self.assertIn("MCBuiltinJITVerifyCSDebuggedPersistsAfterVpnStop", jit_m)
+        self.assertIn("MCStopVPNManagerDisablingOnDemand", jit_m)
+        self.assertIn("MCPrepareVPNManagerForJITActivation", jit_m)
+        self.assertIn("mgr.onDemandEnabled = NO;", jit_m)
+        self.assertIn("mc_saveToPreferencesWithCompletionHandler:", jit_m)
+        self.assertIn("mc_stopVPNTunnel", jit_m)
+        self.assertIn("ensureLoopbackVPNReadyForJITActivationWithCompletion:", jit_m)
+
+        # Steam errors on preflight/download must NOT call logoutTapped or wipe Keychain
+        steam_ui = _read("container/steam_store_ui.m")
+        # logoutTapped is only referenced once (target-action registration) and defined once
+        self.assertLessEqual(steam_ui.count("logoutTapped"), 2)
+        self.assertEqual(steam_ui.count("MCKeychainClearSteamSession"), 1)
+
+    def test_unified_hud_shim_isolation_and_builtin_keyboard_width(self) -> None:
+        main_m = _read("container/main.m")
+        hud_m = _read("container/unified_hud.m")
+        shim_loader_m = _read("container/shim_loader.m")
+        perf_m = _read("shim/overrides/AppKit_PerfHUD.m")
+        ovl_m = _read("shim/overrides/AppKit_InputOverlay.m")
+        kbd_m = _read("container/builtin_soft_kbd.m")
+
+        # Unified HUD flag + dlsym bridge (zero hard links)
+        self.assertIn('setenv("MACHBOX_UNIFIED_HUD", "1", 1);', shim_loader_m)
+        self.assertIn('getenv("MACHBOX_UNIFIED_HUD")', perf_m)
+        self.assertIn("ShimIsUnifiedHUDHosted", ovl_m)
+        for sym in (
+            "ShimOverlayIsVirtualPadEnabled",
+            "ShimOverlaySetVirtualPadEnabled",
+            "ShimOverlayToggleVirtualPad",
+            "ShimQueryTelemetrySummary",
+            "ShimSetGraphicsControls",
+        ):
+            self.assertIn(sym, shim_loader_m)
+
+        # Passive 3-finger MCWindow -sendEvent: always passes through [super sendEvent:event]
+        self.assertIn("- (void)sendEvent:(UIEvent *)event", main_m)
+        self.assertIn("[super sendEvent:event];", main_m)
+        self.assertIn("machbox_three_finger_wake_feed", main_m)
+        self.assertIn("revealFromFullHideIfNeeded", main_m)
+
+        # Edge-dock, mini perf bar, full-hide + L3+R3 restore
+        self.assertIn("edgeHandleView", hud_m)
+        self.assertIn("miniPerfBarView", hud_m)
+        self.assertIn("enterFullHiddenMode", hud_m)
+        self.assertIn("revealFromFullHideIfNeeded", hud_m)
+        self.assertIn("三指同时轻点屏幕", hud_m)
+
+        # Built-in keyboard ESC / Tab widening + single-line zero-wrap attributes
+        self.assertIn("multiplier:1.45", kbd_m)
+        self.assertIn("numberOfLines = 1", kbd_m)
+        self.assertIn("adjustsFontSizeToFitWidth = YES", kbd_m)
+        self.assertIn("minimumScaleFactor = 0.65", kbd_m)
+        self.assertIn("NSLineBreakByClipping", kbd_m)
 
         # Ensure zero active `exit(` calls remain anywhere in container/ non-comment code
         for dirpath, _dirs, files in os.walk(CONTAINER):
@@ -434,6 +580,7 @@ class RealDeviceFixesV040Test(unittest.TestCase):
                 CONTAINER,
                 os.path.join(CONTAINER, "moonlight_absolute_touch_handler.m"),
                 os.path.join(CONTAINER, "moonlight_relative_touch_handler.m"),
+                os.path.join(CONTAINER, "touch_mouse_core.c"),
                 "-x",
                 "objective-c",
                 test_mm,

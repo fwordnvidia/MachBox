@@ -5,6 +5,7 @@
 static void *gMachBoxShimHandle = NULL;
 
 BOOL MCShimEnsureLoaded(NSString * _Nullable * _Nullable outError) {
+    setenv("MACHBOX_UNIFIED_HUD", "1", 1);
     if (gMachBoxShimHandle) return YES;
     NSString *shimPath = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"Frameworks/libMachBoxShim.dylib"];
     void *h = dlopen(shimPath.fileSystemRepresentation, RTLD_NOW | RTLD_GLOBAL);
@@ -367,4 +368,48 @@ void ShimQueryLivePerf(float *outFps, float *outFrameMs) {
         if (outFps) *outFps = 0.0f;
         if (outFrameMs) *outFrameMs = 0.0f;
     }
+}
+
+void ShimQueryTelemetrySummary(float *outFps,
+                               float *outFrameMs,
+                               uint32_t *outThreads,
+                               uint32_t *outFpsCap,
+                               int *outHdrMode,
+                               int *outRcasMode,
+                               int *outFrameGenMode,
+                               char *outPipelineBuf,
+                               size_t bufLen) {
+    RESOLVE_FN(void, ShimQueryTelemetrySummary, float *, float *, uint32_t *, uint32_t *, int *, int *, int *, char *, size_t);
+    if (fn) {
+        fn(outFps, outFrameMs, outThreads, outFpsCap, outHdrMode, outRcasMode, outFrameGenMode, outPipelineBuf, bufLen);
+    } else {
+        if (outFps) *outFps = 0.0f;
+        if (outFrameMs) *outFrameMs = 0.0f;
+        if (outThreads) *outThreads = 0;
+        if (outFpsCap) *outFpsCap = 60;
+        if (outHdrMode) *outHdrMode = 0;
+        if (outRcasMode) *outRcasMode = 1;
+        if (outFrameGenMode) *outFrameGenMode = 0;
+        if (outPipelineBuf && bufLen > 0) outPipelineBuf[0] = '\0';
+    }
+}
+
+void ShimSetGraphicsControls(int32_t fpsCap, int hdrMode, int rcasMode, int frameGenMode) {
+    RESOLVE_FN(void, ShimSetGraphicsControls, int32_t, int, int, int);
+    if (fn) fn(fpsCap, hdrMode, rcasMode, frameGenMode);
+}
+
+BOOL ShimOverlayIsVirtualPadEnabled(void) {
+    RESOLVE_FN(BOOL, ShimOverlayIsVirtualPadEnabled, void);
+    return fn ? fn() : NO;
+}
+
+void ShimOverlaySetVirtualPadEnabled(BOOL enabled) {
+    RESOLVE_FN(void, ShimOverlaySetVirtualPadEnabled, BOOL);
+    if (fn) fn(enabled);
+}
+
+void ShimOverlayToggleVirtualPad(void) {
+    RESOLVE_FN(void, ShimOverlayToggleVirtualPad, void);
+    if (fn) fn();
 }

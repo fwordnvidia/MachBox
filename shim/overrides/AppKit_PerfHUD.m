@@ -729,6 +729,10 @@ void ShimPerfHUDToggle(void) {
 __attribute__((visibility("default")))
 void ShimPerfHUDAttachToContainer(UIView *container) {
     if (!container) return;
+    const char *uh = getenv("MACHBOX_UNIFIED_HUD");
+    if (uh && uh[0] && strcmp(uh, "0") != 0) {
+        return;
+    }
     [[ShimPerfHUDView shared] attachToContainer:container];
     [[ShimFpsAdviceToastView shared] attachToContainer:container];
     NSLog(@"SHIM PERFHUD attached (enabled=%d)", ShimPerfHUDIsEnabled() ? 1 : 0);

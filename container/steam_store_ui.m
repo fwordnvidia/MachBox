@@ -725,7 +725,9 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
 #pragma mark - Session Restore & Auth
 
 - (void)tryAutoRestoreSession {
-    if (sMCRecentSteamSession && [sMCRecentSteamSession[@"access_token"] isKindOfClass:NSString.class]) {
+    if (sMCRecentSteamSession &&
+        ([sMCRecentSteamSession[@"refresh_token"] isKindOfClass:NSString.class] ||
+         [sMCRecentSteamSession[@"access_token"] isKindOfClass:NSString.class])) {
         [self activateSession:sMCRecentSteamSession];
         return;
     }
@@ -744,38 +746,7 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     }
 
     NSString *savedAcct = [saved[@"account_name"] isKindOfClass:NSString.class] ? saved[@"account_name"] : @"";
-    NSString *cachedTok = [saved[@"access_token"] isKindOfClass:NSString.class] ? saved[@"access_token"] : @"";
-    if (cachedTok.length) {
-        [self activateSession:saved];
-        dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-            NSDictionary *res = mc_parse_rust_json(machbox_steam_restore_session_json(refresh.UTF8String));
-            dispatch_async(dispatch_get_main_queue(), ^{
-                if ([res[@"ok"] boolValue] && [res[@"session"] isKindOfClass:NSDictionary.class]) {
-                    NSMutableDictionary *merged = [res[@"session"] mutableCopy];
-                    NSString *newAcct = [merged[@"account_name"] isKindOfClass:NSString.class] ? merged[@"account_name"] : @"";
-                    if (!newAcct.length && savedAcct.length) {
-                        merged[@"account_name"] = savedAcct;
-                    }
-                    self.activeSession = merged;
-                    sMCRecentSteamSession = merged;
-                    NSData *d = [NSJSONSerialization dataWithJSONObject:merged options:0 error:nil];
-                    if (d.length) {
-                        NSString *jsonStr = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
-                        if (jsonStr.length) MCKeychainSaveSteamSessionJSON(jsonStr);
-                    }
-                    NSString *acct = [merged[@"account_name"] description];
-                    if (!acct.length) acct = [merged[@"steam_id"] description] ?: @"Steam User";
-                    self.accountStatusLabel.text = [NSString stringWithFormat:MCLoc(@"已登录: %@", @"Signed In: %@"), acct];
-                    if (self.allOwnedApps.count == 0) {
-                        [self fetchOwnedApps];
-                    }
-                }
-            });
-        });
-        return;
-    }
-
-    self.accountStatusLabel.text = MCLoc(@"正在自动恢复钥匙串会话...", @"Restoring saved Keychain session...");
+    [self activateSession:saved];
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
         NSDictionary *res = mc_parse_rust_json(machbox_steam_restore_session_json(refresh.UTF8String));
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -785,10 +756,19 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
                 if (!newAcct.length && savedAcct.length) {
                     merged[@"account_name"] = savedAcct;
                 }
-                [self activateSession:merged];
-            } else {
-                self.accountStatusLabel.text = MCLoc(@"会话已过期，请重新登录", @"Session expired, please sign in");
-                [self startQrTapped];
+                self.activeSession = merged;
+                sMCRecentSteamSession = merged;
+                NSData *d = [NSJSONSerialization dataWithJSONObject:merged options:0 error:nil];
+                if (d.length) {
+                    NSString *jsonStr = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+                    if (jsonStr.length) MCKeychainSaveSteamSessionJSON(jsonStr);
+                }
+                NSString *acct = [merged[@"account_name"] description];
+                if (!acct.length) acct = [merged[@"steam_id"] description] ?: @"Steam User";
+                self.accountStatusLabel.text = [NSString stringWithFormat:MCLoc(@"已登录: %@", @"Signed In: %@"), acct];
+                if (self.allOwnedApps.count == 0) {
+                    [self fetchOwnedApps];
+                }
             }
         });
     });
@@ -1238,13 +1218,6 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
                 self.planBadgeChip = self.planBadgeChip;
                 NSString *err = [plan[@"error"] isKindOfClass:NSString.class] ? plan[@"error"] : nil;
                 self.planDetailsLabel.text = err ?: MCLoc(@"预检失败", @"Pre-flight failed");
-                if (err.length && ([err rangeOfString:@"revoked" options:NSCaseInsensitiveSearch].location != NSNotFound ||
-                                   [err rangeOfString:@"refresh_token has expired" options:NSCaseInsensitiveSearch].location != NSNotFound)) {
-                    [self logoutTapped];
-                    [self showAlert:MCLoc(@"Steam 登录凭证已失效", @"Steam Session Expired")
-                            message:MCLoc(@"你的 Steam 刷新令牌已被吊销或过期，已清除本地凭据，请重新扫码或输入账号密码登录。",
-                                          @"Your Steam refresh token was revoked or expired. Local session cleared; please sign in again.")];
-                }
                 return;
             }
             self.pendingPlan = plan;
