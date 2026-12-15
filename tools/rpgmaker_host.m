@@ -165,15 +165,31 @@ int MachBoxRpgMakerHostLaunch(const char *www_dir, void *parent_view_ptr) {
     dispatch_block_t launchBlock = ^{
         UIView *hostView = (__bridge UIView *)parent_view_ptr;
         if (!hostView) {
+            UIWindow *fallbackWin = nil;
+            UIWindow *keyWin = nil;
             for (UIScene *scene in UIApplication.sharedApplication.connectedScenes) {
-                if ([scene isKindOfClass:UIWindowScene.class]) {
-                    UIWindowScene *ws = (UIWindowScene *)scene;
-                    hostView = ws.windows.firstObject.rootViewController.view;
-                    if (hostView) break;
+                if (![scene isKindOfClass:UIWindowScene.class]) continue;
+                UIWindowScene *ws = (UIWindowScene *)scene;
+                for (UIWindow *win in ws.windows) {
+                    if (win.hidden || !win.canBecomeKeyWindow || !win.rootViewController.view) continue;
+                    if (win.isKeyWindow) {
+                        keyWin = win;
+                        break;
+                    }
+                    if (!fallbackWin) fallbackWin = win;
                 }
+                if (keyWin) break;
             }
+            UIWindow *chosen = keyWin ?: fallbackWin;
+            hostView = chosen.rootViewController.view;
         }
         if (!hostView) return;
+
+        if (gIOSWebView) {
+            [gIOSWebView stopLoading];
+            [gIOSWebView removeFromSuperview];
+            gIOSWebView = nil;
+        }
 
         WKWebViewConfiguration *cfg = [[WKWebViewConfiguration alloc] init];
         cfg.allowsInlineMediaPlayback = YES;

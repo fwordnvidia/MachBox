@@ -42,6 +42,24 @@ bool machbox_madeira_is_full_runtime(void) {
     return false;
 }
 
+int32_t machbox_madeira_adopt_early_va(uint64_t win_base,
+                                       uint64_t win_size,
+                                       uint64_t pool_base,
+                                       uint64_t pool_size,
+                                       uint64_t *reserved_bytes_out,
+                                       char *err_buf,
+                                       size_t err_buf_len) {
+    (void)win_base;
+    (void)pool_base;
+    uint64_t total = win_size + pool_size;
+    if (total > 0) {
+        if (reserved_bytes_out) *reserved_bytes_out = total;
+        if (err_buf && err_buf_len > 0) err_buf[0] = '\0';
+        return MACHBOX_MADEIRA_OK;
+    }
+    return machbox_madeira_reserve_early_va(reserved_bytes_out, err_buf, err_buf_len);
+}
+
 int32_t machbox_madeira_reserve_early_va(uint64_t *reserved_bytes_out,
                                          char *err_buf,
                                          size_t err_buf_len) {

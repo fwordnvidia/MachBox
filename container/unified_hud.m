@@ -1206,7 +1206,7 @@ NSString *const MCGameKeyboardSetVisibleNotification = @"MCGameKeyboardSetVisibl
                   gameTitle:(NSString *)gameTitle
                  workingDir:(NSString *)workingDir
                     modeStr:(NSString *)modeStr {
-    dispatch_async(dispatch_get_main_queue(), ^{
+    dispatch_block_t attachBlock = ^{
         UIWindowScene *targetScene = scene;
         if (!targetScene) {
             UIWindowScene *fallbackScene = nil;
@@ -1259,7 +1259,12 @@ NSString *const MCGameKeyboardSetVisibleNotification = @"MCGameKeyboardSetVisibl
         self.window = win;
         self.hudVC = vc;
         [self startComboMonitor];
-    });
+    };
+    if ([NSThread isMainThread]) {
+        attachBlock();
+    } else {
+        dispatch_async(dispatch_get_main_queue(), attachBlock);
+    }
 }
 
 - (void)showHUD { self.hudVC.expanded = YES; }

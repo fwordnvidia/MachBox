@@ -76,7 +76,7 @@ static void MCReserveHostEarlyVA(void) {
         gHostEarlyWinBase = a;
         gHostEarlyWinSize = winsz;
     }
-    for (vm_size_t sz = (512ULL << 20); sz >= (256ULL << 20); sz -= (16ULL << 20)) {
+    for (vm_size_t sz = (1024ULL << 20); sz >= (256ULL << 20); sz -= (16ULL << 20)) {
         a = win + winsz;
         if (vm_allocate(mach_task_self(), &a, sz, VM_FLAGS_FIXED) == KERN_SUCCESS && a == (win + winsz)) {
             vm_protect(mach_task_self(), a, sz, 0, VM_PROT_NONE);
@@ -90,6 +90,13 @@ static void MCReserveHostEarlyVA(void) {
                      "host early VA reserved win=0x%llx pool=%lluMB",
                      (unsigned long long)gHostEarlyWinBase,
                      (unsigned long long)(gHostEarlyPoolSize >> 20));
+}
+
+static void MCDisarmHostEarlyVAWithoutDealloc(void) {
+    gHostEarlyWinBase = 0;
+    gHostEarlyWinSize = 0;
+    gHostEarlyPoolBase = 0;
+    gHostEarlyPoolSize = 0;
 }
 
 static void MCReleaseHostEarlyVA(void) {
@@ -3157,7 +3164,6 @@ static void MCPopulateBootTicketInMemory(MCGameEntry *g,
     const char *home = MCBootHome().fileSystemRepresentation;
     machbox_diag_log(MB_DIAG_INFO, "BOOT", "same-PID launchX86 game=%s jit=%d",
                      g.gameId.UTF8String ?: "", (int)machbox_is_jit_enabled());
-    MCReleaseHostEarlyVA();
     if (!gMadeiraHandle) {
         char madeiraPath[2048];
         if (MCResolveMadeiraEnginePathC(home, madeiraPath, sizeof(madeiraPath))) {
@@ -3171,15 +3177,29 @@ static void MCPopulateBootTicketInMemory(MCGameEntry *g,
         }
     }
     if (gMadeiraHandle && !gMadeiraEarlyVAReserved) {
+        typedef int32_t (*adopt_fn_t)(uint64_t, uint64_t, uint64_t, uint64_t, uint64_t *, char *, size_t);
         typedef int32_t (*reserve_fn_t)(uint64_t *, char *, size_t);
+        adopt_fn_t adoptFn = (adopt_fn_t)dlsym(gMadeiraHandle, "machbox_madeira_adopt_early_va");
         reserve_fn_t reserveFn = (reserve_fn_t)dlsym(gMadeiraHandle, "machbox_madeira_reserve_early_va");
-        if (reserveFn &&
-            reserveFn(&gMadeiraEarlyVABytes, gMadeiraEarlyBootErr, sizeof(gMadeiraEarlyBootErr)) == MACHBOX_MADEIRA_OK) {
+        if (adoptFn && (gHostEarlyWinBase != 0 || gHostEarlyPoolBase != 0) &&
+            adoptFn((uint64_t)gHostEarlyWinBase, (uint64_t)gHostEarlyWinSize,
+                    (uint64_t)gHostEarlyPoolBase, (uint64_t)gHostEarlyPoolSize,
+                    &gMadeiraEarlyVABytes, gMadeiraEarlyBootErr, sizeof(gMadeiraEarlyBootErr)) == MACHBOX_MADEIRA_OK) {
+            MCDisarmHostEarlyVAWithoutDealloc();
             gMadeiraEarlyVAReserved = true;
-            machbox_diag_log(MB_DIAG_INFO, "BOOT", "Madeira VA handoff ok (%llu MB)",
+            machbox_diag_log(MB_DIAG_INFO, "BOOT", "Madeira VA zero-window adopt ok (%llu MB)",
                              (unsigned long long)(gMadeiraEarlyVABytes >> 20));
         } else {
-            machbox_diag_log(MB_DIAG_ERR, "BOOT", "Madeira VA handoff failed: %s", gMadeiraEarlyBootErr);
+            MCReleaseHostEarlyVA();
+            if (reserveFn &&
+                reserveFn(&gMadeiraEarlyVABytes, gMadeiraEarlyBootErr, sizeof(gMadeiraEarlyBootErr)) == MACHBOX_MADEIRA_OK) {
+                gMadeiraEarlyVAReserved = true;
+                machbox_diag_log(MB_DIAG_INFO, "BOOT", "Madeira VA handoff ok (%llu MB)",
+                                 (unsigned long long)(gMadeiraEarlyVABytes >> 20));
+            } else {
+                machbox_diag_log(MB_DIAG_ERR, "BOOT", "Madeira VA handoff failed: %s", gMadeiraEarlyBootErr);
+                MCReserveHostEarlyVA();
+            }
         }
     }
     if (!gMadeiraHandle) {
@@ -3188,11 +3208,34 @@ static void MCPopulateBootTicketInMemory(MCGameEntry *g,
         return;
     }
 
+    [self teardownLauncherForSamePIDLaunch:NO];
     gBootMode = BOOT_MODE_X86;
     MCRecordBlackboxWithTicket(home, MB_STAGE_02_EARLY_VA_RESERVED, &gBootTicket,
                                (uint32_t)memSt.availableMB, (uint32_t)(memSt.physicalGB * 1024.0),
                                machbox_is_jit_enabled(), "");
     MCFinishMadeiraLaunchAfterJitReady(self);
+}
+
+- (void)teardownLauncherForSamePIDLaunch:(BOOL)replacingRootVC {
+    [[MCGamepadNavigator shared] suspendForGameLaunch];
+    [[MCAotOptimizer shared] cancelAllImmediately];
+    if (self.presentedViewController) {
+        [self dismissViewControllerAnimated:NO completion:nil];
+    }
+    if ([self isFirstResponder]) {
+        [self resignFirstResponder];
+    }
+    if (replacingRootVC) {
+        [NSNotificationCenter.defaultCenter removeObserver:self];
+        for (UIGestureRecognizer *gr in self.view.gestureRecognizers) {
+            gr.enabled = NO;
+        }
+        for (UIGestureRecognizer *gr in self.collectionView.gestureRecognizers) {
+            gr.enabled = NO;
+        }
+        self.collectionView.delegate = nil;
+        self.collectionView.dataSource = nil;
+    }
 }
 
 - (void)launchArmInCurrentPIDForGame:(MCGameEntry *)g
@@ -3262,6 +3305,7 @@ static void MCPopulateBootTicketInMemory(MCGameEntry *g,
                                      ? g.manifest[@"id"]
                                      : g.gameId);
 
+    [self teardownLauncherForSamePIDLaunch:YES];
     ShimAttachGameHostWindow(hostWin, dylibPath.fileSystemRepresentation);
     if (ws) {
         [[MCThermalGuard shared] startForEngine:MB_ENGINE_ARM gameId:@(gBootTicket.game_id)];
@@ -3272,14 +3316,23 @@ static void MCPopulateBootTicketInMemory(MCGameEntry *g,
                                                   workingDir:@(gBootTicket.working_dir)
                                                      modeStr:@(gBootTicket.mode_str)];
     }
-    ShimTriggerColdBootLaunchSequence();
-    dispatch_async(dispatch_get_main_queue(), ^{
-        char fallbackArg0[] = "MacContainer";
-        char *fallbackArgv[] = { fallbackArg0, NULL };
-        int effArgc = (gHostArgc > 0 && gHostArgv) ? gHostArgc : 1;
-        char **effArgv = (gHostArgc > 0 && gHostArgv) ? gHostArgv : fallbackArgv;
-        (void)entry(effArgc, effArgv);
-    });
+    // Schedule guest entry on CFRunLoop rather than dispatch_get_main_queue() so
+    // blocking -[NSApplication run] / poll loops never starve GCD's serial main queue.
+    CFRunLoopTimerRef launchTimer = CFRunLoopTimerCreateWithHandler(
+        NULL,
+        CFAbsoluteTimeGetCurrent() + 0.02,
+        0,
+        0,
+        0,
+        ^(__unused CFRunLoopTimerRef timer) {
+            char fallbackArg0[] = "MacContainer";
+            char *fallbackArgv[] = { fallbackArg0, NULL };
+            int effArgc = (gHostArgc > 0 && gHostArgv) ? gHostArgc : 1;
+            char **effArgv = (gHostArgc > 0 && gHostArgv) ? gHostArgv : fallbackArgv;
+            (void)entry(effArgc, effArgv);
+        });
+    CFRunLoopAddTimer(CFRunLoopGetMain(), launchTimer, kCFRunLoopCommonModes);
+    CFRelease(launchTimer);
 }
 
 - (void)launchGame:(MCGameEntry *)g coldBoot:(BOOL)coldBoot {
@@ -4137,12 +4190,15 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
     self.exitMonitorTimer = nil;
     [[MCUnifiedHUDController shared] detachHUD];
     if (self.presentingViewController) {
-        [self dismissViewControllerAnimated:YES completion:nil];
+        [self dismissViewControllerAnimated:YES completion:^{
+            [[MCGamepadNavigator shared] start];
+        }];
     } else if (gMainIpadWindow) {
         MCLibraryViewController *lib = [MCLibraryViewController new];
         UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:lib];
         nav.navigationBarHidden = YES;
         gMainIpadWindow.rootViewController = nav;
+        [[MCGamepadNavigator shared] start];
     }
 }
 
@@ -4344,8 +4400,10 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
 - (void)injectTextIntoMadeira:(NSString *)text {
     if (!text.length || !gMadeiraHandle) return;
     typedef void (*text_fn_t)(const char *);
+    static void *cachedHandle = NULL;
     static text_fn_t textFn = NULL;
-    if (!textFn) {
+    if (cachedHandle != gMadeiraHandle) {
+        cachedHandle = gMadeiraHandle;
         textFn = (text_fn_t)dlsym(gMadeiraHandle, "machbox_madeira_text_event");
     }
     if (textFn) {
@@ -4356,8 +4414,10 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
 - (void)injectKeyVKIntoMadeira:(int32_t)vk down:(BOOL)down {
     if (!gMadeiraHandle) return;
     typedef void (*key_fn_t)(int32_t, bool);
+    static void *cachedHandle = NULL;
     static key_fn_t keyFn = NULL;
-    if (!keyFn) {
+    if (cachedHandle != gMadeiraHandle) {
+        cachedHandle = gMadeiraHandle;
         keyFn = (key_fn_t)dlsym(gMadeiraHandle, "machbox_madeira_key_event");
     }
     if (keyFn) {
@@ -4414,16 +4474,22 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
             [self.view.window makeKeyWindow];
         }
         BOOL ok = [self.keyboardField isFirstResponder];
+        if (forceSys && ok) {
+            [self.keyboardField resignFirstResponder];
+            [self.keyboardField reloadInputViews];
+            ok = NO;
+        }
         if (!ok) {
             [self.keyboardField resetSentinel];
             ok = [self.keyboardField becomeFirstResponder];
         }
         machbox_diag_log(ok ? MB_DIAG_INFO : MB_DIAG_WARN,
                          "KBD",
-                         "becomeFirstResponder auto=%d ok=%d win=%p key=%d uie=%d hw=%d",
+                         "becomeFirstResponder auto=%d ok=%d win=%p canKey=%d key=%d uie=%d hw=%d",
                          (int)isAuto,
                          (int)ok,
                          (__bridge void *)self.view.window,
+                         (int)(self.view.window ? self.view.window.canBecomeKeyWindow : NO),
                          (int)(self.view.window ? self.view.window.isKeyWindow : NO),
                          (int)self.keyboardField.userInteractionEnabled,
                          (int)hwAttached);

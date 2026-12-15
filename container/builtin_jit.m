@@ -42,6 +42,67 @@ static NSString *const kMCHelperDirName = @"MachBoxJITHelper.appex";
 @end
 
 #if MC_RPPAIRING_ACTIVE
+typedef struct {
+    bool loaded;
+    void *handle;
+    MadeiraRPPairing *(*new_fn)(const char *, char **);
+    uint16_t (*port_fn)(const MadeiraRPPairing *);
+    const char *(*service_name_fn)(const MadeiraRPPairing *);
+    size_t (*txt_count_fn)(const MadeiraRPPairing *);
+    const char *(*txt_key_fn)(const MadeiraRPPairing *, size_t);
+    const char *(*txt_value_fn)(const MadeiraRPPairing *, size_t);
+    int32_t (*accept_fn)(const MadeiraRPPairing *, MadeiraRPPairingPinCallback, void *,
+                         uint8_t **, size_t *, char **, char **);
+    void (*cancel_fn)(const MadeiraRPPairing *);
+    void (*free_fn)(MadeiraRPPairing *);
+    void (*bytes_free_fn)(uint8_t *, size_t);
+    void (*string_free_fn)(char *);
+} MCRPPairingAPI;
+
+static const MCRPPairingAPI *mc_rppairing_api(NSString * _Nullable * _Nullable outErr) {
+    static MCRPPairingAPI gApi;
+    static dispatch_once_t onceToken;
+    static NSString *gLoadErr = nil;
+    dispatch_once(&onceToken, ^{
+        NSString *dylibPath = [NSBundle.mainBundle.bundlePath
+            stringByAppendingPathComponent:@"Frameworks/libMadeiraRPPairing.dylib"];
+        void *h = dlopen(dylibPath.fileSystemRepresentation, RTLD_LAZY | RTLD_LOCAL);
+        if (!h) {
+            h = dlopen("@rpath/libMadeiraRPPairing.dylib", RTLD_LAZY | RTLD_LOCAL);
+        }
+        if (!h) {
+            const char *de = dlerror();
+            gLoadErr = [NSString stringWithFormat:@"dlopen libMadeiraRPPairing.dylib failed: %s", de ? de : "unknown"];
+            return;
+        }
+        gApi.handle = h;
+        gApi.new_fn = dlsym(h, "madeira_rppairing_new");
+        gApi.port_fn = dlsym(h, "madeira_rppairing_port");
+        gApi.service_name_fn = dlsym(h, "madeira_rppairing_service_name");
+        gApi.txt_count_fn = dlsym(h, "madeira_rppairing_txt_count");
+        gApi.txt_key_fn = dlsym(h, "madeira_rppairing_txt_key");
+        gApi.txt_value_fn = dlsym(h, "madeira_rppairing_txt_value");
+        gApi.accept_fn = dlsym(h, "madeira_rppairing_accept");
+        gApi.cancel_fn = dlsym(h, "madeira_rppairing_cancel");
+        gApi.free_fn = dlsym(h, "madeira_rppairing_free");
+        gApi.bytes_free_fn = dlsym(h, "madeira_rppairing_bytes_free");
+        gApi.string_free_fn = dlsym(h, "madeira_rppairing_string_free");
+        if (!gApi.new_fn || !gApi.port_fn || !gApi.service_name_fn ||
+            !gApi.txt_count_fn || !gApi.txt_key_fn || !gApi.txt_value_fn ||
+            !gApi.accept_fn || !gApi.cancel_fn || !gApi.free_fn ||
+            !gApi.bytes_free_fn || !gApi.string_free_fn) {
+            gLoadErr = @"libMadeiraRPPairing.dylib missing required symbols";
+            return;
+        }
+        gApi.loaded = true;
+    });
+    if (!gApi.loaded) {
+        if (outErr) *outErr = gLoadErr ?: @"libMadeiraRPPairing.dylib unavailable";
+        return NULL;
+    }
+    return &gApi;
+}
+
 @interface NSObject (MCBGContinuedPrivateSPI)
 - (instancetype)initWithIdentifier:(NSString *)identifier
                           title:(NSString *)title
@@ -70,7 +131,10 @@ BOOL MCBuiltinJITHelperIsEmbedded(void) {
 BOOL MCBuiltinJITOnDevicePairingSupported(void) {
 #if MC_RPPAIRING_ACTIVE
     NSOperatingSystemVersion v = NSProcessInfo.processInfo.operatingSystemVersion;
-    return v.majorVersion >= 27;
+    if (v.majorVersion < 27) return NO;
+    NSString *dylibPath = [NSBundle.mainBundle.bundlePath
+        stringByAppendingPathComponent:@"Frameworks/libMadeiraRPPairing.dylib"];
+    return [NSFileManager.defaultManager fileExistsAtPath:dylibPath];
 #else
     return NO;
 #endif
@@ -523,7 +587,10 @@ static void mc_rppairing_dns_cb(DNSServiceRef sdRef,
 static NSString * _Nullable mc_take_rppairing_string(char *cstr) {
     if (!cstr) return nil;
     NSString *s = [NSString stringWithUTF8String:cstr];
-    madeira_rppairing_string_free(cstr);
+    const MCRPPairingAPI *api = mc_rppairing_api(NULL);
+    if (api && api->string_free_fn) {
+        api->string_free_fn(cstr);
+    }
     return s;
 }
 
@@ -652,12 +719,14 @@ static NSString * _Nullable mc_take_rppairing_string(char *cstr) {
 }
 
 - (BOOL)publishPairingService:(MadeiraRPPairing *)session {
+    const MCRPPairingAPI *api = mc_rppairing_api(NULL);
+    if (!api) return NO;
     TXTRecordRef txt;
     TXTRecordCreate(&txt, 0, NULL);
-    size_t count = madeira_rppairing_txt_count(session);
+    size_t count = api->txt_count_fn(session);
     for (size_t i = 0; i < count; i++) {
-        const char *k = madeira_rppairing_txt_key(session, i);
-        const char *v = madeira_rppairing_txt_value(session, i);
+        const char *k = api->txt_key_fn(session, i);
+        const char *v = api->txt_value_fn(session, i);
         if (k && v) {
             size_t len = strlen(v);
             uint8_t ulen = (len > 255) ? 255 : (uint8_t)len;
@@ -666,12 +735,12 @@ static NSString * _Nullable mc_take_rppairing_string(char *cstr) {
     }
 
     DNSServiceRef dnsRef = NULL;
-    uint16_t netPort = htons(madeira_rppairing_port(session));
+    uint16_t netPort = htons(api->port_fn(session));
     DNSServiceErrorType err = DNSServiceRegister(
         &dnsRef,
         0,
         0,
-        madeira_rppairing_service_name(session),
+        api->service_name_fn(session),
         "_remotepairing-pairable-host._tcp",
         NULL,
         NULL,
@@ -730,8 +799,11 @@ static NSString * _Nullable mc_take_rppairing_string(char *cstr) {
                            data:(nullable NSData *)data
                      deviceName:(nullable NSString *)deviceName
                    errorMessage:(nullable NSString *)errMsg {
+    const MCRPPairingAPI *api = mc_rppairing_api(NULL);
     if (self.rpSession) {
-        madeira_rppairing_free(self.rpSession);
+        if (api && api->free_fn) {
+            api->free_fn(self.rpSession);
+        }
         self.rpSession = NULL;
     }
     [self stopPairingAdvertising];
@@ -786,7 +858,10 @@ static NSString * _Nullable mc_take_rppairing_string(char *cstr) {
         }
         return;
     }
-    madeira_rppairing_cancel(self.rpSession);
+    const MCRPPairingAPI *api = mc_rppairing_api(NULL);
+    if (api && api->cancel_fn) {
+        api->cancel_fn(self.rpSession);
+    }
     [self stopPairingAdvertising];
     if (reason.length) {
         [self emitPairingState:MCPairingStateFailed pin:nil detail:reason];
@@ -818,9 +893,18 @@ static NSString * _Nullable mc_take_rppairing_string(char *cstr) {
         return;
     }
 
+    NSString *rpLoadErr = nil;
+    const MCRPPairingAPI *api = mc_rppairing_api(&rpLoadErr);
+    if (!api) {
+        [self emitPairingState:MCPairingStateFailed
+                           pin:nil
+                        detail:rpLoadErr ?: MCLoc(@"本机配对组件不可用。", @"On-device pairing library unavailable.")];
+        return;
+    }
+
     NSString *effectiveHost = hostName.length ? hostName : @"MachBox";
     char *newErr = NULL;
-    MadeiraRPPairing *sess = madeira_rppairing_new(effectiveHost.UTF8String, &newErr);
+    MadeiraRPPairing *sess = api->new_fn(effectiveHost.UTF8String, &newErr);
     if (!sess) {
         NSString *errStr = mc_take_rppairing_string(newErr)
             ?: MCLoc(@"无法启动本机配对监听端口。", @"Failed to start on-device pairing listener.");
@@ -832,7 +916,7 @@ static NSString * _Nullable mc_take_rppairing_string(char *cstr) {
     self.rpSession = sess;
     [self requestPairingNotifications];
     if (![self publishPairingService:sess]) {
-        madeira_rppairing_free(sess);
+        api->free_fn(sess);
         self.rpSession = NULL;
         self.rpSavePeerId = nil;
         return;
@@ -867,11 +951,11 @@ static NSString * _Nullable mc_take_rppairing_string(char *cstr) {
         size_t len = 0;
         char *devC = NULL;
         char *failC = NULL;
-        int32_t status = madeira_rppairing_accept(sess, mc_rppairing_pin_cb, NULL,
-                                                  &bytes, &len, &devC, &failC);
+        int32_t status = api->accept_fn(sess, mc_rppairing_pin_cb, NULL,
+                                        &bytes, &len, &devC, &failC);
         NSData *plistData = (bytes && len > 0) ? [NSData dataWithBytes:bytes length:len] : nil;
         if (bytes) {
-            madeira_rppairing_bytes_free(bytes, len);
+            api->bytes_free_fn(bytes, len);
         }
         NSString *devName = mc_take_rppairing_string(devC);
         NSString *failStr = mc_take_rppairing_string(failC);

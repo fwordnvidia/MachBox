@@ -184,6 +184,7 @@ def main():
         "_machbox_madeira_abi_version",
         "_machbox_madeira_is_full_runtime",
         "_machbox_madeira_reserve_early_va",
+        "_machbox_madeira_adopt_early_va",
         "_machbox_madeira_launch_game",
         "_machbox_madeira_set_metal_layer",
         "_machbox_madeira_set_screen_size",

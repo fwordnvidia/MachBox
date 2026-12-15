@@ -930,7 +930,7 @@ __asm__(".text\n.p2align 2\n.private_extern _ShimContextSwitch\n_ShimContextSwit
 static ShimContext gGameContext, gUIKitContext;
 static BOOL gPolling;                           // a game polls: input is queued, not dispatched
 static NSMutableArray<NSEvent *> *gEventQueue;
-static BOOL gUIKitStarted, gUIKitOnFiber, gMacLaunchTriggered;
+static BOOL gUIKitStarted, gUIKitOnFiber, gMacLaunchTriggered, gAppStopped;
 static char gGuestImagePath[PATH_MAX];
 static NSEvent *gCurrentEvent;
 static NSUInteger gPresentationOptions;
@@ -942,6 +942,12 @@ static void ShimUIKitFiberMain(void) {
 }
 
 static void ShimStartUIKitOnFiber(void) {
+    if (gUIKitStarted || UIApplication.sharedApplication != nil) {
+        gUIKitStarted = YES;
+        gPolling = YES;
+        if (!gEventQueue) gEventQueue = [NSMutableArray new];
+        return;
+    }
     NSLog(@"SHIM game polls for events: starting UIKit on its own stack");
     gUIKitStarted = gUIKitOnFiber = gPolling = YES;
     if (!gEventQueue) gEventQueue = [NSMutableArray new];
@@ -995,7 +1001,9 @@ SHIM_RESOLVE
 - (NSWindow *)keyWindow { return gWindows.lastObject; }
 - (NSWindow *)mainWindow { return gWindows.lastObject; }
 - (void)run {
-    if (gUIKitStarted) {
+    if (gUIKitStarted || UIApplication.sharedApplication != nil) {
+        gUIKitStarted = YES;
+        gAppStopped = NO;
         if (!gMacLaunchTriggered) {
             CFRunLoopTimerRef t = CFRunLoopTimerCreateWithHandler(NULL, CFAbsoluteTimeGetCurrent(), 0, 0, 0,
                                                                   ^(__unused CFRunLoopTimerRef timer) {
@@ -1004,7 +1012,10 @@ SHIM_RESOLVE
             CFRunLoopAddTimer(CFRunLoopGetMain(), t, kCFRunLoopCommonModes);
             CFRelease(t);
         }
-        for (;;) CFRunLoopRun();  // UIKit already up (game polled first or container host)
+        while (!gAppStopped) {  // UIKit already up (game polled first or container host)
+            CFRunLoopRunInMode(kCFRunLoopDefaultMode, 0.25, false);
+        }
+        return;
     }
     NSLog(@"SHIM -[NSApplication run] -> UIApplicationMain");
     UIApplicationMain(*_NSGetArgc(), *_NSGetArgv(), @"UIApplication", @"ShimAppDelegate");  // Info.plist NSPrincipalClass is the Mac app class
@@ -1013,7 +1024,11 @@ SHIM_RESOLVE
 - (NSUInteger)presentationOptions { return gPresentationOptions; }
 - (void)setPresentationOptions:(NSUInteger)o { gPresentationOptions = o; }
 - (BOOL)isActive { return YES; }
-- (void)stop:(id)sender {}
+- (void)stop:(id)sender {
+    (void)sender;
+    gAppStopped = YES;
+    CFRunLoopStop(CFRunLoopGetMain());
+}
 - (void)updateWindows {}
 - (NSEvent *)currentEvent { return gCurrentEvent; }
 - (void)postEvent:(NSEvent *)e atStart:(BOOL)atStart {
@@ -1659,6 +1674,11 @@ __attribute__((visibility("default")))
 void ShimAttachGameHostWindow(UIWindow *window, const char *guestImagePath) {
     ShimSetGuestImagePath(guestImagePath);
     gMacLaunchTriggered = NO;
+    gAppStopped = NO;
+    gPolling = NO;
+    if (window.rootViewController.presentedViewController) {
+        [window.rootViewController dismissViewControllerAnimated:NO completion:nil];
+    }
     gRootVC = [ShimViewController new];
     gRootVC.view.backgroundColor = UIColor.blackColor;
     window.rootViewController = gRootVC;

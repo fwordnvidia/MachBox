@@ -609,6 +609,65 @@ bool machbox_madeira_is_full_runtime(void) {
     return true;
 }
 
+static bool mc_verify_prot_none_range(vm_address_t start, vm_size_t len) {
+    if (start == 0 || len == 0) return false;
+    vm_address_t cur = start;
+    vm_address_t end = start + len;
+    if (end < start) return false;
+    while (cur < end) {
+        vm_address_t raddr = cur;
+        vm_size_t rsize = 0;
+        vm_region_basic_info_data_64_t info;
+        mach_msg_type_number_t cnt = VM_REGION_BASIC_INFO_COUNT_64;
+        mach_port_t obj = MACH_PORT_NULL;
+        kern_return_t kr = vm_region_64(mach_task_self(), &raddr, &rsize,
+                                        VM_REGION_BASIC_INFO_64, (vm_region_info_t)&info, &cnt, &obj);
+        if (obj != MACH_PORT_NULL) {
+            mach_port_deallocate(mach_task_self(), obj);
+        }
+        if (kr != KERN_SUCCESS || raddr > cur || rsize == 0) {
+            return false;
+        }
+        if (info.protection != VM_PROT_NONE) {
+            return false;
+        }
+        vm_address_t next = raddr + rsize;
+        if (next <= cur) return false;
+        cur = next;
+    }
+    return true;
+}
+
+int32_t machbox_madeira_adopt_early_va(uint64_t win_base,
+                                       uint64_t win_size,
+                                       uint64_t pool_base,
+                                       uint64_t pool_size,
+                                       uint64_t *reserved_bytes_out,
+                                       char *err_buf,
+                                       size_t err_buf_len) {
+    const uint64_t expectedWinBase = 0x140000000ULL;
+    const uint64_t expectedWinSize = 0x8000000ULL;
+    const uint64_t expectedPoolBase = expectedWinBase + expectedWinSize;
+
+    if (madeira_early_window_base == 0 &&
+        win_base == expectedWinBase &&
+        win_size == expectedWinSize &&
+        mc_verify_prot_none_range((vm_address_t)win_base, (vm_size_t)win_size)) {
+        madeira_early_window_base = (unsigned long)win_base;
+        madeira_early_window_size = (unsigned long)win_size;
+    }
+    if (madeira_early_pool_base == 0 &&
+        pool_base == expectedPoolBase &&
+        pool_size >= (256ULL << 20) &&
+        mc_verify_prot_none_range((vm_address_t)pool_base, (vm_size_t)pool_size)) {
+        madeira_early_pool_base = (unsigned long)pool_base;
+        madeira_early_pool_size = (unsigned long)pool_size;
+        g_early_pool_released = false;
+    }
+
+    return machbox_madeira_reserve_early_va(reserved_bytes_out, err_buf, err_buf_len);
+}
+
 int32_t machbox_madeira_reserve_early_va(uint64_t *reserved_bytes_out,
                                          char *err_buf,
                                          size_t err_buf_len) {

@@ -508,7 +508,6 @@ def main():
         os.path.join(CONTAINER_DIR, "selfsign.c"),
         cxx_alloc_o,
         machbox_core_lib,
-        *([rppairing_dylib] if rppairing_dylib else []),
         "-Wl,-export_dynamic",
         "-Wl,-rpath,@executable_path/Frameworks",
         "-lc++",
