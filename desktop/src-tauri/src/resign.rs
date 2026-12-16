@@ -446,21 +446,31 @@ pub fn inspect_ipa_resign_targets(ipa_path: &Path) -> Result<IpaInventory, Strin
 
         let mut frameworks_dylibs = Vec::new();
         let mut frameworks_bundles = Vec::new();
-        let fw_dir = app_dir.join("Frameworks");
-        if fw_dir.is_dir() {
-            for ent in WalkDir::new(&fw_dir).max_depth(2).into_iter().flatten() {
+        for sub_root_name in ["Frameworks", "PlugIns"] {
+            let sub_dir = app_dir.join(sub_root_name);
+            if !sub_dir.is_dir() {
+                continue;
+            }
+            for ent in WalkDir::new(&sub_dir).into_iter().flatten() {
                 let p = ent.path();
+                if p == sub_dir {
+                    continue;
+                }
                 let rel = p
-                    .strip_prefix(&fw_dir)
+                    .strip_prefix(&app_dir)
+                    .map(|r| r.to_string_lossy().replace('\\', "/"))
+                    .unwrap_or_default();
+                let fw_rel = p
+                    .strip_prefix(&sub_dir)
                     .map(|r| r.to_string_lossy().replace('\\', "/"))
                     .unwrap_or_default();
                 if rel.is_empty() {
                     continue;
                 }
                 if p.is_file() && rel.ends_with(".dylib") {
-                    frameworks_dylibs.push(rel);
-                } else if p.is_dir() && rel.ends_with(".framework") {
-                    frameworks_bundles.push(rel);
+                    frameworks_dylibs.push(if sub_root_name == "Frameworks" { fw_rel } else { rel });
+                } else if p.is_dir() && (rel.ends_with(".framework") || rel.ends_with(".appex")) {
+                    frameworks_bundles.push(if sub_root_name == "Frameworks" { fw_rel } else { rel });
                 }
             }
         }
@@ -572,32 +582,39 @@ where
         let ent_path = tmp_dir.join("main_entitlements.plist");
         let main_entitlements_preserved = build_preserved_entitlements(profile_path, &ent_path);
 
-        // 1. Dynamically discover & sign all inner Frameworks/*.dylib and *.framework FIRST (entitlements = None)
-        let fw_dir = app_dir.join("Frameworks");
+        // 1. Dynamically discover & sign all nested Frameworks/*.dylib, *.framework, and PlugIns/*.appex
+        //    strictly inside-out (deepest nested dylibs/frameworks -> appex plugins -> outer .app)
+        //    with entitlements = None for all inner targets.
         let mut dylibs = Vec::new();
         let mut fw_bundles = Vec::new();
-        if fw_dir.is_dir() {
-            for ent in WalkDir::new(&fw_dir).max_depth(2).into_iter().flatten() {
+        let mut appex_bundles = Vec::new();
+        for sub_name in ["Frameworks", "PlugIns"] {
+            let sub_dir = app_dir.join(sub_name);
+            if !sub_dir.is_dir() {
+                continue;
+            }
+            for ent in WalkDir::new(&sub_dir).into_iter().flatten() {
                 let p = ent.path();
-                if p.is_dir()
-                    && p.extension()
-                        .and_then(|s| s.to_str())
-                        .map(|s| s.eq_ignore_ascii_case("framework"))
-                        .unwrap_or(false)
-                {
-                    fw_bundles.push(p.to_path_buf());
-                } else if p.is_file()
-                    && p.extension()
-                        .and_then(|s| s.to_str())
-                        .map(|s| s.eq_ignore_ascii_case("dylib"))
-                        .unwrap_or(false)
-                {
+                if p == sub_dir {
+                    continue;
+                }
+                let ext = p
+                    .extension()
+                    .and_then(|s| s.to_str())
+                    .map(|s| s.to_ascii_lowercase())
+                    .unwrap_or_default();
+                if p.is_file() && ext == "dylib" {
                     dylibs.push(p.to_path_buf());
+                } else if p.is_dir() && ext == "framework" {
+                    fw_bundles.push(p.to_path_buf());
+                } else if p.is_dir() && ext == "appex" {
+                    appex_bundles.push(p.to_path_buf());
                 }
             }
         }
-        dylibs.sort();
-        fw_bundles.sort();
+        dylibs.sort_by(|a, b| b.components().count().cmp(&a.components().count()).then_with(|| a.cmp(b)));
+        fw_bundles.sort_by(|a, b| b.components().count().cmp(&a.components().count()).then_with(|| a.cmp(b)));
+        appex_bundles.sort_by(|a, b| b.components().count().cmp(&a.components().count()).then_with(|| a.cmp(b)));
 
         let mut signed_inner_dylibs = Vec::new();
         for dl in &dylibs {
@@ -608,7 +625,7 @@ where
         }
 
         let mut signed_inner_frameworks = Vec::new();
-        for fb in &fw_bundles {
+        for fb in fw_bundles.iter().chain(appex_bundles.iter()) {
             signer(fb, false, None)?;
             if let Ok(rel) = fb.strip_prefix(&app_dir) {
                 signed_inner_frameworks.push(rel.to_string_lossy().replace('\\', "/"));
@@ -652,8 +669,16 @@ where
             }
             entries.sort_by(|a, b| a.0.cmp(&b.0));
             for (rel, path) in entries {
+                let mut file_opts = opts;
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    if let Ok(meta) = fs::metadata(&path) {
+                        file_opts = file_opts.unix_permissions(meta.permissions().mode());
+                    }
+                }
                 let data = fs::read(&path).map_err(|e| e.to_string())?;
-                zw.start_file(rel, opts).map_err(|e| e.to_string())?;
+                zw.start_file(rel, file_opts).map_err(|e| e.to_string())?;
                 zw.write_all(&data).map_err(|e| e.to_string())?;
             }
             zw.finish().map_err(|e| e.to_string())?;
@@ -878,6 +903,12 @@ mod tests {
                     .unwrap();
                 zw.write_all(b"DYLIB").unwrap();
             }
+            zw.start_file("Payload/MacContainer.app/PlugIns/MachBoxJITHelper.appex/MachBoxJITHelper", opts)
+                .unwrap();
+            zw.write_all(b"APPEX").unwrap();
+            zw.start_file("Payload/MacContainer.app/PlugIns/MachBoxJITHelper.appex/Frameworks/libHelperNested.dylib", opts)
+                .unwrap();
+            zw.write_all(b"NESTED_DYLIB").unwrap();
             zw.finish().unwrap();
         }
 
@@ -889,24 +920,45 @@ mod tests {
         })
         .unwrap();
 
-        assert!(rep.signed_inner_dylibs.len() >= 21);
+        assert!(rep.signed_inner_dylibs.len() >= 23);
+        assert!(rep
+            .signed_inner_dylibs
+            .contains(&"PlugIns/MachBoxJITHelper.appex/Frameworks/libHelperNested.dylib".to_string()));
+        assert!(rep
+            .signed_inner_frameworks
+            .contains(&"PlugIns/MachBoxJITHelper.appex".to_string()));
         assert!(rep.main_entitlements_preserved.iter().any(|k| k == "com.apple.developer.kernel.increased-memory-limit"));
         assert!(rep.preserved_licenses.contains(&"LICENSE-MACHBOX-EXCEPTIONS.md".to_string()));
         assert!(rep.preserved_url_schemes.contains(&"machbox".to_string()));
 
         let calls = log.borrow();
-        // Inner dylibs must NEVER receive main-app entitlements, and main app is signed LAST with entitlements
+        // Nested dylib inside appex MUST be signed BEFORE the appex itself
+        let nested_pos = calls.iter().position(|(n, _, _)| n == "libHelperNested.dylib").unwrap();
+        let appex_pos = calls.iter().position(|(n, _, _)| n == "MachBoxJITHelper.appex").unwrap();
+        assert!(nested_pos < appex_pos);
+        // Inner dylibs/plugins must NEVER receive main-app entitlements, and main app is signed LAST with entitlements
         assert!(calls.iter().filter(|(_, is_main, _)| !*is_main).all(|(_, _, has_ent)| !*has_ent));
         let last = calls.last().unwrap();
         assert_eq!(last.1, true);
         assert_eq!(last.2, true);
 
-        // Verify output IPA kept LICENSES/
+        // Verify output IPA kept LICENSES/ and nested targets
         let inv = inspect_ipa_resign_targets(&dst_ipa).unwrap();
-        assert!(inv.frameworks_dylibs.len() >= 21);
+        assert!(inv.frameworks_dylibs.len() >= 23);
+        assert!(inv.frameworks_bundles.contains(&"PlugIns/MachBoxJITHelper.appex".to_string()));
         assert!(inv.license_files.contains(&"LICENSE-MACHBOX-EXCEPTIONS.md".to_string()));
 
         let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn desktop_package_versions_match_0_4_0() {
+        let ver = fs::read_to_string("../../VERSION").unwrap();
+        let pkg: Value = serde_json::from_str(&fs::read_to_string("../package.json").unwrap()).unwrap();
+        let tauri_cfg: Value = serde_json::from_str(&fs::read_to_string("tauri.conf.json").unwrap()).unwrap();
+        assert_eq!(ver.trim(), "0.4.0");
+        assert_eq!(pkg["version"], "0.4.0");
+        assert_eq!(tauri_cfg["version"], "0.4.0");
     }
 
     #[test]

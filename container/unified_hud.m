@@ -3182,6 +3182,38 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
     });
 }
 
+- (void)positionBuiltinKeyboardAvoidingCapsule {
+    if (!self.builtinKbdView || self.builtinKbdView.hidden) return;
+    [self.view layoutIfNeeded];
+    [self.builtinKbdView clampToSuperviewSafeArea];
+    if (!self.unifiedCapsuleView || self.unifiedCapsuleView.hidden) return;
+
+    CGRect capFrame = [self.unifiedCapsuleView convertRect:self.unifiedCapsuleView.bounds toView:self.view];
+    CGRect kbdFrame = self.builtinKbdView.frame;
+    CGRect expandedCap = CGRectInset(capFrame, -6.0, -6.0);
+    if (!CGRectIntersectsRect(kbdFrame, expandedCap)) return;
+
+    CGRect safe = self.view.safeAreaLayoutGuide.layoutFrame;
+    if (safe.size.width <= 0.0 || safe.size.height <= 0.0) safe = self.view.bounds;
+    CGFloat minY = CGRectGetMinY(safe) + 4.0;
+    CGFloat maxY = MAX(minY, CGRectGetMaxY(safe) - kbdFrame.size.height - 4.0);
+    CGFloat belowY = CGRectGetMaxY(capFrame) + 8.0;
+    CGFloat aboveY = CGRectGetMinY(capFrame) - kbdFrame.size.height - 8.0;
+    CGFloat targetY = kbdFrame.origin.y;
+    if (belowY <= maxY) {
+        targetY = belowY;
+    } else if (aboveY >= minY) {
+        targetY = aboveY;
+    } else {
+        targetY = maxY;
+    }
+    CGFloat dy = targetY - kbdFrame.origin.y;
+    if (fabs(dy) > 0.5) {
+        self.builtinKbdView.transform = CGAffineTransformTranslate(self.builtinKbdView.transform, 0.0, dy);
+        [self.builtinKbdView clampToSuperviewSafeArea];
+    }
+}
+
 - (void)onBuiltinKeyboardSetVisibleNotification:(NSNotification *)n {
     NSDictionary *info = n.userInfo;
     BOOL visible = [info[@"visible"] boolValue];
@@ -3196,8 +3228,7 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
             [self.view bringSubviewToFront:self.backdropView];
             [self.view bringSubviewToFront:self.panelView];
             [self.view bringSubviewToFront:self.toastLabel];
-            [self.view layoutIfNeeded];
-            [self.builtinKbdView clampToSuperviewSafeArea];
+            [self positionBuiltinKeyboardAvoidingCapsule];
         }
         machbox_diag_log(MB_DIAG_INFO, "KBD", "builtinKbd visible=%d reason=%s", (int)visible, reason.UTF8String ?: "");
     });
@@ -3213,8 +3244,10 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
     }
     if (self.engineKind != MB_ENGINE_X86_MADEIRA) {
         self.builtinKbdView.hidden = NO;
+        self.builtinKbdView.transform = CGAffineTransformIdentity;
         [self.view bringSubviewToFront:self.builtinKbdView];
         [self.view bringSubviewToFront:self.unifiedCapsuleView];
+        [self positionBuiltinKeyboardAvoidingCapsule];
         return;
     }
     [NSNotificationCenter.defaultCenter postNotificationName:MCGameKeyboardToggleNotification object:nil];
@@ -3231,8 +3264,10 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
         }
         if (self.engineKind != MB_ENGINE_X86_MADEIRA) {
             self.builtinKbdView.hidden = NO;
+            self.builtinKbdView.transform = CGAffineTransformIdentity;
             [self.view bringSubviewToFront:self.builtinKbdView];
             [self.view bringSubviewToFront:self.unifiedCapsuleView];
+            [self positionBuiltinKeyboardAvoidingCapsule];
             return;
         }
         [NSNotificationCenter.defaultCenter postNotificationName:MCGameKeyboardToggleNotification object:nil];
