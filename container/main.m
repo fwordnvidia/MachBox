@@ -3192,13 +3192,68 @@ static dispatch_queue_t mc_library_scan_queue(void) {
 #pragma mark - Resign & Launch
 
 - (void)resignGame:(MCGameEntry *)g force:(BOOL)force completion:(void (^)(BOOL ok))done {
-    if ([[g.manifest[@"execution_mode"] description] isEqualToString:@"bb_native"]) {
-        [self showAlert:MCLoc(@"需要同团队预签动态库", @"Pre-Signed Dylibs Required")
-                message:[NSString stringWithFormat:
-                    MCLoc(@"为避免对 294 MB librecomp.dylib 端侧重签触发高内存 OOM，请先在 Mac 端运行 tools/presign_bb_runner.sh（mc_sign_mac），使用团队证书 (%@) 预签 libBloodborneEngine.dylib 与 librecomp.dylib 后放入 Documents/Runners/Bloodborne/。",
-                          @"To avoid an on-device OOM spike on 294 MB librecomp.dylib, run tools/presign_bb_runner.sh (mc_sign_mac) on Mac with team %@ to pre-sign libBloodborneEngine.dylib and librecomp.dylib before placing them in Documents/Runners/Bloodborne/."),
-                    self.hostTeam.length ? self.hostTeam : @"TEAM"]];
-        if (done) done(NO);
+    BOOL isBB = [[g.manifest[@"execution_mode"] description] isEqualToString:@"bb_native"];
+    if (isBB) {
+        NSString *bbEnginePath = [g.manifest[@"bb_engine_dylib"] isKindOfClass:NSString.class]
+            ? g.manifest[@"bb_engine_dylib"]
+            : [MCBootHome() stringByAppendingPathComponent:@"Documents/Runners/Bloodborne/libBloodborneEngine.dylib"];
+        NSString *bbRecompPath = [g.manifest[@"bb_recomp_dylib"] isKindOfClass:NSString.class]
+            ? g.manifest[@"bb_recomp_dylib"]
+            : [MCBootHome() stringByAppendingPathComponent:@"Documents/Runners/Bloodborne/librecomp.dylib"];
+        SecKeyRef tmpKey = NULL;
+        CFArrayRef tmpChain = NULL;
+        char certTeam[64] = "", certCn[256] = "";
+        BOOL hasCert = [MCOnDevicePackager ensureIdentityLoadedFromAppSupport:MCAppSupportDir()
+                                                                      outKey:&tmpKey
+                                                                    outChain:&tmpChain
+                                                                     outTeam:certTeam
+                                                                    teamSize:sizeof(certTeam)
+                                                                       outCN:certCn
+                                                                      cnSize:sizeof(certCn)];
+        if (tmpKey) CFRelease(tmpKey);
+        if (tmpChain) CFRelease(tmpChain);
+        if (!hasCert) {
+            [self showAlert:MCLoc(@"需要同团队预签动态库", @"Pre-Signed Dylibs Required")
+                    message:[NSString stringWithFormat:
+                        MCLoc(@"未检测到 .p12 证书。请先导入 .p12 进行流式端侧重签，或在 Mac 端运行 tools/presign_bb_runner.sh（mc_sign_mac），使用团队证书 (%@) 预签 libBloodborneEngine.dylib 与 librecomp.dylib 后放入 Documents/Runners/Bloodborne/。",
+                              @"No .p12 certificate imported. Import a .p12 for streaming on-device re-signing, or run tools/presign_bb_runner.sh (mc_sign_mac) on Mac with team %@ to pre-sign libBloodborneEngine.dylib and librecomp.dylib before placing them in Documents/Runners/Bloodborne/."),
+                        self.hostTeam.length ? self.hostTeam : @"TEAM"]];
+            if (done) done(NO);
+            return;
+        }
+        UIAlertController *busy = [UIAlertController alertControllerWithTitle:MCLoc(@"正在流式重签 Runner...", @"Streaming Runner Re-sign...")
+                                                                      message:MCLoc(@"正在低内存流式签名 libBloodborneEngine / librecomp（需要 >= 350 MiB 可用空间）",
+                                                                                    @"Streaming Mach-O signature (< 16 MiB RAM, requires >= 350 MiB free disk)")
+                                                               preferredStyle:UIAlertControllerStyleAlert];
+        [self presentViewController:busy animated:YES completion:^{
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                int count = 0;
+                char why[512] = "";
+                int rc = mc_resign_bb_runners(bbEnginePath.fileSystemRepresentation,
+                                              bbRecompPath.fileSystemRepresentation,
+                                              MCAppSupportDir().fileSystemRepresentation,
+                                              self.hostTeam ? self.hostTeam.UTF8String : NULL,
+                                              self.hostAppId ? self.hostAppId.UTF8String : NULL,
+                                              force ? 1 : 0,
+                                              &count, why, sizeof why);
+                NSString *whyStr = rc != 0 ? @(why) : @"";
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [busy dismissViewControllerAnimated:YES completion:^{
+                        [self reloadLibrary];
+                        if (rc != 0) {
+                            [self showAlert:MCLoc(@"Runner 流式自签失败", @"Runner Streaming Sign Failed") message:whyStr];
+                            if (done) done(NO);
+                        } else {
+                            if (!done) {
+                                [self showAlert:MCLoc(@"签名完成", @"Signing Complete")
+                                        message:[NSString stringWithFormat:MCLoc(@"已流式重签 %d 个 Bloodborne Runner 模块", @"Streaming re-signed %d Bloodborne runner binary(ies)"), count]];
+                            }
+                            if (done) done(YES);
+                        }
+                    }];
+                });
+            });
+        }];
         return;
     }
     UIAlertController *busy = [UIAlertController alertControllerWithTitle:MCLoc(@"正在端侧重签...", @"Re-signing Mach-O...")
@@ -3715,10 +3770,28 @@ static void MCPopulateBootTicketInMemory(MCGameEntry *g,
         BOOL teamMatch = (!self.hostTeam.length) ||
             (engOk && recOk && [self.hostTeam isEqualToString:engTeamStr] && [self.hostTeam isEqualToString:recTeamStr]);
         if (!teamMatch) {
+            SecKeyRef tmpKey = NULL;
+            CFArrayRef tmpChain = NULL;
+            char certTeam[64] = "", certCn[256] = "";
+            BOOL hasCert = [MCOnDevicePackager ensureIdentityLoadedFromAppSupport:MCAppSupportDir()
+                                                                          outKey:&tmpKey
+                                                                        outChain:&tmpChain
+                                                                         outTeam:certTeam
+                                                                        teamSize:sizeof(certTeam)
+                                                                           outCN:certCn
+                                                                          cnSize:sizeof(certCn)];
+            if (tmpKey) CFRelease(tmpKey);
+            if (tmpChain) CFRelease(tmpChain);
+            if (hasCert) {
+                [self resignGame:g force:NO completion:^(BOOL ok) {
+                    if (ok) syncThenLaunch();
+                }];
+                return;
+            }
             [self showAlert:MCLoc(@"需要同团队预签动态库", @"Pre-Signed Dylibs Required")
                     message:[NSString stringWithFormat:
-                        MCLoc(@"为避免对 294 MB librecomp.dylib 端侧重签触发高内存 OOM，请先在 Mac 端运行 tools/presign_bb_runner.sh（mc_sign_mac），使用团队证书 (%@) 预签 libBloodborneEngine.dylib (%@) 与 librecomp.dylib (%@) 后放入 Documents/Runners/Bloodborne/。",
-                              @"To avoid an on-device OOM spike on 294 MB librecomp.dylib, run tools/presign_bb_runner.sh (mc_sign_mac) on Mac with team %@ to pre-sign libBloodborneEngine.dylib (%@) and librecomp.dylib (%@) before placing them in Documents/Runners/Bloodborne/."),
+                        MCLoc(@"未检测到 .p12 证书。请先导入 .p12 进行流式端侧重签，或在 Mac 端运行 tools/presign_bb_runner.sh（mc_sign_mac），使用团队证书 (%@) 预签 libBloodborneEngine.dylib (%@) 与 librecomp.dylib (%@) 后放入 Documents/Runners/Bloodborne/。",
+                              @"No .p12 certificate imported. Import a .p12 for streaming on-device re-signing, or run tools/presign_bb_runner.sh (mc_sign_mac) on Mac with team %@ to pre-sign libBloodborneEngine.dylib (%@) and librecomp.dylib (%@) before placing them in Documents/Runners/Bloodborne/."),
                         self.hostTeam, engTeamStr, recTeamStr]];
             return;
         }

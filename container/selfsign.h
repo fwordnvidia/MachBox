@@ -82,6 +82,18 @@ int mc_resign_game_dir(const char *game_dir,
                        int *signed_count_out,
                        char *why, size_t why_n);
 
+// Streaming on-device resign for external Bloodborne runner dylibs (libBloodborneEngine.dylib + librecomp.dylib).
+// Verifies >= 350 MiB free disk space on parent directory before atomic streaming resign.
+// Returns 0 on success, -1 on error (with reason in why).
+int mc_resign_bb_runners(const char *engine_path,
+                         const char *recomp_path,
+                         const char *app_support_dir,
+                         const char *host_team,
+                         const char *host_appid,
+                         int force,
+                         int *signed_count_out,
+                         char *why, size_t why_n);
+
 #ifdef __cplusplus
 }
 #endif

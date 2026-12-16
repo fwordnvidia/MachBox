@@ -7,11 +7,13 @@
 #include <dirent.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <strings.h>
 #include <sys/stat.h>
+#include <sys/statvfs.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -131,6 +133,51 @@ static void be32(uint8_t *p, uint32_t v) {
 static void be64(uint8_t *p, uint64_t v) {
     be32(p, (uint32_t)(v >> 32));
     be32(p + 4, (uint32_t)v);
+}
+
+static int pread_full(int fd, void *buf, size_t n, off_t off) {
+    uint8_t *dst = (uint8_t *)buf;
+    size_t got = 0;
+    while (got < n) {
+        ssize_t r = pread(fd, dst + got, n - got, off + (off_t)got);
+        if (r < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (r == 0) return -1;
+        got += (size_t)r;
+    }
+    return 0;
+}
+
+static int write_full_fd(int fd, const void *buf, size_t n) {
+    const uint8_t *src = (const uint8_t *)buf;
+    size_t sent = 0;
+    while (sent < n) {
+        ssize_t w = write(fd, src + sent, n - sent);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (w == 0) return -1;
+        sent += (size_t)w;
+    }
+    return 0;
+}
+
+static int pwrite_full_fd(int fd, const void *buf, size_t n, off_t off) {
+    const uint8_t *src = (const uint8_t *)buf;
+    size_t sent = 0;
+    while (sent < n) {
+        ssize_t w = pwrite(fd, src + sent, n - sent, off + (off_t)sent);
+        if (w < 0) {
+            if (errno == EINTR) continue;
+            return -1;
+        }
+        if (w == 0) return -1;
+        sent += (size_t)w;
+    }
+    return 0;
 }
 
 static uint32_t rd32be(const uint8_t *p) {
@@ -334,14 +381,14 @@ static int build_ents(const char *appid, const char *team, mc_buf *xml, mc_buf *
     return r ? -1 : 0;
 }
 
-static int build_cd(const uint8_t *code, uint32_t limit,
-                    const char *ident, const char *team,
-                    uint32_t cd_flags,
-                    const uint8_t req_hash[32],
-                    const uint8_t *ent_hash, const uint8_t *ent_der_hash,
-                    uint64_t exec_base, uint64_t exec_limit, uint64_t exec_flags,
-                    mc_buf *cd) {
-    uint32_t nslots = (limit + CS_PAGE - 1) >> CS_PAGE_SHIFT;
+static int build_cd_from_hashes(uint32_t limit,
+                                const uint8_t *page_hashes, uint32_t nslots,
+                                const char *ident, const char *team,
+                                uint32_t cd_flags,
+                                const uint8_t req_hash[32],
+                                const uint8_t *ent_hash, const uint8_t *ent_der_hash,
+                                uint64_t exec_base, uint64_t exec_limit, uint64_t exec_flags,
+                                mc_buf *cd) {
     uint32_t nspecial = (ent_hash && ent_der_hash) ? 7 : 2;
     size_t hdr = 88;
     size_t ident_n = strlen(ident) + 1;
@@ -380,10 +427,8 @@ static int build_cd(const uint8_t *code, uint32_t limit,
         memcpy(h + hash_off - 5 * 32, ent_hash, 32);
         memcpy(h + hash_off - 7 * 32, ent_der_hash, 32);
     }
-    for (uint32_t i = 0; i < nslots; i++) {
-        uint32_t off = i << CS_PAGE_SHIFT;
-        uint32_t len = limit - off < CS_PAGE ? limit - off : CS_PAGE;
-        CC_SHA256(code + off, len, h + hash_off + (size_t)i * 32);
+    if (nslots > 0) {
+        memcpy(h + hash_off, page_hashes, (size_t)nslots * 32);
     }
     return 0;
 }
@@ -1260,11 +1305,19 @@ int mc_resign_macho_file(const char *path,
                          char *why, size_t why_n) {
 #define FAIL(...) do { \
     if (why && why_n) snprintf(why, why_n, __VA_ARGS__); \
-    free(in); free(code); free(cd.p); free(cms.p); free(req.p); free(sb.p); free(ex.p); free(ed.p); \
+    if (in_fd >= 0) close(in_fd); \
+    if (out_fd >= 0) close(out_fd); \
+    if (tmp_created) unlink(tmp); \
+    free(cmds); free(hdr_buf); free(page_hashes); free(io_buf); \
+    free(cd.p); free(cms.p); free(req.p); free(sb.p); free(ex.p); free(ed.p); \
     return -1; \
 } while (0)
 
-    uint8_t *in = NULL, *code = NULL;
+    static atomic_uint_fast64_t s_sign_seq = 0;
+    int in_fd = -1, out_fd = -1;
+    int tmp_created = 0;
+    char tmp[1280] = "";
+    uint8_t *cmds = NULL, *hdr_buf = NULL, *page_hashes = NULL, *io_buf = NULL;
     mc_buf cd = {0}, cms = {0}, req = {0}, sb = {0}, ex = {0}, ed = {0};
     if (why && why_n) why[0] = 0;
     int is_adhoc = 0;
@@ -1276,19 +1329,32 @@ int mc_resign_macho_file(const char *path,
 #endif
     if (!path || (!is_adhoc && (!key || !chain || CFArrayGetCount(chain) < 1))) FAIL("Invalid signing arguments");
 
-    size_t n = 0;
-    in = slurp_file(path, &n);
-    if (!in || n < sizeof(struct mc_mach_header_64)) FAIL("Cannot read Mach-O %s", path);
+    in_fd = open(path, O_RDONLY);
+    if (in_fd < 0) FAIL("Cannot open Mach-O %s (%s)", path, strerror(errno));
+    struct stat st_in;
+    if (fstat(in_fd, &st_in) != 0 || !S_ISREG(st_in.st_mode) || st_in.st_size < (off_t)sizeof(struct mc_mach_header_64)) {
+        FAIL("Cannot read Mach-O %s", path);
+    }
+    uint64_t n = (uint64_t)st_in.st_size;
 
     struct mc_mach_header_64 mh_val;
-    memcpy(&mh_val, in, sizeof mh_val);
+    if (pread_full(in_fd, &mh_val, sizeof mh_val, 0) != 0) FAIL("Cannot read Mach-O header %s", path);
     const struct mc_mach_header_64 *mh = &mh_val;
     if (mh->magic != MC_MH_MAGIC_64 || mh->cputype != MC_CPU_TYPE_ARM64) {
         FAIL("Not a thin arm64 Mach-O");
     }
-    if ((uint64_t)mh->sizeofcmds > (uint64_t)(n - sizeof *mh)) FAIL("Truncated Mach-O load commands");
+    if (mh->sizeofcmds == 0 || mh->sizeofcmds > (64u * 1024u * 1024u) ||
+        (uint64_t)mh->sizeofcmds > n - sizeof *mh) {
+        FAIL("Truncated Mach-O load commands");
+    }
 
-    const uint8_t *lc = in + sizeof *mh;
+    cmds = malloc(mh->sizeofcmds);
+    if (!cmds) FAIL("Out of memory");
+    if (pread_full(in_fd, cmds, mh->sizeofcmds, (off_t)sizeof *mh) != 0) {
+        FAIL("Cannot read Mach-O load commands %s", path);
+    }
+
+    const uint8_t *lc = cmds;
     const uint8_t *lc_end = lc + mh->sizeofcmds;
     ptrdiff_t sig_off_in_hdr = -1;
     ptrdiff_t le_off_in_hdr = -1;
@@ -1301,7 +1367,7 @@ int mc_resign_macho_file(const char *path,
         memcpy(&c, lc, sizeof c);
         if (c.cmdsize < 8 || (c.cmdsize % 4u) != 0 || c.cmdsize > (size_t)(lc_end - lc)) FAIL("Bad load command size");
         if (c.cmd == MC_LC_CODE_SIGNATURE && c.cmdsize >= sizeof(struct mc_linkedit_data_command)) {
-            sig_off_in_hdr = lc - in;
+            sig_off_in_hdr = (ptrdiff_t)sizeof *mh + (lc - cmds);
             struct mc_linkedit_data_command sc;
             memcpy(&sc, lc, sizeof sc);
             existing_limit = sc.dataoff;
@@ -1310,7 +1376,7 @@ int mc_resign_macho_file(const char *path,
             struct mc_segment_command_64 s;
             memcpy(&s, lc, sizeof s);
             if (strncmp(s.segname, "__LINKEDIT", 16) == 0) {
-                le_off_in_hdr = lc - in;
+                le_off_in_hdr = (ptrdiff_t)sizeof *mh + (lc - cmds);
                 le_fileoff = s.fileoff;
             } else if (strncmp(s.segname, "__TEXT", 16) == 0) {
                 text_off = s.fileoff;
@@ -1330,6 +1396,8 @@ int mc_resign_macho_file(const char *path,
         }
         lc += c.cmdsize;
     }
+    free(cmds);
+    cmds = NULL;
     if (le_off_in_hdr < 0) FAIL("Missing __LINKEDIT segment");
 
     if ((!ident || !ident[0]) && appid && appid[0]) {
@@ -1340,25 +1408,29 @@ int mc_resign_macho_file(const char *path,
     char ident_buf[512] = "";
     if (!ident || !ident[0]) {
         if (sig_off_in_hdr >= 0 && existing_limit <= n && existing_sig_size <= n - existing_limit && existing_sig_size >= 12) {
-            const uint8_t *sbp = in + existing_limit;
-            uint32_t cnt = rd32be(sbp) == 0xfade0cc0 ? rd32be(sbp + 8) : 0;
-            size_t max_entries = ((size_t)existing_sig_size - 12u) / 8u;
-            for (uint32_t i = 0; i < cnt && (size_t)i < max_entries; i++) {
-                uint32_t type = rd32be(sbp + 12 + (size_t)i * 8u);
-                uint32_t boff = rd32be(sbp + 16 + (size_t)i * 8u);
-                if (type == 0 && boff <= existing_sig_size - 24u && rd32be(sbp + boff) == 0xfade0c02) {
-                    uint32_t io = rd32be(sbp + boff + 20);
-                    if (io < existing_sig_size - boff) {
-                        size_t maxl = (size_t)existing_sig_size - (size_t)boff - (size_t)io;
-                        const char *istr = (const char *)(sbp + boff + io);
-                        size_t sl = strnlen(istr, maxl);
-                        if (sl > 0 && sl < maxl) {
-                            snprintf(ident_buf, sizeof ident_buf, "%.*s", (int)sl, istr);
+            size_t peek_n = existing_sig_size < 65536u ? existing_sig_size : 65536u;
+            uint8_t *sbp = malloc(peek_n);
+            if (sbp && pread_full(in_fd, sbp, peek_n, (off_t)existing_limit) == 0) {
+                uint32_t cnt = rd32be(sbp) == 0xfade0cc0 ? rd32be(sbp + 8) : 0;
+                size_t max_entries = (peek_n - 12u) / 8u;
+                for (uint32_t i = 0; i < cnt && (size_t)i < max_entries; i++) {
+                    uint32_t type = rd32be(sbp + 12 + (size_t)i * 8u);
+                    uint32_t boff = rd32be(sbp + 16 + (size_t)i * 8u);
+                    if (type == 0 && boff <= peek_n - 24u && rd32be(sbp + boff) == 0xfade0c02) {
+                        uint32_t io = rd32be(sbp + boff + 20);
+                        if (io < peek_n - boff) {
+                            size_t maxl = peek_n - (size_t)boff - (size_t)io;
+                            const char *istr = (const char *)(sbp + boff + io);
+                            size_t sl = strnlen(istr, maxl);
+                            if (sl > 0 && sl < maxl) {
+                                snprintf(ident_buf, sizeof ident_buf, "%.*s", (int)sl, istr);
+                            }
                         }
+                        break;
                     }
-                    break;
                 }
             }
+            free(sbp);
         }
         if (!ident_buf[0]) {
             const char *base = strrchr(path, '/');
@@ -1369,30 +1441,96 @@ int mc_resign_macho_file(const char *path,
 
     uint32_t limit = 0;
     int appended_lc = 0;
+    size_t new_hdr_end = sizeof *mh + (size_t)mh->sizeofcmds;
     if (sig_off_in_hdr >= 0) {
         limit = existing_limit;
-        if (limit < sizeof *mh + mh->sizeofcmds || limit > n || le_fileoff > limit) FAIL("Invalid LC_CODE_SIGNATURE offset");
-        code = malloc(limit);
-        if (!code) FAIL("Out of memory");
-        memcpy(code, in, limit);
+        if (limit < new_hdr_end || (uint64_t)limit > n || le_fileoff > (uint64_t)limit) {
+            FAIL("Invalid LC_CODE_SIGNATURE offset");
+        }
     } else {
         if (mh->ncmds == UINT32_MAX ||
             mh->sizeofcmds > UINT32_MAX - (uint32_t)sizeof(struct mc_linkedit_data_command) ||
-            n > (size_t)UINT32_MAX - 15u) {
+            n > (uint64_t)UINT32_MAX - 15u) {
             FAIL("Mach-O header size overflow");
         }
-        size_t need_hdr = sizeof *mh + (size_t)mh->sizeofcmds + sizeof(struct mc_linkedit_data_command);
-        if (need_hdr > min_data_off || need_hdr > n) FAIL("Insufficient header padding to insert LC_CODE_SIGNATURE");
-        limit = (uint32_t)((n + 15) & ~(size_t)15);
-        if (le_fileoff > limit) FAIL("Invalid __LINKEDIT offset");
-        code = calloc(1, limit);
-        if (!code) FAIL("Out of memory");
-        memcpy(code, in, n);
+        new_hdr_end = sizeof *mh + (size_t)mh->sizeofcmds + sizeof(struct mc_linkedit_data_command);
+        if (new_hdr_end > min_data_off || new_hdr_end > n) {
+            FAIL("Insufficient header padding to insert LC_CODE_SIGNATURE");
+        }
+        limit = (uint32_t)((n + 15u) & ~(uint64_t)15u);
+        if (le_fileoff > (uint64_t)limit) FAIL("Invalid __LINKEDIT offset");
         sig_off_in_hdr = (ptrdiff_t)(sizeof *mh + mh->sizeofcmds);
         appended_lc = 1;
-        struct mc_mach_header_64 *mh2 = (void *)code;
+    }
+
+    uint32_t nslots = (uint32_t)(((uint64_t)limit + CS_PAGE - 1u) >> CS_PAGE_SHIFT);
+    uint32_t hdr_pages = (uint32_t)((new_hdr_end + CS_PAGE - 1u) >> CS_PAGE_SHIFT);
+    if (hdr_pages == 0) hdr_pages = 1;
+    if (hdr_pages > nslots) hdr_pages = nslots;
+    size_t hdr_bytes = (size_t)(((uint64_t)hdr_pages << CS_PAGE_SHIFT) < (uint64_t)limit
+                                    ? ((uint64_t)hdr_pages << CS_PAGE_SHIFT)
+                                    : (uint64_t)limit);
+    if (hdr_bytes < new_hdr_end) FAIL("Header region smaller than load commands");
+
+    hdr_buf = calloc(1, hdr_bytes);
+    page_hashes = calloc(nslots ? nslots : 1, 32);
+    enum { MC_STREAM_BUF_SZ = 65536 }; // 4 * CS_PAGE
+    io_buf = malloc(MC_STREAM_BUF_SZ);
+    if (!hdr_buf || !page_hashes || !io_buf) FAIL("Out of memory");
+
+    uint64_t seq = atomic_fetch_add(&s_sign_seq, 1) + 1;
+    if (snprintf(tmp, sizeof tmp, "%s.signing.%ld.%llu.tmp", path, (long)getpid(), (unsigned long long)seq) >= (int)sizeof tmp) {
+        FAIL("Temporary path too long");
+    }
+    out_fd = open(tmp, O_WRONLY | O_CREAT | O_EXCL, 0600);
+    if (out_fd < 0) FAIL("Cannot create temp file %s (%s)", tmp, strerror(errno));
+    tmp_created = 1;
+
+    // Single-pass stream [0, limit): write bytes to temp file, retain hdr_bytes in RAM,
+    // and hash pages >= hdr_pages on the fly without retaining the full Mach-O in RAM.
+    uint64_t cur = 0;
+    while (cur < (uint64_t)limit) {
+        uint64_t rem = (uint64_t)limit - cur;
+        size_t chunk = rem < (uint64_t)MC_STREAM_BUF_SZ ? (size_t)rem : (size_t)MC_STREAM_BUF_SZ;
+        size_t file_avail = (cur < n) ? (size_t)((n - cur) < (uint64_t)chunk ? (n - cur) : (uint64_t)chunk) : 0;
+        if (file_avail > 0) {
+            if (pread_full(in_fd, io_buf, file_avail, (off_t)cur) != 0) {
+                FAIL("Failed reading Mach-O stream at %llu", (unsigned long long)cur);
+            }
+        }
+        if (chunk > file_avail) {
+            memset(io_buf + file_avail, 0, chunk - file_avail);
+        }
+        if (write_full_fd(out_fd, io_buf, chunk) != 0) {
+            FAIL("Failed writing Mach-O stream at %llu (%s)", (unsigned long long)cur, strerror(errno));
+        }
+
+        if (cur < (uint64_t)hdr_bytes) {
+            size_t copy_hdr = ((uint64_t)hdr_bytes - cur) < (uint64_t)chunk ? (size_t)((uint64_t)hdr_bytes - cur) : chunk;
+            memcpy(hdr_buf + cur, io_buf, copy_hdr);
+        }
+
+        size_t pos_in_chunk = 0;
+        while (pos_in_chunk < chunk) {
+            uint64_t abs_off = cur + pos_in_chunk;
+            uint32_t page_idx = (uint32_t)(abs_off >> CS_PAGE_SHIFT);
+            size_t page_rem = (size_t)CS_PAGE < (chunk - pos_in_chunk) ? (size_t)CS_PAGE : (chunk - pos_in_chunk);
+            if (page_idx >= hdr_pages && page_idx < nslots) {
+                CC_SHA256(io_buf + pos_in_chunk, (CC_LONG)page_rem, page_hashes + (size_t)page_idx * 32);
+            }
+            pos_in_chunk += page_rem;
+        }
+        cur += chunk;
+    }
+    free(io_buf);
+    io_buf = NULL;
+    close(in_fd);
+    in_fd = -1;
+
+    if (appended_lc) {
+        struct mc_mach_header_64 *mh2 = (void *)hdr_buf;
         mh2->ncmds += 1;
-        mh2->sizeofcmds += sizeof(struct mc_linkedit_data_command);
+        mh2->sizeofcmds += (uint32_t)sizeof(struct mc_linkedit_data_command);
     }
 
     uint8_t rq[12];
@@ -1418,8 +1556,8 @@ int mc_resign_macho_file(const char *path,
         free(cd.p); cd = (mc_buf){0};
         free(cms.p); cms = (mc_buf){0};
         if (pass == 1 || appended_lc) {
-            struct mc_linkedit_data_command *s2 = (void *)(code + sig_off_in_hdr);
-            struct mc_segment_command_64 *l2 = (void *)(code + le_off_in_hdr);
+            struct mc_linkedit_data_command *s2 = (void *)(hdr_buf + sig_off_in_hdr);
+            struct mc_segment_command_64 *l2 = (void *)(hdr_buf + le_off_in_hdr);
             s2->cmd = MC_LC_CODE_SIGNATURE;
             s2->cmdsize = sizeof(struct mc_linkedit_data_command);
             s2->dataoff = limit;
@@ -1427,9 +1565,14 @@ int mc_resign_macho_file(const char *path,
             l2->filesize = (uint64_t)limit + est - l2->fileoff;
             l2->vmsize = (l2->filesize + CS_PAGE - 1) & ~(uint64_t)(CS_PAGE - 1);
         }
-        if (build_cd(code, limit, ident, team, is_adhoc ? 0x2u : 0u, req_hash,
-                     has_ents ? ent_hash : NULL, has_ents ? ent_der_hash : NULL,
-                     text_off, text_size, mh->filetype == MC_MH_EXECUTE ? 1 : 0, &cd)) {
+        for (uint32_t p = 0; p < hdr_pages && p < nslots; p++) {
+            size_t poff = (size_t)p << CS_PAGE_SHIFT;
+            size_t plen = (hdr_bytes - poff) < CS_PAGE ? (hdr_bytes - poff) : CS_PAGE;
+            CC_SHA256(hdr_buf + poff, (CC_LONG)plen, page_hashes + (size_t)p * 32);
+        }
+        if (build_cd_from_hashes(limit, page_hashes, nslots, ident, team, is_adhoc ? 0x2u : 0u, req_hash,
+                                 has_ents ? ent_hash : NULL, has_ents ? ent_der_hash : NULL,
+                                 text_off, text_size, mh->filetype == MC_MH_EXECUTE ? 1 : 0, &cd)) {
             FAIL("Failed building CodeDirectory");
         }
         if (!is_adhoc) {
@@ -1473,30 +1616,33 @@ int mc_resign_macho_file(const char *path,
     if (sb.n > est) FAIL("SuperBlob overflow");
     be32(sb.p + 4, (uint32_t)sb.n);
 
-    char tmp[1100];
-    snprintf(tmp, sizeof tmp, "%s.tmp", path);
-    FILE *wf = fopen(tmp, "wb");
-    int ok = wf != NULL;
-    if (ok && fwrite(code, 1, limit, wf) != limit) ok = 0;
-    if (ok && fwrite(sb.p, 1, sb.n, wf) != sb.n) ok = 0;
-    if (ok && est > sb.n) {
-        size_t pad = est - sb.n;
-        uint8_t *zeros = calloc(1, pad);
-        if (!zeros || fwrite(zeros, 1, pad, wf) != pad) ok = 0;
-        free(zeros);
+    if (pwrite_full_fd(out_fd, hdr_buf, hdr_bytes, 0) != 0) {
+        FAIL("Failed patching Mach-O header %s", path);
     }
-    if (wf && fclose(wf) != 0) ok = 0;
-    if (ok) {
-        struct stat st;
-        if (stat(path, &st) == 0) chmod(tmp, st.st_mode & 0777);
-        if (rename(tmp, path) != 0) ok = 0;
+    if (write_full_fd(out_fd, sb.p, sb.n) != 0) {
+        FAIL("Failed writing CodeSignature %s", path);
     }
-    if (!ok) {
-        unlink(tmp);
-        FAIL("Failed writing signed binary %s", path);
+    if (est > sb.n) {
+        uint8_t zeros[4096] = {0};
+        size_t rem_pad = est - sb.n;
+        while (rem_pad > 0) {
+            size_t w = rem_pad < sizeof zeros ? rem_pad : sizeof zeros;
+            if (write_full_fd(out_fd, zeros, w) != 0) FAIL("Failed padding CodeSignature %s", path);
+            rem_pad -= w;
+        }
     }
+    (void)fchmod(out_fd, st_in.st_mode & 0777);
+    if (fsync(out_fd) != 0) FAIL("fsync failed on %s (%s)", tmp, strerror(errno));
+    if (close(out_fd) != 0) {
+        out_fd = -1;
+        FAIL("close failed on %s (%s)", tmp, strerror(errno));
+    }
+    out_fd = -1;
+    if (rename(tmp, path) != 0) FAIL("atomic rename failed (%s)", strerror(errno));
+    tmp_created = 0;
 
-    free(in); free(code); free(cd.p); free(cms.p); free(req.p); free(sb.p); free(ex.p); free(ed.p);
+    free(hdr_buf); free(page_hashes);
+    free(cd.p); free(cms.p); free(req.p); free(sb.p); free(ex.p); free(ed.p);
     return 0;
 #undef FAIL
 }
@@ -1609,6 +1755,87 @@ int mc_resign_game_dir(const char *game_dir,
     CFRelease(chain);
     if (signed_count_out) *signed_count_out = count;
     return r;
+}
+
+int mc_resign_bb_runners(const char *engine_path,
+                         const char *recomp_path,
+                         const char *app_support_dir,
+                         const char *host_team,
+                         const char *host_appid,
+                         int force,
+                         int *signed_count_out,
+                         char *why, size_t why_n) {
+    if (signed_count_out) *signed_count_out = 0;
+    if (why && why_n) why[0] = 0;
+    if (!engine_path || !engine_path[0] || !recomp_path || !recomp_path[0] || !app_support_dir) {
+        if (why && why_n) snprintf(why, why_n, "Missing runner or app_support path");
+        return -1;
+    }
+
+    char parent_dir[1024];
+    snprintf(parent_dir, sizeof parent_dir, "%s", recomp_path);
+    char *slash = strrchr(parent_dir, '/');
+    if (slash && slash != parent_dir) *slash = '\0';
+    struct statvfs vfs = {0};
+    if (statvfs(parent_dir, &vfs) == 0) {
+        uint64_t avail = (uint64_t)vfs.f_bavail * (uint64_t)(vfs.f_frsize ? vfs.f_frsize : vfs.f_bsize);
+        if (avail < (350ULL << 20)) {
+            if (why && why_n) {
+                snprintf(why, why_n,
+                         g_selfsign_zh
+                             ? "磁盘可用空间不足 350 MiB（%.1f MiB），无法流式自签 294 MB librecomp.dylib"
+                             : "Insufficient free storage (< 350 MiB, %.1f MiB available) for streaming librecomp.dylib self-sign.",
+                         (double)avail / (1024.0 * 1024.0));
+            }
+            return -1;
+        }
+    }
+
+    SecKeyRef key = NULL;
+    CFArrayRef chain = NULL;
+    char cert_team[64] = "", cn[256] = "";
+    if (mc_load_saved_identity(app_support_dir, &key, &chain, cert_team, sizeof cert_team, cn, sizeof cn) != 0) {
+        if (why && why_n) {
+            snprintf(why, why_n, "%s",
+                     g_selfsign_zh
+                         ? "未导入 .p12 签名证书，请先在右上角导入或通过 Mac 端 tools/presign_bb_runner.sh 预签"
+                         : "No .p12 signing certificate imported. Import one or pre-sign on Mac via tools/presign_bb_runner.sh.");
+        }
+        return -1;
+    }
+    if (host_team && host_team[0] && cert_team[0] && strcmp(cert_team, host_team) != 0) {
+        CFRelease(key);
+        CFRelease(chain);
+        if (why && why_n) {
+            snprintf(why, why_n,
+                     g_selfsign_zh
+                         ? "导入证书团队 (%s) 与当前容器签名团队 (%s) 不一致"
+                         : "Imported certificate team (%s) does not match container signing team (%s).",
+                     cert_team, host_team);
+        }
+        return -1;
+    }
+
+    const char *sign_team = (host_team && host_team[0]) ? host_team : cert_team;
+    const char *targets[2] = {engine_path, recomp_path};
+    int count = 0;
+    int rc = 0;
+    for (int i = 0; i < 2; i++) {
+        char cur_team[64] = "";
+        int has_team = (mc_read_macho_team(targets[i], cur_team, sizeof cur_team) == 0);
+        if (!force && host_team && host_team[0] && has_team && strcmp(cur_team, host_team) == 0) {
+            continue;
+        }
+        if (mc_resign_macho_file(targets[i], NULL, sign_team, host_appid, key, chain, why, why_n) != 0) {
+            rc = -1;
+            break;
+        }
+        count++;
+    }
+    CFRelease(key);
+    CFRelease(chain);
+    if (signed_count_out) *signed_count_out = count;
+    return rc;
 }
 
 int mc_sign_new_inode_atomic(const char *tmp_unsigned_path,
