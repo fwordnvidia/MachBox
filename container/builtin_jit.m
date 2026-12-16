@@ -13,6 +13,7 @@
 #import <ifaddrs.h>
 #import <netinet/in.h>
 #import <poll.h>
+#import <stdatomic.h>
 #import <sys/socket.h>
 #import <sys/sysctl.h>
 #import <unistd.h>
@@ -152,11 +153,31 @@ static BOOL MCProcessIsTraced(void) {
     return (kp.kp_proc.p_flag & P_TRACED) != 0;
 }
 
-@interface MCJITRequestState : NSObject
-@property (nonatomic, assign) BOOL settled;
+@interface MCJITRequestState : NSObject {
+    atomic_bool _settled;
+}
+@property (nonatomic, assign) BOOL mainDelivered; // accessed strictly on main queue
+- (BOOL)trySettle;
+- (BOOL)isSettled;
 @end
 
 @implementation MCJITRequestState
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        atomic_init(&_settled, false);
+        _mainDelivered = NO;
+    }
+    return self;
+}
+
+- (BOOL)trySettle {
+    return !atomic_exchange_explicit(&_settled, true, memory_order_acq_rel);
+}
+
+- (BOOL)isSettled {
+    return atomic_load_explicit(&_settled, memory_order_acquire) ? YES : NO;
+}
 @end
 
 @interface MCActiveHelperCall : NSObject
@@ -179,6 +200,7 @@ static BOOL MCProcessIsTraced(void) {
 @property (nonatomic, strong) NSMutableArray<MCActiveHelperCall *> *activeCalls;
 @property (nonatomic, assign) NSUInteger handshakeGeneration;
 @property (nonatomic, strong, nullable) dispatch_source_t handshakeTimeoutTimer;
+@property (nonatomic, copy, nullable) void (^activeHandshakeAbortHandler)(NSString *reason);
 @property (nonatomic, readwrite) MCPairingState pairingState;
 @property (nonatomic, readwrite, copy, nullable) NSString *currentPairingPin;
 @property (nonatomic, copy, nullable) void (^pairingHandler)(MCPairingState state,
@@ -231,27 +253,34 @@ static BOOL MCProcessIsTraced(void) {
                message:(NSString *)message
           requestState:(nullable MCJITRequestState *)state {
     if (!onStatus || !message) return;
-    if (state && state.settled) return;
+    if (state && [state isSettled]) return;
+    NSString *msgCopy = [message copy];
     dispatch_async(dispatch_get_main_queue(), ^{
-        onStatus(message);
+        if (state && state.mainDelivered) return;
+        onStatus(msgCopy);
     });
 }
 
-/// Must be called on self.handshakeQueue. Enforces monotonic settled barrier and main-thread completion.
+/// Must be called on self.handshakeQueue. Enforces monotonic atomic settled barrier and main-thread completion.
 - (void)settleRequestState:(nullable MCJITRequestState *)state
                         ok:(BOOL)ok
                    message:(NSString *)message
                 completion:(void (^ _Nullable)(BOOL ok, NSString *message))completion {
-    if (state) {
-        if (state.settled) return;
-        state.settled = YES;
+    if (state && ![state trySettle]) {
+        return;
     }
-    if (completion) {
-        NSString *msgCopy = [message copy] ?: (ok ? @"OK" : @"Failed");
-        dispatch_async(dispatch_get_main_queue(), ^{
+    if (!state && !completion) {
+        return;
+    }
+    NSString *msgCopy = [message copy] ?: (ok ? @"OK" : @"Failed");
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (state) {
+            state.mainDelivered = YES;
+        }
+        if (completion) {
             completion(ok, msgCopy);
-        });
-    }
+        }
+    });
 }
 
 - (void)sendHelperRequestDict:(NSDictionary *)reqDict
@@ -263,6 +292,7 @@ static BOOL MCProcessIsTraced(void) {
              completionOnQueue:(BOOL)completionOnQueue
                     completion:(void (^)(BOOL ok, NSString *message))completion {
     MCJITRequestState *effectiveState = reqState ?: [MCJITRequestState new];
+    NSString *opCopy = [operation copy] ?: @"";
     __weak typeof(self) weakSelf = self;
     dispatch_block_t work = ^{
         MCBuiltinJITManager *selfStrong = weakSelf;
@@ -442,14 +472,28 @@ static BOOL MCProcessIsTraced(void) {
                     }
                     return;
                 }
+                if (sc) {
+                    sc.requestIdentifier = requestIdentifier;
+                }
                 if (!sc || sc.finished) {
-                    if (!MCProcessIsTraced() &&
-                        [extObj respondsToSelector:@selector(cancelExtensionRequestWithIdentifier:)]) {
+                    if ([opCopy isEqualToString:@"enable"]) {
+                        MCActiveHelperCall *retainedCall = sc;
+                        NSLog(@"[builtin-jit] late requestIdentifier after enable finished; deferring fallback cancel (+3.0s)");
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+                                       selfStrong.handshakeQueue, ^{
+                            if (retainedCall && retainedCall.detached) return;
+                            if (!MCProcessIsTraced() &&
+                                [extObj respondsToSelector:@selector(cancelExtensionRequestWithIdentifier:)]) {
+                                NSLog(@"[builtin-jit] delayed +3.0s cancel for late enable requestIdentifier");
+                                [extObj cancelExtensionRequestWithIdentifier:requestIdentifier];
+                            }
+                        });
+                    } else if (!MCProcessIsTraced() &&
+                               [extObj respondsToSelector:@selector(cancelExtensionRequestWithIdentifier:)]) {
                         [extObj cancelExtensionRequestWithIdentifier:requestIdentifier];
                     }
                     return;
                 }
-                sc.requestIdentifier = requestIdentifier;
                 int32_t extPid = [extObj pidForRequestIdentifier:requestIdentifier];
                 NSLog(@"[builtin-jit] %@ started %@ (pid=%d)", operation, identifier, extPid);
                 if (ss && onStatus) {
@@ -541,6 +585,11 @@ static BOOL MCProcessIsTraced(void) {
 
 - (void)cancelHandshakeLockedWithDelayedExtensionCancel:(BOOL)deferCancel {
     self.handshakeGeneration++;
+    void (^abortHandler)(NSString *) = self.activeHandshakeAbortHandler;
+    self.activeHandshakeAbortHandler = nil;
+    if (abortHandler) {
+        abortHandler(@"Cancelled");
+    }
     if (self.handshakeTimeoutTimer) {
         dispatch_source_cancel(self.handshakeTimeoutTimer);
         self.handshakeTimeoutTimer = nil;
@@ -583,11 +632,13 @@ static BOOL MCProcessIsTraced(void) {
             }
         });
     }
-    if (self.isPairingActive) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            [self cancelOnDevicePairing];
-        });
-    }
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        MCBuiltinJITManager *ss = weakSelf;
+        if (ss && ss.isPairingActive) {
+            [ss cancelOnDevicePairing];
+        }
+    });
 }
 
 - (void)cancelHandshakeLocked {
@@ -617,7 +668,7 @@ static BOOL MCProcessIsTraced(void) {
         }
     };
 
-    if (self.handshakeGeneration != gen || (reqState && reqState.settled)) {
+    if (self.handshakeGeneration != gen || (reqState && [reqState isSettled])) {
         deliverResult(NO, @"Cancelled");
         return;
     }
@@ -663,11 +714,15 @@ static BOOL MCProcessIsTraced(void) {
               completionOnQueue:YES
                      completion:^(BOOL ok, NSString *message) {
         MCBuiltinJITManager *ss2 = weakSelf;
-        if (!ss2 || ss2.handshakeGeneration != gen || (reqState && reqState.settled)) {
+        if (!ss2 || ss2.handshakeGeneration != gen || (reqState && [reqState isSettled])) {
             if (completionOnQueue) {
                 if (completion) completion(NO, @"Cancelled");
-            } else {
+            } else if (ss2) {
                 [ss2 settleRequestState:reqState ok:NO message:@"Cancelled" completion:completion];
+            } else if (completion) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    completion(NO, @"Cancelled");
+                });
             }
             return;
         }
@@ -692,7 +747,26 @@ static BOOL MCProcessIsTraced(void) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySec * NSEC_PER_SEC)),
                            ss2.handshakeQueue, ^{
                 MCBuiltinJITManager *ss3 = weakSelf;
-                if (!ss3 || ss3.handshakeGeneration != gen || (reqState && reqState.settled)) return;
+                if (!ss3) {
+                    if (completion) {
+                        if (completionOnQueue) {
+                            completion(NO, @"Cancelled");
+                        } else {
+                            dispatch_async(dispatch_get_main_queue(), ^{
+                                completion(NO, @"Cancelled");
+                            });
+                        }
+                    }
+                    return;
+                }
+                if (ss3.handshakeGeneration != gen || (reqState && [reqState isSettled])) {
+                    if (completionOnQueue) {
+                        if (completion) completion(NO, @"Cancelled");
+                    } else {
+                        [ss3 settleRequestState:reqState ok:NO message:@"Cancelled" completion:completion];
+                    }
+                    return;
+                }
                 [ss3 enableJITForCurrentProcessAttempt:(attempt + 1)
                                            maxAttempts:maxAttempts
                                             allowRetry:allowRetry
@@ -713,28 +787,57 @@ static BOOL MCProcessIsTraced(void) {
                                   withStatus:(void (^ _Nullable)(NSString *status))onStatus
                                   completion:(void (^)(BOOL ok, NSString *message))completion {
     MCJITRequestState *reqState = [MCJITRequestState new];
+    __weak typeof(self) weakSelf = self;
     dispatch_async(self.handshakeQueue, ^{
-        NSUInteger gen = ++self.handshakeGeneration;
+        MCBuiltinJITManager *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf cancelHandshakeLockedWithDelayedExtensionCancel:YES];
+        const NSUInteger gen = strongSelf.handshakeGeneration;
+        strongSelf.activeHandshakeAbortHandler = ^(NSString *reason) {
+            MCBuiltinJITManager *ss = weakSelf;
+            if (ss) {
+                [ss settleRequestState:reqState ok:NO message:(reason ?: @"Cancelled") completion:completion];
+            } else if (completion) {
+                NSString *reasonCopy = [reason copy] ?: @"Cancelled";
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    completion(NO, reasonCopy);
+                });
+            }
+        };
+        void (^finishAllowRetry)(BOOL, NSString *) = ^(BOOL ok, NSString *message) {
+            MCBuiltinJITManager *ss = weakSelf;
+            if (ss && ss.handshakeGeneration == gen) {
+                ss.activeHandshakeAbortHandler = nil;
+            }
+            if (ss) {
+                [ss settleRequestState:reqState ok:ok message:message completion:completion];
+            } else if (completion) {
+                NSString *msgCopy = [message copy] ?: (ok ? @"OK" : @"Failed");
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    completion(ok, msgCopy);
+                });
+            }
+        };
         if (allowRetry) {
-            [self enableJITForCurrentProcessAttempt:1
-                                        maxAttempts:3
-                                         allowRetry:YES
-                                         generation:gen
-                                     deadlineUptime:0.0
-                                       requestState:reqState
-                                         withStatus:onStatus
-                                  completionOnQueue:NO
-                                         completion:completion];
+            [strongSelf enableJITForCurrentProcessAttempt:1
+                                               maxAttempts:3
+                                                allowRetry:YES
+                                                generation:gen
+                                            deadlineUptime:0.0
+                                              requestState:reqState
+                                                withStatus:onStatus
+                                         completionOnQueue:YES
+                                                completion:finishAllowRetry];
         } else {
-            [self enableJITForCurrentProcessAttempt:1
-                                        maxAttempts:1
-                                         allowRetry:NO
-                                         generation:gen
-                                     deadlineUptime:0.0
-                                       requestState:reqState
-                                         withStatus:onStatus
-                                  completionOnQueue:NO
-                                         completion:completion];
+            [strongSelf enableJITForCurrentProcessAttempt:1
+                                               maxAttempts:1
+                                                allowRetry:NO
+                                                generation:gen
+                                            deadlineUptime:0.0
+                                              requestState:reqState
+                                                withStatus:onStatus
+                                         completionOnQueue:YES
+                                                completion:finishAllowRetry];
         }
     });
 }
@@ -744,7 +847,6 @@ static BOOL MCProcessIsTraced(void) {
                                      completion:(void (^)(BOOL ok, NSString *reason))completion {
     if (timeoutMs <= 0) timeoutMs = 1800;
     if (timeoutMs > 5000) timeoutMs = 5000;
-    MCJITRequestState *reqState = [MCJITRequestState new];
     __weak typeof(self) weakSelf = self;
     dispatch_async(self.handshakeQueue, ^{
         MCBuiltinJITManager *strongSelf = weakSelf;
@@ -759,10 +861,15 @@ static BOOL MCProcessIsTraced(void) {
         NSLog(@"[builtin-jit] arming handshake timeout=%dms lead=%.3fs deadlineUptime=%.3f (now=%.3f)",
               timeoutMs, leadSec, deadlineUptime, nowUptime);
 
-        void (^resolveHandshake)(BOOL, NSString *) = ^(BOOL ok, NSString *reason) {
+        __block BOOL handshakeResolved = NO;
+        void (^resolveHandshake)(BOOL, NSString *, BOOL) = ^(BOOL ok, NSString *reason, BOOL fromAbort) {
             MCBuiltinJITManager *ss = weakSelf;
-            if (!ss || ss.handshakeGeneration != gen || reqState.settled) return;
-            reqState.settled = YES;
+            if (!ss || handshakeResolved) return;
+            if (!fromAbort && ss.handshakeGeneration != gen) return;
+            handshakeResolved = YES;
+            if (ss.handshakeGeneration == gen) {
+                ss.activeHandshakeAbortHandler = nil;
+            }
             if (ss.handshakeTimeoutTimer) {
                 dispatch_source_cancel(ss.handshakeTimeoutTimer);
                 ss.handshakeTimeoutTimer = nil;
@@ -770,17 +877,23 @@ static BOOL MCProcessIsTraced(void) {
             if (!ok && latchStatic) {
                 latchStatic();
             }
-            // Soft-timeout decoupling: never cancel the extension synchronously on handshake completion/timeout
-            // to prevent pkd SIGKILL while ptrace is attached; defer fallback cleanup by +3.0s.
-            [ss cancelHandshakeLockedWithDelayedExtensionCancel:YES];
-            NSLog(@"[builtin-jit] handshake resolved ok=%d reason=%@ gen=%lu",
-                  ok ? 1 : 0, reason ?: @"", (unsigned long)gen);
+            if (!fromAbort) {
+                // Soft-timeout decoupling: never cancel the extension synchronously on handshake completion/timeout
+                // to prevent pkd SIGKILL while ptrace is attached; defer fallback cleanup by +3.0s.
+                [ss cancelHandshakeLockedWithDelayedExtensionCancel:YES];
+            }
+            NSLog(@"[builtin-jit] handshake resolved ok=%d reason=%@ gen=%lu fromAbort=%d",
+                  ok ? 1 : 0, reason ?: @"", (unsigned long)gen, fromAbort ? 1 : 0);
             if (completion) {
                 NSString *reasonCopy = [reason copy] ?: @"done";
                 dispatch_async(dispatch_get_main_queue(), ^{
                     completion(ok, reasonCopy);
                 });
             }
+        };
+
+        strongSelf.activeHandshakeAbortHandler = ^(NSString *reason) {
+            resolveHandshake(NO, reason ?: @"Cancelled", YES);
         };
 
         dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, strongSelf.handshakeQueue);
@@ -790,7 +903,7 @@ static BOOL MCProcessIsTraced(void) {
                                   DISPATCH_TIME_FOREVER,
                                   (uint64_t)(10 * NSEC_PER_MSEC));
         dispatch_source_set_event_handler(timer, ^{
-            resolveHandshake(NO, @"timeout");
+            resolveHandshake(NO, @"timeout", NO);
         });
         dispatch_resume(timer);
 
@@ -805,11 +918,11 @@ static BOOL MCProcessIsTraced(void) {
             [strongSelf.activeCalls addObject:simCall];
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeoutMs + 250) * NSEC_PER_MSEC),
                            strongSelf.handshakeQueue, ^{
-                BOOL rejected = (weakSelf.handshakeGeneration != gen || reqState.settled);
+                BOOL rejected = (weakSelf.handshakeGeneration != gen || handshakeResolved);
                 simCall.detached = YES;
                 NSLog(@"[builtin-jit] late response after timeout rejected=%d detached=%d",
                       rejected ? 1 : 0, simCall.detached ? 1 : 0);
-                resolveHandshake(YES, @"late-response-should-be-ignored");
+                resolveHandshake(YES, @"late-response-should-be-ignored", NO);
             });
             return;
         }
@@ -820,11 +933,11 @@ static BOOL MCProcessIsTraced(void) {
                                            allowRetry:NO
                                            generation:gen
                                        deadlineUptime:deadlineUptime
-                                         requestState:reqState
+                                         requestState:nil
                                            withStatus:nil
                                     completionOnQueue:YES
                                            completion:^(BOOL ok, NSString *message) {
-            resolveHandshake(ok || machbox_is_jit_enabled(), message ?: @"done");
+            resolveHandshake(ok || machbox_is_jit_enabled(), message ?: @"done", NO);
         }];
     });
 }

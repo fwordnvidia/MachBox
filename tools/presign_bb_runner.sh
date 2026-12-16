@@ -22,21 +22,34 @@ fi
 
 TMP_FILES=()
 cleanup_tmps() {
-    for tf in "${TMP_FILES[@]:-}"; do
-        [[ -n "$tf" && -e "$tf" ]] && rm -f "$tf"
-    done
+    if [[ ${#TMP_FILES[@]} -gt 0 ]]; then
+        for tf in "${TMP_FILES[@]}"; do
+            [[ -n "$tf" && -e "$tf" ]] && rm -f "$tf"
+        done
+    fi
 }
 trap cleanup_tmps EXIT
 
 for target in "$@"; do
+    if [[ -L "$target" ]]; then
+        echo "Refusing to overwrite symlink (pass resolved real file path): $target" >&2
+        exit 1
+    fi
     if [[ ! -f "$target" ]]; then
         echo "Missing file: $target" >&2
         exit 1
     fi
+    old_inode="$(stat -f '%i' "$target")"
     tmp_target="${target}.presign.$$.tmp"
     TMP_FILES+=("$tmp_target")
     cp -p "$target" "$tmp_target"
+    chmod u+w "$tmp_target"
     "$SIGN_BIN" "$tmp_target" "$IDENTITY" "$TEAM" "$APPID"
     codesign -vvv "$tmp_target"
     mv -f "$tmp_target" "$target"
+    new_inode="$(stat -f '%i' "$target")"
+    if [[ "$old_inode" == "$new_inode" ]]; then
+        echo "Error: expected new atomic inode after presign, but inode stayed $old_inode for $target" >&2
+        exit 1
+    fi
 done
