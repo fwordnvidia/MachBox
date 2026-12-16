@@ -322,6 +322,8 @@ MachBoxBootMode machbox_boot_consume_ticket(const char *home_dir,
         t.mode = BOOT_MODE_X86;
     } else if (strcmp(t.mode_str, "arm_native") == 0 || strcmp(t.mode_str, "arm_repack") == 0) {
         t.mode = BOOT_MODE_ARM;
+    } else if (strcmp(t.mode_str, "bb_native") == 0) {
+        t.mode = BOOT_MODE_BB;
     } else {
         return BOOT_MODE_LAUNCHER;
     }

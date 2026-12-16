@@ -14,6 +14,7 @@
 #import <netinet/in.h>
 #import <poll.h>
 #import <sys/socket.h>
+#import <sys/sysctl.h>
 #import <unistd.h>
 
 #if defined(MACHBOX_HAS_RPPAIRING) && MACHBOX_HAS_RPPAIRING && !TARGET_OS_SIMULATOR
@@ -35,6 +36,7 @@ static NSString *const kMCHelperDirName = @"MachBoxJITHelper.appex";
 - (void)beginExtensionRequestWithInputItems:(NSArray *)inputItems
                                  completion:(void (^ _Nullable)(NSUUID * _Nullable requestIdentifier))completion;
 - (int32_t)pidForRequestIdentifier:(NSUUID *)requestIdentifier;
+- (void)cancelExtensionRequestWithIdentifier:(NSUUID *)requestIdentifier;
 - (void)setRequestCompletionBlock:(void (^ _Nullable)(NSUUID * _Nullable requestIdentifier,
                                                       NSArray * _Nullable extensionItems))block;
 - (void)setRequestCancellationBlock:(void (^ _Nullable)(NSUUID * _Nullable requestIdentifier,
@@ -141,11 +143,22 @@ BOOL MCBuiltinJITOnDevicePairingSupported(void) {
 #endif
 }
 
+static BOOL MCProcessIsTraced(void) {
+    int mib[4] = {CTL_KERN, KERN_PROC, KERN_PROC_PID, getpid()};
+    struct kinfo_proc kp;
+    size_t sz = sizeof(kp);
+    memset(&kp, 0, sizeof(kp));
+    if (sysctl(mib, 4, &kp, &sz, NULL, 0) != 0 || sz < sizeof(kp)) return NO;
+    return (kp.kp_proc.p_flag & P_TRACED) != 0;
+}
+
 @interface MCActiveHelperCall : NSObject
 @property (nonatomic, strong) id extensionObj;
+@property (nonatomic, strong, nullable) NSUUID *requestIdentifier;
 @property (nonatomic, copy) NSString *operation;
-@property (nonatomic, strong, nullable) NSTimer *jitPollTimer;
+@property (nonatomic, strong, nullable) dispatch_source_t jitPollTimer;
 @property (nonatomic, copy, nullable) void (^completion)(BOOL ok, NSString *message);
+@property (nonatomic, assign) NSUInteger generation;
 @property (nonatomic, assign) BOOL finished;
 @property (nonatomic, assign) BOOL detached;
 @end
@@ -154,7 +167,10 @@ BOOL MCBuiltinJITOnDevicePairingSupported(void) {
 @end
 
 @interface MCBuiltinJITManager ()
+@property (nonatomic, strong) dispatch_queue_t handshakeQueue;
 @property (nonatomic, strong) NSMutableArray<MCActiveHelperCall *> *activeCalls;
+@property (nonatomic, assign) NSUInteger handshakeGeneration;
+@property (nonatomic, strong, nullable) dispatch_source_t handshakeTimeoutTimer;
 @property (nonatomic, readwrite) MCPairingState pairingState;
 @property (nonatomic, readwrite, copy, nullable) NSString *currentPairingPin;
 @property (nonatomic, copy, nullable) void (^pairingHandler)(MCPairingState state,
@@ -166,7 +182,7 @@ BOOL MCBuiltinJITOnDevicePairingSupported(void) {
 @property (nonatomic, assign) UIBackgroundTaskIdentifier rpBgGrace;
 @property (nonatomic, strong, nullable) id rpContinuedTask;
 @property (nonatomic, copy, nullable) NSString *rpRegisteredId;
-@property (nonatomic, strong, nullable) NSTimer *rpDeadlineTimer;
+@property (nonatomic, strong, nullable) dispatch_source_t rpDeadlineTimer;
 @property (nonatomic, assign) BOOL rpBgLimited;
 @property (nonatomic, copy, nullable) NSString *rpSavePeerId;
 #endif
@@ -186,6 +202,7 @@ BOOL MCBuiltinJITOnDevicePairingSupported(void) {
 - (instancetype)init {
     self = [super init];
     if (self) {
+        _handshakeQueue = dispatch_queue_create("com.machbox.jit.handshake", DISPATCH_QUEUE_SERIAL);
         _activeCalls = [NSMutableArray array];
         _pairingState = MCPairingStateIdle;
 #if MC_RPPAIRING_ACTIVE
@@ -205,6 +222,7 @@ BOOL MCBuiltinJITOnDevicePairingSupported(void) {
                      operation:(NSString *)operation
                       onStatus:(void (^ _Nullable)(NSString *status))onStatus
                watchJitBecome1:(BOOL)watchJit
+                deadlineUptime:(double)deadlineUptime
                     completion:(void (^)(BOOL ok, NSString *message))completion {
     dispatch_block_t work = ^{
         NSString *identifier = mc_helper_bundle_identifier();
@@ -257,20 +275,29 @@ BOOL MCBuiltinJITOnDevicePairingSupported(void) {
         __weak typeof(call) weakCall = call;
 
         void (^finishCall)(BOOL, NSString *, BOOL) = ^(BOOL ok, NSString *msg, BOOL releaseCall) {
-            dispatch_async(dispatch_get_main_queue(), ^{
+            dispatch_async(self.handshakeQueue, ^{
                 MCBuiltinJITManager *strongSelf = weakSelf;
                 MCActiveHelperCall *strongCall = weakCall;
                 if (!strongCall) return;
-                [strongCall.jitPollTimer invalidate];
-                strongCall.jitPollTimer = nil;
+                if (strongCall.jitPollTimer) {
+                    dispatch_source_cancel(strongCall.jitPollTimer);
+                    strongCall.jitPollTimer = nil;
+                }
                 if (!strongCall.finished) {
                     strongCall.finished = YES;
                     void (^cb)(BOOL, NSString *) = strongCall.completion;
                     strongCall.completion = nil;
-                    if (cb) cb(ok, msg);
+                    if (cb) {
+                        dispatch_async(dispatch_get_main_queue(), ^{
+                            cb(ok, msg);
+                        });
+                    }
                 }
-                if (releaseCall && strongSelf) {
-                    [strongSelf.activeCalls removeObject:strongCall];
+                if (releaseCall) {
+                    strongCall.detached = YES;
+                    if (strongSelf) {
+                        [strongSelf.activeCalls removeObject:strongCall];
+                    }
                 }
             });
         };
@@ -307,18 +334,30 @@ BOOL MCBuiltinJITOnDevicePairingSupported(void) {
         }];
 
         NSExtensionItem *item = [[NSExtensionItem alloc] init];
-        item.userInfo = @{kMCJitReqKey: reqData};
+        if (deadlineUptime > 0.0) {
+            item.userInfo = @{
+                kMCJitReqKey: reqData,
+                @"deadlineUptime": @(deadlineUptime),
+            };
+        } else {
+            item.userInfo = @{kMCJitReqKey: reqData};
+        }
 
         if (watchJit) {
             NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:25.0];
-            call.jitPollTimer = [NSTimer scheduledTimerWithTimeInterval:0.15 repeats:YES block:^(NSTimer * _Nonnull timer) {
+            dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self.handshakeQueue);
+            call.jitPollTimer = timer;
+            dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_MSEC)),
+                                      (uint64_t)(150 * NSEC_PER_MSEC), (uint64_t)(20 * NSEC_PER_MSEC));
+            dispatch_source_set_event_handler(timer, ^{
                 MCActiveHelperCall *sc = weakCall;
                 if (!sc || sc.finished) {
-                    [timer invalidate];
+                    dispatch_source_cancel(timer);
+                    if (sc && sc.jitPollTimer == timer) sc.jitPollTimer = nil;
                     return;
                 }
                 if (machbox_is_jit_enabled()) {
-                    [timer invalidate];
+                    dispatch_source_cancel(timer);
                     sc.jitPollTimer = nil;
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.9 * NSEC_PER_SEC)),
                                    dispatch_get_main_queue(), ^{
@@ -333,40 +372,62 @@ BOOL MCBuiltinJITOnDevicePairingSupported(void) {
                     return;
                 }
                 if ([NSDate.date compare:deadline] == NSOrderedDescending) {
-                    [timer invalidate];
+                    dispatch_source_cancel(timer);
                     sc.jitPollTimer = nil;
                     finishCall(NO, MCLoc(@"激活 JIT 超时（25秒）。请检查：1) 是否已开启 LocalDevVPN 回环通道；2) 系统「开发者模式」是否已打开；3) 配对文件是否与本机当前系统匹配。",
                                          @"JIT activation timed out (25s). Verify LocalDevVPN loopback is ON, Developer Mode is enabled, and the pairing file matches this device."), YES);
                 }
-            }];
+            });
+            dispatch_resume(timer);
         }
 
         [extObj beginExtensionRequestWithInputItems:@[item] completion:^(NSUUID * _Nullable requestIdentifier) {
-            dispatch_async(dispatch_get_main_queue(), ^{
+            dispatch_async(self.handshakeQueue, ^{
                 MCActiveHelperCall *sc = weakCall;
-                if (!sc) return;
                 if (!requestIdentifier) {
-                    finishCall(NO, MCLoc(@"无法启动 MachBoxJITHelper 扩展进程。请确认未使用禁止多扩展的重签工具，或改用外部 StikDebug。",
-                                         @"Failed to start MachBoxJITHelper extension process."), YES);
+                    if (sc && !sc.finished) {
+                        finishCall(NO, MCLoc(@"无法启动 MachBoxJITHelper 扩展进程。请确认未使用禁止多扩展的重签工具，或改用外部 StikDebug。",
+                                             @"Failed to start MachBoxJITHelper extension process."), YES);
+                    }
                     return;
                 }
+                if (!sc || sc.finished) {
+                    if (!MCProcessIsTraced() &&
+                        [extObj respondsToSelector:@selector(cancelExtensionRequestWithIdentifier:)]) {
+                        [extObj cancelExtensionRequestWithIdentifier:requestIdentifier];
+                    }
+                    return;
+                }
+                sc.requestIdentifier = requestIdentifier;
                 int32_t extPid = [extObj pidForRequestIdentifier:requestIdentifier];
                 NSLog(@"[builtin-jit] %@ started %@ (pid=%d)", operation, identifier, extPid);
                 if (onStatus) {
-                    onStatus([NSString stringWithFormat:
+                    NSString *statusMsg = [NSString stringWithFormat:
                         MCLoc(@"内置 StikJIT 助手运行中 (PID %d)，正在连接回环 VPN 并挂载 DDI...",
                               @"Built-in StikJIT helper running (PID %d), connecting via loopback VPN..."),
-                        extPid]);
+                        extPid];
+                    dispatch_async(dispatch_get_main_queue(), ^{
+                        onStatus(statusMsg);
+                    });
                 }
             });
         }];
     };
 
-    if (NSThread.isMainThread) {
-        work();
-    } else {
-        dispatch_async(dispatch_get_main_queue(), work);
-    }
+    dispatch_async(self.handshakeQueue, work);
+}
+
+- (void)sendHelperRequestDict:(NSDictionary *)reqDict
+                     operation:(NSString *)operation
+                      onStatus:(void (^ _Nullable)(NSString *status))onStatus
+               watchJitBecome1:(BOOL)watchJit
+                    completion:(void (^)(BOOL ok, NSString *message))completion {
+    [self sendHelperRequestDict:reqDict
+                      operation:operation
+                       onStatus:onStatus
+                watchJitBecome1:watchJit
+                 deadlineUptime:0.0
+                     completion:completion];
 }
 
 - (void)prepareDeviceWithCompletion:(void (^)(BOOL ok, NSString *message))completion {
@@ -392,10 +453,78 @@ BOOL MCBuiltinJITOnDevicePairingSupported(void) {
     [self sendHelperRequestDict:req operation:@"resetDDI" onStatus:nil watchJitBecome1:NO completion:completion];
 }
 
+- (void)cancelHandshakeLockedWithDelayedExtensionCancel:(BOOL)deferCancel {
+    self.handshakeGeneration++;
+    if (self.handshakeTimeoutTimer) {
+        dispatch_source_cancel(self.handshakeTimeoutTimer);
+        self.handshakeTimeoutTimer = nil;
+    }
+    NSMutableArray<MCActiveHelperCall *> *toRemove = [NSMutableArray array];
+    NSMutableArray<MCActiveHelperCall *> *deferredCalls = [NSMutableArray array];
+    for (MCActiveHelperCall *c in [self.activeCalls copy]) {
+        if (![c.operation isEqualToString:@"enable"]) continue;
+        if (c.jitPollTimer) {
+            dispatch_source_cancel(c.jitPollTimer);
+            c.jitPollTimer = nil;
+        }
+        c.finished = YES;
+        c.completion = nil;
+        if (deferCancel) {
+            [deferredCalls addObject:c];
+        } else if (!MCProcessIsTraced() &&
+                   c.extensionObj && c.requestIdentifier &&
+                   [c.extensionObj respondsToSelector:@selector(cancelExtensionRequestWithIdentifier:)]) {
+            [c.extensionObj cancelExtensionRequestWithIdentifier:c.requestIdentifier];
+        }
+        [toRemove addObject:c];
+    }
+    if (toRemove.count) {
+        [self.activeCalls removeObjectsInArray:toRemove];
+    }
+    if (deferCancel && deferredCalls.count) {
+        NSLog(@"[builtin-jit] soft-timeout deferred extension cancel (+3.0s) count=%lu",
+              (unsigned long)deferredCalls.count);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.0 * NSEC_PER_SEC)),
+                       self.handshakeQueue, ^{
+            for (MCActiveHelperCall *c in deferredCalls) {
+                if (c.detached) continue;
+                if (!MCProcessIsTraced() &&
+                    c.extensionObj && c.requestIdentifier &&
+                    [c.extensionObj respondsToSelector:@selector(cancelExtensionRequestWithIdentifier:)]) {
+                    NSLog(@"[builtin-jit] delayed +3.0s fallback cancel for unfinished helper request");
+                    [c.extensionObj cancelExtensionRequestWithIdentifier:c.requestIdentifier];
+                }
+            }
+        });
+    }
+    if (self.isPairingActive) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [self cancelOnDevicePairing];
+        });
+    }
+}
+
+- (void)cancelHandshakeLocked {
+    [self cancelHandshakeLockedWithDelayedExtensionCancel:NO];
+}
+
+- (void)cancelCurrentProcessJITHandshake {
+    dispatch_async(self.handshakeQueue, ^{
+        [self cancelHandshakeLocked];
+    });
+}
+
 - (void)enableJITForCurrentProcessAttempt:(NSInteger)attempt
                               maxAttempts:(NSInteger)maxAttempts
+                               allowRetry:(BOOL)allowRetry
+                               generation:(NSUInteger)gen
+                           deadlineUptime:(double)deadlineUptime
                                withStatus:(void (^ _Nullable)(NSString *status))onStatus
                                completion:(void (^)(BOOL ok, NSString *message))completion {
+    if (self.handshakeGeneration != gen) {
+        if (completion) completion(NO, @"Cancelled");
+        return;
+    }
     if (machbox_is_jit_enabled()) {
         if (completion) {
             completion(YES, MCLoc(@"当前进程已处于 JIT 就绪状态 (CS_DEBUGGED=1)。",
@@ -432,12 +561,22 @@ BOOL MCBuiltinJITOnDevicePairingSupported(void) {
             (long)attempt, (long)maxAttempts]);
     }
     __weak typeof(self) weakSelf = self;
-    [self sendHelperRequestDict:req operation:@"enable" onStatus:onStatus watchJitBecome1:YES completion:^(BOOL ok, NSString *message) {
+    [self sendHelperRequestDict:req
+                    operation:@"enable"
+                     onStatus:onStatus
+              watchJitBecome1:YES
+               deadlineUptime:deadlineUptime
+                   completion:^(BOOL ok, NSString *message) {
+        MCBuiltinJITManager *ss2 = weakSelf;
+        if (!ss2 || ss2.handshakeGeneration != gen) {
+            if (completion) completion(NO, @"Cancelled");
+            return;
+        }
         if (ok || machbox_is_jit_enabled()) {
             if (completion) completion(YES, message);
             return;
         }
-        if (attempt < maxAttempts) {
+        if (allowRetry && attempt < maxAttempts) {
             double delaySec = 0.6 * (double)(1 << (attempt - 1));
             if (onStatus) {
                 onStatus([NSString stringWithFormat:
@@ -445,10 +584,18 @@ BOOL MCBuiltinJITOnDevicePairingSupported(void) {
                     delaySec, (long)(attempt + 1), (long)maxAttempts]);
             }
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySec * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                [weakSelf enableJITForCurrentProcessAttempt:(attempt + 1)
-                                                maxAttempts:maxAttempts
-                                                 withStatus:onStatus
-                                                 completion:completion];
+                MCBuiltinJITManager *ss3 = weakSelf;
+                if (!ss3) return;
+                dispatch_async(ss3.handshakeQueue, ^{
+                    if (ss3.handshakeGeneration != gen) return;
+                    [ss3 enableJITForCurrentProcessAttempt:(attempt + 1)
+                                               maxAttempts:maxAttempts
+                                                allowRetry:allowRetry
+                                                generation:gen
+                                            deadlineUptime:deadlineUptime
+                                                withStatus:onStatus
+                                                completion:completion];
+                });
             });
             return;
         }
@@ -456,9 +603,113 @@ BOOL MCBuiltinJITOnDevicePairingSupported(void) {
     }];
 }
 
+- (void)enableJITForCurrentProcessAllowRetry:(BOOL)allowRetry
+                                  withStatus:(void (^ _Nullable)(NSString *status))onStatus
+                                  completion:(void (^)(BOOL ok, NSString *message))completion {
+    dispatch_async(self.handshakeQueue, ^{
+        NSUInteger gen = ++self.handshakeGeneration;
+        [self enableJITForCurrentProcessAttempt:1
+                                    maxAttempts:(allowRetry ? 3 : 1)
+                                     allowRetry:allowRetry
+                                     generation:gen
+                                 deadlineUptime:0.0
+                                     withStatus:onStatus
+                                     completion:completion];
+    });
+}
+
+- (void)enableJITForCurrentProcessWithTimeoutMs:(int)timeoutMs
+                               latchStaticBlock:(void (^ _Nullable)(void))latchStatic
+                                     completion:(void (^)(BOOL ok, NSString *reason))completion {
+    if (timeoutMs <= 0) timeoutMs = 1800;
+    if (timeoutMs > 5000) timeoutMs = 5000;
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(self.handshakeQueue, ^{
+        MCBuiltinJITManager *strongSelf = weakSelf;
+        if (!strongSelf) return;
+        [strongSelf cancelHandshakeLockedWithDelayedExtensionCancel:YES];
+        const NSUInteger gen = strongSelf.handshakeGeneration;
+        const double nowUptime = NSProcessInfo.processInfo.systemUptime;
+        const double leadSec = (timeoutMs > 400)
+            ? (((double)timeoutMs - 250.0) / 1000.0)
+            : MAX(0.04, ((double)timeoutMs * 0.5) / 1000.0);
+        const double deadlineUptime = nowUptime + leadSec;
+        NSLog(@"[builtin-jit] arming handshake timeout=%dms lead=%.3fs deadlineUptime=%.3f (now=%.3f)",
+              timeoutMs, leadSec, deadlineUptime, nowUptime);
+        __block BOOL completed = NO;
+
+        void (^resolveHandshake)(BOOL, NSString *) = ^(BOOL ok, NSString *reason) {
+            MCBuiltinJITManager *ss = weakSelf;
+            if (!ss || ss.handshakeGeneration != gen || completed) return;
+            completed = YES;
+            if (ss.handshakeTimeoutTimer) {
+                dispatch_source_cancel(ss.handshakeTimeoutTimer);
+                ss.handshakeTimeoutTimer = nil;
+            }
+            if (!ok && latchStatic) {
+                latchStatic();
+            }
+            // Soft-timeout decoupling: never cancel the extension synchronously at timeout edge
+            // to prevent pkd SIGKILL while ptrace is attached; defer fallback cleanup by +3.0s.
+            [ss cancelHandshakeLockedWithDelayedExtensionCancel:!ok];
+            NSLog(@"[builtin-jit] handshake resolved ok=%d reason=%@ gen=%lu",
+                  ok ? 1 : 0, reason ?: @"", (unsigned long)gen);
+            if (completion) {
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    completion(ok, reason ?: @"done");
+                });
+            }
+        };
+
+        dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, strongSelf.handshakeQueue);
+        strongSelf.handshakeTimeoutTimer = timer;
+        dispatch_source_set_timer(timer,
+                                  dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeoutMs * NSEC_PER_MSEC),
+                                  DISPATCH_TIME_FOREVER,
+                                  (uint64_t)(10 * NSEC_PER_MSEC));
+        dispatch_source_set_event_handler(timer, ^{
+            resolveHandshake(NO, @"timeout");
+        });
+        dispatch_resume(timer);
+
+#if TARGET_OS_SIMULATOR
+        const char *simDiag = getenv("BB_SIM_STAGE2C_DIAG");
+        if (simDiag && simDiag[0] == '1') {
+            /* Simulator diagnostic path: simulate an unresponsive helper so the full 1800 ms
+             * dispatch_source_t timer fires cleanly, latches STATIC, defers cancel (+3.0s),
+             * and rejects a late response. */
+            MCActiveHelperCall *simCall = [MCActiveHelperCall new];
+            simCall.operation = @"enable";
+            [strongSelf.activeCalls addObject:simCall];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeoutMs + 250) * NSEC_PER_MSEC),
+                           strongSelf.handshakeQueue, ^{
+                BOOL rejected = (weakSelf.handshakeGeneration != gen || completed);
+                simCall.detached = YES;
+                NSLog(@"[builtin-jit] late response after timeout rejected=%d detached=%d",
+                      rejected ? 1 : 0, simCall.detached ? 1 : 0);
+                resolveHandshake(YES, @"late-response-should-be-ignored");
+            });
+            return;
+        }
+#endif
+
+        [strongSelf enableJITForCurrentProcessAttempt:1
+                                          maxAttempts:1
+                                           allowRetry:NO
+                                           generation:gen
+                                       deadlineUptime:deadlineUptime
+                                           withStatus:nil
+                                           completion:^(BOOL ok, NSString *message) {
+            dispatch_async(strongSelf.handshakeQueue, ^{
+                resolveHandshake(ok || machbox_is_jit_enabled(), message ?: @"done");
+            });
+        }];
+    });
+}
+
 - (void)enableJITForCurrentProcessWithStatus:(void (^ _Nullable)(NSString *status))onStatus
                                   completion:(void (^)(BOOL ok, NSString *message))completion {
-    [self enableJITForCurrentProcessAttempt:1 maxAttempts:3 withStatus:onStatus completion:completion];
+    [self enableJITForCurrentProcessAllowRetry:YES withStatus:onStatus completion:completion];
 }
 
 - (void)prepareRemoteDeviceAtAddress:(NSString *)ipAddress
@@ -820,8 +1071,10 @@ static NSString * _Nullable mc_take_rppairing_string(char *cstr) {
         self.rpSession = NULL;
     }
     [self stopPairingAdvertising];
-    [self.rpDeadlineTimer invalidate];
-    self.rpDeadlineTimer = nil;
+    if (self.rpDeadlineTimer) {
+        dispatch_source_cancel(self.rpDeadlineTimer);
+        self.rpDeadlineTimer = nil;
+    }
 
     if (status == 0 && data.length) {
         NSString *peerId = self.rpSavePeerId;
@@ -862,6 +1115,10 @@ static NSString * _Nullable mc_take_rppairing_string(char *cstr) {
 }
 
 - (void)cancelOnDevicePairingWithFailureReason:(nullable NSString *)reason {
+    if (self.rpDeadlineTimer) {
+        dispatch_source_cancel(self.rpDeadlineTimer);
+        self.rpDeadlineTimer = nil;
+    }
     if (!self.rpSession) {
         self.rpSavePeerId = nil;
         if (reason.length) {
@@ -953,11 +1210,24 @@ static NSString * _Nullable mc_take_rppairing_string(char *cstr) {
     [self emitPairingState:MCPairingStateWaiting pin:nil detail:waitDetail];
 
     __weak typeof(self) weakSelf = self;
-    self.rpDeadlineTimer = [NSTimer scheduledTimerWithTimeInterval:300.0 repeats:NO block:^(__unused NSTimer *t) {
-        [weakSelf cancelOnDevicePairingWithFailureReason:
-            MCLoc(@"本机配对超时（5 分钟）。请点击重试并立即打开设置完成配对。",
-                  @"On-device pairing timed out after 5 minutes.")];
-    }];
+    dispatch_source_t rpTimer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self.handshakeQueue);
+    self.rpDeadlineTimer = rpTimer;
+    dispatch_source_set_timer(rpTimer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(300 * NSEC_PER_SEC)),
+                              DISPATCH_TIME_FOREVER, (uint64_t)NSEC_PER_SEC);
+    dispatch_source_set_event_handler(rpTimer, ^{
+        dispatch_async(dispatch_get_main_queue(), ^{
+            MCBuiltinJITManager *ss = weakSelf;
+            if (!ss) return;
+            if (ss.rpDeadlineTimer == rpTimer) {
+                dispatch_source_cancel(rpTimer);
+                ss.rpDeadlineTimer = nil;
+            }
+            [ss cancelOnDevicePairingWithFailureReason:
+                MCLoc(@"本机配对超时（5 分钟）。请点击重试并立即打开设置完成配对。",
+                      @"On-device pairing timed out after 5 minutes.")];
+        });
+    });
+    dispatch_resume(rpTimer);
 
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         uint8_t *bytes = NULL;

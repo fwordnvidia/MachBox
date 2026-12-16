@@ -524,6 +524,8 @@ def main():
         os.path.join(CONTAINER_DIR, "aot_optimizer.m"),
         os.path.join(CONTAINER_DIR, "thermal_guard.m"),
         os.path.join(CONTAINER_DIR, "unified_hud.m"),
+        os.path.join(CONTAINER_DIR, "bb_hud_overlay.m"),
+        os.path.join(CONTAINER_DIR, "bb_haptics.m"),
         os.path.join(CONTAINER_DIR, "builtin_soft_kbd.m"),
         os.path.join(CONTAINER_DIR, "runtime_doctor.m"),
         os.path.join(CONTAINER_DIR, "touch_mouse_controller.m"),
@@ -534,6 +536,7 @@ def main():
         os.path.join(CONTAINER_DIR, "diag_ring.c"),
         os.path.join(CONTAINER_DIR, "thermal_guard_core.c"),
         os.path.join(CONTAINER_DIR, "boot_dispatcher.c"),
+        os.path.join(CONTAINER_DIR, "bb_fingerprint.c"),
         os.path.join(CONTAINER_DIR, "crash_blackbox.c"),
         os.path.join(CONTAINER_DIR, "jit_probe.c"),
         os.path.join(CONTAINER_DIR, "selfsign.c"),
@@ -550,7 +553,7 @@ def main():
         "-framework", "UniformTypeIdentifiers", "-framework", "QuartzCore",
         "-framework", "AVFoundation", "-framework", "CoreImage",
         "-framework", "UserNotifications", "-framework", "BackgroundTasks", "-framework", "Network", "-framework", "NetworkExtension",
-        "-framework", "Metal", *([] if a.simulator else ["-framework", "MetalFX"]), "-framework", "GameController",
+        "-framework", "Metal", *([] if a.simulator else ["-framework", "MetalFX"]), "-framework", "GameController", "-framework", "CoreHaptics",
         "-o", exe_path,
     ]
     run(*link_cmd)

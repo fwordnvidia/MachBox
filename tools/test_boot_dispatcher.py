@@ -34,7 +34,7 @@ int main(int argc, char *argv[]) {
     const char *home = getenv("HOME");
     if (!home || !home[0]) home = "/tmp";
 
-    if (strcmp(cmd, "consume") == 0) {
+        if (strcmp(cmd, "consume") == 0) {
         MachBoxBootTicket t;
         bool expired = false;
         uint64_t now = (argc >= 3) ? (uint64_t)strtoull(argv[2], NULL, 10) : (uint64_t)time(NULL);
@@ -290,6 +290,26 @@ class BootDispatcherTests(unittest.TestCase):
         else:
             self.assertEqual(kv["launch_rc"], "-3")  # MACHBOX_MADEIRA_ERR_PAYLOAD_MISSING
 
+    def test_bb_native_ticket_consumes_to_boot_mode_bb(self):
+        home = tempfile.mkdtemp(dir=self.tmp)
+        now = int(time.time())
+        self._run_harness(home, "write_ticket", "CUSA03173", "bb_native", str(now), "/tmp/Games/Bloodborne/CUSA03173")
+        ticket_file = os.path.join(home, "Library", "Caches", ".boot_ticket.json")
+        self.assertTrue(os.path.isfile(ticket_file))
+
+        res = self._run_harness(home, "consume")
+        kv = _parse_kv(res.stdout)
+        self.assertEqual(kv["mode"], "3")  # BOOT_MODE_BB
+        self.assertEqual(kv["expired"], "0")
+        self.assertEqual(kv["ticket_exists"], "0")
+        self.assertEqual(kv["game_id"], "CUSA03173")
+
+        bb = _parse_kv(self._run_harness(home, "read_blackbox").stdout)
+        self.assertEqual(bb["present"], "1")
+        self.assertEqual(bb["stage"], "1")
+        self.assertEqual(bb["stage_name"], "01_TICKET_CONSUMED")
+        self.assertEqual(bb["game_id"], "CUSA03173")
+
     def test_ipa_binary_zero_hardlink_isolation_and_licenses(self):
         app_dir = os.path.join(ROOT, "build", "ci", "iPad", "MacContainer.app")
         bin_path = os.path.join(app_dir, "MacContainer")
@@ -300,6 +320,8 @@ class BootDispatcherTests(unittest.TestCase):
         self.assertNotIn("libMachBoxShim.dylib", out)
         self.assertNotIn("libShim_", out)
         self.assertNotIn("libMadeiraEngine.dylib", out)
+        self.assertNotIn("libBloodborneEngine.dylib", out)
+        self.assertNotIn("librecomp.dylib", out)
 
         lic_dir = os.path.join(app_dir, "LICENSES")
         self.assertTrue(os.path.isfile(os.path.join(lic_dir, "LICENSE-GPL-3.0.txt")))
