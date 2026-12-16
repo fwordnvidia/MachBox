@@ -20,11 +20,23 @@ if [[ ! -x "$SIGN_BIN" || "$ROOT/container/selfsign.c" -nt "$SIGN_BIN" || "$ROOT
         -framework Security -framework CoreFoundation -o "$SIGN_BIN"
 fi
 
+TMP_FILES=()
+cleanup_tmps() {
+    for tf in "${TMP_FILES[@]:-}"; do
+        [[ -n "$tf" && -e "$tf" ]] && rm -f "$tf"
+    done
+}
+trap cleanup_tmps EXIT
+
 for target in "$@"; do
     if [[ ! -f "$target" ]]; then
         echo "Missing file: $target" >&2
         exit 1
     fi
-    "$SIGN_BIN" "$target" "$IDENTITY" "$TEAM" "$APPID"
-    codesign -vvv "$target"
+    tmp_target="${target}.presign.$$.tmp"
+    TMP_FILES+=("$tmp_target")
+    cp -p "$target" "$tmp_target"
+    "$SIGN_BIN" "$tmp_target" "$IDENTITY" "$TEAM" "$APPID"
+    codesign -vvv "$tmp_target"
+    mv -f "$tmp_target" "$target"
 done

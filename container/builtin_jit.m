@@ -152,12 +152,20 @@ static BOOL MCProcessIsTraced(void) {
     return (kp.kp_proc.p_flag & P_TRACED) != 0;
 }
 
+@interface MCJITRequestState : NSObject
+@property (nonatomic, assign) BOOL settled;
+@end
+
+@implementation MCJITRequestState
+@end
+
 @interface MCActiveHelperCall : NSObject
 @property (nonatomic, strong) id extensionObj;
 @property (nonatomic, strong, nullable) NSUUID *requestIdentifier;
 @property (nonatomic, copy) NSString *operation;
 @property (nonatomic, strong, nullable) dispatch_source_t jitPollTimer;
 @property (nonatomic, copy, nullable) void (^completion)(BOOL ok, NSString *message);
+@property (nonatomic, strong, nullable) MCJITRequestState *requestState;
 @property (nonatomic, assign) NSUInteger generation;
 @property (nonatomic, assign) BOOL finished;
 @property (nonatomic, assign) BOOL detached;
@@ -218,19 +226,59 @@ static BOOL MCProcessIsTraced(void) {
 
 #pragma mark - Helper Extension IPC
 
+/// Must be called on self.handshakeQueue. Drops late status updates once the request has settled.
+- (void)dispatchStatus:(void (^ _Nullable)(NSString *status))onStatus
+               message:(NSString *)message
+          requestState:(nullable MCJITRequestState *)state {
+    if (!onStatus || !message) return;
+    if (state && state.settled) return;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        onStatus(message);
+    });
+}
+
+/// Must be called on self.handshakeQueue. Enforces monotonic settled barrier and main-thread completion.
+- (void)settleRequestState:(nullable MCJITRequestState *)state
+                        ok:(BOOL)ok
+                   message:(NSString *)message
+                completion:(void (^ _Nullable)(BOOL ok, NSString *message))completion {
+    if (state) {
+        if (state.settled) return;
+        state.settled = YES;
+    }
+    if (completion) {
+        NSString *msgCopy = [message copy] ?: (ok ? @"OK" : @"Failed");
+        dispatch_async(dispatch_get_main_queue(), ^{
+            completion(ok, msgCopy);
+        });
+    }
+}
+
 - (void)sendHelperRequestDict:(NSDictionary *)reqDict
                      operation:(NSString *)operation
+                  requestState:(nullable MCJITRequestState *)reqState
                       onStatus:(void (^ _Nullable)(NSString *status))onStatus
                watchJitBecome1:(BOOL)watchJit
                 deadlineUptime:(double)deadlineUptime
+             completionOnQueue:(BOOL)completionOnQueue
                     completion:(void (^)(BOOL ok, NSString *message))completion {
+    MCJITRequestState *effectiveState = reqState ?: [MCJITRequestState new];
+    __weak typeof(self) weakSelf = self;
     dispatch_block_t work = ^{
+        MCBuiltinJITManager *selfStrong = weakSelf;
+        if (!selfStrong) return;
+        void (^deliverEarly)(BOOL, NSString *) = ^(BOOL ok, NSString *msg) {
+            if (completionOnQueue) {
+                if (completion) completion(ok, msg);
+            } else {
+                [selfStrong settleRequestState:effectiveState ok:ok message:msg completion:completion];
+            }
+        };
+
         NSString *identifier = mc_helper_bundle_identifier();
         if (!identifier.length) {
-            if (completion) {
-                completion(NO, MCLoc(@"未在当前安装包中检测到内置 JIT 助手扩展 (MachBoxJITHelper.appex)。若使用外部工具重签，请确认未移除 App Extensions，或改用外部 StikDebug。",
-                                     @"Built-in JIT helper extension (MachBoxJITHelper.appex) is missing from this bundle. Reinstall keeping extensions or use external StikDebug."));
-            }
+            deliverEarly(NO, MCLoc(@"未在当前安装包中检测到内置 JIT 助手扩展 (MachBoxJITHelper.appex)。若使用外部工具重签，请确认未移除 App Extensions，或改用外部 StikDebug。",
+                                   @"Built-in JIT helper extension (MachBoxJITHelper.appex) is missing from this bundle. Reinstall keeping extensions or use external StikDebug."));
             return;
         }
 
@@ -239,10 +287,8 @@ static BOOL MCProcessIsTraced(void) {
         }
         Class extClass = NSClassFromString(@"NSExtension");
         if (!extClass || ![extClass respondsToSelector:@selector(extensionWithIdentifier:error:)]) {
-            if (completion) {
-                completion(NO, MCLoc(@"当前 iOS 运行时未提供 NSExtension 扩展接口。",
-                                     @"NSExtension API is unavailable in this iOS runtime."));
-            }
+            deliverEarly(NO, MCLoc(@"当前 iOS 运行时未提供 NSExtension 扩展接口。",
+                                   @"NSExtension API is unavailable in this iOS runtime."));
             return;
         }
 
@@ -252,16 +298,14 @@ static BOOL MCProcessIsTraced(void) {
             NSString *msg = [NSString stringWithFormat:
                 MCLoc(@"无法加载内置 JIT 扩展 (%@): %@", @"Failed to load built-in JIT helper (%@): %@"),
                 identifier, lookupErr.localizedDescription ?: @"unknown error"];
-            if (completion) completion(NO, msg);
+            deliverEarly(NO, msg);
             return;
         }
 
         NSError *jsonErr = nil;
         NSData *reqData = [NSJSONSerialization dataWithJSONObject:reqDict options:0 error:&jsonErr];
         if (!reqData) {
-            if (completion) {
-                completion(NO, jsonErr.localizedDescription ?: @"JSON encoding failed.");
-            }
+            deliverEarly(NO, jsonErr.localizedDescription ?: @"JSON encoding failed.");
             return;
         }
 
@@ -269,13 +313,14 @@ static BOOL MCProcessIsTraced(void) {
         call.extensionObj = extObj;
         call.operation = operation;
         call.completion = completion;
-        [self.activeCalls addObject:call];
+        call.requestState = effectiveState;
+        call.generation = selfStrong.handshakeGeneration;
+        [selfStrong.activeCalls addObject:call];
 
-        __weak typeof(self) weakSelf = self;
         __weak typeof(call) weakCall = call;
 
-        void (^finishCall)(BOOL, NSString *, BOOL) = ^(BOOL ok, NSString *msg, BOOL releaseCall) {
-            dispatch_async(self.handshakeQueue, ^{
+        void (^finishCall)(BOOL, NSString *, BOOL, BOOL) = ^(BOOL ok, NSString *msg, BOOL releaseCall, BOOL markDetached) {
+            dispatch_async(selfStrong.handshakeQueue, ^{
                 MCBuiltinJITManager *strongSelf = weakSelf;
                 MCActiveHelperCall *strongCall = weakCall;
                 if (!strongCall) return;
@@ -283,14 +328,23 @@ static BOOL MCProcessIsTraced(void) {
                     dispatch_source_cancel(strongCall.jitPollTimer);
                     strongCall.jitPollTimer = nil;
                 }
+                if (markDetached) {
+                    strongCall.detached = YES;
+                }
                 if (!strongCall.finished) {
                     strongCall.finished = YES;
                     void (^cb)(BOOL, NSString *) = strongCall.completion;
                     strongCall.completion = nil;
                     if (cb) {
-                        dispatch_async(dispatch_get_main_queue(), ^{
+                        if (completionOnQueue) {
                             cb(ok, msg);
-                        });
+                        } else if (strongSelf) {
+                            [strongSelf settleRequestState:strongCall.requestState ok:ok message:msg completion:cb];
+                        } else {
+                            dispatch_async(dispatch_get_main_queue(), ^{
+                                cb(ok, msg);
+                            });
+                        }
                     }
                 }
                 if (releaseCall) {
@@ -310,27 +364,23 @@ static BOOL MCProcessIsTraced(void) {
                 resp = [NSJSONSerialization JSONObjectWithData:respData options:0 error:nil];
             }
             if (![resp isKindOfClass:NSDictionary.class]) {
-                finishCall(NO, MCLoc(@"内置 JIT 助手返回了无效响应。", @"Built-in JIT helper returned an invalid response."), YES);
+                finishCall(NO, MCLoc(@"内置 JIT 助手返回了无效响应。", @"Built-in JIT helper returned an invalid response."), YES, YES);
                 return;
             }
             BOOL ok = [resp[@"success"] boolValue];
             NSString *msg = [resp[@"message"] isKindOfClass:NSString.class] ? resp[@"message"] : (ok ? @"OK" : @"Failed");
-            dispatch_async(dispatch_get_main_queue(), ^{
-                MCActiveHelperCall *sc = weakCall;
-                if (sc) sc.detached = ok;
-            });
-            finishCall(ok, msg, YES);
+            finishCall(ok, msg, YES, ok);
         }];
 
         [extObj setRequestCancellationBlock:^(__unused NSUUID *reqId, NSError *err) {
             NSString *msg = err.localizedDescription.length
                 ? err.localizedDescription
                 : MCLoc(@"内置 JIT 助手请求被系统取消。", @"Built-in JIT helper request was cancelled.");
-            finishCall(NO, msg, YES);
+            finishCall(NO, msg, YES, YES);
         }];
 
         [extObj setRequestInterruptionBlock:^(__unused NSUUID *reqId) {
-            finishCall(NO, MCLoc(@"内置 JIT 助手扩展意外中断，请重试。", @"Built-in JIT helper extension was interrupted."), YES);
+            finishCall(NO, MCLoc(@"内置 JIT 助手扩展意外中断，请重试。", @"Built-in JIT helper extension was interrupted."), YES, YES);
         }];
 
         NSExtensionItem *item = [[NSExtensionItem alloc] init];
@@ -345,7 +395,7 @@ static BOOL MCProcessIsTraced(void) {
 
         if (watchJit) {
             NSDate *deadline = [NSDate dateWithTimeIntervalSinceNow:25.0];
-            dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self.handshakeQueue);
+            dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, selfStrong.handshakeQueue);
             call.jitPollTimer = timer;
             dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(150 * NSEC_PER_MSEC)),
                                       (uint64_t)(150 * NSEC_PER_MSEC), (uint64_t)(20 * NSEC_PER_MSEC));
@@ -360,7 +410,7 @@ static BOOL MCProcessIsTraced(void) {
                     dispatch_source_cancel(timer);
                     sc.jitPollTimer = nil;
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.9 * NSEC_PER_SEC)),
-                                   dispatch_get_main_queue(), ^{
+                                   selfStrong.handshakeQueue, ^{
                         MCBuiltinJITManager *ss = weakSelf;
                         MCActiveHelperCall *callRef = weakCall;
                         if (ss && callRef) {
@@ -368,26 +418,27 @@ static BOOL MCProcessIsTraced(void) {
                         }
                     });
                     finishCall(YES, MCLoc(@"内置 StikJIT 已成功激活 (CS_DEBUGGED=1)！",
-                                          @"Built-in StikJIT activated (CS_DEBUGGED=1)!"), NO);
+                                          @"Built-in StikJIT activated (CS_DEBUGGED=1)!"), NO, NO);
                     return;
                 }
                 if ([NSDate.date compare:deadline] == NSOrderedDescending) {
                     dispatch_source_cancel(timer);
                     sc.jitPollTimer = nil;
                     finishCall(NO, MCLoc(@"激活 JIT 超时（25秒）。请检查：1) 是否已开启 LocalDevVPN 回环通道；2) 系统「开发者模式」是否已打开；3) 配对文件是否与本机当前系统匹配。",
-                                         @"JIT activation timed out (25s). Verify LocalDevVPN loopback is ON, Developer Mode is enabled, and the pairing file matches this device."), YES);
+                                         @"JIT activation timed out (25s). Verify LocalDevVPN loopback is ON, Developer Mode is enabled, and the pairing file matches this device."), YES, YES);
                 }
             });
             dispatch_resume(timer);
         }
 
         [extObj beginExtensionRequestWithInputItems:@[item] completion:^(NSUUID * _Nullable requestIdentifier) {
-            dispatch_async(self.handshakeQueue, ^{
+            dispatch_async(selfStrong.handshakeQueue, ^{
+                MCBuiltinJITManager *ss = weakSelf;
                 MCActiveHelperCall *sc = weakCall;
                 if (!requestIdentifier) {
                     if (sc && !sc.finished) {
                         finishCall(NO, MCLoc(@"无法启动 MachBoxJITHelper 扩展进程。请确认未使用禁止多扩展的重签工具，或改用外部 StikDebug。",
-                                             @"Failed to start MachBoxJITHelper extension process."), YES);
+                                             @"Failed to start MachBoxJITHelper extension process."), YES, YES);
                     }
                     return;
                 }
@@ -401,14 +452,12 @@ static BOOL MCProcessIsTraced(void) {
                 sc.requestIdentifier = requestIdentifier;
                 int32_t extPid = [extObj pidForRequestIdentifier:requestIdentifier];
                 NSLog(@"[builtin-jit] %@ started %@ (pid=%d)", operation, identifier, extPid);
-                if (onStatus) {
+                if (ss && onStatus) {
                     NSString *statusMsg = [NSString stringWithFormat:
                         MCLoc(@"内置 StikJIT 助手运行中 (PID %d)，正在连接回环 VPN 并挂载 DDI...",
                               @"Built-in StikJIT helper running (PID %d), connecting via loopback VPN..."),
                         extPid];
-                    dispatch_async(dispatch_get_main_queue(), ^{
-                        onStatus(statusMsg);
-                    });
+                    [ss dispatchStatus:onStatus message:statusMsg requestState:sc.requestState];
                 }
             });
         }];
@@ -421,36 +470,73 @@ static BOOL MCProcessIsTraced(void) {
                      operation:(NSString *)operation
                       onStatus:(void (^ _Nullable)(NSString *status))onStatus
                watchJitBecome1:(BOOL)watchJit
+                deadlineUptime:(double)deadlineUptime
                     completion:(void (^)(BOOL ok, NSString *message))completion {
     [self sendHelperRequestDict:reqDict
                       operation:operation
+                   requestState:nil
+                       onStatus:onStatus
+                watchJitBecome1:watchJit
+                 deadlineUptime:deadlineUptime
+              completionOnQueue:NO
+                     completion:completion];
+}
+
+- (void)sendHelperRequestDict:(NSDictionary *)reqDict
+                     operation:(NSString *)operation
+                      onStatus:(void (^ _Nullable)(NSString *status))onStatus
+               watchJitBecome1:(BOOL)watchJit
+                    completion:(void (^)(BOOL ok, NSString *message))completion {
+    [self sendHelperRequestDict:reqDict
+                      operation:operation
+                   requestState:nil
                        onStatus:onStatus
                 watchJitBecome1:watchJit
                  deadlineUptime:0.0
+              completionOnQueue:NO
                      completion:completion];
 }
 
 - (void)prepareDeviceWithCompletion:(void (^)(BOOL ok, NSString *message))completion {
-    NSData *pairingData = MCKeychainLoadJitPairingData();
-    if (!pairingData.length) {
-        if (completion) {
-            completion(NO, MCLoc(@"尚未保存配对文件，请先完成「iOS 27 本机配对」或「导入配对文件」。",
-                                 @"No pairing file saved in Keychain. Pair on-device (iOS 27) or import pairingFile.plist first."));
+    MCJITRequestState *reqState = [MCJITRequestState new];
+    dispatch_async(self.handshakeQueue, ^{
+        NSData *pairingData = MCKeychainLoadJitPairingData();
+        if (!pairingData.length) {
+            [self settleRequestState:reqState
+                                  ok:NO
+                             message:MCLoc(@"尚未保存配对文件，请先完成「iOS 27 本机配对」或「导入配对文件」。",
+                                           @"No pairing file saved in Keychain. Pair on-device (iOS 27) or import pairingFile.plist first.")
+                          completion:completion];
+            return;
         }
-        return;
-    }
-    NSDictionary *req = @{
-        @"operation": @"prepare",
-        @"pairingData": [pairingData base64EncodedStringWithOptions:0],
-    };
-    [self sendHelperRequestDict:req operation:@"prepare" onStatus:nil watchJitBecome1:NO completion:completion];
+        NSDictionary *req = @{
+            @"operation": @"prepare",
+            @"pairingData": [pairingData base64EncodedStringWithOptions:0],
+        };
+        [self sendHelperRequestDict:req
+                          operation:@"prepare"
+                       requestState:reqState
+                           onStatus:nil
+                    watchJitBecome1:NO
+                     deadlineUptime:0.0
+                  completionOnQueue:NO
+                         completion:completion];
+    });
 }
 
 - (void)resetCachedDDIWithCompletion:(void (^)(BOOL ok, NSString *message))completion {
+    MCJITRequestState *reqState = [MCJITRequestState new];
     NSDictionary *req = @{
         @"operation": @"resetDDI",
     };
-    [self sendHelperRequestDict:req operation:@"resetDDI" onStatus:nil watchJitBecome1:NO completion:completion];
+    [self sendHelperRequestDict:req
+                      operation:@"resetDDI"
+                   requestState:reqState
+                       onStatus:nil
+                watchJitBecome1:NO
+                 deadlineUptime:0.0
+              completionOnQueue:NO
+                     completion:completion];
 }
 
 - (void)cancelHandshakeLockedWithDelayedExtensionCancel:(BOOL)deferCancel {
@@ -519,25 +605,31 @@ static BOOL MCProcessIsTraced(void) {
                                allowRetry:(BOOL)allowRetry
                                generation:(NSUInteger)gen
                            deadlineUptime:(double)deadlineUptime
+                             requestState:(MCJITRequestState *)reqState
                                withStatus:(void (^ _Nullable)(NSString *status))onStatus
+                        completionOnQueue:(BOOL)completionOnQueue
                                completion:(void (^)(BOOL ok, NSString *message))completion {
-    if (self.handshakeGeneration != gen) {
-        if (completion) completion(NO, @"Cancelled");
+    void (^deliverResult)(BOOL, NSString *) = ^(BOOL ok, NSString *msg) {
+        if (completionOnQueue) {
+            if (completion) completion(ok, msg);
+        } else {
+            [self settleRequestState:reqState ok:ok message:msg completion:completion];
+        }
+    };
+
+    if (self.handshakeGeneration != gen || (reqState && reqState.settled)) {
+        deliverResult(NO, @"Cancelled");
         return;
     }
     if (machbox_is_jit_enabled()) {
-        if (completion) {
-            completion(YES, MCLoc(@"当前进程已处于 JIT 就绪状态 (CS_DEBUGGED=1)。",
-                                  @"JIT is already active on this process (CS_DEBUGGED=1)."));
-        }
+        deliverResult(YES, MCLoc(@"当前进程已处于 JIT 就绪状态 (CS_DEBUGGED=1)。",
+                                 @"JIT is already active on this process (CS_DEBUGGED=1)."));
         return;
     }
     NSData *pairingData = MCKeychainLoadJitPairingData();
     if (!pairingData.length) {
-        if (completion) {
-            completion(NO, MCLoc(@"尚未保存配对文件，请先完成本机配对或导入 pairingFile.plist。",
-                                 @"Missing pairing file. Please pair on-device or import pairingFile.plist first."));
-        }
+        deliverResult(NO, MCLoc(@"尚未保存配对文件，请先完成本机配对或导入 pairingFile.plist。",
+                                @"Missing pairing file. Please pair on-device or import pairingFile.plist first."));
         return;
     }
 
@@ -555,66 +647,95 @@ static BOOL MCProcessIsTraced(void) {
         }
     }
 
-    if (onStatus) {
-        onStatus([NSString stringWithFormat:
-            MCLoc(@"正在拉起内置 StikJIT 扩展 (尝试 %ld/%ld)...", @"Launching built-in StikJIT extension (attempt %ld/%ld)..."),
-            (long)attempt, (long)maxAttempts]);
-    }
+    [self dispatchStatus:onStatus
+                 message:[NSString stringWithFormat:
+                     MCLoc(@"正在拉起内置 StikJIT 扩展 (尝试 %ld/%ld)...", @"Launching built-in StikJIT extension (attempt %ld/%ld)..."),
+                     (long)attempt, (long)maxAttempts]
+            requestState:reqState];
+
     __weak typeof(self) weakSelf = self;
     [self sendHelperRequestDict:req
-                    operation:@"enable"
-                     onStatus:onStatus
-              watchJitBecome1:YES
-               deadlineUptime:deadlineUptime
-                   completion:^(BOOL ok, NSString *message) {
+                      operation:@"enable"
+                   requestState:reqState
+                       onStatus:onStatus
+                watchJitBecome1:YES
+                 deadlineUptime:deadlineUptime
+              completionOnQueue:YES
+                     completion:^(BOOL ok, NSString *message) {
         MCBuiltinJITManager *ss2 = weakSelf;
-        if (!ss2 || ss2.handshakeGeneration != gen) {
-            if (completion) completion(NO, @"Cancelled");
+        if (!ss2 || ss2.handshakeGeneration != gen || (reqState && reqState.settled)) {
+            if (completionOnQueue) {
+                if (completion) completion(NO, @"Cancelled");
+            } else {
+                [ss2 settleRequestState:reqState ok:NO message:@"Cancelled" completion:completion];
+            }
             return;
         }
+        void (^finishAttempt)(BOOL, NSString *) = ^(BOOL fOk, NSString *fMsg) {
+            if (completionOnQueue) {
+                if (completion) completion(fOk, fMsg);
+            } else {
+                [ss2 settleRequestState:reqState ok:fOk message:fMsg completion:completion];
+            }
+        };
         if (ok || machbox_is_jit_enabled()) {
-            if (completion) completion(YES, message);
+            finishAttempt(YES, message);
             return;
         }
         if (allowRetry && attempt < maxAttempts) {
             double delaySec = 0.6 * (double)(1 << (attempt - 1));
-            if (onStatus) {
-                onStatus([NSString stringWithFormat:
-                    MCLoc(@"内置 JIT 隧道重试中 (%.1fs 后第 %ld/%ld 次)...", @"Retrying JIT tunnel in %.1fs (attempt %ld/%ld)..."),
-                    delaySec, (long)(attempt + 1), (long)maxAttempts]);
-            }
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySec * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [ss2 dispatchStatus:onStatus
+                        message:[NSString stringWithFormat:
+                            MCLoc(@"内置 JIT 隧道重试中 (%.1fs 后第 %ld/%ld 次)...", @"Retrying JIT tunnel in %.1fs (attempt %ld/%ld)..."),
+                            delaySec, (long)(attempt + 1), (long)maxAttempts]
+                   requestState:reqState];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySec * NSEC_PER_SEC)),
+                           ss2.handshakeQueue, ^{
                 MCBuiltinJITManager *ss3 = weakSelf;
-                if (!ss3) return;
-                dispatch_async(ss3.handshakeQueue, ^{
-                    if (ss3.handshakeGeneration != gen) return;
-                    [ss3 enableJITForCurrentProcessAttempt:(attempt + 1)
-                                               maxAttempts:maxAttempts
-                                                allowRetry:allowRetry
-                                                generation:gen
-                                            deadlineUptime:deadlineUptime
-                                                withStatus:onStatus
-                                                completion:completion];
-                });
+                if (!ss3 || ss3.handshakeGeneration != gen || (reqState && reqState.settled)) return;
+                [ss3 enableJITForCurrentProcessAttempt:(attempt + 1)
+                                           maxAttempts:maxAttempts
+                                            allowRetry:allowRetry
+                                            generation:gen
+                                        deadlineUptime:deadlineUptime
+                                          requestState:reqState
+                                            withStatus:onStatus
+                                     completionOnQueue:completionOnQueue
+                                            completion:completion];
             });
             return;
         }
-        if (completion) completion(NO, message);
+        finishAttempt(NO, message);
     }];
 }
 
 - (void)enableJITForCurrentProcessAllowRetry:(BOOL)allowRetry
                                   withStatus:(void (^ _Nullable)(NSString *status))onStatus
                                   completion:(void (^)(BOOL ok, NSString *message))completion {
+    MCJITRequestState *reqState = [MCJITRequestState new];
     dispatch_async(self.handshakeQueue, ^{
         NSUInteger gen = ++self.handshakeGeneration;
-        [self enableJITForCurrentProcessAttempt:1
-                                    maxAttempts:(allowRetry ? 3 : 1)
-                                     allowRetry:allowRetry
-                                     generation:gen
-                                 deadlineUptime:0.0
-                                     withStatus:onStatus
-                                     completion:completion];
+        if (allowRetry) {
+            [self enableJITForCurrentProcessAttempt:1
+                                        maxAttempts:3
+                                         allowRetry:YES
+                                         generation:gen
+                                     deadlineUptime:0.0
+                                       requestState:reqState
+                                         withStatus:onStatus
+                                  completionOnQueue:NO
+                                         completion:completion];
+        } else {
+            [self enableJITForCurrentProcessAttempt:1
+                                        maxAttempts:1
+                                         allowRetry:NO
+                                         generation:gen
+                                     deadlineUptime:0.0
+                                       requestState:reqState
+                                         withStatus:onStatus
+                                  completionOnQueue:NO
+                                         completion:completion];
+        }
     });
 }
 
@@ -623,6 +744,7 @@ static BOOL MCProcessIsTraced(void) {
                                      completion:(void (^)(BOOL ok, NSString *reason))completion {
     if (timeoutMs <= 0) timeoutMs = 1800;
     if (timeoutMs > 5000) timeoutMs = 5000;
+    MCJITRequestState *reqState = [MCJITRequestState new];
     __weak typeof(self) weakSelf = self;
     dispatch_async(self.handshakeQueue, ^{
         MCBuiltinJITManager *strongSelf = weakSelf;
@@ -636,12 +758,11 @@ static BOOL MCProcessIsTraced(void) {
         const double deadlineUptime = nowUptime + leadSec;
         NSLog(@"[builtin-jit] arming handshake timeout=%dms lead=%.3fs deadlineUptime=%.3f (now=%.3f)",
               timeoutMs, leadSec, deadlineUptime, nowUptime);
-        __block BOOL completed = NO;
 
         void (^resolveHandshake)(BOOL, NSString *) = ^(BOOL ok, NSString *reason) {
             MCBuiltinJITManager *ss = weakSelf;
-            if (!ss || ss.handshakeGeneration != gen || completed) return;
-            completed = YES;
+            if (!ss || ss.handshakeGeneration != gen || reqState.settled) return;
+            reqState.settled = YES;
             if (ss.handshakeTimeoutTimer) {
                 dispatch_source_cancel(ss.handshakeTimeoutTimer);
                 ss.handshakeTimeoutTimer = nil;
@@ -649,14 +770,15 @@ static BOOL MCProcessIsTraced(void) {
             if (!ok && latchStatic) {
                 latchStatic();
             }
-            // Soft-timeout decoupling: never cancel the extension synchronously at timeout edge
+            // Soft-timeout decoupling: never cancel the extension synchronously on handshake completion/timeout
             // to prevent pkd SIGKILL while ptrace is attached; defer fallback cleanup by +3.0s.
-            [ss cancelHandshakeLockedWithDelayedExtensionCancel:!ok];
+            [ss cancelHandshakeLockedWithDelayedExtensionCancel:YES];
             NSLog(@"[builtin-jit] handshake resolved ok=%d reason=%@ gen=%lu",
                   ok ? 1 : 0, reason ?: @"", (unsigned long)gen);
             if (completion) {
+                NSString *reasonCopy = [reason copy] ?: @"done";
                 dispatch_async(dispatch_get_main_queue(), ^{
-                    completion(ok, reason ?: @"done");
+                    completion(ok, reasonCopy);
                 });
             }
         };
@@ -683,7 +805,7 @@ static BOOL MCProcessIsTraced(void) {
             [strongSelf.activeCalls addObject:simCall];
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(timeoutMs + 250) * NSEC_PER_MSEC),
                            strongSelf.handshakeQueue, ^{
-                BOOL rejected = (weakSelf.handshakeGeneration != gen || completed);
+                BOOL rejected = (weakSelf.handshakeGeneration != gen || reqState.settled);
                 simCall.detached = YES;
                 NSLog(@"[builtin-jit] late response after timeout rejected=%d detached=%d",
                       rejected ? 1 : 0, simCall.detached ? 1 : 0);
@@ -698,11 +820,11 @@ static BOOL MCProcessIsTraced(void) {
                                            allowRetry:NO
                                            generation:gen
                                        deadlineUptime:deadlineUptime
+                                         requestState:reqState
                                            withStatus:nil
+                                    completionOnQueue:YES
                                            completion:^(BOOL ok, NSString *message) {
-            dispatch_async(strongSelf.handshakeQueue, ^{
-                resolveHandshake(ok || machbox_is_jit_enabled(), message ?: @"done");
-            });
+            resolveHandshake(ok || machbox_is_jit_enabled(), message ?: @"done");
         }];
     });
 }
@@ -716,19 +838,32 @@ static BOOL MCProcessIsTraced(void) {
                              rsdPort:(uint16_t)rsdPort
                          pairingData:(NSData *)pairingData
                           completion:(void (^)(BOOL ok, NSString *message))completion {
-    if (!ipAddress.length || !pairingData.length) {
-        if (completion) {
-            completion(NO, MCLoc(@"缺少对端设备 IP 或配对文件。", @"Missing peer IP address or pairing data."));
+    MCJITRequestState *reqState = [MCJITRequestState new];
+    NSString *ipCopy = [ipAddress copy];
+    NSData *pairCopy = [pairingData copy];
+    dispatch_async(self.handshakeQueue, ^{
+        if (!ipCopy.length || !pairCopy.length) {
+            [self settleRequestState:reqState
+                                  ok:NO
+                             message:MCLoc(@"缺少对端设备 IP 或配对文件。", @"Missing peer IP address or pairing data.")
+                          completion:completion];
+            return;
         }
-        return;
-    }
-    NSDictionary *req = @{
-        @"operation": @"prepare",
-        @"pairingData": [pairingData base64EncodedStringWithOptions:0],
-        @"deviceAddress": ipAddress,
-        @"rsdPort": @(rsdPort ?: 49152),
-    };
-    [self sendHelperRequestDict:req operation:@"prepare_peer" onStatus:nil watchJitBecome1:NO completion:completion];
+        NSDictionary *req = @{
+            @"operation": @"prepare",
+            @"pairingData": [pairCopy base64EncodedStringWithOptions:0],
+            @"deviceAddress": ipCopy,
+            @"rsdPort": @(rsdPort ?: 49152),
+        };
+        [self sendHelperRequestDict:req
+                          operation:@"prepare_peer"
+                       requestState:reqState
+                           onStatus:nil
+                    watchJitBecome1:NO
+                     deadlineUptime:0.0
+                  completionOnQueue:NO
+                         completion:completion];
+    });
 }
 
 - (void)enableJITForRemotePID:(int32_t)pid
@@ -737,33 +872,46 @@ static BOOL MCProcessIsTraced(void) {
                   pairingData:(NSData *)pairingData
                      onStatus:(void (^ _Nullable)(NSString *status))onStatus
                    completion:(void (^)(BOOL ok, NSString *message))completion {
-    if (pid <= 0 || !ipAddress.length || !pairingData.length) {
-        if (completion) {
-            completion(NO, MCLoc(@"对端 PID、IP 或配对文件无效。", @"Invalid peer PID, IP address, or pairing file."));
+    MCJITRequestState *reqState = [MCJITRequestState new];
+    NSString *ipCopy = [ipAddress copy];
+    NSData *pairCopy = [pairingData copy];
+    dispatch_async(self.handshakeQueue, ^{
+        if (pid <= 0 || !ipCopy.length || !pairCopy.length) {
+            [self settleRequestState:reqState
+                                  ok:NO
+                             message:MCLoc(@"对端 PID、IP 或配对文件无效。", @"Invalid peer PID, IP address, or pairing file.")
+                          completion:completion];
+            return;
         }
-        return;
-    }
-    NSMutableDictionary *req = [@{
-        @"operation": @"enable",
-        @"targetPID": @(pid),
-        @"pairingData": [pairingData base64EncodedStringWithOptions:0],
-        @"deviceAddress": ipAddress,
-        @"rsdPort": @(rsdPort ?: 49152),
-    } mutableCopy];
-    NSString *jsPath = [NSBundle.mainBundle pathForResource:@"madeira-jit" ofType:@"js"];
-    if (jsPath.length) {
-        NSData *jsData = [NSData dataWithContentsOfFile:jsPath];
-        if (jsData.length) {
-            req[@"scriptBase64"] = [jsData base64EncodedStringWithOptions:0];
+        NSMutableDictionary *req = [@{
+            @"operation": @"enable",
+            @"targetPID": @(pid),
+            @"pairingData": [pairCopy base64EncodedStringWithOptions:0],
+            @"deviceAddress": ipCopy,
+            @"rsdPort": @(rsdPort ?: 49152),
+        } mutableCopy];
+        NSString *jsPath = [NSBundle.mainBundle pathForResource:@"madeira-jit" ofType:@"js"];
+        if (jsPath.length) {
+            NSData *jsData = [NSData dataWithContentsOfFile:jsPath];
+            if (jsData.length) {
+                req[@"scriptBase64"] = [jsData base64EncodedStringWithOptions:0];
+            }
         }
-    }
-    if (onStatus) {
-        onStatus([NSString stringWithFormat:
-            MCLoc(@"正在通过局域网 (%@) 拉起内置 StikJIT 助手 (目标 PID %d)...",
-                  @"Attaching remote PID %d over LAN (%@)..."),
-            ipAddress, pid]);
-    }
-    [self sendHelperRequestDict:req operation:@"enable_peer" onStatus:onStatus watchJitBecome1:NO completion:completion];
+        [self dispatchStatus:onStatus
+                     message:[NSString stringWithFormat:
+                         MCLoc(@"正在通过局域网 (%@) 拉起内置 StikJIT 助手 (目标 PID %d)...",
+                               @"Attaching remote PID %d over LAN (%@)..."),
+                         ipCopy, pid]
+                requestState:reqState];
+        [self sendHelperRequestDict:req
+                          operation:@"enable_peer"
+                       requestState:reqState
+                           onStatus:onStatus
+                    watchJitBecome1:NO
+                     deadlineUptime:0.0
+                  completionOnQueue:NO
+                         completion:completion];
+    });
 }
 
 - (nullable NSData *)readValidatedPairingDataFromURL:(NSURL *)url error:(NSError * _Nullable * _Nullable)outError {
@@ -1367,7 +1515,9 @@ NSURL * _Nullable MCWriteWireGuardConfTempFile(NSString *confText) {
     }
     if (!trimmed.length) {
         if (completion) {
-            completion(NO, nil, MCLoc(@"请输入有效的 WireGuard 中继 HTTP 地址。", @"Enter a valid WireGuard relay URL."));
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(NO, nil, MCLoc(@"请输入有效的 WireGuard 中继 HTTP 地址。", @"Enter a valid WireGuard relay URL."));
+            });
         }
         return;
     }
@@ -1380,7 +1530,9 @@ NSURL * _Nullable MCWriteWireGuardConfTempFile(NSString *confText) {
     NSURL *url = [NSURL URLWithString:endpointStr];
     if (!url) {
         if (completion) {
-            completion(NO, nil, MCLoc(@"URL 格式无效。", @"Invalid URL format."));
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(NO, nil, MCLoc(@"URL 格式无效。", @"Invalid URL format."));
+            });
         }
         return;
     }

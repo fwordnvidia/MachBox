@@ -3192,6 +3192,15 @@ static dispatch_queue_t mc_library_scan_queue(void) {
 #pragma mark - Resign & Launch
 
 - (void)resignGame:(MCGameEntry *)g force:(BOOL)force completion:(void (^)(BOOL ok))done {
+    if ([[g.manifest[@"execution_mode"] description] isEqualToString:@"bb_native"]) {
+        [self showAlert:MCLoc(@"需要同团队预签动态库", @"Pre-Signed Dylibs Required")
+                message:[NSString stringWithFormat:
+                    MCLoc(@"为避免对 294 MB librecomp.dylib 端侧重签触发高内存 OOM，请先在 Mac 端运行 tools/presign_bb_runner.sh（mc_sign_mac），使用团队证书 (%@) 预签 libBloodborneEngine.dylib 与 librecomp.dylib 后放入 Documents/Runners/Bloodborne/。",
+                          @"To avoid an on-device OOM spike on 294 MB librecomp.dylib, run tools/presign_bb_runner.sh (mc_sign_mac) on Mac with team %@ to pre-sign libBloodborneEngine.dylib and librecomp.dylib before placing them in Documents/Runners/Bloodborne/."),
+                    self.hostTeam.length ? self.hostTeam : @"TEAM"]];
+        if (done) done(NO);
+        return;
+    }
     UIAlertController *busy = [UIAlertController alertControllerWithTitle:MCLoc(@"正在端侧重签...", @"Re-signing Mach-O...")
                                                                   message:MCLoc(@"正在签名 Mach-O 模块", @"Signing game binaries on-device")
                                                            preferredStyle:UIAlertControllerStyleAlert];
@@ -5904,21 +5913,16 @@ int main(int argc, char *argv[]) {
     // LINE 1 PURE POSIX BOOT DISPATCHER (Zero Foundation / ObjC / heap allocation before ticket unlink)
     gHostArgc = argc;
     gHostArgv = argv;
-    // Apply working-set / PoolPiece env policy once strictly on the single-threaded main() entry
-    // before any GCD queues, JIT helper threads, or engine dylibs are initialized.
-    uint64_t earlyRecWs = bb_bridge_apply_working_set_policy();
     const char *home = getenv("HOME");
     if (!home || !home[0]) home = ".";
 #if TARGET_OS_SIMULATOR
     {
         const char *simDiag = getenv("BB_SIM_STAGE2C_DIAG");
         if (simDiag && simDiag[0] == '1') {
-            gSimDiagRecWs = earlyRecWs;
+            gSimDiagRecWs = bb_bridge_apply_working_set_policy();
             return UIApplicationMain(argc, argv, nil, NSStringFromClass(MCAppDelegate.class));
         }
     }
-#else
-    (void)earlyRecWs;
 #endif
     gBootMode = machbox_boot_consume_ticket(home, (uint64_t)time(NULL), &gBootTicket, &gBootTicketExpired);
     machbox_diag_log(MB_DIAG_INFO, "BOOT", "main() consumed ticket mode=%d expired=%d game=%s",
@@ -5961,6 +5965,9 @@ int main(int argc, char *argv[]) {
     }
 
     if (gBootMode == BOOT_MODE_BB) {
+        // Apply working-set / PoolPiece env policy strictly on single-threaded main() ONLY for BOOT_MODE_BB
+        // before creating BB_GPU_USER_DIR, @autoreleasepool, or dlopen(libBloodborneEngine.dylib).
+        (void)bb_bridge_apply_working_set_policy();
         // Strict isolation: NEVER calls MCReserveHostEarlyVA(), MCShimEnsureLoaded(), or libMadeiraEngine.
         // Set BB_GPU_USER_DIR BEFORE dlopen() because path_util.cpp evaluates it in a static initializer
         // and requires the target directory to already exist, keeping shader caches in Library/Caches (no iCloud backup).

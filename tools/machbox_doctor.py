@@ -26,6 +26,8 @@ REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 FORBIDDEN_MAIN_BINARY_LINKS = (
     "libMachBoxShim",
     "libMadeiraEngine",
+    "libBloodborneEngine",
+    "librecomp",
     "libFNAHost",
     "libRpgMakerHost",
     "libMachBoxMonoAOT",

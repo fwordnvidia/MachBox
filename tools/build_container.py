@@ -552,7 +552,7 @@ def main():
         "-framework", "Foundation", "-framework", "UIKit", "-framework", "CoreGraphics", "-framework", "Security", "-framework", "CFNetwork",
         "-framework", "UniformTypeIdentifiers", "-framework", "QuartzCore",
         "-framework", "AVFoundation", "-framework", "CoreImage",
-        "-framework", "UserNotifications", "-framework", "BackgroundTasks", "-framework", "Network", "-framework", "NetworkExtension",
+        "-framework", "UserNotifications", "-framework", "BackgroundTasks", "-framework", "Network",
         "-framework", "Metal", *([] if a.simulator else ["-framework", "MetalFX"]), "-framework", "GameController", "-framework", "CoreHaptics",
         "-o", exe_path,
     ]
