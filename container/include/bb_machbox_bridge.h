@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define BB_MACHBOX_ABI_VERSION 3u
+#define BB_MACHBOX_ABI_VERSION 4u
 
 #define BB_MACHBOX_OK               0
 #define BB_MACHBOX_ERR_INVALID_ARG -1
@@ -37,7 +37,16 @@ extern "C" {
 #define BB_MACHBOX_ACTION_TOUCH_SHOW         3
 #define BB_MACHBOX_ACTION_TOUCH_AUTO         4
 
+#define BB_MACHBOX_HDR_OFF               0u
+#define BB_MACHBOX_HDR_NHDR              1u
+#define BB_MACHBOX_HDR_PUMBO             2u
+#define BB_MACHBOX_HDR_BT2446A           3u
+
+#define BB_MACHBOX_AUDIO_STEREO          0u
+#define BB_MACHBOX_AUDIO_SPATIAL_7_1     1u
+
 typedef void (*bb_machbox_lifecycle_cb)(int event_code, int exit_status, void *userdata);
+typedef void (*bb_machbox_vibration_cb)(uint8_t large_motor, uint8_t small_motor, void *userdata);
 
 struct bb_machbox_launch_config {
     uint32_t struct_size;
@@ -72,6 +81,16 @@ struct bb_machbox_launch_config {
 
     /* ABI v3 extension */
     uint32_t cpu_jit_mode;         /* 0 -> pure static (BB_CPU_JIT=0), 1 -> hybrid JIT when CS_DEBUGGED */
+
+    /* ABI v4 extensions */
+    uint32_t hdr_mode;             /* BB_MACHBOX_HDR_* */
+    float edr_current;
+    float edr_potential;
+    uint32_t audio_mode;           /* BB_MACHBOX_AUDIO_* */
+    uint32_t audio_route_max_ch;   /* AVAudioSession maximumOutputNumberOfChannels */
+    uint32_t swap_ox;              /* 0 -> standard, 1 -> swap Circle/Cross */
+    bb_machbox_vibration_cb vibration_cb;
+    void *vibration_userdata;
 };
 
 struct bb_machbox_telemetry {
@@ -93,6 +112,13 @@ struct bb_machbox_telemetry {
     uint32_t jit_blocks;             /* translated arm64 JIT blocks */
     uint32_t jit_pool_used_kb;       /* committed JIT pool KiB */
     uint32_t translator_calls_per_sec; /* recomp -> translator calls/s */
+
+    /* ABI v4 telemetry extensions */
+    uint32_t hdr_mode_active;        /* currently engaged HDR mode (0 if SDR/headroom<=1.05) */
+    uint32_t audio_channels_active;  /* active host output channels (2 or 8) */
+    uint64_t jit_link_patches;       /* link_exit patches committed */
+    uint64_t jit_link_skips;         /* link_exit fast skips (already linked) */
+    uint64_t jit_invalidations;      /* bbcpu_invalidate calls */
 };
 
 struct bb_machbox_effects_config {
@@ -123,6 +149,13 @@ int bb_machbox_send_action(int action);
 
 /* ABI v3: Pre-allocate & validate iOS TXM dual-mapped JIT pool (clamped [4, 32] MiB). */
 int bb_machbox_prepare_jit_pool(uint32_t pool_mb, uint64_t *out_rx, uint64_t *out_rw, uint64_t *out_size);
+void bb_machbox_latch_static_cpu(void);
+
+/* ABI v4: Auto HDR, 7.1 spatial audio, O/X button swap, and CoreHaptics bridge controls. */
+int bb_machbox_set_hdr_config(uint32_t hdr_mode, float current_edr, float potential_edr);
+int bb_machbox_set_audio_mode(uint32_t spatial_7_1, uint32_t route_max_ch);
+int bb_machbox_set_swap_ox(int enabled);
+int bb_machbox_set_vibration_cb(bb_machbox_vibration_cb cb, void *userdata);
 
 typedef uint32_t (*bb_machbox_abi_version_fn)(void);
 typedef int (*bb_machbox_check_early_va_fn)(uint64_t *out_base, uint64_t *out_size);
@@ -132,6 +165,11 @@ typedef int (*bb_machbox_get_telemetry_fn)(struct bb_machbox_telemetry *out);
 typedef int (*bb_machbox_set_live_effects_fn)(const struct bb_machbox_effects_config *fx);
 typedef int (*bb_machbox_send_action_fn)(int action);
 typedef int (*bb_machbox_prepare_jit_pool_fn)(uint32_t pool_mb, uint64_t *out_rx, uint64_t *out_rw, uint64_t *out_size);
+typedef void (*bb_machbox_latch_static_cpu_fn)(void);
+typedef int (*bb_machbox_set_hdr_config_fn)(uint32_t hdr_mode, float current_edr, float potential_edr);
+typedef int (*bb_machbox_set_audio_mode_fn)(uint32_t spatial_7_1, uint32_t route_max_ch);
+typedef int (*bb_machbox_set_swap_ox_fn)(int enabled);
+typedef int (*bb_machbox_set_vibration_cb_fn)(bb_machbox_vibration_cb cb, void *userdata);
 
 #ifdef __cplusplus
 }

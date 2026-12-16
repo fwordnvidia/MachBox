@@ -4,6 +4,7 @@
 #import <QuartzCore/QuartzCore.h>
 #import <Metal/Metal.h>
 #import <GameController/GameController.h>
+#import <AVFoundation/AVFoundation.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <dlfcn.h>
 #import <mach/mach.h>
@@ -26,7 +27,9 @@
 #include "jit_probe.h"
 #include "include/madeira_bridge.h"
 #include "include/bb_machbox_bridge.h"
+#include "include/bb_bridge_env_policy.h"
 #include "bb_fingerprint.h"
+#import "bb_haptics.h"
 #if defined(__APPLE__) && TARGET_OS_IPHONE && __has_include(<os/proc.h>)
 #include <os/proc.h>
 #endif
@@ -74,9 +77,33 @@ static bb_machbox_get_telemetry_fn gBBTelemetryFn = NULL;
 static bb_machbox_set_live_effects_fn gBBSetEffectsFn = NULL;
 static bb_machbox_send_action_fn gBBSendActionFn = NULL;
 static bb_machbox_prepare_jit_pool_fn gBBPrepareJitPoolFn = NULL;
+static bb_machbox_latch_static_cpu_fn gBBLatchStaticCpuFn = NULL;
+static bb_machbox_set_hdr_config_fn gBBSetHdrFn = NULL;
+static bb_machbox_set_audio_mode_fn gBBSetAudioModeFn = NULL;
+static bb_machbox_set_swap_ox_fn gBBSetSwapOxFn = NULL;
+static bb_machbox_set_vibration_cb_fn gBBSetVibrationCbFn = NULL;
 static struct bb_machbox_launch_config gBBLaunchConfig;
 static BBMachBoxProfile gBBActiveProfile;
 static BOOL gBBHighMemAvailable = NO;
+static uint32_t gBBAudioRouteMaxCh = 2u;
+static id gBBAudioRouteObserver = nil;
+
+static uint32_t MCConfigureBBAudioSession(uint32_t audioMode) {
+    AVAudioSession *sess = [AVAudioSession sharedInstance];
+    NSError *err = nil;
+    [sess setCategory:AVAudioSessionCategoryPlayback error:&err];
+    if (@available(iOS 15.0, *)) {
+        NSError *mcErr = nil;
+        [sess setSupportsMultichannelContent:(audioMode == BB_MACHBOX_AUDIO_SPATIAL_7_1) error:&mcErr];
+    }
+    [sess setActive:YES error:&err];
+    NSInteger ch = sess.maximumOutputNumberOfChannels;
+    uint32_t maxCh = (ch > 0 && ch <= 64) ? (uint32_t)ch : 2u;
+    fprintf(stderr, "[BOOT_MODE_BB] AVAudioSession mode=%u maxOutputCh=%u\n",
+            (unsigned)audioMode, (unsigned)maxCh);
+    fflush(stderr);
+    return maxCh;
+}
 static char gBBDataDirBuf[1024] = "";
 static char gBBGameDirBuf[1024] = "";
 static char gBBUserDirBuf[1024] = "";
@@ -5322,8 +5349,121 @@ static void MCFinishMadeiraLaunchAfterJitReady(UIViewController *presenter) {
 @end
 
 @implementation MCSceneDelegate
+#if TARGET_OS_SIMULATOR
+static int32_t MCSimStage2cTelemetry(struct bb_machbox_telemetry *out) {
+    if (!out || out->struct_size < sizeof(struct bb_machbox_telemetry)) {
+        return BB_MACHBOX_ERR_INVALID_ARG;
+    }
+    out->fps = 30.0f;
+    out->frame_ms_avg = 33.3f;
+    out->frame_ms_p50 = 33.3f;
+    out->frame_ms_p95 = 35.1f;
+    out->metal_allocated_mb = 3099u;
+    out->render_width = 960u;
+    out->render_height = 540u;
+    out->output_width = 1920u;
+    out->output_height = 1080u;
+    out->thermal_state = 0;
+    out->die_temp_c = 38.5f;
+    out->cpu_jit_active = 0;
+    out->jit_blocks = 0u;
+    out->jit_pool_used_kb = 0u;
+    out->translator_calls_per_sec = 0u;
+    out->hdr_mode_active = 3u;
+    out->audio_channels_active = 2u;
+    out->jit_link_patches = 0u;
+    out->jit_link_skips = 0u;
+    out->jit_invalidations = 0u;
+    return BB_MACHBOX_OK;
+}
+
+static uint64_t gSimDiagRecWs = 0;
+static volatile int gSimDiagStaticLatched = 0;
+static void MCSimDiagLatchStatic(void) {
+    __atomic_store_n(&gSimDiagStaticLatched, 1, __ATOMIC_RELEASE);
+    fprintf(stderr, "[BB_SIM_DIAG] bbcpu_latch_static_mode() invoked (STATIC latched=1)\n");
+    fflush(stderr);
+}
+#endif
+
 - (void)scene:(UIScene *)scene willConnectToSession:(UISceneSession *)session options:(UISceneConnectionOptions *)options {
     (void)session;
+#if TARGET_OS_SIMULATOR
+    const char *simDiag = getenv("BB_SIM_STAGE2C_DIAG");
+    if (simDiag && simDiag[0] == '1') {
+        UIWindowScene *ws = (UIWindowScene *)scene;
+        MCWindow *w = [[MCWindow alloc] initWithWindowScene:ws];
+        UIViewController *bg = [UIViewController new];
+        bg.view.backgroundColor = [UIColor colorWithRed:0.04 green:0.05 blue:0.07 alpha:1.0];
+        w.rootViewController = bg;
+        [w makeKeyAndVisible];
+        self.window = w;
+        gMainIpadWindow = w;
+        UIApplication.sharedApplication.idleTimerDisabled = YES;
+
+        static BBMachBoxProfile sSimProf;
+        BBMachBoxLoadProfile(NSTemporaryDirectory(), NO, &sSimProf);
+        sSimProf.render_width = 960;
+        sSimProf.render_height = 540;
+        sSimProf.output_width = 1920;
+        sSimProf.output_height = 1080;
+        sSimProf.hdr_mode = BB_MACHBOX_HDR_BT2446A;
+        sSimProf.cpu_mode = BBProfileCpuModeAutoJIT;
+
+        [[BBMachBoxHUDController shared] attachToWindowScene:ws
+                                                     dataDir:NSTemporaryDirectory()
+                                         highMemoryAvailable:NO
+                                               activeProfile:&sSimProf
+                                                 telemetryFn:MCSimStage2cTelemetry
+                                                setEffectsFn:NULL
+                                                sendActionFn:NULL
+                                                    setHdrFn:NULL
+                                              setAudioModeFn:NULL
+                                                 setSwapOxFn:NULL
+                                       audioRouteMaxChannels:2u
+                                     audioModeChangedHandler:nil
+                                       hapticsToggledHandler:nil
+                                              restartHandler:^{}
+                                                 exitHandler:^{}];
+
+        [[BBHapticsManager shared] setEnabled:YES];
+        [[BBHapticsManager shared] applyMotorLarge:200 small:128];
+        [[BBHapticsManager shared] playTestPulse];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.1 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            fprintf(stderr,
+                    "[BB_SIM_DIAG] env BB_POOL_SPLIT=%s BB_POOL_PIECE_MB=%s BB_POOL_BUDGET_MB=%s recWS=%lluMiB\n",
+                    getenv("BB_POOL_SPLIT") ?: "(null)",
+                    getenv("BB_POOL_PIECE_MB") ?: "(null)",
+                    getenv("BB_POOL_BUDGET_MB") ?: "(null)",
+                    (unsigned long long)(gSimDiagRecWs >> 20));
+            fprintf(stderr, "[BB_SIM_DIAG] haptics supportsHaptics=0 tapticEngine=%s\n",
+                    [[BBHapticsManager shared] hasActiveTapticEngine] ? "active" : "nil");
+            fflush(stderr);
+        });
+
+        const char *simTimeoutEnv = getenv("BB_JIT_HANDSHAKE_TIMEOUT_MS");
+        int simTimeoutMs = (simTimeoutEnv && atoi(simTimeoutEnv) > 0) ? atoi(simTimeoutEnv) : 1800;
+        if (simTimeoutMs > 5000) simTimeoutMs = 5000;
+        struct timespec tsStart;
+        clock_gettime(CLOCK_MONOTONIC, &tsStart);
+        [[MCBuiltinJITManager shared] enableJITForCurrentProcessWithTimeoutMs:simTimeoutMs
+                                                           latchStaticBlock:^{
+            MCSimDiagLatchStatic();
+        }
+                                                                 completion:^(BOOL ok, NSString *reason) {
+            struct timespec tsEnd;
+            clock_gettime(CLOCK_MONOTONIC, &tsEnd);
+            double elapsedMs = ((double)(tsEnd.tv_sec - tsStart.tv_sec) * 1000.0) +
+                               ((double)(tsEnd.tv_nsec - tsStart.tv_nsec) / 1e6);
+            fprintf(stderr,
+                    "[BB_SIM_DIAG] jit_handshake_done ok=%d reason=%s elapsed_ms=%.1f static_latched=%d\n",
+                    ok ? 1 : 0, reason ? reason.UTF8String : "(null)", elapsedMs,
+                    __atomic_load_n(&gSimDiagStaticLatched, __ATOMIC_ACQUIRE));
+            fflush(stderr);
+        }];
+        return;
+    }
+#endif
     if (gBootMode == BOOT_MODE_BB) {
         (void)scene; (void)options;
         UIApplication.sharedApplication.idleTimerDisabled = YES;
@@ -5440,9 +5580,40 @@ static void MCFinishMadeiraLaunchAfterJitReady(UIViewController *presenter) {
     (void)options;
 }
 - (void)launchResolvedBBGameOnScene:(nullable UIWindowScene *)ws {
+    gBBAudioRouteMaxCh = MCConfigureBBAudioSession(gBBActiveProfile.audio_mode);
+    gBBLaunchConfig.audio_mode = gBBActiveProfile.audio_mode;
+    gBBLaunchConfig.audio_route_max_ch = gBBAudioRouteMaxCh;
+    float curEDR = 1.0f, potEDR = 1.0f;
+    BBMachBoxQueryScreenEDR(ws, &curEDR, &potEDR);
+    gBBLaunchConfig.hdr_mode = gBBActiveProfile.hdr_mode;
+    gBBLaunchConfig.edr_current = curEDR;
+    gBBLaunchConfig.edr_potential = potEDR;
+    gBBLaunchConfig.swap_ox = (uint32_t)(gBBActiveProfile.swap_ox ? 1u : 0u);
+    gBBLaunchConfig.vibration_cb = BBMachBoxVibrationCallback;
+    gBBLaunchConfig.vibration_userdata = NULL;
+    [[BBHapticsManager shared] setEnabled:(gBBActiveProfile.haptics_enabled != 0)];
+    if (gBBSetVibrationCbFn) {
+        gBBSetVibrationCbFn(BBMachBoxVibrationCallback, NULL);
+    }
+    if (!gBBAudioRouteObserver) {
+        gBBAudioRouteObserver = [NSNotificationCenter.defaultCenter
+            addObserverForName:AVAudioSessionRouteChangeNotification
+                        object:nil
+                         queue:NSOperationQueue.mainQueue
+                    usingBlock:^(__unused NSNotification *note) {
+            if (gBootMode != BOOT_MODE_BB || !gBootGameActive) return;
+            gBBAudioRouteMaxCh = MCConfigureBBAudioSession(gBBActiveProfile.audio_mode);
+            if (gBBSetAudioModeFn) {
+                gBBSetAudioModeFn(gBBActiveProfile.audio_mode, gBBAudioRouteMaxCh);
+            }
+            [[BBMachBoxHUDController shared] updateAudioRouteMaxChannels:gBBAudioRouteMaxCh];
+        }];
+    }
     int rc = gBBStartGameFn(&gBBLaunchConfig);
-    fprintf(stderr, "[BOOT_MODE_BB] bb_machbox_start_game returned %d (cpu_jit_mode=%u)\n",
-            rc, (unsigned)gBBLaunchConfig.cpu_jit_mode);
+    fprintf(stderr, "[BOOT_MODE_BB] bb_machbox_start_game returned %d (cpu_jit_mode=%u hdr=%u edr=%.2f/%.2f audio=%u maxCh=%u swap_ox=%u)\n",
+            rc, (unsigned)gBBLaunchConfig.cpu_jit_mode, (unsigned)gBBLaunchConfig.hdr_mode,
+            curEDR, potEDR, (unsigned)gBBLaunchConfig.audio_mode, (unsigned)gBBAudioRouteMaxCh,
+            (unsigned)gBBLaunchConfig.swap_ox);
     fflush(stderr);
     if (rc != BB_MACHBOX_OK) {
         const char *home = getenv("HOME");
@@ -5461,6 +5632,18 @@ static void MCFinishMadeiraLaunchAfterJitReady(UIViewController *presenter) {
                                                  telemetryFn:gBBTelemetryFn
                                                 setEffectsFn:gBBSetEffectsFn
                                                 sendActionFn:gBBSendActionFn
+                                                    setHdrFn:gBBSetHdrFn
+                                              setAudioModeFn:gBBSetAudioModeFn
+                                                 setSwapOxFn:gBBSetSwapOxFn
+                                       audioRouteMaxChannels:gBBAudioRouteMaxCh
+                                     audioModeChangedHandler:^(uint32_t audioMode) {
+            gBBActiveProfile.audio_mode = audioMode;
+            gBBAudioRouteMaxCh = MCConfigureBBAudioSession(audioMode);
+            [[BBMachBoxHUDController shared] updateAudioRouteMaxChannels:gBBAudioRouteMaxCh];
+        }
+                                       hapticsToggledHandler:^(BOOL enabled) {
+            gBBActiveProfile.haptics_enabled = enabled ? 1 : 0;
+        }
                                               restartHandler:^{
             MCBBLifecycleCallback(BB_MACHBOX_EVENT_RESTART, 0, NULL);
             fflush(NULL);
@@ -5486,6 +5669,7 @@ static void MCFinishMadeiraLaunchAfterJitReady(UIViewController *presenter) {
                                    (gBBActiveProfile.cpu_mode == BBProfileCpuModePureStatic &&
                                     !(envCpuJit && envCpuJit[0] == '1'));
                 if (forceStatic) {
+                    if (gBBLatchStaticCpuFn) gBBLatchStaticCpuFn();
                     gBBLaunchConfig.cpu_jit_mode = 0;
                     fprintf(stderr, "[BOOT_MODE_BB] CPU mode=STATIC (forced/profile)\n");
                     fflush(stderr);
@@ -5497,6 +5681,9 @@ static void MCFinishMadeiraLaunchAfterJitReady(UIViewController *presenter) {
                     uint64_t rx = 0, rw = 0, psz = 0;
                     int prc = gBBPrepareJitPoolFn ? gBBPrepareJitPoolFn(16u, &rx, &rw, &psz) : -1;
                     gBBLaunchConfig.cpu_jit_mode = (prc == 0) ? 1u : 0u;
+                    if (gBBLaunchConfig.cpu_jit_mode == 0 && gBBLatchStaticCpuFn) {
+                        gBBLatchStaticCpuFn();
+                    }
                     fprintf(stderr,
                             "[BOOT_MODE_BB] CS_DEBUGGED=1 jit_pool rc=%d rx=0x%llx rw=0x%llx size=%lluMiB cpu_jit_mode=%u\n",
                             prc, (unsigned long long)rx, (unsigned long long)rw,
@@ -5508,6 +5695,7 @@ static void MCFinishMadeiraLaunchAfterJitReady(UIViewController *presenter) {
 
                 BOOL canTryBuiltin = MCBuiltinJITHelperIsEmbedded() && (MCKeychainLoadJitPairingData().length > 0);
                 if (!canTryBuiltin) {
+                    if (gBBLatchStaticCpuFn) gBBLatchStaticCpuFn();
                     gBBLaunchConfig.cpu_jit_mode = 0;
                     fprintf(stderr, "[BOOT_MODE_BB] auto_jit: no pairing/helper, silent fallback to STATIC\n");
                     fflush(stderr);
@@ -5518,36 +5706,34 @@ static void MCFinishMadeiraLaunchAfterJitReady(UIViewController *presenter) {
                 const char *timeoutEnv = getenv("BB_JIT_HANDSHAKE_TIMEOUT_MS");
                 int timeoutMs = (timeoutEnv && atoi(timeoutEnv) > 0) ? atoi(timeoutEnv) : 1800;
                 if (timeoutMs > 5000) timeoutMs = 5000;
-                __block BOOL started = NO;
-                void (^finishHandshake)(const char *reason) = ^(const char *reason) {
-                    if (started) return;
-                    started = YES;
+                [[MCBuiltinJITManager shared] enableJITForCurrentProcessWithTimeoutMs:timeoutMs
+                                                                   latchStaticBlock:^{
+                    if (gBBLatchStaticCpuFn) gBBLatchStaticCpuFn();
+                } completion:^(BOOL ok, NSString *reason) {
+                    (void)ok;
                     if (machbox_is_jit_enabled()) {
                         uint64_t rx = 0, rw = 0, psz = 0;
                         int prc = gBBPrepareJitPoolFn ? gBBPrepareJitPoolFn(16u, &rx, &rw, &psz) : -1;
                         gBBLaunchConfig.cpu_jit_mode = (prc == 0) ? 1u : 0u;
+                        if (gBBLaunchConfig.cpu_jit_mode == 0 && gBBLatchStaticCpuFn) {
+                            gBBLatchStaticCpuFn();
+                        }
                         fprintf(stderr,
                                 "[BOOT_MODE_BB] auto_jit handshake OK (%s) pool_rc=%d rx=0x%llx size=%lluMiB\n",
-                                reason, prc, (unsigned long long)rx, (unsigned long long)(psz >> 20));
+                                reason ? reason.UTF8String : "done", prc,
+                                (unsigned long long)rx, (unsigned long long)(psz >> 20));
                     } else {
+                        if (gBBLatchStaticCpuFn) gBBLatchStaticCpuFn();
                         gBBLaunchConfig.cpu_jit_mode = 0;
-                        fprintf(stderr, "[BOOT_MODE_BB] auto_jit silent fallback to STATIC (%s)\n", reason);
+                        fprintf(stderr, "[BOOT_MODE_BB] auto_jit silent fallback to STATIC (%s)\n",
+                                reason ? reason.UTF8String : "done");
                     }
                     fflush(stderr);
                     [self launchResolvedBBGameOnScene:ws];
-                };
-
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)timeoutMs * NSEC_PER_MSEC),
-                               dispatch_get_main_queue(), ^{
-                    finishHandshake("timeout");
-                });
-                [[MCBuiltinJITManager shared] enableJITForCurrentProcessWithStatus:nil
-                                                                        completion:^(BOOL ok, NSString *msg) {
-                    (void)ok;
-                    finishHandshake(msg ? msg.UTF8String : "done");
                 }];
             });
         } else if (sBBGameLaunched && gBootGameActive) {
+            [[BBHapticsManager shared] resumeForForeground];
             const char *home = getenv("HOME");
             MCRecordBlackboxWithTicket(home ? home : ".",
                                        MB_STAGE_04_ENGINE_DLOPEN_OK,
@@ -5604,6 +5790,7 @@ interfaceOrientation:(UIInterfaceOrientation)previousInterfaceOrientation
 - (void)sceneWillResignActive:(UIScene *)scene {
     (void)scene;
     if (gBootMode == BOOT_MODE_BB) {
+        [[BBHapticsManager shared] pauseForBackground];
         if (gBootGameActive) {
             const char *home = getenv("HOME");
             MCRecordBlackboxWithTicket(home ? home : ".", MB_STAGE_06_CLEAN_EXIT, &gBootTicket,
@@ -5617,6 +5804,7 @@ interfaceOrientation:(UIInterfaceOrientation)previousInterfaceOrientation
 - (void)sceneDidEnterBackground:(UIScene *)scene {
     (void)scene;
     if (gBootMode == BOOT_MODE_BB) {
+        [[BBHapticsManager shared] pauseForBackground];
         if (gBootGameActive) {
             const char *home = getenv("HOME");
             MCRecordBlackboxWithTicket(home ? home : ".", MB_STAGE_06_CLEAN_EXIT, &gBootTicket,
@@ -5699,8 +5887,22 @@ int main(int argc, char *argv[]) {
     // LINE 1 PURE POSIX BOOT DISPATCHER (Zero Foundation / ObjC / heap allocation before ticket unlink)
     gHostArgc = argc;
     gHostArgv = argv;
+    // Apply working-set / PoolPiece env policy once strictly on the single-threaded main() entry
+    // before any GCD queues, JIT helper threads, or engine dylibs are initialized.
+    uint64_t earlyRecWs = bb_bridge_apply_working_set_policy();
     const char *home = getenv("HOME");
     if (!home || !home[0]) home = ".";
+#if TARGET_OS_SIMULATOR
+    {
+        const char *simDiag = getenv("BB_SIM_STAGE2C_DIAG");
+        if (simDiag && simDiag[0] == '1') {
+            gSimDiagRecWs = earlyRecWs;
+            return UIApplicationMain(argc, argv, nil, NSStringFromClass(MCAppDelegate.class));
+        }
+    }
+#else
+    (void)earlyRecWs;
+#endif
     gBootMode = machbox_boot_consume_ticket(home, (uint64_t)time(NULL), &gBootTicket, &gBootTicketExpired);
     machbox_diag_log(MB_DIAG_INFO, "BOOT", "main() consumed ticket mode=%d expired=%d game=%s",
                      (int)gBootMode, (int)gBootTicketExpired, gBootTicket.game_id);
@@ -5789,6 +5991,11 @@ int main(int argc, char *argv[]) {
                 gBBSetEffectsFn = (bb_machbox_set_live_effects_fn)dlsym(gBBEngineHandle, "bb_machbox_set_live_effects");
                 gBBSendActionFn = (bb_machbox_send_action_fn)dlsym(gBBEngineHandle, "bb_machbox_send_action");
                 gBBPrepareJitPoolFn = (bb_machbox_prepare_jit_pool_fn)dlsym(gBBEngineHandle, "bb_machbox_prepare_jit_pool");
+                gBBLatchStaticCpuFn = (bb_machbox_latch_static_cpu_fn)dlsym(gBBEngineHandle, "bb_machbox_latch_static_cpu");
+                gBBSetHdrFn = (bb_machbox_set_hdr_config_fn)dlsym(gBBEngineHandle, "bb_machbox_set_hdr_config");
+                gBBSetAudioModeFn = (bb_machbox_set_audio_mode_fn)dlsym(gBBEngineHandle, "bb_machbox_set_audio_mode");
+                gBBSetSwapOxFn = (bb_machbox_set_swap_ox_fn)dlsym(gBBEngineHandle, "bb_machbox_set_swap_ox");
+                gBBSetVibrationCbFn = (bb_machbox_set_vibration_cb_fn)dlsym(gBBEngineHandle, "bb_machbox_set_vibration_cb");
 
                 uint32_t abiVer = abiFn ? abiFn() : 0;
                 uint64_t vaBase = 0, vaSize = 0;
@@ -5993,6 +6200,15 @@ int main(int argc, char *argv[]) {
                 gBBLaunchConfig.flags |= BB_MACHBOX_FLAG_HIGH_MEM_PROFILE;
             }
             BBMachBoxLoadProfile(@(gBBDataDirBuf), gBBHighMemAvailable, &gBBActiveProfile);
+            {
+                const char *envHdr = getenv("BB_HDR_MODE");
+                if (envHdr && envHdr[0]) {
+                    int hm = atoi(envHdr);
+                    if (hm >= 0 && hm <= 3) {
+                        gBBActiveProfile.hdr_mode = (uint32_t)hm;
+                    }
+                }
+            }
 
             gBBLaunchConfig.game_dir = gBBGameDirBuf;
             gBBLaunchConfig.data_dir = gBBDataDirBuf;
@@ -6015,6 +6231,14 @@ int main(int argc, char *argv[]) {
             gBBLaunchConfig.initial_effects_valid = 1;
             gBBLaunchConfig.initial_effects_mask = gBBActiveProfile.effects_mask;
             gBBLaunchConfig.cpu_jit_mode = (gBBActiveProfile.cpu_mode == BBProfileCpuModeAutoJIT) ? 1u : 0u;
+            gBBLaunchConfig.hdr_mode = gBBActiveProfile.hdr_mode;
+            gBBLaunchConfig.edr_current = 1.0f;
+            gBBLaunchConfig.edr_potential = 1.0f;
+            gBBLaunchConfig.audio_mode = gBBActiveProfile.audio_mode;
+            gBBLaunchConfig.audio_route_max_ch = 2u;
+            gBBLaunchConfig.swap_ox = (uint32_t)(gBBActiveProfile.swap_ox ? 1u : 0u);
+            gBBLaunchConfig.vibration_cb = BBMachBoxVibrationCallback;
+            gBBLaunchConfig.vibration_userdata = NULL;
 
             gBootGameActive = true;
             MCSaveMarkGameSessionStarted(@(gBootTicket.game_id));

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later WITH MachBox-Linking-Runtime-Exception
 #import "bb_hud_overlay.h"
+#import "bb_haptics.h"
 #import "mc_i18n.h"
 
 #include <math.h>
@@ -127,6 +128,85 @@ static NSString *BBProfilePath(NSString *dataDir) {
     return [dataDir stringByAppendingPathComponent:@"machbox_bb_profile.json"];
 }
 
+void BBMachBoxQueryScreenEDR(UIWindowScene * _Nullable scene, float * _Nullable outCurrent, float * _Nullable outPotential) {
+    UIScreen *scr = scene.screen;
+    if (!scr) {
+        for (UIScene *cand in UIApplication.sharedApplication.connectedScenes) {
+            if ([cand isKindOfClass:UIWindowScene.class]) {
+                UIWindowScene *ws = (UIWindowScene *)cand;
+                if (ws.screen) {
+                    scr = ws.screen;
+                    if (cand.activationState == UISceneActivationStateForegroundActive) break;
+                }
+            }
+        }
+    }
+    if (!scr) {
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wdeprecated-declarations"
+        scr = UIScreen.mainScreen;
+#pragma clang diagnostic pop
+    }
+    float cur = 1.0f;
+    float pot = 1.0f;
+    if (scr) {
+        if (@available(iOS 16.0, *)) {
+            cur = (float)scr.currentEDRHeadroom;
+            pot = (float)scr.potentialEDRHeadroom;
+        }
+    }
+    if (!(cur >= 1.0f)) cur = 1.0f;
+    if (!(pot >= cur)) pot = cur;
+    if (outCurrent) *outCurrent = cur;
+    if (outPotential) *outPotential = pot;
+}
+
+static uint32_t BBHdrModeFromObject(id obj) {
+    if ([obj isKindOfClass:NSNumber.class]) {
+        uint32_t v = [obj unsignedIntValue];
+        return v <= BB_MACHBOX_HDR_BT2446A ? v : BB_MACHBOX_HDR_OFF;
+    }
+    if ([obj isKindOfClass:NSString.class]) {
+        NSString *s = [(NSString *)obj lowercaseString];
+        if ([s isEqualToString:@"nhdr"] || [s isEqualToString:@"1"]) return BB_MACHBOX_HDR_NHDR;
+        if ([s isEqualToString:@"pumbo"] || [s isEqualToString:@"2"]) return BB_MACHBOX_HDR_PUMBO;
+        if ([s isEqualToString:@"bt2446a"] || [s isEqualToString:@"3"]) return BB_MACHBOX_HDR_BT2446A;
+    }
+    return BB_MACHBOX_HDR_OFF;
+}
+
+static NSString *BBHdrModeKey(uint32_t mode) {
+    switch (mode) {
+        case BB_MACHBOX_HDR_NHDR: return @"nhdr";
+        case BB_MACHBOX_HDR_PUMBO: return @"pumbo";
+        case BB_MACHBOX_HDR_BT2446A: return @"bt2446a";
+        default: return @"off";
+    }
+}
+
+static const char *BBHdrModeLabel(uint32_t mode) {
+    switch (mode) {
+        case BB_MACHBOX_HDR_NHDR: return "NHDR";
+        case BB_MACHBOX_HDR_PUMBO: return "Pumbo";
+        case BB_MACHBOX_HDR_BT2446A: return "BT.2446A";
+        default: return "SDR";
+    }
+}
+
+static uint32_t BBAudioModeFromObject(id obj) {
+    if ([obj isKindOfClass:NSNumber.class]) {
+        return [obj unsignedIntValue] ? BB_MACHBOX_AUDIO_SPATIAL_7_1 : BB_MACHBOX_AUDIO_STEREO;
+    }
+    if ([obj isKindOfClass:NSString.class]) {
+        NSString *s = [(NSString *)obj lowercaseString];
+        if ([s isEqualToString:@"stereo"] || [s isEqualToString:@"2.0"] || [s isEqualToString:@"0"]) {
+            return BB_MACHBOX_AUDIO_STEREO;
+        }
+        return BB_MACHBOX_AUDIO_SPATIAL_7_1;
+    }
+    return BB_MACHBOX_AUDIO_SPATIAL_7_1;
+}
+
 void BBMachBoxLoadProfile(NSString *dataDir, BOOL highMemoryAvailable, BBMachBoxProfile *outProfile) {
     if (!outProfile) return;
     memset(outProfile, 0, sizeof(*outProfile));
@@ -136,6 +216,10 @@ void BBMachBoxLoadProfile(NSString *dataDir, BOOL highMemoryAvailable, BBMachBox
     outProfile->effects_mask = BB_MACHBOX_FX_CA | BB_MACHBOX_FX_MOTION_BLUR | BB_MACHBOX_FX_DOF |
                                BB_MACHBOX_FX_SSAO | BB_MACHBOX_FX_DYNAMIC_SHADOWS | BB_MACHBOX_FX_SHARPEN;
     outProfile->touch_controls = 1;
+    outProfile->hdr_mode = BB_MACHBOX_HDR_OFF;
+    outProfile->audio_mode = BB_MACHBOX_AUDIO_SPATIAL_7_1;
+    outProfile->haptics_enabled = 1;
+    outProfile->swap_ox = 0;
 
     NSData *raw = dataDir.length ? [NSData dataWithContentsOfFile:BBProfilePath(dataDir)] : nil;
     NSDictionary *dict = raw ? [NSJSONSerialization JSONObjectWithData:raw options:0 error:nil] : nil;
@@ -165,6 +249,18 @@ void BBMachBoxLoadProfile(NSString *dataDir, BOOL highMemoryAvailable, BBMachBox
         if ([dict[@"touch_controls"] isKindOfClass:NSNumber.class]) {
             outProfile->touch_controls = [dict[@"touch_controls"] intValue] ? 1 : 0;
         }
+        if (dict[@"hdr_mode"]) {
+            outProfile->hdr_mode = BBHdrModeFromObject(dict[@"hdr_mode"]);
+        }
+        if (dict[@"audio_mode"]) {
+            outProfile->audio_mode = BBAudioModeFromObject(dict[@"audio_mode"]);
+        }
+        if ([dict[@"haptics_enabled"] isKindOfClass:NSNumber.class]) {
+            outProfile->haptics_enabled = [dict[@"haptics_enabled"] intValue] ? 1 : 0;
+        }
+        if ([dict[@"swap_ox"] isKindOfClass:NSNumber.class]) {
+            outProfile->swap_ox = [dict[@"swap_ox"] intValue] ? 1 : 0;
+        }
     }
     BBMachBoxComputeDimensions(outProfile->preset, outProfile->aspect_mode,
                                &outProfile->render_width, &outProfile->render_height,
@@ -188,7 +284,7 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
     uint32_t rw = 0, rh = 0, ow = 0, oh = 0;
     BBMachBoxComputeDimensions(profile->preset, profile->aspect_mode, &rw, &rh, &ow, &oh);
     NSDictionary *dict = @{
-        @"schema_version": @2,
+        @"schema_version": @3,
         @"preset": BBPresetKey(profile->preset),
         @"cpu_mode": (profile->cpu_mode == BBProfileCpuModePureStatic ? @"pure_static" : @"auto_jit"),
         @"aspect_mode": (profile->aspect_mode == BB_MACHBOX_ASPECT_AUTO ? @"auto" : @"16:9"),
@@ -198,6 +294,10 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
         @"output_height": @(oh),
         @"effects_mask": @(profile->effects_mask),
         @"touch_controls": @(profile->touch_controls ? 1 : 0),
+        @"hdr_mode": BBHdrModeKey(profile->hdr_mode),
+        @"audio_mode": (profile->audio_mode == BB_MACHBOX_AUDIO_STEREO ? @"stereo" : @"spatial_7_1"),
+        @"haptics_enabled": @(profile->haptics_enabled ? 1 : 0),
+        @"swap_ox": @(profile->swap_ox ? 1 : 0),
     };
     NSData *json = [NSJSONSerialization dataWithJSONObject:dict options:NSJSONWritingPrettyPrinted error:nil];
     if (!json) return NO;
@@ -253,6 +353,12 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
 @property (nonatomic, assign) bb_machbox_get_telemetry_fn telemetryFn;
 @property (nonatomic, assign) bb_machbox_set_live_effects_fn setEffectsFn;
 @property (nonatomic, assign) bb_machbox_send_action_fn sendActionFn;
+@property (nonatomic, assign) bb_machbox_set_hdr_config_fn setHdrFn;
+@property (nonatomic, assign) bb_machbox_set_audio_mode_fn setAudioModeFn;
+@property (nonatomic, assign) bb_machbox_set_swap_ox_fn setSwapOxFn;
+@property (nonatomic, assign) uint32_t audioRouteMaxCh;
+@property (nonatomic, copy, nullable) void (^audioModeChangedHandler)(uint32_t audioMode);
+@property (nonatomic, copy, nullable) void (^hapticsToggledHandler)(BOOL enabled);
 @property (nonatomic, copy) dispatch_block_t restartHandler;
 @property (nonatomic, copy) dispatch_block_t exitHandler;
 
@@ -269,6 +375,10 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
 @property (nonatomic, strong) NSMutableArray<UIButton *> *presetButtons;
 @property (nonatomic, strong) UISegmentedControl *cpuSeg;
 @property (nonatomic, strong) UISegmentedControl *aspectSeg;
+@property (nonatomic, strong) UISegmentedControl *hdrSeg;
+@property (nonatomic, strong) UISegmentedControl *audioSeg;
+@property (nonatomic, strong) UISwitch *hapticsSwitch;
+@property (nonatomic, strong) UISwitch *swapOxSwitch;
 @property (nonatomic, strong) NSMutableArray<UISwitch *> *fxSwitches;
 @property (nonatomic, strong) UISwitch *touchSwitch;
 @property (nonatomic, strong) NSTimer *pollTimer;
@@ -312,7 +422,7 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
     self.capsuleView = blurView;
 
     CGFloat w = MAX(self.view.bounds.size.width, 400.0);
-    blurView.frame = CGRectMake(w - 260.0, 14.0, 246.0, 34.0);
+    blurView.frame = CGRectMake(w - 286.0, 14.0, 272.0, 34.0);
     blurView.autoresizingMask = UIViewAutoresizingFlexibleLeftMargin | UIViewAutoresizingFlexibleBottomMargin;
     [self.view addSubview:blurView];
     self.overlayWindow.capsuleView = blurView;
@@ -323,15 +433,17 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
     [blurView.contentView addSubview:dot];
     self.thermalDot = dot;
 
-    UILabel *lbl = [[UILabel alloc] initWithFrame:CGRectMake(25, 0, 184, 34)];
+    UILabel *lbl = [[UILabel alloc] initWithFrame:CGRectMake(25, 0, 210, 34)];
     lbl.font = [UIFont monospacedDigitSystemFontOfSize:11.0 weight:UIFontWeightSemibold];
     lbl.textColor = [UIColor colorWithWhite:0.96 alpha:1.0];
+    lbl.adjustsFontSizeToFitWidth = YES;
+    lbl.minimumScaleFactor = 0.85;
     lbl.text = @"-- FPS · -- ms · STATIC";
     [blurView.contentView addSubview:lbl];
     self.capsuleLabel = lbl;
 
     UIButton *hideBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    hideBtn.frame = CGRectMake(212, 2, 30, 30);
+    hideBtn.frame = CGRectMake(238, 2, 30, 30);
     [hideBtn setImage:[UIImage systemImageNamed:@"chevron.right.2"] forState:UIControlStateNormal];
     hideBtn.tintColor = [UIColor colorWithWhite:0.75 alpha:0.9];
     [hideBtn addTarget:self action:@selector(collapseCapsule) forControlEvents:UIControlEventTouchUpInside];
@@ -618,8 +730,59 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
         [self.fxSwitches addObject:sw];
     }
 
-    /* Section D: Quick Controls */
-    [stack addArrangedSubview:[self sectionLabel:MCLoc(@"D. 快捷控制", @"D. Quick Controls")]];
+    /* Section D: Immersion (Auto HDR, 7.1 Spatial Audio, CoreHaptics, O/X Swap) */
+    [stack addArrangedSubview:[self sectionLabel:MCLoc(@"D. 沉浸增强 · HDR / 空间音频 / 触感 / 按键（免重启）", @"D. Immersion · Auto HDR / Spatial Audio / Haptics (Instant)")]];
+
+    UISegmentedControl *hdrSeg = [[UISegmentedControl alloc] initWithItems:@[
+        MCLoc(@"关闭 (SDR)", @"Off (SDR)"),
+        @"NHDR",
+        @"Pumbo",
+        @"BT.2446A",
+    ]];
+    [hdrSeg addTarget:self action:@selector(onHdrChanged:) forControlEvents:UIControlEventValueChanged];
+    [stack addArrangedSubview:hdrSeg];
+    self.hdrSeg = hdrSeg;
+
+    UISegmentedControl *audioSeg = [[UISegmentedControl alloc] initWithItems:@[
+        MCLoc(@"立体声 (2.0)", @"Stereo (2.0)"),
+        MCLoc(@"原生 7.1 空间音频", @"Native 7.1 Spatial"),
+    ]];
+    [audioSeg addTarget:self action:@selector(onAudioModeChanged:) forControlEvents:UIControlEventValueChanged];
+    [stack addArrangedSubview:audioSeg];
+    self.audioSeg = audioSeg;
+
+    UIStackView *hapRow = [[UIStackView alloc] init];
+    hapRow.axis = UILayoutConstraintAxisHorizontal;
+    hapRow.alignment = UIStackViewAlignmentCenter;
+    UILabel *hapLbl = [[UILabel alloc] init];
+    hapLbl.text = MCLoc(@"触感震动 (双马达 / Taptic)", @"Dual-Motor Haptics");
+    hapLbl.font = [UIFont systemFontOfSize:13.0];
+    hapLbl.textColor = [UIColor colorWithWhite:0.92 alpha:1.0];
+    UISwitch *hapSw = [[UISwitch alloc] init];
+    hapSw.transform = CGAffineTransformMakeScale(0.82, 0.82);
+    [hapSw addTarget:self action:@selector(onHapticsToggled:) forControlEvents:UIControlEventValueChanged];
+    [hapRow addArrangedSubview:hapLbl];
+    [hapRow addArrangedSubview:hapSw];
+    [stack addArrangedSubview:hapRow];
+    self.hapticsSwitch = hapSw;
+
+    UIStackView *oxRow = [[UIStackView alloc] init];
+    oxRow.axis = UILayoutConstraintAxisHorizontal;
+    oxRow.alignment = UIStackViewAlignmentCenter;
+    UILabel *oxLbl = [[UILabel alloc] init];
+    oxLbl.text = MCLoc(@"O / X 确认键互换 (PS 日版 ↔ 欧美)", @"Swap O / X Confirm Buttons");
+    oxLbl.font = [UIFont systemFontOfSize:13.0];
+    oxLbl.textColor = [UIColor colorWithWhite:0.92 alpha:1.0];
+    UISwitch *oxSw = [[UISwitch alloc] init];
+    oxSw.transform = CGAffineTransformMakeScale(0.82, 0.82);
+    [oxSw addTarget:self action:@selector(onSwapOxToggled:) forControlEvents:UIControlEventValueChanged];
+    [oxRow addArrangedSubview:oxLbl];
+    [oxRow addArrangedSubview:oxSw];
+    [stack addArrangedSubview:oxRow];
+    self.swapOxSwitch = oxSw;
+
+    /* Section E: Quick Controls */
+    [stack addArrangedSubview:[self sectionLabel:MCLoc(@"E. 快捷控制", @"E. Quick Controls")]];
     UIStackView *tRow = [[UIStackView alloc] init];
     tRow.axis = UILayoutConstraintAxisHorizontal;
     tRow.alignment = UIStackViewAlignmentCenter;
@@ -701,6 +864,11 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
     }
     self.aspectSeg.selectedSegmentIndex = (self.editedProfile.aspect_mode == BB_MACHBOX_ASPECT_AUTO) ? 1 : 0;
     self.cpuSeg.selectedSegmentIndex = (self.editedProfile.cpu_mode == BBProfileCpuModePureStatic) ? 1 : 0;
+    self.hdrSeg.selectedSegmentIndex = (self.editedProfile.hdr_mode <= BB_MACHBOX_HDR_BT2446A)
+        ? (NSInteger)self.editedProfile.hdr_mode : 0;
+    self.audioSeg.selectedSegmentIndex = (self.editedProfile.audio_mode == BB_MACHBOX_AUDIO_STEREO) ? 0 : 1;
+    self.hapticsSwitch.on = (self.editedProfile.haptics_enabled != 0);
+    self.swapOxSwitch.on = (self.editedProfile.swap_ox != 0);
     for (UISwitch *sw in self.fxSwitches) {
         sw.on = ((self.editedProfile.effects_mask & (uint32_t)sw.tag) != 0);
     }
@@ -748,6 +916,75 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
     BBMachBoxProfile next = self.editedProfile;
     next.cpu_mode = (seg.selectedSegmentIndex == 1) ? BBProfileCpuModePureStatic : BBProfileCpuModeAutoJIT;
     self.editedProfile = next;
+    [self syncPanelUI];
+}
+
+- (void)applyHdrMode:(uint32_t)hdrMode {
+    BBMachBoxProfile next = self.editedProfile;
+    next.hdr_mode = (hdrMode <= BB_MACHBOX_HDR_BT2446A) ? hdrMode : BB_MACHBOX_HDR_OFF;
+    self.editedProfile = next;
+    self->_activeProfile.hdr_mode = next.hdr_mode;
+    BBMachBoxSaveProfile(self.dataDir, &next);
+    if (self.setHdrFn) {
+        float curEDR = 1.0f, potEDR = 1.0f;
+        BBMachBoxQueryScreenEDR(self.view.window.windowScene, &curEDR, &potEDR);
+        self.setHdrFn(next.hdr_mode, curEDR, potEDR);
+    }
+}
+
+- (void)onHdrChanged:(UISegmentedControl *)seg {
+    [self applyHdrMode:(uint32_t)MAX(0, seg.selectedSegmentIndex)];
+    [self syncPanelUI];
+}
+
+- (void)applyAudioMode:(uint32_t)audioMode {
+    BBMachBoxProfile next = self.editedProfile;
+    next.audio_mode = (audioMode == BB_MACHBOX_AUDIO_STEREO) ? BB_MACHBOX_AUDIO_STEREO : BB_MACHBOX_AUDIO_SPATIAL_7_1;
+    self.editedProfile = next;
+    self->_activeProfile.audio_mode = next.audio_mode;
+    BBMachBoxSaveProfile(self.dataDir, &next);
+    if (self.audioModeChangedHandler) {
+        self.audioModeChangedHandler(next.audio_mode);
+    }
+    if (self.setAudioModeFn) {
+        self.setAudioModeFn(next.audio_mode, self.audioRouteMaxCh ?: 2u);
+    }
+}
+
+- (void)onAudioModeChanged:(UISegmentedControl *)seg {
+    uint32_t m = (seg.selectedSegmentIndex == 0) ? BB_MACHBOX_AUDIO_STEREO : BB_MACHBOX_AUDIO_SPATIAL_7_1;
+    [self applyAudioMode:m];
+    [self syncPanelUI];
+}
+
+- (void)onHapticsToggled:(UISwitch *)sw {
+    BBMachBoxProfile next = self.editedProfile;
+    next.haptics_enabled = sw.isOn ? 1 : 0;
+    self.editedProfile = next;
+    self->_activeProfile.haptics_enabled = next.haptics_enabled;
+    BBMachBoxSaveProfile(self.dataDir, &next);
+    [[BBHapticsManager shared] setEnabled:(next.haptics_enabled != 0)];
+    if (next.haptics_enabled) {
+        [[BBHapticsManager shared] playTestPulse];
+    }
+    if (self.hapticsToggledHandler) {
+        self.hapticsToggledHandler(next.haptics_enabled != 0);
+    }
+}
+
+- (void)applySwapOx:(int)enabled {
+    BBMachBoxProfile next = self.editedProfile;
+    next.swap_ox = enabled ? 1 : 0;
+    self.editedProfile = next;
+    self->_activeProfile.swap_ox = next.swap_ox;
+    BBMachBoxSaveProfile(self.dataDir, &next);
+    if (self.setSwapOxFn) {
+        self.setSwapOxFn(next.swap_ox);
+    }
+}
+
+- (void)onSwapOxToggled:(UISwitch *)sw {
+    [self applySwapOx:(sw.isOn ? 1 : 0)];
     [self syncPanelUI];
 }
 
@@ -812,16 +1049,23 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
 }
 
 - (void)onTelemetryTick {
+    float curEDR = 1.0f, potEDR = 1.0f;
+    BBMachBoxQueryScreenEDR(self.view.window.windowScene, &curEDR, &potEDR);
+    if (self.setHdrFn && self.editedProfile.hdr_mode > BB_MACHBOX_HDR_OFF) {
+        self.setHdrFn(self.editedProfile.hdr_mode, curEDR, potEDR);
+    }
+
     struct bb_machbox_telemetry tel;
     memset(&tel, 0, sizeof(tel));
     tel.struct_size = sizeof(tel);
     int rc = self.telemetryFn ? self.telemetryFn(&tel) : -1;
     const char *cpuTag = (rc == 0 && tel.cpu_jit_active) ? "JIT" : "STATIC";
+    NSString *hdrTag = (rc == 0 && tel.hdr_mode_active > 0u) ? @" · HDR" : @"";
     if (rc == 0 && tel.fps > 0.01f) {
-        self.capsuleLabel.text = [NSString stringWithFormat:@"%.1f FPS · %.0f ms · %s", tel.fps, tel.frame_ms_p50, cpuTag];
+        self.capsuleLabel.text = [NSString stringWithFormat:@"%.1f FPS · %.0f ms · %s%@", tel.fps, tel.frame_ms_p50, cpuTag, hdrTag];
     } else {
-        self.capsuleLabel.text = [NSString stringWithFormat:@"%ux%u · %s",
-                                  self.activeProfile.output_width, self.activeProfile.output_height, cpuTag];
+        self.capsuleLabel.text = [NSString stringWithFormat:@"%ux%u · %s%@",
+                                  self.activeProfile.output_width, self.activeProfile.output_height, cpuTag, hdrTag];
     }
 
     NSProcessInfoThermalState ts = NSProcessInfo.processInfo.thermalState;
@@ -847,10 +1091,16 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
         ? [NSString stringWithFormat:@"CPU: HYBRID JIT (%u blks, %u KiB) | Trans %u/s",
            tel.jit_blocks, tel.jit_pool_used_kb, tel.translator_calls_per_sec]
         : [NSString stringWithFormat:@"CPU: STATIC | Trans %u/s", tel.translator_calls_per_sec];
+    uint32_t activeCh = (rc == 0 && tel.audio_channels_active) ? tel.audio_channels_active : 2u;
+    const char *hdrName = BBHdrModeLabel(tel.hdr_mode_active);
     self.statsHeaderLabel.text = [NSString stringWithFormat:
         @"Render %ux%u → MetalFX %ux%u | Metal %u MiB\n"
-        @"FPS %.1f | p50 %.1f ms | p95 %.1f ms | Thermal %s\n%@",
-        rw, rh, ow, oh, tel.metal_allocated_mb, tel.fps, tel.frame_ms_p50, tel.frame_ms_p95, tsStr, cpuLine];
+        @"FPS %.1f | p50 %.1f ms | p95 %.1f ms | Thermal %s\n"
+        @"HDR %s (EDR %.2f/%.2f) | Audio %s (%uch)\n%@",
+        rw, rh, ow, oh, tel.metal_allocated_mb, tel.fps, tel.frame_ms_p50, tel.frame_ms_p95, tsStr,
+        hdrName, curEDR, potEDR,
+        (activeCh >= 6u) ? "7.1 Spatial" : "2.0 Stereo", (unsigned)activeCh,
+        cpuLine];
 
     BOOL autoJitFellBack = (self.activeProfile.cpu_mode == BBProfileCpuModeAutoJIT && rc == 0 && !tel.cpu_jit_active);
     self.cpuFallbackLabel.hidden = !autoJitFellBack;
@@ -861,9 +1111,9 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
         self.smokeTicks++;
         if ((rc == 0 && tel.fps > 1.0f && self.smokeTicks >= 6) || self.smokeTicks >= 20) {
             self.smokeTriggered = YES;
-            fprintf(stderr, "[BB_HUD_SMOKE] capsule fps=%.1f p50=%.2f p95=%.2f metal=%uMiB res=%ux%u->%ux%u cpu=%s fallbackNotice=%d\n",
+            fprintf(stderr, "[BB_HUD_SMOKE] capsule fps=%.1f p50=%.2f p95=%.2f metal=%uMiB res=%ux%u->%ux%u cpu=%s fallbackNotice=%d hdr=%s edr=%.2f audioCh=%u\n",
                     tel.fps, tel.frame_ms_p50, tel.frame_ms_p95, tel.metal_allocated_mb,
-                    rw, rh, ow, oh, cpuTag, autoJitFellBack ? 1 : 0);
+                    rw, rh, ow, oh, cpuTag, autoJitFellBack ? 1 : 0, hdrName, curEDR, (unsigned)activeCh);
             fflush(stderr);
             [self runSmokeSequence];
         }
@@ -881,15 +1131,27 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
         fflush(stderr);
         [weakSelf openPanel];
         uint32_t origMask = weakSelf.editedProfile.effects_mask;
+        uint32_t origHdr = weakSelf.editedProfile.hdr_mode;
+        uint32_t origAudio = weakSelf.editedProfile.audio_mode;
+        int32_t origSwap = weakSelf.editedProfile.swap_ox;
         uint32_t offMask = origMask & ~(BB_MACHBOX_FX_CA | BB_MACHBOX_FX_MOTION_BLUR);
         [weakSelf pushLiveEffects:offMask];
+        [weakSelf applyHdrMode:BB_MACHBOX_HDR_PUMBO];
+        [weakSelf applyAudioMode:BB_MACHBOX_AUDIO_STEREO];
+        [weakSelf applySwapOx:1];
+        [[BBHapticsManager shared] applyMotorLarge:180 small:220];
         [weakSelf syncPanelUI];
-        fprintf(stderr, "[BB_HUD_SMOKE] live_fx_off mask=0x%x\n", offMask);
+        fprintf(stderr, "[BB_HUD_SMOKE] live_stage2c_on mask=0x%x hdr=2 audio=0 swap_ox=1 haptics=180/220\n", offMask);
         fflush(stderr);
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [[BBHapticsManager shared] applyMotorLarge:0 small:0];
             [weakSelf pushLiveEffects:origMask];
+            [weakSelf applyHdrMode:origHdr];
+            [weakSelf applyAudioMode:origAudio];
+            [weakSelf applySwapOx:origSwap];
             [weakSelf syncPanelUI];
-            fprintf(stderr, "[BB_HUD_SMOKE] live_fx_on mask=0x%x\n", origMask);
+            fprintf(stderr, "[BB_HUD_SMOKE] live_stage2c_restored mask=0x%x hdr=%u audio=%u swap_ox=%d\n",
+                    origMask, origHdr, origAudio, origSwap);
             fflush(stderr);
             int mrc = weakSelf.sendActionFn ? weakSelf.sendActionFn(BB_MACHBOX_ACTION_TOGGLE_ENGINE_MENU) : -1;
             fprintf(stderr, "[BB_HUD_SMOKE] f1_menu_toggled rc=%d\n", mrc);
@@ -931,6 +1193,12 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
                 telemetryFn:(nullable bb_machbox_get_telemetry_fn)telemetryFn
                setEffectsFn:(nullable bb_machbox_set_live_effects_fn)setEffectsFn
                sendActionFn:(nullable bb_machbox_send_action_fn)sendActionFn
+                   setHdrFn:(nullable bb_machbox_set_hdr_config_fn)setHdrFn
+             setAudioModeFn:(nullable bb_machbox_set_audio_mode_fn)setAudioModeFn
+                setSwapOxFn:(nullable bb_machbox_set_swap_ox_fn)setSwapOxFn
+      audioRouteMaxChannels:(uint32_t)routeMaxCh
+    audioModeChangedHandler:(nullable void (^)(uint32_t audioMode))audioHandler
+      hapticsToggledHandler:(nullable void (^)(BOOL enabled))hapticsHandler
              restartHandler:(dispatch_block_t)restartHandler
                 exitHandler:(dispatch_block_t)exitHandler {
     if (!scene || self.window) return;
@@ -947,6 +1215,12 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
     vc.telemetryFn = telemetryFn;
     vc.setEffectsFn = setEffectsFn;
     vc.sendActionFn = sendActionFn;
+    vc.setHdrFn = setHdrFn;
+    vc.setAudioModeFn = setAudioModeFn;
+    vc.setSwapOxFn = setSwapOxFn;
+    vc.audioRouteMaxCh = routeMaxCh ?: 2u;
+    vc.audioModeChangedHandler = audioHandler;
+    vc.hapticsToggledHandler = hapticsHandler;
     vc.restartHandler = restartHandler;
     vc.exitHandler = exitHandler;
 
@@ -954,6 +1228,12 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
     win.hidden = NO;
     self.vc = vc;
     self.window = win;
+}
+
+- (void)updateAudioRouteMaxChannels:(uint32_t)routeMaxCh {
+    if (self.vc) {
+        self.vc.audioRouteMaxCh = routeMaxCh ?: 2u;
+    }
 }
 
 - (void)detach {
@@ -979,11 +1259,13 @@ void BBMachBoxPresentProfileSheet(UIViewController *presenter,
     BBMachBoxLoadProfile(dataDir, highMemoryAvailable, &prof);
 
     UIAlertController *sheet = [UIAlertController alertControllerWithTitle:MCLoc(@"《血源诅咒》视网膜与 CPU 预设", @"Bloodborne Retina & CPU Profile")
-                                                                   message:[NSString stringWithFormat:@"%ux%u → MetalFX %ux%u (%@, %@)",
+                                                                   message:[NSString stringWithFormat:@"%ux%u → MetalFX %ux%u (%@, %@, HDR %s, %@)",
                                                                             prof.render_width, prof.render_height,
                                                                             prof.output_width, prof.output_height,
                                                                             prof.aspect_mode == BB_MACHBOX_ASPECT_AUTO ? @"Ultrawide" : @"16:9",
-                                                                            prof.cpu_mode == BBProfileCpuModePureStatic ? @"Pure Static" : @"Auto Hybrid JIT"]
+                                                                            prof.cpu_mode == BBProfileCpuModePureStatic ? @"Pure Static" : @"Auto Hybrid JIT",
+                                                                            BBHdrModeLabel(prof.hdr_mode),
+                                                                            prof.audio_mode == BB_MACHBOX_AUDIO_STEREO ? @"Stereo" : @"7.1 Spatial"]
                                                             preferredStyle:UIAlertControllerStyleActionSheet];
     NSString *compatOpt = highMemoryAvailable
         ? MCLoc(@"高帧竞技 · 640×360 → 960×540", @"High-FPS · 640×360 → 960×540")

@@ -89,6 +89,19 @@ NSURL * _Nullable MCWriteWireGuardConfTempFile(NSString *confText);
 - (void)enableJITForCurrentProcessWithStatus:(void (^ _Nullable)(NSString *status))onStatus
                                   completion:(void (^)(BOOL ok, NSString *message))completion;
 
+/// Same-PID JIT activation with configurable retry policy (set allowRetry:NO for bounded cold-boot fallback).
+- (void)enableJITForCurrentProcessAllowRetry:(BOOL)allowRetry
+                                  withStatus:(void (^ _Nullable)(NSString *status))onStatus
+                                  completion:(void (^)(BOOL ok, NSString *message))completion;
+
+/// Same-PID JIT activation bounded by a serial dispatch_source_t timeout that latches STATIC immediately on timeout.
+- (void)enableJITForCurrentProcessWithTimeoutMs:(int)timeoutMs
+                               latchStaticBlock:(void (^ _Nullable)(void))latchStatic
+                                     completion:(void (^)(BOOL ok, NSString *reason))completion;
+
+/// Cancels any pending built-in JIT handshake timers, retries, and helper extension requests.
+- (void)cancelCurrentProcessJITHandshake;
+
 /// Activates JIT (CS_DEBUGGED=1) on a remote peer PID over LAN / Hotspot (Scheme 3, zero VPN).
 - (void)enableJITForRemotePID:(int32_t)pid
                       address:(NSString *)ipAddress

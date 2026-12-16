@@ -83,6 +83,30 @@ private struct MachBoxJITResponse: Codable {
 
 private enum MachBoxJITWork {
     static let queue = DispatchQueue(label: "com.macosgametoios.machbox.jit-helper")
+    private static let attachLock = NSLock()
+    private static var attaching = false
+
+    static func withCleanAttachGuard<T>(deadlineUptime: TimeInterval?, _ body: () throws -> T) throws -> T {
+        attachLock.lock()
+        if let deadline = deadlineUptime {
+            let now = ProcessInfo.processInfo.systemUptime
+            if now >= deadline {
+                attachLock.unlock()
+                NSLog("[MachBoxJITHelper] deadlineUptime exceeded (now=%.3f >= deadline=%.3f); aborting attach cleanly",
+                      now, deadline)
+                throw NSError(domain: "MachBoxJITHelper", code: 4, userInfo: [
+                    NSLocalizedDescriptionKey: "JIT handshake deadline exceeded before attach."
+                ])
+            }
+        }
+        attaching = true
+        defer {
+            attaching = false
+            attachLock.unlock()
+            NSLog("[MachBoxJITHelper] clean detach completed")
+        }
+        return try body()
+    }
 
     static func retryInstalledCryptex<T>(verifyMounted: () throws -> Bool,
                                         operation: () throws -> T) throws -> T {
@@ -102,7 +126,7 @@ private enum MachBoxJITWork {
         }
     }
 
-    static func handle(_ request: MachBoxJITRequest) -> MachBoxJITResponse {
+    static func handle(_ request: MachBoxJITRequest, deadlineUptime: TimeInterval?) -> MachBoxJITResponse {
         let fm = FileManager.default
         let root = fm.urls(for: .libraryDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("StikJIT", isDirectory: true)
@@ -183,23 +207,25 @@ private enum MachBoxJITWork {
                     script = .universal
                     forceScript = false
                 }
-                try retryInstalledCryptex(verifyMounted: {
-                    try StikJIT.isDDIMounted(pairingFile: pairingURL, configuration: cfg)
-                }) {
-                    try StikJIT.enableJIT(
-                        targetPID: targetPID,
-                        pairingFile: pairingURL,
-                        ddiPaths: paths,
-                        configuration: cfg,
-                        script: script,
-                        forceScript: forceScript,
-                        preparationProgress: { stage in
-                            NSLog("[MachBoxJITHelper] prepare: %@", String(describing: stage))
-                        },
-                        progress: { msg in
-                            NSLog("[MachBoxJITHelper] %@", msg)
-                        }
-                    )
+                try withCleanAttachGuard(deadlineUptime: deadlineUptime) {
+                    try retryInstalledCryptex(verifyMounted: {
+                        try StikJIT.isDDIMounted(pairingFile: pairingURL, configuration: cfg)
+                    }) {
+                        try StikJIT.enableJIT(
+                            targetPID: targetPID,
+                            pairingFile: pairingURL,
+                            ddiPaths: paths,
+                            configuration: cfg,
+                            script: script,
+                            forceScript: forceScript,
+                            preparationProgress: { stage in
+                                NSLog("[MachBoxJITHelper] prepare: %@", String(describing: stage))
+                            },
+                            progress: { msg in
+                                NSLog("[MachBoxJITHelper] %@", msg)
+                            }
+                        )
+                    }
                 }
                 return MachBoxJITResponse(
                     success: true,
@@ -225,12 +251,13 @@ final class MachBoxJITHelperHandler: NSObject, NSExtensionRequestHandling {
     func beginRequest(with context: NSExtensionContext) {
         let info = (context.inputItems.first as? NSExtensionItem)?.userInfo
         let data = info?[MachBoxJITRequest.itemKey] as? Data
+        let deadlineUptime = (info?["deadlineUptime"] as? NSNumber)?.doubleValue
         let request = data.flatMap { try? JSONDecoder().decode(MachBoxJITRequest.self, from: $0) }
 
         MachBoxJITWork.queue.async {
             let response: MachBoxJITResponse
             if let request {
-                response = MachBoxJITWork.handle(request)
+                response = MachBoxJITWork.handle(request, deadlineUptime: deadlineUptime)
             } else {
                 response = MachBoxJITResponse(
                     success: false,

@@ -26,6 +26,10 @@ typedef struct {
     uint32_t output_height;
     uint32_t effects_mask;         /* BB_MACHBOX_FX_* bitmask */
     int32_t touch_controls;        /* 0 or 1 */
+    uint32_t hdr_mode;             /* BB_MACHBOX_HDR_* */
+    uint32_t audio_mode;           /* BB_MACHBOX_AUDIO_* */
+    int32_t haptics_enabled;       /* 0 or 1 */
+    int32_t swap_ox;               /* 0 or 1 */
 } BBMachBoxProfile;
 
 /* Resolve active profile from <dataDir>/machbox_bb_profile.json (enforcing <4.5 GiB safe lock). */
@@ -42,6 +46,9 @@ void BBMachBoxComputeDimensions(BBProfilePreset preset,
                                 uint32_t *outOutputW,
                                 uint32_t *outOutputH);
 
+/* Query current & potential EDR headroom from active scene screen (defaults 1.0 if SDR). */
+void BBMachBoxQueryScreenEDR(UIWindowScene * _Nullable scene, float * _Nullable outCurrent, float * _Nullable outPotential);
+
 /* Attach unified floating capsule + Bloodborne Retina control center overlay onto windowScene. */
 @interface BBMachBoxHUDController : NSObject
 
@@ -54,9 +61,16 @@ void BBMachBoxComputeDimensions(BBProfilePreset preset,
                 telemetryFn:(nullable bb_machbox_get_telemetry_fn)telemetryFn
                setEffectsFn:(nullable bb_machbox_set_live_effects_fn)setEffectsFn
                sendActionFn:(nullable bb_machbox_send_action_fn)sendActionFn
+                   setHdrFn:(nullable bb_machbox_set_hdr_config_fn)setHdrFn
+             setAudioModeFn:(nullable bb_machbox_set_audio_mode_fn)setAudioModeFn
+                setSwapOxFn:(nullable bb_machbox_set_swap_ox_fn)setSwapOxFn
+      audioRouteMaxChannels:(uint32_t)routeMaxCh
+    audioModeChangedHandler:(nullable void (^)(uint32_t audioMode))audioHandler
+      hapticsToggledHandler:(nullable void (^)(BOOL enabled))hapticsHandler
              restartHandler:(dispatch_block_t)restartHandler
                 exitHandler:(dispatch_block_t)exitHandler;
 
+- (void)updateAudioRouteMaxChannels:(uint32_t)routeMaxCh;
 - (void)detach;
 
 @end
