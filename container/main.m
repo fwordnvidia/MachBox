@@ -1731,7 +1731,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             if (expired) {
                 MCPresentExpiredTicketAlertIfNeededOnVC(self, YES);
-            } else {
+            } else if (gBootMode == BOOT_MODE_LAUNCHER) {
                 MCPresentBlackboxDiagnosisIfNeededOnVC(self, MCBootHome().fileSystemRepresentation);
             }
         });
@@ -5730,14 +5730,13 @@ static void MCSimDiagLatchStatic(void) {
                 }
 
                 const char *timeoutEnv = getenv("BB_JIT_HANDSHAKE_TIMEOUT_MS");
-                int timeoutMs = (timeoutEnv && atoi(timeoutEnv) > 0) ? atoi(timeoutEnv) : 1800;
+                int timeoutMs = (timeoutEnv && atoi(timeoutEnv) > 0) ? atoi(timeoutEnv) : 3500;
                 if (timeoutMs > 5000) timeoutMs = 5000;
                 [[MCBuiltinJITManager shared] enableJITForCurrentProcessWithTimeoutMs:timeoutMs
                                                                    latchStaticBlock:^{
                     if (gBBLatchStaticCpuFn) gBBLatchStaticCpuFn();
                 } completion:^(BOOL ok, NSString *reason) {
-                    (void)ok;
-                    if (machbox_is_jit_enabled()) {
+                    if (ok && machbox_is_jit_enabled()) {
                         uint64_t rx = 0, rw = 0, psz = 0;
                         int prc = gBBPrepareJitPoolFn ? gBBPrepareJitPoolFn(16u, &rx, &rw, &psz) : -1;
                         gBBLaunchConfig.cpu_jit_mode = (prc == 0) ? 1u : 0u;

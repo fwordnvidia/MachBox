@@ -199,6 +199,35 @@ class TestBBStage2CMergeGuards(unittest.TestCase):
         self.assertIn('isEqualToString:@"enable"', late_body)
         self.assertIn("3.0 * NSEC_PER_SEC", late_body)
 
+    def test_default_3500ms_timeout_race_rescue_and_launcher_only_blackbox(self) -> None:
+        m_txt = read_text("container/builtin_jit.m")
+        main_txt = read_text("container/main.m")
+
+        timeout_fn = re.search(
+            r"- \(void\)enableJITForCurrentProcessWithTimeoutMs:[\s\S]*?\n\}\n",
+            m_txt,
+        )
+        self.assertIsNotNone(timeout_fn)
+        timeout_body = timeout_fn.group(0)
+        self.assertIn("if (timeoutMs <= 0) timeoutMs = 3500;", timeout_body)
+        self.assertIn("!ok && !fromAbort && allowLateJitRescue && machbox_is_jit_enabled()", timeout_body)
+
+        bb_timeout_m = re.search(
+            r'const char \*timeoutEnv = getenv\("BB_JIT_HANDSHAKE_TIMEOUT_MS"\);[\s\S]{0,1800}launchResolvedBBGameOnScene:',
+            main_txt,
+        )
+        self.assertIsNotNone(bb_timeout_m)
+        bb_body = bb_timeout_m.group(0)
+        self.assertIn(") : 3500;", bb_body)
+        self.assertIn("if (ok && machbox_is_jit_enabled())", bb_body)
+
+        blackbox_m = re.search(
+            r"MCPresentExpiredTicketAlertIfNeededOnVC[\s\S]{0,250}MCPresentBlackboxDiagnosisIfNeededOnVC",
+            main_txt,
+        )
+        self.assertIsNotNone(blackbox_m)
+        self.assertIn("else if (gBootMode == BOOT_MODE_LAUNCHER)", blackbox_m.group(0))
+
     def test_main_m_working_set_policy_scoped_to_bb_and_sim_diag(self) -> None:
         main_txt = read_text("container/main.m")
         calls = [m.start() for m in re.finditer(r"bb_bridge_apply_working_set_policy\(\)", main_txt)]

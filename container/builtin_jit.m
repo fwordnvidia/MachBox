@@ -845,7 +845,7 @@ static BOOL MCProcessIsTraced(void) {
 - (void)enableJITForCurrentProcessWithTimeoutMs:(int)timeoutMs
                                latchStaticBlock:(void (^ _Nullable)(void))latchStatic
                                      completion:(void (^)(BOOL ok, NSString *reason))completion {
-    if (timeoutMs <= 0) timeoutMs = 1800;
+    if (timeoutMs <= 0) timeoutMs = 3500;
     if (timeoutMs > 5000) timeoutMs = 5000;
     __weak typeof(self) weakSelf = self;
     dispatch_async(self.handshakeQueue, ^{
@@ -862,6 +862,7 @@ static BOOL MCProcessIsTraced(void) {
               timeoutMs, leadSec, deadlineUptime, nowUptime);
 
         __block BOOL handshakeResolved = NO;
+        __block BOOL allowLateJitRescue = YES;
         void (^resolveHandshake)(BOOL, NSString *, BOOL) = ^(BOOL ok, NSString *reason, BOOL fromAbort) {
             MCBuiltinJITManager *ss = weakSelf;
             if (!ss || handshakeResolved) return;
@@ -873,6 +874,10 @@ static BOOL MCProcessIsTraced(void) {
             if (ss.handshakeTimeoutTimer) {
                 dispatch_source_cancel(ss.handshakeTimeoutTimer);
                 ss.handshakeTimeoutTimer = nil;
+            }
+            if (!ok && !fromAbort && allowLateJitRescue && machbox_is_jit_enabled()) {
+                ok = YES;
+                reason = @"CS_DEBUGGED=1";
             }
             if (!ok && latchStatic) {
                 latchStatic();
@@ -910,9 +915,10 @@ static BOOL MCProcessIsTraced(void) {
 #if TARGET_OS_SIMULATOR
         const char *simDiag = getenv("BB_SIM_STAGE2C_DIAG");
         if (simDiag && simDiag[0] == '1') {
-            /* Simulator diagnostic path: simulate an unresponsive helper so the full 1800 ms
-             * dispatch_source_t timer fires cleanly, latches STATIC, defers cancel (+3.0s),
+            /* Simulator diagnostic path: simulate an unresponsive helper so the full timeoutMs
+             * (default 3500 ms) dispatch_source_t timer fires cleanly, latches STATIC, defers cancel (+3.0s),
              * and rejects a late response. */
+            allowLateJitRescue = NO;
             MCActiveHelperCall *simCall = [MCActiveHelperCall new];
             simCall.operation = @"enable";
             [strongSelf.activeCalls addObject:simCall];
