@@ -285,6 +285,16 @@ class TestBBStage2CMergeGuards(unittest.TestCase):
             self.assertIn("symlink", proc.stderr.lower())
             self.assertTrue(os.path.islink(link_bin), "Symlink should remain untouched on rejection")
 
+    def test_bb_bridge_env_policy_5760_threshold_and_12gb_guard(self) -> None:
+        hdr = read_text("container/include/bb_bridge_env_policy.h")
+        self.assertIn("#define BB_BRIDGE_LOW_WS_THRESHOLD_BYTES (5760ULL << 20)", hdr)
+        self.assertIn("#define BB_BRIDGE_HIGH_RAM_GUARD_BYTES (10240ULL << 20)", hdr)
+        self.assertIn("rec_ws < BB_BRIDGE_LOW_WS_THRESHOLD_BYTES", hdr)
+        self.assertNotIn("(6144ULL << 20)", hdr)
+        self.assertIn("bb_bridge_compute_effective_rec_ws", hdr)
+        self.assertIn("phys_mem >= BB_BRIDGE_HIGH_RAM_GUARD_BYTES", hdr)
+        self.assertIn("avail_mem >= BB_BRIDGE_LOW_WS_THRESHOLD_BYTES", hdr)
+
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
