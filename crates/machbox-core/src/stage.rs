@@ -396,6 +396,45 @@ fn target_stub_platform_name() -> &'static str {
     }
 }
 
+fn resolve_windows_launch_exe(win_root: &Path, launch_hint: Option<&str>) -> Option<String> {
+    if let Some(hint) = launch_hint.map(str::trim).filter(|s| !s.is_empty()) {
+        let norm_hint = hint.replace('\\', "/").trim_start_matches("./").to_string();
+        let exact = win_root.join(&norm_hint);
+        if exact.is_file() {
+            return Some(norm_hint);
+        }
+        let low_hint = norm_hint.to_ascii_lowercase();
+        let mut fallback_base_match: Option<String> = None;
+        let hint_base = Path::new(&low_hint)
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("");
+        for ent in WalkDir::new(win_root).max_depth(6).into_iter().flatten() {
+            if !ent.file_type().is_file() {
+                continue;
+            }
+            let rel = match ent.path().strip_prefix(win_root) {
+                Ok(p) => p.to_string_lossy().replace('\\', "/"),
+                Err(_) => continue,
+            };
+            let rel_low = rel.to_ascii_lowercase();
+            if rel_low == low_hint {
+                return Some(rel);
+            }
+            if fallback_base_match.is_none()
+                && !hint_base.is_empty()
+                && rel_low.rsplit('/').next() == Some(hint_base)
+            {
+                fallback_base_match = Some(rel);
+            }
+        }
+        if fallback_base_match.is_some() {
+            return fallback_base_match;
+        }
+    }
+    find_windows_primary_exe(win_root)
+}
+
 fn find_windows_primary_exe(dir: &Path) -> Option<String> {
     let mut best: Option<(u64, String)> = None;
     for ent in WalkDir::new(dir).max_depth(4).into_iter().flatten() {
@@ -456,6 +495,10 @@ fn stage_l1_repack(
             .trim_end_matches(".dylib")
             .to_string()
     };
+
+    if plan.app_id > 0 {
+        let _ = fs::write(mac_root.join("steam_appid.txt"), format!("{}\n", plan.app_id));
+    }
 
     let manifest = serde_json::json!({
         "id": game_id,
@@ -716,6 +759,10 @@ fn stage_l2_repack(
     }
 
     let manifest_path = staged_game_dir.join("game_manifest.json");
+    if plan.app_id > 0 {
+        let _ = fs::write(mac_root.join("steam_appid.txt"), format!("{}\n", plan.app_id));
+    }
+
     let manifest = serde_json::json!({
         "id": game_id,
         "name": plan.app_name,
@@ -1267,6 +1314,12 @@ fn stage_l0_arm_native(
     }
 
     let manifest_path = staged_game_dir.join("game_manifest.json");
+    if !steam_app_id.is_empty() {
+        let body = format!("{steam_app_id}\n");
+        let _ = fs::write(mac_root.join("steam_appid.txt"), &body);
+        let _ = fs::write(contents.join("MacOS/steam_appid.txt"), &body);
+    }
+
     let manifest = serde_json::json!({
         "id": game_id,
         "name": display_name,
@@ -1325,15 +1378,40 @@ fn stage_madeira_x86(
     fs::create_dir_all(&win_root).map_err(|e| e.to_string())?;
     copy_dir_deref(raw_download_dir, &win_root, &[])?;
 
-    let exe_rel = find_windows_primary_exe(&win_root).unwrap_or_else(|| "Game.exe".to_string());
+    let exe_rel = resolve_windows_launch_exe(&win_root, plan.launch_executable.as_deref())
+        .unwrap_or_else(|| "Game.exe".to_string());
     let exe_name = Path::new(&exe_rel)
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("Game.exe")
         .to_string();
     let entry_exe = format!("WinGame/{exe_rel}");
+    let exe_parent = win_root
+        .join(&exe_rel)
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| win_root.clone());
+
+    if plan.app_id > 0 {
+        let appid_body = format!("{}\n", plan.app_id);
+        let _ = fs::write(win_root.join("steam_appid.txt"), &appid_body);
+        if exe_parent != win_root && exe_parent.is_dir() {
+            let _ = fs::write(exe_parent.join("steam_appid.txt"), &appid_body);
+        }
+    }
+
+    let has_steam_api_dll = WalkDir::new(&win_root)
+        .max_depth(5)
+        .into_iter()
+        .flatten()
+        .any(|e| {
+            let low = e.file_name().to_string_lossy().to_ascii_lowercase();
+            low == "steam_api.dll" || low == "steam_api64.dll"
+        });
+
     let game_id = make_game_id(&plan.app_name, plan.app_id);
     let manifest_path = staged_game_dir.join("game_manifest.json");
+
     let manifest = serde_json::json!({
         "id": game_id,
         "name": plan.app_name,
@@ -1357,6 +1435,9 @@ fn stage_madeira_x86(
         "requires_p12_signing": false,
         "requires_jit": true,
         "steam_app_id": plan.app_id.to_string(),
+        "launch_workingdir": plan.launch_workingdir.clone().unwrap_or_default(),
+        "launch_arguments": plan.launch_arguments.clone().unwrap_or_default(),
+        "has_steam_api_dll": has_steam_api_dll,
     });
     fs::write(
         &manifest_path,

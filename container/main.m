@@ -4374,12 +4374,42 @@ static int32_t MCExecuteMadeiraLaunchWithCurrentTicket(const MCPreflightMemorySt
     cfg.low_memory_mode = (memSt->physicalGB < 6.5);
     cfg.touch_mouse_mode = gBootTicket.touch_mouse_mode;
     BOOL useShiftJIS = NO;
+    NSString *x86SteamAppId = nil;
     if (x86Work.length) {
         NSData *md = [NSData dataWithContentsOfFile:[x86Work stringByAppendingPathComponent:@"game_manifest.json"]];
         if (md) {
             NSDictionary *m = [NSJSONSerialization JSONObjectWithData:md options:0 error:nil];
-            if ([m isKindOfClass:NSDictionary.class] && [m[@"shift_jis_locale"] respondsToSelector:@selector(boolValue)]) {
-                useShiftJIS = [m[@"shift_jis_locale"] boolValue];
+            if ([m isKindOfClass:NSDictionary.class]) {
+                if ([m[@"shift_jis_locale"] respondsToSelector:@selector(boolValue)]) {
+                    useShiftJIS = [m[@"shift_jis_locale"] boolValue];
+                }
+                id sid = m[@"steam_app_id"];
+                if (sid && [sid description].length && ![[sid description] isEqualToString:@"0"]) {
+                    x86SteamAppId = [sid description];
+                }
+            }
+        }
+        if (!x86SteamAppId.length) {
+            NSString *winDir = [x86Work stringByAppendingPathComponent:@"WinGame"];
+            NSString *txt = [NSString stringWithContentsOfFile:[winDir stringByAppendingPathComponent:@"steam_appid.txt"]
+                                                      encoding:NSUTF8StringEncoding error:nil];
+            txt = [txt stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
+            if (txt.length && ![txt isEqualToString:@"0"]) x86SteamAppId = txt;
+        }
+        if (x86SteamAppId.length) {
+            setenv("SteamAppId", x86SteamAppId.UTF8String, 1);
+            setenv("SteamGameId", x86SteamAppId.UTF8String, 1);
+            NSString *body = [NSString stringWithFormat:@"%@\n", x86SteamAppId];
+            NSFileManager *sfm = NSFileManager.defaultManager;
+            NSString *winDir = [x86Work stringByAppendingPathComponent:@"WinGame"];
+            NSString *exeDir = [x86Entry stringByDeletingLastPathComponent];
+            for (NSString *dir in @[winDir ?: @"", exeDir ?: @""]) {
+                if (dir.length && [sfm fileExistsAtPath:dir]) {
+                    NSString *p = [dir stringByAppendingPathComponent:@"steam_appid.txt"];
+                    if (![sfm fileExistsAtPath:p]) {
+                        [body writeToFile:p atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                    }
+                }
             }
         }
     }

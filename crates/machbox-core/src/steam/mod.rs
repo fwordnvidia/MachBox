@@ -134,12 +134,6 @@ pub(crate) fn has_env_proxy() -> bool {
     false
 }
 
-/// Returns the official `api.steamchina.com` mirror URL when `url` targets `api.steampowered.com`.
-pub(crate) fn steam_api_fallback_url(url: &str) -> Option<String> {
-    url.strip_prefix("https://api.steampowered.com/")
-        .map(|rest| format!("https://api.steamchina.com/{rest}"))
-}
-
 /// Builds a `reqwest::Client` configured for Steam WebAPI with direct no-proxy or env-proxy mode and optional IPv4+HTTP/1.1 fallback.
 pub(crate) fn build_steam_http_client(
     timeout_secs: u64,

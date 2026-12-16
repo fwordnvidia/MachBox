@@ -45,7 +45,62 @@ pub struct InstallPlan {
     pub first_chunk_probed: bool,
     pub mac_arm64_verified: Option<bool>,
     pub block_reason: Option<String>,
+    #[serde(default)]
+    pub launch_executable: Option<String>,
+    #[serde(default)]
+    pub launch_workingdir: Option<String>,
+    #[serde(default)]
+    pub launch_arguments: Option<String>,
     pub notes: Vec<String>,
+}
+
+fn select_best_launch(
+    app_info: &super::manifest::PicsAppInfo,
+    target_os: &str,
+) -> (Option<String>, Option<String>, Option<String>) {
+    let want_mac = target_os.eq_ignore_ascii_case("macos") || target_os.eq_ignore_ascii_case("osx");
+    let matches_os = |oslist: &[String], exact_only: bool| -> bool {
+        if oslist.is_empty() {
+            return !exact_only;
+        }
+        if want_mac {
+            oslist.iter().any(|o| o == "macos" || o == "osx")
+        } else {
+            oslist.iter().any(|o| o == "windows" || o == "win")
+        }
+    };
+    let is_primary_type = |lt: &str| -> bool {
+        lt.is_empty() || lt == "default" || lt == "none"
+    };
+    let pick = app_info
+        .launches
+        .iter()
+        .find(|l| !l.executable.is_empty() && matches_os(&l.oslist, true) && is_primary_type(&l.launch_type))
+        .or_else(|| {
+            app_info
+                .launches
+                .iter()
+                .find(|l| !l.executable.is_empty() && matches_os(&l.oslist, false) && is_primary_type(&l.launch_type))
+        })
+        .or_else(|| {
+            app_info
+                .launches
+                .iter()
+                .find(|l| !l.executable.is_empty() && matches_os(&l.oslist, false))
+        });
+    match pick {
+        Some(l) => (
+            Some(l.executable.clone()),
+            (!l.workingdir.is_empty()).then(|| l.workingdir.clone()),
+            (!l.arguments.is_empty()).then(|| l.arguments.clone()),
+        ),
+        None => (None, None, None),
+    }
+}
+
+fn is_access_denied_err(err: &SteamError) -> bool {
+    let low = err.to_string().to_ascii_lowercase();
+    low.contains("eresult=15") || low.contains("accessdenied")
 }
 
 const ANTI_CHEAT_PATTERNS: &[(&str, &str)] = &[
@@ -314,6 +369,7 @@ pub async fn plan_install(
     let mut win_depots: Vec<LoadedDepot> = Vec::new();
     let mut notes = Vec::new();
     let mut depot_errors = Vec::new();
+    let mut tried_free_license = false;
 
     for d in &app_info.depots {
         if cancel.load(Ordering::SeqCst) {
@@ -334,54 +390,76 @@ pub async fn plan_install(
             }
         }
         let target_app = d.depot_from_app.unwrap_or(app_id);
-        if is_mac_depot(d) {
-            let key = match backend.fetch_depot_key(target_app, d.depot_id).await {
-                Ok(k) => k,
-                Err(e) => {
-                    depot_errors.push(format!("mac depot {} key: {e}", d.depot_id));
+        let is_mac = is_mac_depot(d);
+        let is_win = !is_mac && is_win_depot(d);
+        if !is_mac && !is_win {
+            continue;
+        }
+        let os_tag = if is_mac { "macos" } else { "windows" };
+
+        let key = match backend.fetch_depot_key(target_app, d.depot_id).await {
+            Ok(k) => k,
+            Err(e) if is_access_denied_err(&e) && !tried_free_license => {
+                tried_free_license = true;
+                if backend.request_free_license(target_app).await.unwrap_or(false) {
+                    notes.push(format!("Auto-claimed free license for AppID {target_app}"));
+                    match backend.fetch_depot_key(target_app, d.depot_id).await {
+                        Ok(k2) => k2,
+                        Err(e2) => {
+                            depot_errors.push(format!("{os_tag} depot {} key: {e2}", d.depot_id));
+                            continue;
+                        }
+                    }
+                } else {
+                    depot_errors.push(format!("{os_tag} depot {} key: {e}", d.depot_id));
                     continue;
                 }
-            };
-            let manifest = match backend
-                .fetch_depot_manifest(target_app, d.depot_id, gid, Some(&key))
-                .await
-            {
-                Ok(m) => m,
-                Err(e) => {
-                    depot_errors.push(format!("mac depot {} manifest: {e}", d.depot_id));
+            }
+            Err(e) => {
+                depot_errors.push(format!("{os_tag} depot {} key: {e}", d.depot_id));
+                continue;
+            }
+        };
+        let manifest = match backend
+            .fetch_depot_manifest(target_app, d.depot_id, gid, Some(&key))
+            .await
+        {
+            Ok(m) => m,
+            Err(e) if is_access_denied_err(&e) && !tried_free_license => {
+                tried_free_license = true;
+                if backend.request_free_license(target_app).await.unwrap_or(false) {
+                    notes.push(format!("Auto-claimed free license for AppID {target_app}"));
+                    match backend
+                        .fetch_depot_manifest(target_app, d.depot_id, gid, Some(&key))
+                        .await
+                    {
+                        Ok(m2) => m2,
+                        Err(e2) => {
+                            depot_errors.push(format!("{os_tag} depot {} manifest: {e2}", d.depot_id));
+                            continue;
+                        }
+                    }
+                } else {
+                    depot_errors.push(format!("{os_tag} depot {} manifest: {e}", d.depot_id));
                     continue;
                 }
-            };
-            mac_depots.push(LoadedDepot {
-                info: d.clone(),
-                os_tag: "macos",
-                key,
-                manifest,
-            });
-        } else if is_win_depot(d) {
-            let key = match backend.fetch_depot_key(target_app, d.depot_id).await {
-                Ok(k) => k,
-                Err(e) => {
-                    depot_errors.push(format!("win depot {} key: {e}", d.depot_id));
-                    continue;
-                }
-            };
-            let manifest = match backend
-                .fetch_depot_manifest(target_app, d.depot_id, gid, Some(&key))
-                .await
-            {
-                Ok(m) => m,
-                Err(e) => {
-                    depot_errors.push(format!("win depot {} manifest: {e}", d.depot_id));
-                    continue;
-                }
-            };
-            win_depots.push(LoadedDepot {
-                info: d.clone(),
-                os_tag: "windows",
-                key,
-                manifest,
-            });
+            }
+            Err(e) => {
+                depot_errors.push(format!("{os_tag} depot {} manifest: {e}", d.depot_id));
+                continue;
+            }
+        };
+
+        let loaded = LoadedDepot {
+            info: d.clone(),
+            os_tag,
+            key,
+            manifest,
+        };
+        if is_mac {
+            mac_depots.push(loaded);
+        } else {
+            win_depots.push(loaded);
         }
     }
 
@@ -437,10 +515,16 @@ pub async fn plan_install(
                 block_reason: Some(format!(
                     "Detected kernel anti-cheat '{ac_name}' ({file_path}); installation blocked prior to download."
                 )),
+                launch_executable: None,
+                launch_workingdir: None,
+                launch_arguments: None,
                 notes: vec![format!("Blocked at manifest inspection: {ac_name}")],
             });
         }
     }
+
+    let (mac_launch_exe, mac_launch_wd, mac_launch_args) = select_best_launch(&app_info, "macos");
+    let (win_launch_exe, win_launch_wd, win_launch_args) = select_best_launch(&app_info, "windows");
 
     let mut first_chunk_probed = false;
     let mut mac_arm64_verified: Option<bool> = None;
@@ -506,6 +590,9 @@ pub async fn plan_install(
                     first_chunk_probed: true,
                     mac_arm64_verified: Some(true),
                     block_reason: None,
+                    launch_executable: mac_launch_exe.clone(),
+                    launch_workingdir: mac_launch_wd.clone(),
+                    launch_arguments: mac_launch_args.clone(),
                     notes,
                 });
             } else {
@@ -566,6 +653,9 @@ pub async fn plan_install(
                     first_chunk_probed,
                     mac_arm64_verified,
                     block_reason: None,
+                    launch_executable: if d.os_tag == "macos" { mac_launch_exe.clone() } else { win_launch_exe.clone() },
+                    launch_workingdir: if d.os_tag == "macos" { mac_launch_wd.clone() } else { win_launch_wd.clone() },
+                    launch_arguments: if d.os_tag == "macos" { mac_launch_args.clone() } else { win_launch_args.clone() },
                     notes,
                 });
             }
@@ -595,6 +685,9 @@ pub async fn plan_install(
                     first_chunk_probed,
                     mac_arm64_verified,
                     block_reason: None,
+                    launch_executable: if d.os_tag == "macos" { mac_launch_exe.clone() } else { win_launch_exe.clone() },
+                    launch_workingdir: if d.os_tag == "macos" { mac_launch_wd.clone() } else { win_launch_wd.clone() },
+                    launch_arguments: if d.os_tag == "macos" { mac_launch_args.clone() } else { win_launch_args.clone() },
                     notes,
                 });
             }
@@ -641,6 +734,9 @@ pub async fn plan_install(
                             first_chunk_probed: true,
                             mac_arm64_verified,
                             block_reason: None,
+                            launch_executable: if d.os_tag == "macos" { mac_launch_exe.clone() } else { win_launch_exe.clone() },
+                            launch_workingdir: if d.os_tag == "macos" { mac_launch_wd.clone() } else { win_launch_wd.clone() },
+                            launch_arguments: if d.os_tag == "macos" { mac_launch_args.clone() } else { win_launch_args.clone() },
                             notes,
                         });
                     } else {
@@ -685,6 +781,9 @@ pub async fn plan_install(
             first_chunk_probed,
             mac_arm64_verified,
             block_reason: None,
+            launch_executable: win_launch_exe,
+            launch_workingdir: win_launch_wd,
+            launch_arguments: win_launch_args,
             notes,
         });
     }
@@ -719,6 +818,9 @@ pub async fn plan_install(
             first_chunk_probed,
             mac_arm64_verified,
             block_reason: None,
+            launch_executable: mac_launch_exe,
+            launch_workingdir: mac_launch_wd,
+            launch_arguments: mac_launch_args,
             notes,
         });
     }

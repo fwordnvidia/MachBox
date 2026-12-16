@@ -284,6 +284,14 @@ pub struct PicsDepotInfo {
 pub struct PicsLaunchEntry {
     pub executable: String,
     pub oslist: Vec<String>,
+    #[serde(default)]
+    pub workingdir: String,
+    #[serde(default)]
+    pub arguments: String,
+    #[serde(default)]
+    pub osarch: Option<String>,
+    #[serde(default)]
+    pub launch_type: String,
 }
 
 /// Structured PICS `appinfo` subset required for install planning.
@@ -322,12 +330,17 @@ pub fn parse_pics_appinfo_vdf(app_id: u32, vdf_text: &str) -> PicsAppInfo {
     if let Some(cfg) = find_key_ci(root, "config").and_then(|v| v.as_map()) {
         if let Some(launch_map) = find_key_ci(cfg, "launch").and_then(|v| v.as_map()) {
             let mut keys: Vec<_> = launch_map.keys().collect();
-            keys.sort();
+            keys.sort_by(|a, b| {
+                a.parse::<u32>()
+                    .unwrap_or(u32::MAX)
+                    .cmp(&b.parse::<u32>().unwrap_or(u32::MAX))
+                    .then_with(|| a.cmp(b))
+            });
             for k in keys {
                 if let Some(entry) = launch_map.get(k).and_then(|v| v.as_map()) {
                     if let Some(exe) = find_key_ci(entry, "executable").and_then(|v| v.as_str()) {
-                        let os_str = find_key_ci(entry, "config")
-                            .and_then(|v| v.as_map())
+                        let cfg_sub = find_key_ci(entry, "config").and_then(|v| v.as_map());
+                        let os_str = cfg_sub
                             .and_then(|cm| find_key_ci(cm, "oslist"))
                             .and_then(|v| v.as_str())
                             .unwrap_or("");
@@ -336,9 +349,30 @@ pub fn parse_pics_appinfo_vdf(app_id: u32, vdf_text: &str) -> PicsAppInfo {
                             .map(|s| s.trim().to_ascii_lowercase())
                             .filter(|s| !s.is_empty())
                             .collect();
+                        let osarch = cfg_sub
+                            .and_then(|cm| find_key_ci(cm, "osarch"))
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .filter(|s| !s.is_empty());
+                        let workingdir = find_key_ci(entry, "workingdir")
+                            .and_then(|v| v.as_str())
+                            .map(normalize_manifest_relpath)
+                            .unwrap_or_default();
+                        let arguments = find_key_ci(entry, "arguments")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim().to_string())
+                            .unwrap_or_default();
+                        let launch_type = find_key_ci(entry, "type")
+                            .and_then(|v| v.as_str())
+                            .map(|s| s.trim().to_ascii_lowercase())
+                            .unwrap_or_default();
                         launches.push(PicsLaunchEntry {
                             executable: normalize_manifest_relpath(exe),
                             oslist,
+                            workingdir,
+                            arguments,
+                            osarch,
+                            launch_type,
                         });
                     }
                 }

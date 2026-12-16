@@ -1874,8 +1874,8 @@ fn cmsg_multi_gzip_and_zip_unpack_with_sanitized_logon_and_qr_packets() {
 #[test]
 #[ignore]
 fn live_valve_cm_directory_websocket_and_qr_probe() {
-    use machbox_core::steam::auth::{start_qr_login, HttpAuthApiTransport};
-    use machbox_core::steam::cm::LiveSteamCmBackend;
+    use machbox_core::steam::auth::start_qr_login;
+    use machbox_core::steam::cm::{CmAuthTransport, LiveSteamCmBackend};
 
     let rt = shared_runtime().unwrap();
     let backend = LiveSteamCmBackend::new(SteamSession::default()).unwrap();
@@ -1895,6 +1895,14 @@ fn live_valve_cm_directory_websocket_and_qr_probe() {
         report.qr_challenge_url,
     );
     assert!(!report.directory_hosts.is_empty());
+    assert!(
+        report
+            .directory_hosts
+            .iter()
+            .all(|h| !h.to_ascii_lowercase().contains("steamchina")),
+        "directory_hosts leaked steamchina: {:?}",
+        report.directory_hosts
+    );
     assert_eq!(report.logon_eresult, 1);
     assert_ne!(report.client_session_id, 0);
     assert_ne!(report.assigned_steam_id, 0);
@@ -1906,8 +1914,8 @@ fn live_valve_cm_directory_websocket_and_qr_probe() {
         .unwrap_or("")
         .starts_with("https://s.team/"));
 
-    let auth_transport = HttpAuthApiTransport::new().unwrap();
-    let qr = rt.block_on(start_qr_login(&auth_transport)).unwrap();
+    let cm_auth = CmAuthTransport::new().unwrap();
+    let qr = rt.block_on(start_qr_login(&cm_auth)).unwrap();
     println!(
         "[LIVE_AUTH_QR] client_id={} url_prefix={} interval={}s",
         qr.client_id,
@@ -1915,12 +1923,8 @@ fn live_valve_cm_directory_websocket_and_qr_probe() {
         qr.interval_secs
     );
     assert!(qr.client_id != 0);
-    assert!(
-        qr.challenge_url.starts_with("https://s.team/")
-            || qr.challenge_url.starts_with("https://store.steamchina.com/"),
-        "unexpected QR challenge URL prefix: {}",
-        qr.challenge_url
-    );
+    assert!(qr.challenge_url.starts_with("https://s.team/"));
+    assert!(!qr.challenge_url.contains("steamchina.com"));
 }
 
 fn make_test_jwt_with_aud(sub: &str, aud_json: &str, exp: u64) -> String {
@@ -2128,7 +2132,21 @@ fn select_cm_logon_token_prefers_client_refresh_over_web_access_and_never_trigge
         Err(SteamError::AuthRequired(_))
     ));
 
-    // 4) Non-logout paths in cm.rs must NEVER send EMSG_CLIENT_LOGOFF (706) or EMSG_CLIENT_HELLO (9805)
+    // 4) Web-only refresh token must be rejected by select_cm_logon_token (never leak web aud to CM)
+    let web_only_refresh = make_test_jwt_with_aud("76561198000000001", r#"["web"]"#, now + 3600);
+    let s4 = SteamSession {
+        steam_id: 76561198000000001,
+        account_name: "u1".to_string(),
+        access_token: web_only_access,
+        refresh_token: web_only_refresh,
+        ..Default::default()
+    };
+    assert!(matches!(
+        select_cm_logon_token(&s4, now),
+        Err(SteamError::AuthRequired(_))
+    ));
+
+    // 5) Non-logout paths in cm.rs must NEVER send EMSG_CLIENT_LOGOFF (706) or EMSG_CLIENT_HELLO (9805)
     let cm_src = fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/src/steam/cm.rs")).unwrap();
     assert!(!cm_src.contains("EMSG_CLIENT_LOGOFF"), "cm.rs must never send ClientLogOff(706)");
     assert!(!cm_src.contains("EMSG_CLIENT_HELLO"), "cm.rs must send ClientLogon(5514) directly");
@@ -2696,16 +2714,328 @@ fn live_international_qr_start_and_poll_probe() {
     let rt = shared_runtime().unwrap();
     let report = rt.block_on(probe_live_international_qr_and_poll()).unwrap();
     println!(
-        "[LIVE_INTL_QR] endpoint={} client_id={} challenge_url={} poll_status={} second_poll_status={} rotated_cid={:?}",
+        "[LIVE_INTL_QR] endpoint={} client_id={} challenge_url={} poll1={} poll2={} poll3={} rotated_cid={:?}",
         report.endpoint,
         report.client_id,
         report.challenge_url,
         report.poll_status,
         report.second_poll_status,
+        report.third_poll_status,
         report.poll_rotated_client_id
     );
+    assert!(report.client_id != 0);
     assert!(report.challenge_url.starts_with("https://s.team/q/1/"));
     assert!(!report.challenge_url.contains("steamchina.com"));
     assert_eq!(report.poll_status, "pending");
     assert_eq!(report.second_poll_status, "pending");
+    assert_eq!(report.third_poll_status, "pending");
+}
+
+#[test]
+fn free_license_codec_and_plan_install_banana_2923300_auto_claim_and_pics_launch() {
+    use machbox_core::stage::stage_game_for_ios;
+    use machbox_core::steam::manifest::parse_pics_appinfo_vdf;
+    use machbox_core::steam::proto::{
+        decode_request_free_license_resp, encode_request_free_license_req, ProtoReader, ProtoWriter,
+    };
+
+    // 1. Wire codec roundtrip for ClientRequestFreeLicense (2923300 = Banana)
+    let req_wire = encode_request_free_license_req(2923300);
+    let mut r = ProtoReader::new(&req_wire);
+    let mut appids = Vec::new();
+    while let Some((num, val)) = r.next_field().unwrap() {
+        if num == 2 {
+            appids.push(val.as_u32().unwrap());
+        }
+    }
+    assert_eq!(appids, vec![2923300]);
+
+    let mut resp_w = ProtoWriter::new();
+    resp_w.write_int32(1, 1);
+    resp_w.write_uint32(2, 991122);
+    resp_w.write_uint32(3, 2923300);
+    let dec = decode_request_free_license_resp(&resp_w.into_bytes()).unwrap();
+    assert_eq!(dec.eresult, 1);
+    assert_eq!(dec.granted_packageids, vec![991122]);
+    assert_eq!(dec.granted_appids, vec![2923300]);
+
+    // 2. PICS config.launch extracts executable, workingdir, arguments numerically
+    let vdf = r#"
+    "appinfo" {
+      "common" { "name" "Banana" }
+      "config" {
+        "launch" {
+          "0" {
+            "executable" "Bin\\Banana.exe"
+            "workingdir" "Bin"
+            "arguments" "-popupwindow -lang en"
+            "config" { "oslist" "windows" }
+          }
+          "1" {
+            "executable" "Tools\\Settings.exe"
+            "type" "config"
+            "config" { "oslist" "windows" }
+          }
+        }
+      }
+      "depots" {
+        "2923301" {
+          "config" { "oslist" "windows" }
+          "manifests" { "public" { "gid" "777001" "size" "1024" } }
+        }
+      }
+    }
+    "#;
+    let app_info = parse_pics_appinfo_vdf(2923300, vdf);
+    assert_eq!(app_info.launches[0].executable, "Bin/Banana.exe");
+    assert_eq!(app_info.launches[0].workingdir, "Bin");
+    assert_eq!(app_info.launches[0].arguments, "-popupwindow -lang en");
+
+    // 3. Mock backend returning EResult=15 until request_free_license(2923300) is invoked
+    struct BananaFreeBackend {
+        app_info: PicsAppInfo,
+        claimed: AtomicBool,
+        key: [u8; 32],
+    }
+    impl SteamBackend for BananaFreeBackend {
+        fn fetch_pics_appinfo<'a>(&'a self, _app_id: u32) -> CmBoxFuture<'a, Result<PicsAppInfo, SteamError>> {
+            let info = self.app_info.clone();
+            Box::pin(async move { Ok(info) })
+        }
+        fn fetch_depot_key<'a>(&'a self, _app_id: u32, _depot_id: u32) -> CmBoxFuture<'a, Result<[u8; 32], SteamError>> {
+            Box::pin(async move {
+                if !self.claimed.load(Ordering::SeqCst) {
+                    return Err(SteamError::Protocol("depot key request failed (eresult=15)".to_string()));
+                }
+                Ok(self.key)
+            })
+        }
+        fn fetch_depot_manifest<'a>(
+            &'a self,
+            _app_id: u32,
+            depot_id: u32,
+            manifest_id: u64,
+            _depot_key: Option<&'a [u8; 32]>,
+        ) -> CmBoxFuture<'a, Result<DepotManifest, SteamError>> {
+            Box::pin(async move {
+                Ok(DepotManifest {
+                    depot_id,
+                    manifest_id,
+                    creation_time: 1_700_000_000,
+                    total_original_bytes: 2048,
+                    total_compressed_bytes: 1024,
+                    files: vec![
+                        empty_file("Bin/Banana.exe", 2048),
+                        empty_file("Bin/steam_api64.dll", 512),
+                    ],
+                })
+            })
+        }
+        fn fetch_cdn_servers<'a>(&'a self) -> CmBoxFuture<'a, Result<Vec<CdnServer>, SteamError>> {
+            Box::pin(async move { Ok(vec![]) })
+        }
+        fn request_free_license<'a>(&'a self, app_id: u32) -> CmBoxFuture<'a, Result<bool, SteamError>> {
+            Box::pin(async move {
+                assert_eq!(app_id, 2923300);
+                self.claimed.store(true, Ordering::SeqCst);
+                Ok(true)
+            })
+        }
+    }
+
+    let backend = BananaFreeBackend {
+        app_info,
+        claimed: AtomicBool::new(false),
+        key: test_depot_key(),
+    };
+    let cdn = MockCdn::new();
+    let rt = shared_runtime().unwrap();
+    let plan = rt
+        .block_on(plan_install(2923300, &backend, &cdn, &AtomicBool::new(false)))
+        .unwrap();
+    assert!(backend.claimed.load(Ordering::SeqCst));
+    assert_eq!(plan.execution_mode, ExecutionMode::X86Madeira);
+    assert_eq!(plan.launch_executable.as_deref(), Some("Bin/Banana.exe"));
+    assert_eq!(plan.launch_workingdir.as_deref(), Some("Bin"));
+    assert_eq!(plan.launch_arguments.as_deref(), Some("-popupwindow -lang en"));
+
+    // 4. Verify stage_game_for_ios uses PICS launch_executable and writes steam_appid.txt to both dirs
+    let td = TempDir::new("banana_stage");
+    let raw_dir = td.path.join("raw");
+    let staged_dir = td.path.join("staged");
+    fs::create_dir_all(raw_dir.join("Bin")).unwrap();
+    fs::write(raw_dir.join("Bin/Banana.exe"), b"MZ").unwrap();
+    fs::write(raw_dir.join("Unins000.exe"), b"MZ_BIGGER_UNINSTALLER").unwrap();
+    let staged = stage_game_for_ios(&raw_dir, &staged_dir, None, &plan).unwrap();
+    assert_eq!(
+        fs::read_to_string(staged_dir.join("WinGame/steam_appid.txt")).unwrap().trim(),
+        "2923300"
+    );
+    assert_eq!(
+        fs::read_to_string(staged_dir.join("WinGame/Bin/steam_appid.txt")).unwrap().trim(),
+        "2923300"
+    );
+    let man: serde_json::Value = serde_json::from_str(&fs::read_to_string(&staged.manifest_path).unwrap()).unwrap();
+    assert_eq!(man["entry_exe"], "WinGame/Bin/Banana.exe");
+    assert_eq!(man["launch_workingdir"], "Bin");
+    assert_eq!(man["launch_arguments"], "-popupwindow -lang en");
+}
+
+#[test]
+fn download_2048_files_multichunk_cancel_resume_bounded_fd_peak() {
+    use sha2::{Digest, Sha256};
+
+    fn count_open_fds() -> usize {
+        fs::read_dir("/dev/fd").map(|rd| rd.count()).unwrap_or(0)
+    }
+
+    let td = TempDir::new("stress_2048_files");
+    let key = test_depot_key();
+    let file_count = 2048usize;
+    let mut files = Vec::with_capacity(file_count);
+    let mut cdn_map = HashMap::new();
+    let mut expected: Vec<(String, [u8; 32], usize)> = Vec::with_capacity(file_count);
+    let mut total_bytes = 0u64;
+
+    for i in 0..file_count {
+        let rel = format!("dsr/sec_{:02}/sub_{:02}/asset_{:04}.dat", i % 17, (i / 17) % 8, i);
+        // Make every 8th file multi-chunk (2 chunks) so multi-chunk pwrite offsets & resume combine.
+        if i % 8 == 0 {
+            let p1: Vec<u8> = (0..192).map(|b| ((i * 19 + b * 7) & 0xFF) as u8).collect();
+            let p2: Vec<u8> = (0..160).map(|b| ((i * 23 + b * 13) & 0xFF) as u8).collect();
+            let (e1, mut c1) = encode_encrypted_vzip_chunk(&p1, &key, ((i % 240) + 1) as u8);
+            let (e2, mut c2) = encode_encrypted_vzip_chunk(&p2, &key, (((i + 7) % 240) + 1) as u8);
+            c1.offset = 0;
+            c2.offset = p1.len() as u64;
+            cdn_map.insert((20481, c1.sha_hex.clone()), e1);
+            cdn_map.insert((20481, c2.sha_hex.clone()), e2);
+            let mut full = Vec::with_capacity(p1.len() + p2.len());
+            full.extend_from_slice(&p1);
+            full.extend_from_slice(&p2);
+            let digest: [u8; 32] = Sha256::digest(&full).into();
+            total_bytes += full.len() as u64;
+            expected.push((rel.clone(), digest, full.len()));
+            files.push(ManifestFile {
+                filename: rel,
+                size: full.len() as u64,
+                flags: 0,
+                is_directory: false,
+                is_executable: false,
+                is_symlink: false,
+                linktarget: String::new(),
+                chunks: vec![c1, c2],
+            });
+        } else {
+            let payload: Vec<u8> = (0..128).map(|b| ((i * 31 + b * 17) & 0xFF) as u8).collect();
+            let (enc, mut chunk) = encode_encrypted_vzip_chunk(&payload, &key, ((i % 240) + 1) as u8);
+            chunk.offset = 0;
+            cdn_map.insert((20481, chunk.sha_hex.clone()), enc);
+            let digest: [u8; 32] = Sha256::digest(&payload).into();
+            total_bytes += payload.len() as u64;
+            expected.push((rel.clone(), digest, payload.len()));
+            files.push(ManifestFile {
+                filename: rel,
+                size: payload.len() as u64,
+                flags: 0,
+                is_directory: false,
+                is_executable: false,
+                is_symlink: false,
+                linktarget: String::new(),
+                chunks: vec![chunk],
+            });
+        }
+    }
+
+    let manifest = DepotManifest {
+        depot_id: 20481,
+        manifest_id: 2048001,
+        creation_time: 1_700_000_000,
+        total_original_bytes: total_bytes,
+        total_compressed_bytes: 0,
+        files,
+    };
+
+    let mut mock_cdn = MockCdn::new();
+    mock_cdn.chunks = cdn_map;
+    let cdn = Arc::new(mock_cdn);
+    let servers = vec![CdnServer {
+        host: "mock2048.cdn.local".to_string(),
+        https_supported: true,
+        priority: 0,
+    }];
+    let rt = shared_runtime().unwrap();
+
+    let baseline_fds = count_open_fds();
+    let max_fds_observed = Arc::new(std::sync::atomic::AtomicUsize::new(baseline_fds));
+    let cancel1 = Arc::new(AtomicBool::new(false));
+    let cancel1_cb = cancel1.clone();
+    let max_fds_cb1 = max_fds_observed.clone();
+
+    // Pass 1: cancel at ~40% while sampling live OS open FD count
+    let r1 = rt.block_on(download_depot_manifest(
+        570940,
+        &manifest,
+        &key,
+        &servers,
+        cdn.clone(),
+        &td.path,
+        cancel1,
+        DownloadConfig {
+            max_concurrency: 8,
+            base_backoff_ms: 0,
+            ..Default::default()
+        },
+        move |done, tot| {
+            max_fds_cb1.fetch_max(count_open_fds(), Ordering::Relaxed);
+            if tot > 0 && done >= (tot * 2) / 5 {
+                cancel1_cb.store(true, Ordering::SeqCst);
+            }
+        },
+    ));
+    assert!(matches!(r1, Err(SteamError::Cancelled) | Ok(_)));
+
+    // Pass 2: resume to 100% completion while sampling live OS open FD count
+    let cancel2 = Arc::new(AtomicBool::new(false));
+    let max_fds_cb2 = max_fds_observed.clone();
+    let receipt = rt
+        .block_on(download_depot_manifest(
+            570940,
+            &manifest,
+            &key,
+            &servers,
+            cdn,
+            &td.path,
+            cancel2,
+            DownloadConfig {
+                max_concurrency: 8,
+                base_backoff_ms: 0,
+                ..Default::default()
+            },
+            move |_done, _tot| {
+                max_fds_cb2.fetch_max(count_open_fds(), Ordering::Relaxed);
+            },
+        ))
+        .unwrap();
+
+    let peak_delta = max_fds_observed
+        .load(Ordering::Relaxed)
+        .saturating_sub(baseline_fds);
+    println!(
+        "[FD_STRESS_2048] files={} total_bytes={} baseline_fds={} peak_fd_delta={}",
+        file_count, total_bytes, baseline_fds, peak_delta
+    );
+    assert!(
+        peak_delta <= 96,
+        "expected bounded FD pool delta <= 96 across 2048 files, got {peak_delta}"
+    );
+    assert_eq!(receipt.files_written, file_count);
+    assert_eq!(receipt.bytes_written, total_bytes);
+    assert!(list_leftover_temp_files(&td.path).is_empty());
+
+    for (rel, exp_sha, exp_len) in &expected {
+        let got = fs::read(td.path.join(rel)).unwrap();
+        assert_eq!(got.len(), *exp_len, "len mismatch on {rel}");
+        let got_sha: [u8; 32] = Sha256::digest(&got).into();
+        assert_eq!(&got_sha, exp_sha, "sha256 mismatch on {rel}");
+    }
 }

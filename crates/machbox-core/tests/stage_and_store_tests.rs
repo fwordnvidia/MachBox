@@ -152,6 +152,9 @@ fn base_plan(tier: &str, mode: ExecutionMode, engine: &str) -> InstallPlan {
         first_chunk_probed: true,
         mac_arm64_verified: Some(true),
         block_reason: None,
+        launch_executable: None,
+        launch_workingdir: None,
+        launch_arguments: None,
         notes: Vec::new(),
     }
 }

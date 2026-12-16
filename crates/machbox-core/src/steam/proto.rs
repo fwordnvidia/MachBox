@@ -265,6 +265,8 @@ pub const EMSG_CLIENT_HEARTBEAT: u32 = 703;
 pub const EMSG_CLIENT_LOGOFF: u32 = 706;
 pub const EMSG_CLIENT_LOGON_RESPONSE: u32 = 751;
 pub const EMSG_CLIENT_LOGON: u32 = 5514;
+pub const EMSG_CLIENT_REQUEST_FREE_LICENSE: u32 = 5594;
+pub const EMSG_CLIENT_REQUEST_FREE_LICENSE_RESP: u32 = 5595;
 pub const EMSG_CLIENT_HELLO: u32 = 9805;
 pub const EMSG_CLIENT_PICS_ACCESS_TOKEN_REQ: u32 = 8901;
 pub const EMSG_CLIENT_PICS_ACCESS_TOKEN_RESP: u32 = 8902;
@@ -378,8 +380,15 @@ pub fn unpack_cmsg_multi(body: &[u8]) -> Result<Vec<Vec<u8>>, SteamError> {
         }
     }
     let decoded_vec: Vec<u8>;
+    const MAX_MULTI_UNZIPPED: usize = 16 * 1024 * 1024;
     let stream: &[u8] = if size_unzipped > 0 {
-        let cap = (size_unzipped as usize).min(16 * 1024 * 1024);
+        if (size_unzipped as usize) > MAX_MULTI_UNZIPPED {
+            return Err(SteamError::Protocol(format!(
+                "CMsgMulti declared uncompressed size {} exceeds {} limit",
+                size_unzipped, MAX_MULTI_UNZIPPED
+            )));
+        }
+        let cap = (size_unzipped as usize).min(MAX_MULTI_UNZIPPED);
         let mut tmp = Vec::with_capacity(cap);
         if payload.starts_with(b"PK\x03\x04") {
             let mut archive = zip::ZipArchive::new(Cursor::new(payload))
@@ -387,16 +396,23 @@ pub fn unpack_cmsg_multi(body: &[u8]) -> Result<Vec<Vec<u8>>, SteamError> {
             if archive.len() == 0 {
                 return Err(SteamError::Protocol("CMsgMulti zip archive is empty".to_string()));
             }
-            let mut entry = archive
+            let entry = archive
                 .by_index(0)
                 .map_err(|e| SteamError::Protocol(format!("CMsgMulti zip entry error: {e}")))?;
             entry
+                .take((MAX_MULTI_UNZIPPED + 1) as u64)
                 .read_to_end(&mut tmp)
                 .map_err(|e| SteamError::Protocol(format!("CMsgMulti zip read error: {e}")))?;
         } else {
-            let mut gz = GzDecoder::new(payload);
-            gz.read_to_end(&mut tmp)
+            let gz = GzDecoder::new(payload);
+            gz.take((MAX_MULTI_UNZIPPED + 1) as u64)
+                .read_to_end(&mut tmp)
                 .map_err(|e| SteamError::Protocol(format!("CMsgMulti gzip error: {e}")))?;
+        }
+        if tmp.len() > MAX_MULTI_UNZIPPED {
+            return Err(SteamError::Protocol(
+                "CMsgMulti decompressed payload exceeds 16 MiB safety limit".to_string(),
+            ));
         }
         decoded_vec = tmp;
         &decoded_vec
@@ -910,6 +926,41 @@ pub fn decode_get_cdn_auth_token_resp(data: &[u8]) -> Result<Option<String>, Ste
         }
     }
     Ok(None)
+}
+
+pub fn encode_request_free_license_req(app_id: u32) -> Vec<u8> {
+    let mut w = ProtoWriter::new();
+    w.write_uint32(2, app_id); // repeated uint32 appids = 2
+    w.into_bytes()
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FreeLicenseResponse {
+    pub eresult: i32,
+    pub granted_packageids: Vec<u32>,
+    pub granted_appids: Vec<u32>,
+}
+
+pub fn decode_request_free_license_resp(data: &[u8]) -> Result<FreeLicenseResponse, SteamError> {
+    let mut out = FreeLicenseResponse::default();
+    let mut r = ProtoReader::new(data);
+    while let Some((num, val)) = r.next_field()? {
+        match num {
+            1 => out.eresult = val.as_i32().unwrap_or(0),
+            2 => {
+                if let Some(pid) = val.as_u32() {
+                    out.granted_packageids.push(pid);
+                }
+            }
+            3 => {
+                if let Some(aid) = val.as_u32() {
+                    out.granted_appids.push(aid);
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok(out)
 }
 
 pub fn encode_get_depot_key_req(app_id: u32, depot_id: u32) -> Vec<u8> {

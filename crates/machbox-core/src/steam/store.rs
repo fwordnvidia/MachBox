@@ -48,14 +48,12 @@ impl HttpStoreTransport {
 impl StoreHttpTransport for HttpStoreTransport {
     fn get_json<'a>(&'a self, url: &'a str) -> BoxFuture<'a, Result<serde_json::Value, SteamError>> {
         Box::pin(async move {
-            let candidate_urls: Vec<String> = match super::steam_api_fallback_url(url) {
-                Some(alt) => vec![url.to_string(), alt],
-                None => vec![url.to_string()],
-            };
+            // Strictly target international Steam endpoints; never fall back to api.steamchina.com.
+            let candidate_urls = [url.to_string()];
             let mut last_err: Option<SteamError> = None;
             for cand_url in &candidate_urls {
                 let tiers: [(&reqwest::Client, u64); 3] =
-                    if super::has_env_proxy() && !cand_url.contains("api.steamchina.com") {
+                    if super::has_env_proxy() {
                         [
                             (&self.proxy_client, 0),
                             (&self.direct_v4_client, 100),

@@ -3,7 +3,7 @@
 //! Abstracted behind `SteamBackend` and `CdnTransport` traits so planning and streaming
 //! downloads run identically against real Steam servers and deterministic offline mocks.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::future::Future;
 use std::pin::Pin;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -22,14 +22,16 @@ use super::manifest::{parse_depot_manifest, parse_pics_appinfo_vdf, DepotManifes
 use super::proto::{
     decode_client_logon_resp, decode_get_cdn_auth_token_resp, decode_get_depot_key_resp,
     decode_get_manifest_request_code_resp, decode_pics_access_token_resp,
-    decode_pics_product_info_vdf, encode_client_logon, encode_client_logon_with_options,
-    encode_get_cdn_auth_token_req, encode_get_depot_key_req, encode_get_manifest_request_code_req,
-    encode_pics_access_token_req, encode_pics_product_info_req, is_steam_china_endpoint,
+    decode_pics_product_info_vdf, decode_request_free_license_resp, encode_client_logon,
+    encode_client_logon_with_options, encode_get_cdn_auth_token_req, encode_get_depot_key_req,
+    encode_get_manifest_request_code_req, encode_pics_access_token_req,
+    encode_pics_product_info_req, encode_request_free_license_req, is_steam_china_endpoint,
     unpack_cmsg_multi, BeginAuthViaQrResponse, ClientLogonOptions, CMsgProtoBufHeader,
     ProtoPacket, ANON_STEAM_ID, EMSG_CLIENT_GET_DEPOT_KEY, EMSG_CLIENT_GET_DEPOT_KEY_RESP,
     EMSG_CLIENT_LOGON, EMSG_CLIENT_LOGON_RESPONSE, EMSG_CLIENT_PICS_ACCESS_TOKEN_REQ,
     EMSG_CLIENT_PICS_ACCESS_TOKEN_RESP, EMSG_CLIENT_PICS_PRODUCT_INFO_REQ,
-    EMSG_CLIENT_PICS_PRODUCT_INFO_RESP, EMSG_MULTI, EMSG_SERVICE_METHOD_CALL_FROM_CLIENT,
+    EMSG_CLIENT_PICS_PRODUCT_INFO_RESP, EMSG_CLIENT_REQUEST_FREE_LICENSE,
+    EMSG_CLIENT_REQUEST_FREE_LICENSE_RESP, EMSG_MULTI, EMSG_SERVICE_METHOD_CALL_FROM_CLIENT,
     EMSG_SERVICE_METHOD_RESPONSE,
 };
 use super::SteamError;
@@ -160,21 +162,12 @@ pub fn select_cm_logon_token(session: &SteamSession, now_unix: u64) -> Result<Cm
     }
 
     if !access_trim.is_empty() && !access_expired && access_client_ok {
-        let fb = (!refresh_trim.is_empty() && !refresh_expired && refresh_trim != access_trim)
+        let fb = (!refresh_trim.is_empty() && !refresh_expired && refresh_client_ok && refresh_trim != access_trim)
             .then(|| refresh_trim.to_string());
         return Ok(CmTokenPlan {
             steam_id,
             primary_token: access_trim.to_string(),
             fallback_token: fb,
-            needs_proactive_refresh: false,
-        });
-    }
-
-    if !refresh_trim.is_empty() && !refresh_expired {
-        return Ok(CmTokenPlan {
-            steam_id,
-            primary_token: refresh_trim.to_string(),
-            fallback_token: None,
             needs_proactive_refresh: false,
         });
     }
@@ -222,6 +215,12 @@ pub trait SteamBackend: Send + Sync {
     ) -> BoxFuture<'a, Result<Option<String>, SteamError>> {
         Box::pin(async move { Ok(None) })
     }
+
+    fn invalidate_cdn_auth_token(&self, _depot_id: u32, _host_name: &str) {}
+
+    fn request_free_license<'a>(&'a self, _app_id: u32) -> BoxFuture<'a, Result<bool, SteamError>> {
+        Box::pin(async move { Ok(false) })
+    }
 }
 
 /// Abstract CDN transport for downloading encrypted chunk blobs.
@@ -235,6 +234,8 @@ pub trait CdnTransport: Send + Sync {
     ) -> BoxFuture<'a, Result<Vec<u8>, SteamError>>;
 
     fn register_auth_token(&self, _depot_id: u32, _host: &str, _token: &str) {}
+
+    fn clear_auth_token(&self, _depot_id: u32, _host: &str) {}
 }
 
 pub(crate) fn append_cdn_token(base_url: &str, token: Option<&str>) -> String {
@@ -263,10 +264,12 @@ pub async fn prefetch_cdn_auth_tokens(
     }
 }
 
+const CDN_TOKEN_TTL: Duration = Duration::from_secs(240);
+
 /// Live `reqwest` (`rustls` + `ring`) CDN chunk downloader with instant cancellation support.
 pub struct HttpCdnTransport {
     clients: Vec<(&'static str, reqwest::Client)>,
-    tokens: StdMutex<HashMap<(u32, String), String>>,
+    tokens: StdMutex<HashMap<(u32, String), (String, Instant)>>,
 }
 
 impl HttpCdnTransport {
@@ -300,7 +303,13 @@ impl CdnTransport for HttpCdnTransport {
             return;
         }
         if let Ok(mut guard) = self.tokens.lock() {
-            guard.insert((depot_id, host.to_string()), token.to_string());
+            guard.insert((depot_id, host.to_string()), (token.to_string(), Instant::now()));
+        }
+    }
+
+    fn clear_auth_token(&self, depot_id: u32, host: &str) {
+        if let Ok(mut guard) = self.tokens.lock() {
+            guard.remove(&(depot_id, host.to_string()));
         }
     }
 
@@ -317,11 +326,16 @@ impl CdnTransport for HttpCdnTransport {
             }
             let scheme = if server.https_supported { "https" } else { "http" };
             let base_url = format!("{scheme}://{}/depot/{depot_id}/chunk/{chunk_sha_hex}", server.host);
-            let tok = self
-                .tokens
-                .lock()
-                .ok()
-                .and_then(|g| g.get(&(depot_id, server.host.clone())).cloned());
+            let tok = self.tokens.lock().ok().and_then(|mut g| {
+                let key = (depot_id, server.host.clone());
+                if let Some((t, at)) = g.get(&key) {
+                    if at.elapsed() < CDN_TOKEN_TTL {
+                        return Some(t.clone());
+                    }
+                    g.remove(&key);
+                }
+                None
+            });
             let url = append_cdn_token(&base_url, tok.as_deref());
 
             let cancel_fut = async {
@@ -349,11 +363,18 @@ impl CdnTransport for HttpCdnTransport {
                     for (mode, client) in ordered {
                         match client.get(&url).send().await {
                             Ok(resp) => {
-                                if !resp.status().is_success() {
+                                let status = resp.status();
+                                if status.as_u16() == 401 || status.as_u16() == 403 {
+                                    self.clear_auth_token(depot_id, &server.host);
+                                    return Err(SteamError::AuthRequired(format!(
+                                        "CDN {} returned HTTP {status} (token expired)",
+                                        server.host
+                                    )));
+                                }
+                                if !status.is_success() {
                                     return Err(SteamError::Network(format!(
-                                        "CDN {} returned HTTP {}",
-                                        server.host,
-                                        resp.status()
+                                        "CDN {} returned HTTP {status}",
+                                        server.host
                                     )));
                                 }
                                 match resp.bytes().await {
@@ -453,7 +474,8 @@ pub struct LiveSteamCmBackend {
     session_refreshed: AtomicBool,
     http_clients: Vec<(&'static str, reqwest::Client)>,
     conn: Mutex<Option<CmConnectionState>>,
-    cdn_tokens: StdMutex<HashMap<(u32, String), String>>,
+    cdn_tokens: StdMutex<HashMap<(u32, String), (String, Instant)>>,
+    claimed_free_apps: StdMutex<HashSet<u32>>,
 }
 
 impl LiveSteamCmBackend {
@@ -485,6 +507,7 @@ impl LiveSteamCmBackend {
             http_clients,
             conn: Mutex::new(None),
             cdn_tokens: StdMutex::new(HashMap::new()),
+            claimed_free_apps: StdMutex::new(HashSet::new()),
         })
     }
 
@@ -575,18 +598,8 @@ impl LiveSteamCmBackend {
     }
 
     async fn http_get_bytes(&self, url: &str, label: &str) -> Result<Vec<u8>, SteamError> {
-        let candidate_urls: Vec<String> = match super::steam_api_fallback_url(url) {
-            Some(alt) => vec![url.to_string(), alt],
-            None => vec![url.to_string()],
-        };
-        let mut last_err = format!("{label} failed: no URL candidates");
-        for cand_url in &candidate_urls {
-            match self.http_get_bytes_with_clients(cand_url, label).await {
-                Ok(bytes) => return Ok(bytes),
-                Err(e) => last_err = e.to_string(),
-            }
-        }
-        Err(SteamError::Network(last_err))
+        // Strictly use international Steam endpoints; never fall back to api.steamchina.com.
+        self.http_get_bytes_with_clients(url, label).await
     }
 
     async fn http_get_json(&self, url: &str, label: &str) -> Result<serde_json::Value, SteamError> {
@@ -644,20 +657,31 @@ impl LiveSteamCmBackend {
 
             let pkt = ProtoPacket::decode(&data)?;
             if pkt.emsg == EMSG_MULTI {
-                *multi_envelopes += 1;
-                let subs = unpack_cmsg_multi(&pkt.body)?;
-                *multi_subpackets += subs.len();
-                for sub_raw in subs {
-                    if sub_raw.len() < 8 {
-                        continue;
-                    }
-                    let sub_pkt = ProtoPacket::decode(&sub_raw)?;
-                    if target_emsgs.contains(&sub_pkt.emsg)
-                        && target_job.map_or(true, |j| {
-                            sub_pkt.header.jobid_target == j || sub_pkt.header.jobid_target == 0
-                        })
-                    {
-                        return Ok(sub_pkt);
+                let mut queue: VecDeque<(ProtoPacket, u8)> = VecDeque::new();
+                queue.push_back((pkt, 0));
+                while let Some((cur, depth)) = queue.pop_front() {
+                    if cur.emsg == EMSG_MULTI {
+                        if depth >= 4 {
+                            continue;
+                        }
+                        *multi_envelopes += 1;
+                        let subs = unpack_cmsg_multi(&cur.body)?;
+                        *multi_subpackets += subs.len();
+                        for sub_raw in subs {
+                            if sub_raw.len() < 8 {
+                                continue;
+                            }
+                            let sub_pkt = ProtoPacket::decode(&sub_raw)?;
+                            if sub_pkt.emsg == EMSG_MULTI {
+                                queue.push_back((sub_pkt, depth + 1));
+                            } else if target_emsgs.contains(&sub_pkt.emsg)
+                                && target_job.map_or(true, |j| {
+                                    sub_pkt.header.jobid_target == j || sub_pkt.header.jobid_target == 0
+                                })
+                            {
+                                return Ok(sub_pkt);
+                            }
+                        }
                     }
                 }
             } else if target_emsgs.contains(&pkt.emsg)
@@ -1187,8 +1211,24 @@ impl SteamBackend for LiveSteamCmBackend {
                     encode_get_depot_key_req(app_id, depot_id),
                 )
                 .await?;
-            let (_, key) = decode_get_depot_key_resp(&pkt.body)?;
-            Ok(key)
+            match decode_get_depot_key_resp(&pkt.body) {
+                Ok((_, key)) => Ok(key),
+                Err(first_err) if first_err.to_string().contains("eresult=15") => {
+                    if self.request_free_license(app_id).await.unwrap_or(false) {
+                        let pkt2 = self
+                            .rpc_packet(
+                                EMSG_CLIENT_GET_DEPOT_KEY,
+                                EMSG_CLIENT_GET_DEPOT_KEY_RESP,
+                                encode_get_depot_key_req(app_id, depot_id),
+                            )
+                            .await?;
+                        let (_, key) = decode_get_depot_key_resp(&pkt2.body)?;
+                        return Ok(key);
+                    }
+                    Err(first_err)
+                }
+                Err(e) => Err(e),
+            }
         })
     }
 
@@ -1202,38 +1242,53 @@ impl SteamBackend for LiveSteamCmBackend {
         Box::pin(async move {
             let mut manifest_req_code: Option<u64> = None;
             let mut rpc_errs = Vec::new();
-            for branch in ["public", ""] {
-                match self
-                    .rpc_service_method(
-                        "ContentServerDirectory.GetManifestRequestCode#1",
-                        encode_get_manifest_request_code_req(app_id, depot_id, manifest_id, branch),
-                    )
-                    .await
-                {
-                    Ok(pkt) => {
-                        if pkt.header.eresult != 0 && pkt.header.eresult != 1 {
-                            rpc_errs.push(format!(
-                                "branch={branch:?} eresult={} msg={}",
-                                pkt.header.eresult, pkt.header.error_message
-                            ));
-                            continue;
-                        }
-                        match decode_get_manifest_request_code_resp(&pkt.body) {
-                            Ok(Some(code)) => {
-                                manifest_req_code = Some(code);
-                                break;
-                            }
-                            Ok(None) => {
+            let mut tried_free_license = false;
+            'mrc_outer: for _pass in 0..2 {
+                rpc_errs.clear();
+                let mut saw_access_denied = false;
+                for branch in ["public", ""] {
+                    match self
+                        .rpc_service_method(
+                            "ContentServerDirectory.GetManifestRequestCode#1",
+                            encode_get_manifest_request_code_req(app_id, depot_id, manifest_id, branch),
+                        )
+                        .await
+                    {
+                        Ok(pkt) => {
+                            if pkt.header.eresult != 0 && pkt.header.eresult != 1 {
+                                if pkt.header.eresult == 15 {
+                                    saw_access_denied = true;
+                                }
                                 rpc_errs.push(format!(
-                                    "branch={branch:?} returned zero code (body_len={}, eresult={})",
-                                    pkt.body.len(),
-                                    pkt.header.eresult
+                                    "branch={branch:?} eresult={} msg={}",
+                                    pkt.header.eresult, pkt.header.error_message
                                 ));
+                                continue;
                             }
-                            Err(e) => rpc_errs.push(format!("branch={branch:?} decode: {e}")),
+                            match decode_get_manifest_request_code_resp(&pkt.body) {
+                                Ok(Some(code)) => {
+                                    manifest_req_code = Some(code);
+                                    break 'mrc_outer;
+                                }
+                                Ok(None) => {
+                                    rpc_errs.push(format!(
+                                        "branch={branch:?} returned zero code (body_len={}, eresult={})",
+                                        pkt.body.len(),
+                                        pkt.header.eresult
+                                    ));
+                                }
+                                Err(e) => rpc_errs.push(format!("branch={branch:?} decode: {e}")),
+                            }
                         }
+                        Err(e) => rpc_errs.push(format!("branch={branch:?} rpc: {e}")),
                     }
-                    Err(e) => rpc_errs.push(format!("branch={branch:?} rpc: {e}")),
+                }
+                if manifest_req_code.is_some() || tried_free_license || !saw_access_denied {
+                    break;
+                }
+                tried_free_license = true;
+                if !self.request_free_license(app_id).await.unwrap_or(false) {
+                    break;
                 }
             }
             if manifest_req_code.is_none() && !rpc_errs.is_empty() {
@@ -1269,6 +1324,7 @@ impl SteamBackend for LiveSteamCmBackend {
                 {
                     Ok(bytes) => return parse_depot_manifest(&bytes, depot_key),
                     Err(e) => {
+                        self.invalidate_cdn_auth_token(depot_id, &srv.host);
                         last_err = e.to_string();
                     }
                 }
@@ -1284,9 +1340,13 @@ impl SteamBackend for LiveSteamCmBackend {
         host_name: &'a str,
     ) -> BoxFuture<'a, Result<Option<String>, SteamError>> {
         Box::pin(async move {
-            if let Ok(guard) = self.cdn_tokens.lock() {
-                if let Some(tok) = guard.get(&(depot_id, host_name.to_string())) {
-                    return Ok(Some(tok.clone()));
+            if let Ok(mut guard) = self.cdn_tokens.lock() {
+                let key = (depot_id, host_name.to_string());
+                if let Some((tok, at)) = guard.get(&key) {
+                    if at.elapsed() < CDN_TOKEN_TTL {
+                        return Ok(Some(tok.clone()));
+                    }
+                    guard.remove(&key);
                 }
             }
             let pkt = self
@@ -1304,10 +1364,43 @@ impl SteamBackend for LiveSteamCmBackend {
             let tok = decode_get_cdn_auth_token_resp(&pkt.body)?;
             if let Some(ref t) = tok {
                 if let Ok(mut guard) = self.cdn_tokens.lock() {
-                    guard.insert((depot_id, host_name.to_string()), t.clone());
+                    guard.insert((depot_id, host_name.to_string()), (t.clone(), Instant::now()));
                 }
             }
             Ok(tok)
+        })
+    }
+
+    fn invalidate_cdn_auth_token(&self, depot_id: u32, host_name: &str) {
+        if let Ok(mut guard) = self.cdn_tokens.lock() {
+            guard.remove(&(depot_id, host_name.to_string()));
+        }
+    }
+
+    fn request_free_license<'a>(&'a self, app_id: u32) -> BoxFuture<'a, Result<bool, SteamError>> {
+        Box::pin(async move {
+            if app_id == 0 {
+                return Ok(false);
+            }
+            if let Ok(guard) = self.claimed_free_apps.lock() {
+                if guard.contains(&app_id) {
+                    return Ok(false);
+                }
+            }
+            if let Ok(mut guard) = self.claimed_free_apps.lock() {
+                guard.insert(app_id);
+            }
+            let pkt = self
+                .rpc_packet(
+                    EMSG_CLIENT_REQUEST_FREE_LICENSE,
+                    EMSG_CLIENT_REQUEST_FREE_LICENSE_RESP,
+                    encode_request_free_license_req(app_id),
+                )
+                .await?;
+            let resp = decode_request_free_license_resp(&pkt.body)?;
+            Ok(resp.eresult == 1
+                || !resp.granted_packageids.is_empty()
+                || !resp.granted_appids.is_empty())
         })
     }
 
@@ -1346,6 +1439,9 @@ impl SteamBackend for LiveSteamCmBackend {
                 else {
                     continue;
                 };
+                if is_steam_china_endpoint(host) {
+                    continue;
+                }
                 let https_supported = item
                     .get("https_support")
                     .and_then(|v| v.as_str())
@@ -1646,22 +1742,26 @@ pub struct LiveInternationalQrReport {
     pub poll_status: String,
     pub poll_rotated_client_id: Option<u64>,
     pub second_poll_status: String,
+    pub third_poll_status: String,
 }
 
-/// Read-only live international QR challenge + two consecutive polls probe over `CmAuthTransport`.
+/// Read-only live international QR challenge + three consecutive polls probe over `CmAuthTransport`.
 pub async fn probe_live_international_qr_and_poll() -> Result<LiveInternationalQrReport, SteamError> {
     let cm = CmAuthTransport::new()?;
     let qr = super::auth::start_qr_login(&cm).await?;
     let endpoint = cm.current_endpoint().await.unwrap_or_default();
     let poll1 = super::auth::poll_qr_login(&cm, qr.client_id, &qr.request_id).await?;
-    let next_cid = poll1.new_client_id.unwrap_or(qr.client_id);
-    let poll2 = super::auth::poll_qr_login(&cm, next_cid, &qr.request_id).await?;
+    let cid2 = poll1.new_client_id.unwrap_or(qr.client_id);
+    let poll2 = super::auth::poll_qr_login(&cm, cid2, &qr.request_id).await?;
+    let cid3 = poll2.new_client_id.unwrap_or(cid2);
+    let poll3 = super::auth::poll_qr_login(&cm, cid3, &qr.request_id).await?;
     Ok(LiveInternationalQrReport {
         endpoint,
         client_id: qr.client_id,
         challenge_url: qr.challenge_url,
         poll_status: poll1.status,
-        poll_rotated_client_id: poll2.new_client_id.or(poll1.new_client_id),
+        poll_rotated_client_id: poll3.new_client_id.or(poll2.new_client_id).or(poll1.new_client_id),
         second_poll_status: poll2.status,
+        third_poll_status: poll3.status,
     })
 }

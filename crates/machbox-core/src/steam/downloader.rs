@@ -14,17 +14,105 @@ use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 use unicode_normalization::UnicodeNormalization;
 
-use super::cm::{CdnServer, CdnTransport};
+use super::cm::{CdnServer, CdnTransport, SteamBackend};
 use super::crypto::decrypt_decompress_and_verify_chunk;
 use super::manifest::DepotManifest;
 use super::SteamError;
 
 pub const DEFAULT_MAX_CONCURRENCY: usize = 6;
 pub const MAX_WRITE_FDS: usize = 8;
+pub const MAX_OPEN_WRITE_FDS: usize = 32;
+pub const HARD_FD_POOL_LIMIT: usize = 64;
 pub const MAX_INFLIGHT_MEMORY_BYTES: usize = 32 * 1024 * 1024;
 pub const DEFAULT_MAX_CDN_RETRIES: usize = 3;
 pub const RESUME_STATE_FILE: &str = ".machbox_dl_state.json";
 pub const INSTALL_RECEIPT_FILE: &str = "install_receipt.json";
+
+static JSON_TMP_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct FdPoolEntry {
+    file: Arc<File>,
+    last_used: u64,
+}
+
+/// Global bounded LRU pool of open writable file handles (`<= 64`, default `32`).
+/// Ensures parallel chunk assembly across thousands of small files never hits `EMFILE (os error 24)`.
+pub struct BoundedFdPool {
+    cap: usize,
+    tick: AtomicU64,
+    peak_open: AtomicU64,
+    entries: Mutex<HashMap<PathBuf, FdPoolEntry>>,
+}
+
+impl BoundedFdPool {
+    pub fn new(capacity: usize) -> Self {
+        Self {
+            cap: capacity.clamp(1, HARD_FD_POOL_LIMIT),
+            tick: AtomicU64::new(1),
+            peak_open: AtomicU64::new(0),
+            entries: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn open_count(&self) -> usize {
+        self.entries.lock().map(|g| g.len()).unwrap_or(0)
+    }
+
+    pub fn peak_open_count(&self) -> usize {
+        self.peak_open.load(Ordering::Relaxed) as usize
+    }
+
+    pub fn get_or_open(&self, path: &Path) -> Result<Arc<File>, SteamError> {
+        let now_tick = self.tick.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut guard) = self.entries.lock() {
+            if let Some(ent) = guard.get_mut(path) {
+                ent.last_used = now_tick;
+                return Ok(Arc::clone(&ent.file));
+            }
+        }
+
+        if let Ok(meta) = fs::metadata(path) {
+            let mut perms = meta.permissions();
+            if perms.readonly() {
+                perms.set_readonly(false);
+                let _ = fs::set_permissions(path, perms);
+            }
+        }
+        let file = Arc::new(OpenOptions::new().create(true).write(true).open(path)?);
+
+        let mut guard = self
+            .entries
+            .lock()
+            .map_err(|_| SteamError::Io("fd pool lock poisoned".to_string()))?;
+        while guard.len() >= self.cap {
+            if let Some(lru_key) = guard
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                guard.remove(&lru_key);
+            } else {
+                break;
+            }
+        }
+        guard.insert(
+            path.to_path_buf(),
+            FdPoolEntry {
+                file: Arc::clone(&file),
+                last_used: now_tick,
+            },
+        );
+        let cur_len = guard.len() as u64;
+        self.peak_open.fetch_max(cur_len, Ordering::Relaxed);
+        Ok(file)
+    }
+
+    pub fn clear(&self) {
+        if let Ok(mut guard) = self.entries.lock() {
+            guard.clear();
+        }
+    }
+}
 
 /// Tuning configuration for streaming depot downloads.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -202,7 +290,8 @@ fn atomic_write_json<T: Serialize>(path: &Path, val: &T) -> Result<(), SteamErro
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
     }
-    let tmp = path.with_extension("json.tmp");
+    let seq = JSON_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = path.with_extension(format!("json.tmp.{seq}"));
     let json = serde_json::to_vec_pretty(val)
         .map_err(|e| SteamError::Io(format!("serialize {}: {e}", path.display())))?;
     {
@@ -235,6 +324,37 @@ pub async fn download_depot_manifest<F>(
     depot_key: &[u8; 32],
     servers: &[CdnServer],
     cdn: Arc<dyn CdnTransport>,
+    output_dir: &Path,
+    cancel: Arc<AtomicBool>,
+    config: DownloadConfig,
+    on_progress: F,
+) -> Result<InstallReceipt, SteamError>
+where
+    F: Fn(u64, u64) + Send + Sync + 'static,
+{
+    download_depot_manifest_with_backend(
+        app_id,
+        manifest,
+        depot_key,
+        servers,
+        cdn,
+        None,
+        output_dir,
+        cancel,
+        config,
+        on_progress,
+    )
+    .await
+}
+
+/// Streaming depot downloader with optional `SteamBackend` for live CDN Auth Token refresh on 401/403 expiry.
+pub async fn download_depot_manifest_with_backend<F>(
+    app_id: u32,
+    manifest: &DepotManifest,
+    depot_key: &[u8; 32],
+    servers: &[CdnServer],
+    cdn: Arc<dyn CdnTransport>,
+    token_backend: Option<Arc<dyn SteamBackend>>,
     output_dir: &Path,
     cancel: Arc<AtomicBool>,
     config: DownloadConfig,
@@ -374,6 +494,7 @@ where
     let shared_state = Arc::new(Mutex::new(resume_state));
     let worker_sem = Arc::new(Semaphore::new(concurrency));
     let write_fd_sem = Arc::new(Semaphore::new(MAX_WRITE_FDS));
+    let fd_pool = Arc::new(BoundedFdPool::new(MAX_OPEN_WRITE_FDS));
     let mem_sem = Arc::new(Semaphore::new(max_mem));
     let server_list = Arc::new(servers.to_vec());
     let depot_id = manifest.depot_id;
@@ -408,6 +529,7 @@ where
             .map_err(|_| SteamError::Cancelled)?;
 
         let cdn = cdn.clone();
+        let token_backend = token_backend.clone();
         let servers = server_list.clone();
         let cancel = cancel.clone();
         let shared_state = shared_state.clone();
@@ -415,6 +537,7 @@ where
         let on_progress = on_progress.clone();
         let state_path_clone = state_path.clone();
         let write_fd_sem = write_fd_sem.clone();
+        let fd_pool = fd_pool.clone();
         let base_backoff_ms = config.base_backoff_ms;
 
         join_set.spawn(async move {
@@ -448,6 +571,16 @@ where
                         }
                     }
                     Err(SteamError::Cancelled) => return Err(SteamError::Cancelled),
+                    Err(SteamError::AuthRequired(e)) => {
+                        cdn.clear_auth_token(depot_id, &srv.host);
+                        if let Some(ref bk) = token_backend {
+                            bk.invalidate_cdn_auth_token(depot_id, &srv.host);
+                            if let Ok(Some(fresh_tok)) = bk.fetch_cdn_auth_token(app_id, depot_id, &srv.host).await {
+                                cdn.register_auth_token(depot_id, &srv.host, &fresh_tok);
+                            }
+                        }
+                        last_err = SteamError::Network(e);
+                    }
                     Err(e) => last_err = e,
                 }
 
@@ -459,7 +592,7 @@ where
 
             let data = plain_chunk.ok_or(last_err)?;
             let offset = item.offset;
-            // Zero-long-held-FD write path: acquire bounded FD permit -> open -> pwrite -> close immediately.
+            // Bounded LRU FD pool write path: <= MAX_OPEN_WRITE_FDS open handles globally -> pwrite.
             let write_permit = write_fd_sem
                 .acquire_owned()
                 .await
@@ -470,36 +603,27 @@ where
                 if cancel_wr.load(Ordering::SeqCst) {
                     return Err(SteamError::Cancelled);
                 }
-                if let Ok(meta) = fs::metadata(&target_path) {
-                    let mut perms = meta.permissions();
-                    if perms.readonly() {
-                        perms.set_readonly(false);
-                        let _ = fs::set_permissions(&target_path, perms);
-                    }
-                }
-                let file = OpenOptions::new()
-                    .create(true)
-                    .write(true)
-                    .open(&target_path)?;
+                let file = fd_pool.get_or_open(&target_path)?;
                 write_all_at_offset(&file, offset, &data)?;
-                drop(file);
                 Ok(())
             })
             .await
             .map_err(|e| SteamError::Io(format!("pwrite join error: {e}")))??;
 
-            // Record completed chunk in bitmap & flush periodically
-            let should_flush = {
+            // Record completed chunk in bitmap & flush periodically without holding lock across fsync
+            let snapshot_to_flush = {
                 let mut guard = shared_state
                     .lock()
                     .map_err(|_| SteamError::Io("state lock poisoned".to_string()))?;
                 guard.completed_chunks.insert(item.chunk_key.clone());
-                guard.completed_chunks.len() % 16 == 0
-            };
-            if should_flush {
-                if let Ok(guard) = shared_state.lock() {
-                    let _ = atomic_write_json(&state_path_clone, &*guard);
+                if guard.completed_chunks.len() % 16 == 0 {
+                    Some(guard.clone())
+                } else {
+                    None
                 }
+            };
+            if let Some(snap) = snapshot_to_flush {
+                let _ = atomic_write_json(&state_path_clone, &snap);
             }
 
             let done = downloaded_counter
@@ -530,9 +654,10 @@ where
             }
         }
     }
-    // Drain all remaining worker tasks cleanly before writing resume state so 0 open FDs linger after cancel/error.
+    // Drain all remaining worker tasks cleanly and close pooled write FDs before returning.
     join_set.abort_all();
     while join_set.join_next().await.is_some() {}
+    fd_pool.clear();
 
     if cancel.load(Ordering::SeqCst) {
         if let Ok(guard) = shared_state.lock() {

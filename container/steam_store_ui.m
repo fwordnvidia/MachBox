@@ -825,6 +825,10 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
                 if (!newAcct.length && savedAcct.length) {
                     merged[@"account_name"] = savedAcct;
                 }
+                NSString *newRef = [merged[@"refresh_token"] isKindOfClass:NSString.class] ? merged[@"refresh_token"] : @"";
+                if (!newRef.length && refresh.length) {
+                    merged[@"refresh_token"] = refresh;
+                }
                 ss.activeSession = merged;
                 sMCRecentSteamSession = merged;
                 NSData *d = [NSJSONSerialization dataWithJSONObject:merged options:0 error:nil];
@@ -1433,6 +1437,11 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
                 NSString *curAcct = [ss.activeSession[@"account_name"] isKindOfClass:NSString.class] ? ss.activeSession[@"account_name"] : @"";
                 if (!newAcct.length && curAcct.length) {
                     merged[@"account_name"] = curAcct;
+                }
+                NSString *newRef = [merged[@"refresh_token"] isKindOfClass:NSString.class] ? merged[@"refresh_token"] : @"";
+                NSString *curRef = [ss.activeSession[@"refresh_token"] isKindOfClass:NSString.class] ? ss.activeSession[@"refresh_token"] : @"";
+                if (!newRef.length && curRef.length) {
+                    merged[@"refresh_token"] = curRef;
                 }
                 ss.activeSession = merged;
                 sMCRecentSteamSession = merged;

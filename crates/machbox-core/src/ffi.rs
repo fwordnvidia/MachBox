@@ -21,7 +21,7 @@ use crate::stage;
 use crate::steam;
 use crate::steam::auth::{self, CredentialsLoginRequest, HybridAuthTransport, SteamSession};
 use crate::steam::cm::{acquire_shared_cm_backend, HttpCdnTransport, SteamBackend};
-use crate::steam::downloader::{download_depot_manifest, DownloadConfig};
+use crate::steam::downloader::{download_depot_manifest_with_backend, DownloadConfig};
 use crate::steam::planner::{self, InstallPlan};
 use crate::steam::store::{self, HttpStoreTransport};
 
@@ -526,7 +526,8 @@ pub unsafe extern "C" fn machbox_steam_plan_install_json(
         if let Some(obj) = val.as_object_mut() {
             obj.insert("ok".to_string(), serde_json::Value::Bool(true));
             if let Some(updated) = backend.take_refreshed_session() {
-                if let Ok(sv) = serde_json::to_value(updated) {
+                if let Ok(mut sv) = serde_json::to_value(updated) {
+                    attach_session_u64_strings(&mut sv);
                     obj.insert("updated_session".to_string(), sv);
                 }
             }
@@ -585,12 +586,15 @@ pub unsafe extern "C" fn machbox_steam_download_depot_json(
                         .unwrap_or(steam::downloader::DEFAULT_MAX_CONCURRENCY),
                     ..Default::default()
                 };
-                download_depot_manifest(
+                let backend_opt: Option<Arc<dyn SteamBackend>> =
+                    Some(Arc::clone(&backend) as Arc<dyn SteamBackend>);
+                download_depot_manifest_with_backend(
                     req.app_id,
                     &manifest,
                     &depot_key,
                     &servers,
                     cdn,
+                    backend_opt,
                     Path::new(&req.output_dir),
                     cancel_flag,
                     cfg,
