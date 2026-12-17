@@ -3039,3 +3039,369 @@ fn download_2048_files_multichunk_cancel_resume_bounded_fd_peak() {
         assert_eq!(&got_sha, exp_sha, "sha256 mismatch on {rel}");
     }
 }
+
+#[test]
+fn blackhole_webapi_cm_steampipe_and_fast_cdn_failover() {
+    use machbox_core::steam::cm::{
+        parse_cdn_servers_from_steampipe_proto, LiveSteamCmBackend, SteamBackend,
+    };
+    use machbox_core::steam::proto::{
+        decode_client_logon_resp_with_cell, encode_get_servers_for_steampipe_req,
+        is_steam_china_cdn_host, ProtoReader, ProtoWriter,
+    };
+
+    // 1. Verify cell_id decode on CMsgClientLogonResponse & GetServersForSteamPipe request encoding.
+    let mut logon_w = ProtoWriter::new();
+    logon_w.write_int32(1, 1); // eresult = OK
+    logon_w.write_int32(2, 30); // out_of_game_heartbeat_seconds
+    logon_w.write_uint32(7, 42); // cell_id = 42
+    let (eresult, hb, _steamid, cell_id) =
+        decode_client_logon_resp_with_cell(&logon_w.into_bytes()).unwrap();
+    assert_eq!((eresult, hb, cell_id), (1, 30, 42));
+
+    let req_bytes = encode_get_servers_for_steampipe_req(42, 24);
+    let mut r = ProtoReader::new(&req_bytes);
+    let mut req_cell_id = None;
+    let mut req_max_servers = None;
+    while let Some((num, val)) = r.next_field().unwrap() {
+        match num {
+            1 => req_cell_id = val.as_u64(),
+            2 => req_max_servers = val.as_u64(),
+            _ => {}
+        }
+    }
+    assert_eq!(req_cell_id, Some(42));
+    assert_eq!(req_max_servers, Some(24));
+
+    // 2. Build protobuf CContentServerDirectory_GetServersForSteamPipe_Response payload
+    // matching CM WebSocket RPC response (mixing SteamChina, domestic CN CDN, restricted, & dead host).
+    fn encode_server_entry(
+        type_name: &str,
+        host: &str,
+        vhost: &str,
+        https_support: &str,
+        weighted_load: f32,
+        steam_china_only: bool,
+        preferred: bool,
+        allowed_app_id: Option<u32>,
+    ) -> Vec<u8> {
+        let mut w = ProtoWriter::new();
+        w.write_string(1, type_name);
+        w.write_float(5, weighted_load);
+        w.write_bool(7, steam_china_only);
+        w.write_string(8, host);
+        w.write_string(9, vhost);
+        w.write_string(12, https_support);
+        if let Some(app) = allowed_app_id {
+            w.write_uint32(13, app);
+        }
+        w.write_bool(14, preferred);
+        w.into_bytes()
+    }
+
+    let mut resp_w = ProtoWriter::new();
+    resp_w.write_bytes(
+        1,
+        &encode_server_entry(
+            "SteamCache",
+            "xz.cdn.steamchina.com",
+            "xz.cdn.steamchina.com",
+            "mandatory",
+            1.0,
+            true,
+            true,
+            None,
+        ),
+    );
+    resp_w.write_bytes(
+        1,
+        &encode_server_entry(
+            "CDN",
+            "dead-blackhole.cdn.invalid",
+            "dead-blackhole.cdn.invalid",
+            "mandatory",
+            1.0,
+            false,
+            true,
+            None,
+        ),
+    );
+    resp_w.write_bytes(
+        1,
+        &encode_server_entry(
+            "CDN",
+            "cdn-ali.content.steamstatic.com",
+            "cdn-ali.content.steamstatic.com",
+            "mandatory",
+            5.0,
+            false,
+            false,
+            None,
+        ),
+    );
+    resp_w.write_bytes(
+        1,
+        &encode_server_entry(
+            "CDN",
+            "restricted.cdn.invalid",
+            "restricted.cdn.invalid",
+            "mandatory",
+            0.5,
+            false,
+            false,
+            Some(730),
+        ),
+    );
+    let parsed_servers = parse_cdn_servers_from_steampipe_proto(&resp_w.into_bytes()).unwrap();
+    assert_eq!(parsed_servers.len(), 2);
+    assert_eq!(parsed_servers[0].host, "dead-blackhole.cdn.invalid");
+    assert_eq!(parsed_servers[1].host, "cdn-ali.content.steamstatic.com");
+    assert!(!is_steam_china_cdn_host("cdn-ali.content.steamstatic.com"));
+    assert!(!is_steam_china_cdn_host("cdn-ws.content.steamchina.dl.example.cn".replace("steamchina.", "").as_str()));
+    assert!(is_steam_china_cdn_host("st1.steamchina.com"));
+
+    // 3. Point WebAPI to an unreachable local blackhole port -> planning & download still succeed
+    // using CM-provided SteamPipe servers, with immediate failover off the dead CDN node.
+    let blackhole_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let blackhole_port = blackhole_listener.local_addr().unwrap().port();
+    drop(blackhole_listener);
+    let cm_with_blackhole = LiveSteamCmBackend::new(SteamSession::default())
+        .unwrap()
+        .with_webapi_base_url(format!("http://127.0.0.1:{blackhole_port}"));
+
+    struct CmPipeOverBlackholeBackend {
+        inner_live: LiveSteamCmBackend,
+        steampipe_servers: Vec<CdnServer>,
+        apps: HashMap<u32, PicsAppInfo>,
+        depot_keys: HashMap<(u32, u32), [u8; 32]>,
+        manifests: HashMap<(u32, u32, u64), DepotManifest>,
+    }
+    impl SteamBackend for CmPipeOverBlackholeBackend {
+        fn fetch_pics_appinfo<'a>(&'a self, app_id: u32) -> CmBoxFuture<'a, Result<PicsAppInfo, SteamError>> {
+            let app = self.apps.get(&app_id).cloned();
+            Box::pin(async move {
+                app.ok_or_else(|| SteamError::Protocol(format!("missing app {app_id}")))
+            })
+        }
+        fn fetch_depot_key<'a>(&'a self, app_id: u32, depot_id: u32) -> CmBoxFuture<'a, Result<[u8; 32], SteamError>> {
+            let key = self.depot_keys.get(&(app_id, depot_id)).copied();
+            Box::pin(async move {
+                key.ok_or_else(|| SteamError::Protocol(format!("missing key {app_id}/{depot_id}")))
+            })
+        }
+        fn fetch_depot_manifest<'a>(
+            &'a self,
+            app_id: u32,
+            depot_id: u32,
+            manifest_id: u64,
+            _depot_key: Option<&'a [u8; 32]>,
+        ) -> CmBoxFuture<'a, Result<DepotManifest, SteamError>> {
+            let mf = self.manifests.get(&(app_id, depot_id, manifest_id)).cloned();
+            Box::pin(async move {
+                mf.ok_or_else(|| SteamError::Protocol("missing manifest".to_string()))
+            })
+        }
+        fn fetch_cdn_auth_token<'a>(&'a self, _app_id: u32, _depot_id: u32, _host: &'a str) -> CmBoxFuture<'a, Result<Option<String>, SteamError>> {
+            Box::pin(async move { Ok(None) })
+        }
+        fn fetch_cdn_servers<'a>(&'a self) -> CmBoxFuture<'a, Result<Vec<CdnServer>, SteamError>> {
+            let servers = self.steampipe_servers.clone();
+            Box::pin(async move { Ok(servers) })
+        }
+    }
+
+    let key = [0x42u8; 32];
+    let mut chunk_map = HashMap::new();
+    let mut files = Vec::new();
+    let mut total_bytes = 0u64;
+    let mut expected_hashes = Vec::new();
+    for i in 0..24usize {
+        let payload: Vec<u8> = (0..256).map(|b| ((i * 19 + b) & 0xff) as u8).collect();
+        let (enc, mut chunk) = encode_encrypted_vzip_chunk(&payload, &key, (i % 200 + 1) as u8);
+        chunk.offset = 0;
+        let rel = format!("assets/chunk_{i:02}.bin");
+        expected_hashes.push((rel.clone(), <[u8; 32]>::from(Sha256::digest(&payload))));
+        total_bytes += payload.len() as u64;
+        chunk_map.insert((2923301, chunk.sha_hex.clone()), enc);
+        files.push(ManifestFile {
+            filename: rel,
+            size: payload.len() as u64,
+            flags: 0,
+            is_directory: false,
+            is_executable: false,
+            is_symlink: false,
+            linktarget: String::new(),
+            chunks: vec![chunk],
+        });
+    }
+
+    let manifest = DepotManifest {
+        depot_id: 2923301,
+        manifest_id: 9001,
+        creation_time: 1_700_000_000,
+        total_original_bytes: total_bytes,
+        total_compressed_bytes: 0,
+        files,
+    };
+    let vdf = r#"
+    "appinfo" {
+      "common" { "name" "Banana" }
+      "config" {
+        "launch" {
+          "0" {
+            "executable" "Banana.exe"
+            "config" { "oslist" "windows" }
+          }
+        }
+      }
+      "depots" {
+        "2923301" {
+          "config" { "oslist" "windows" }
+          "manifests" { "public" { "gid" "9001" "size" "1024" } }
+        }
+      }
+    }
+    "#;
+    let app_info = parse_pics_appinfo_vdf(2923300, vdf);
+    let mut apps = HashMap::new();
+    apps.insert(2923300, app_info);
+    let mut depot_keys = HashMap::new();
+    depot_keys.insert((2923300, 2923301), key);
+    let mut manifests = HashMap::new();
+    manifests.insert((2923300, 2923301, 9001), manifest.clone());
+
+    let backend = Arc::new(CmPipeOverBlackholeBackend {
+        inner_live: cm_with_blackhole,
+        steampipe_servers: parsed_servers.clone(),
+        apps,
+        depot_keys,
+        manifests,
+    });
+
+    // Confirm HTTP fallback alone WOULD fail against the blackhole WebAPI port when CM WS has no session.
+    let rt = shared_runtime().unwrap();
+    let direct_webapi_err = rt.block_on(backend.inner_live.fetch_cdn_servers()).unwrap_err();
+    assert!(matches!(direct_webapi_err, SteamError::Network(_) | SteamError::AuthRequired(_)));
+
+    struct FailoverCountingCdn {
+        chunks: HashMap<(u32, String), Vec<u8>>,
+        dead_hits: AtomicUsize,
+        healthy_hits: AtomicUsize,
+    }
+    impl CdnTransport for FailoverCountingCdn {
+        fn register_auth_token(&self, _depot_id: u32, _host: &str, _token: &str) {}
+        fn clear_auth_token(&self, _depot_id: u32, _host: &str) {}
+        fn fetch_chunk<'a>(
+            &'a self,
+            server: &'a CdnServer,
+            depot_id: u32,
+            sha_hex: &'a str,
+            _cancel: &'a AtomicBool,
+        ) -> CmBoxFuture<'a, Result<Vec<u8>, SteamError>> {
+            let host = server.host.clone();
+            let data = self.chunks.get(&(depot_id, sha_hex.to_string())).cloned();
+            Box::pin(async move {
+                if host == "dead-blackhole.cdn.invalid" {
+                    self.dead_hits.fetch_add(1, Ordering::SeqCst);
+                    return Err(SteamError::Network(
+                        "simulated GFW blackhole connect timeout".to_string(),
+                    ));
+                }
+                self.healthy_hits.fetch_add(1, Ordering::SeqCst);
+                data.ok_or_else(|| SteamError::Network("missing chunk".to_string()))
+            })
+        }
+    }
+
+    let cdn = Arc::new(FailoverCountingCdn {
+        chunks: chunk_map,
+        dead_hits: AtomicUsize::new(0),
+        healthy_hits: AtomicUsize::new(0),
+    });
+
+    // Pre-check install plan passes using CM-delivered CDN servers despite blackholed WebAPI.
+    let plan = rt
+        .block_on(plan_install(
+            2923300,
+            backend.as_ref(),
+            cdn.as_ref(),
+            &AtomicBool::new(false),
+        ))
+        .unwrap();
+    assert_eq!(plan.selected_depot_id, Some(2923301));
+    assert_eq!(plan.selected_manifest_id, Some(9001));
+    // Reset counters so downloader failover assertion measures pure chunk downloads.
+    cdn.dead_hits.store(0, Ordering::SeqCst);
+    cdn.healthy_hits.store(0, Ordering::SeqCst);
+
+    let td = TempDir::new("cm_steampipe_failover");
+    let cancel = Arc::new(AtomicBool::new(false));
+    let receipt = rt
+        .block_on(download_depot_manifest(
+            2923300,
+            &manifest,
+            &key,
+            &parsed_servers,
+            cdn.clone(),
+            &td.path,
+            cancel,
+            DownloadConfig {
+                max_concurrency: 4,
+                max_cdn_retries: 4,
+                base_backoff_ms: 10,
+                ..Default::default()
+            },
+            |_, _| {},
+        ))
+        .unwrap();
+
+    assert_eq!(receipt.files_written, 24);
+    assert_eq!(receipt.bytes_written, total_bytes);
+    let dead_hits = cdn.dead_hits.load(Ordering::SeqCst);
+    let healthy_hits = cdn.healthy_hits.load(Ordering::SeqCst);
+    assert!(
+        dead_hits <= 6,
+        "expected penalty failover to starve dead CDN host (dead_hits={dead_hits}, healthy_hits={healthy_hits})"
+    );
+    assert_eq!(healthy_hits, 24);
+    for (rel, exp) in expected_hashes {
+        let got: [u8; 32] = Sha256::digest(fs::read(td.path.join(rel)).unwrap()).into();
+        assert_eq!(got, exp);
+    }
+}
+
+#[test]
+#[ignore]
+fn live_cm_steampipe_servers_and_reachability_probe() {
+    use machbox_core::steam::cm::probe_live_cm_steampipe_servers;
+
+    let rt = shared_runtime().unwrap();
+    let report = rt
+        .block_on(probe_live_cm_steampipe_servers())
+        .expect("live CM GetServersForSteamPipe probe");
+    println!(
+        "[LIVE_CM_STEAMPIPE] cm_endpoint={} cell_id={} server_count={} first_reachable={:?} connect_ms={:?} top_hosts={:?}",
+        report.cm_endpoint,
+        report.cell_id,
+        report.servers.len(),
+        report.first_reachable_host,
+        report.first_reachable_ms,
+        report
+            .servers
+            .iter()
+            .take(5)
+            .map(|s| format!("{}(https={},prio={})", s.host, s.https_supported, s.priority))
+            .collect::<Vec<_>>()
+    );
+    assert!(
+        !report.servers.is_empty(),
+        "expected non-empty SteamPipe CDN list from live CM WebSocket"
+    );
+    assert!(
+        report
+            .servers
+            .iter()
+            .all(|s| !s.host.to_ascii_lowercase().contains("steamchina")),
+        "steamchina host leaked into live SteamPipe list"
+    );
+}

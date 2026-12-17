@@ -160,6 +160,10 @@ impl<'a> WireField<'a> {
         self.as_u64().map(|v| v as i64 as i32)
     }
 
+    pub fn as_bool(&self) -> Option<bool> {
+        self.as_u64().map(|v| v != 0)
+    }
+
     pub fn as_f32(&self) -> Option<f32> {
         match *self {
             WireField::Fixed32(v) => Some(f32::from_bits(v)),
@@ -645,6 +649,12 @@ pub fn is_steam_china_challenge_url(url: &str) -> bool {
     url.trim().to_ascii_lowercase().contains("steamchina.com")
 }
 
+/// Strict filter ONLY for SteamChina CDN domains, preserving legitimate international-issued
+/// domestic CDN caches (e.g. `.cn` / Alibaba / Baishan / Wangsu encrypted content nodes).
+pub fn is_steam_china_cdn_host(host: &str) -> bool {
+    host.trim().to_ascii_lowercase().contains("steamchina")
+}
+
 pub fn encode_begin_auth_qr_req(device_name: &str) -> Vec<u8> {
     let mut details = ProtoWriter::new();
     details.write_string(1, device_name); // device_friendly_name
@@ -803,19 +813,26 @@ pub fn encode_client_logon(account_name: &str, access_token: &str) -> Vec<u8> {
     })
 }
 
-pub fn decode_client_logon_resp(data: &[u8]) -> Result<(i32, i32, u64), SteamError> {
+pub fn decode_client_logon_resp_with_cell(data: &[u8]) -> Result<(i32, i32, u64, u32), SteamError> {
     let mut eresult = 0;
     let mut heartbeat = 30;
     let mut steamid = 0u64;
+    let mut cell_id = 0u32;
     let mut r = ProtoReader::new(data);
     while let Some((num, val)) = r.next_field()? {
         match num {
             1 => eresult = val.as_i32().unwrap_or(0),
             2 | 3 => heartbeat = val.as_i32().unwrap_or(30),
+            7 => cell_id = val.as_u32().unwrap_or(0),
             20 => steamid = val.as_u64().unwrap_or(0),
             _ => {}
         }
     }
+    Ok((eresult, heartbeat, steamid, cell_id))
+}
+
+pub fn decode_client_logon_resp(data: &[u8]) -> Result<(i32, i32, u64), SteamError> {
+    let (eresult, heartbeat, steamid, _) = decode_client_logon_resp_with_cell(data)?;
     Ok((eresult, heartbeat, steamid))
 }
 
@@ -926,6 +943,92 @@ pub fn decode_get_cdn_auth_token_resp(data: &[u8]) -> Result<Option<String>, Ste
         }
     }
     Ok(None)
+}
+
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct SteamPipeServerInfo {
+    pub server_type: String,
+    pub cell_id: i32,
+    pub load: i32,
+    pub weighted_load: f32,
+    pub steam_china_only: bool,
+    pub host: String,
+    pub vhost: String,
+    pub https_support: String,
+    pub allowed_app_ids: Vec<u32>,
+    pub preferred_server: bool,
+    pub priority_class: u32,
+}
+
+pub fn encode_get_servers_for_steampipe_req(cell_id: u32, max_servers: u32) -> Vec<u8> {
+    let mut w = ProtoWriter::new();
+    w.write_uint32_always(1, cell_id);
+    w.write_uint32_always(2, max_servers);
+    w.into_bytes()
+}
+
+fn decode_packed_u32(bytes: &[u8], out: &mut Vec<u32>) -> Result<(), SteamError> {
+    let mut pos = 0usize;
+    while pos < bytes.len() {
+        let mut val = 0u64;
+        let mut shift = 0u32;
+        loop {
+            if pos >= bytes.len() {
+                return Err(SteamError::Protocol("truncated packed uint32".to_string()));
+            }
+            let b = bytes[pos];
+            pos += 1;
+            val |= ((b & 0x7F) as u64) << shift;
+            if (b & 0x80) == 0 {
+                break;
+            }
+            shift += 7;
+            if shift >= 64 {
+                return Err(SteamError::Protocol("packed uint32 varint overflow".to_string()));
+            }
+        }
+        out.push(val as u32);
+    }
+    Ok(())
+}
+
+pub fn decode_get_servers_for_steampipe_resp(
+    data: &[u8],
+) -> Result<Vec<SteamPipeServerInfo>, SteamError> {
+    let mut out = Vec::new();
+    let mut r = ProtoReader::new(data);
+    while let Some((num, val)) = r.next_field()? {
+        if num != 1 {
+            continue;
+        }
+        let Some(sub) = val.as_bytes() else {
+            continue;
+        };
+        let mut info = SteamPipeServerInfo::default();
+        let mut sr = ProtoReader::new(sub);
+        while let Some((f, fv)) = sr.next_field()? {
+            match f {
+                1 => info.server_type = fv.as_str().unwrap_or_default(),
+                3 => info.cell_id = fv.as_i32().unwrap_or(0),
+                4 => info.load = fv.as_i32().unwrap_or(0),
+                5 => info.weighted_load = fv.as_f32().unwrap_or(0.0),
+                7 => info.steam_china_only = fv.as_bool().unwrap_or(false),
+                8 => info.host = fv.as_str().unwrap_or_default(),
+                9 => info.vhost = fv.as_str().unwrap_or_default(),
+                12 => info.https_support = fv.as_str().unwrap_or_default(),
+                13 => match fv {
+                    WireField::Varint(v) => info.allowed_app_ids.push(v as u32),
+                    WireField::Bytes(b) => decode_packed_u32(b, &mut info.allowed_app_ids)?,
+                    _ => {}
+                },
+                14 => info.preferred_server = fv.as_bool().unwrap_or(false),
+                15 => info.priority_class = fv.as_u32().unwrap_or(0),
+                _ => {}
+            }
+        }
+        out.push(info);
+    }
+    Ok(out)
 }
 
 pub fn encode_request_free_license_req(app_id: u32) -> Vec<u8> {

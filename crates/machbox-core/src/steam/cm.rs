@@ -20,19 +20,21 @@ use tokio_tungstenite::tungstenite::Message;
 use super::auth::{parse_jwt_claims, resolve_session_steam_id, AuthApiTransport, SteamSession};
 use super::manifest::{parse_depot_manifest, parse_pics_appinfo_vdf, DepotManifest, PicsAppInfo};
 use super::proto::{
-    decode_client_logon_resp, decode_get_cdn_auth_token_resp, decode_get_depot_key_resp,
-    decode_get_manifest_request_code_resp, decode_pics_access_token_resp,
-    decode_pics_product_info_vdf, decode_request_free_license_resp, encode_client_logon,
-    encode_client_logon_with_options, encode_get_cdn_auth_token_req, encode_get_depot_key_req,
-    encode_get_manifest_request_code_req, encode_pics_access_token_req,
-    encode_pics_product_info_req, encode_request_free_license_req, is_steam_china_endpoint,
-    unpack_cmsg_multi, BeginAuthViaQrResponse, ClientLogonOptions, CMsgProtoBufHeader,
-    ProtoPacket, ANON_STEAM_ID, EMSG_CLIENT_GET_DEPOT_KEY, EMSG_CLIENT_GET_DEPOT_KEY_RESP,
-    EMSG_CLIENT_LOGON, EMSG_CLIENT_LOGON_RESPONSE, EMSG_CLIENT_PICS_ACCESS_TOKEN_REQ,
-    EMSG_CLIENT_PICS_ACCESS_TOKEN_RESP, EMSG_CLIENT_PICS_PRODUCT_INFO_REQ,
-    EMSG_CLIENT_PICS_PRODUCT_INFO_RESP, EMSG_CLIENT_REQUEST_FREE_LICENSE,
-    EMSG_CLIENT_REQUEST_FREE_LICENSE_RESP, EMSG_MULTI, EMSG_SERVICE_METHOD_CALL_FROM_CLIENT,
-    EMSG_SERVICE_METHOD_RESPONSE,
+    decode_client_logon_resp, decode_client_logon_resp_with_cell,
+    decode_get_cdn_auth_token_resp, decode_get_depot_key_resp,
+    decode_get_manifest_request_code_resp, decode_get_servers_for_steampipe_resp,
+    decode_pics_access_token_resp, decode_pics_product_info_vdf, decode_request_free_license_resp,
+    encode_client_logon, encode_client_logon_with_options, encode_get_cdn_auth_token_req,
+    encode_get_depot_key_req, encode_get_manifest_request_code_req,
+    encode_get_servers_for_steampipe_req, encode_pics_access_token_req,
+    encode_pics_product_info_req, encode_request_free_license_req, is_steam_china_cdn_host,
+    is_steam_china_endpoint, unpack_cmsg_multi, BeginAuthViaQrResponse, ClientLogonOptions,
+    CMsgProtoBufHeader, ProtoPacket, ANON_STEAM_ID, EMSG_CLIENT_GET_DEPOT_KEY,
+    EMSG_CLIENT_GET_DEPOT_KEY_RESP, EMSG_CLIENT_LOGON, EMSG_CLIENT_LOGON_RESPONSE,
+    EMSG_CLIENT_PICS_ACCESS_TOKEN_REQ, EMSG_CLIENT_PICS_ACCESS_TOKEN_RESP,
+    EMSG_CLIENT_PICS_PRODUCT_INFO_REQ, EMSG_CLIENT_PICS_PRODUCT_INFO_RESP,
+    EMSG_CLIENT_REQUEST_FREE_LICENSE, EMSG_CLIENT_REQUEST_FREE_LICENSE_RESP, EMSG_MULTI,
+    EMSG_SERVICE_METHOD_CALL_FROM_CLIENT, EMSG_SERVICE_METHOD_RESPONSE,
 };
 use super::SteamError;
 
@@ -265,6 +267,45 @@ pub async fn prefetch_cdn_auth_tokens(
 }
 
 const CDN_TOKEN_TTL: Duration = Duration::from_secs(240);
+const CDN_SERVERS_TTL: Duration = Duration::from_secs(300);
+
+/// Filters and ranks `ContentServerDirectory.GetServersForSteamPipe#1` protobuf entries,
+/// excluding Steam China (`steamchina`) / app-restricted servers while preserving
+/// international-issued domestic high-speed cache hosts.
+pub fn parse_cdn_servers_from_steampipe_proto(data: &[u8]) -> Result<Vec<CdnServer>, SteamError> {
+    let items = decode_get_servers_for_steampipe_resp(data)?;
+    let mut out = Vec::new();
+    for item in items {
+        if item.steam_china_only || !item.allowed_app_ids.is_empty() {
+            continue;
+        }
+        let host = if !item.vhost.trim().is_empty() {
+            item.vhost.trim()
+        } else {
+            item.host.trim()
+        };
+        if host.is_empty() || is_steam_china_cdn_host(host) {
+            continue;
+        }
+        if !item.server_type.is_empty()
+            && !item.server_type.eq_ignore_ascii_case("SteamCache")
+            && !item.server_type.eq_ignore_ascii_case("CDN")
+            && !item.server_type.eq_ignore_ascii_case("OpenCache")
+        {
+            continue;
+        }
+        let https_supported = !item.https_support.eq_ignore_ascii_case("unavailable");
+        let load_weight = if item.load >= 0 { item.load } else { 0 };
+        let priority = (item.weighted_load * 10.0) as i32 + load_weight + if item.preferred_server { -500 } else { 0 };
+        out.push(CdnServer {
+            host: host.to_string(),
+            https_supported,
+            priority,
+        });
+    }
+    out.sort_by_key(|s| (!s.https_supported, s.priority));
+    Ok(out)
+}
 
 /// Live `reqwest` (`rustls` + `ring`) CDN chunk downloader with instant cancellation support.
 pub struct HttpCdnTransport {
@@ -276,13 +317,13 @@ impl HttpCdnTransport {
     pub fn new() -> Result<Self, SteamError> {
         super::ensure_crypto_provider();
         let mut clients = Vec::new();
-        if let Ok(c) = super::build_steam_http_client(30, true, false) {
+        if let Ok(c) = super::build_steam_http_client_with_timeouts(3, 15, true, false) {
             clients.push(("direct_v4", c));
         }
-        if let Ok(c) = super::build_steam_http_client(30, false, false) {
+        if let Ok(c) = super::build_steam_http_client_with_timeouts(3, 15, false, false) {
             clients.push(("direct_dual", c));
         }
-        if let Ok(c) = super::build_steam_http_client(30, false, true) {
+        if let Ok(c) = super::build_steam_http_client_with_timeouts(3, 15, false, true) {
             clients.push(("env_proxy", c));
         }
         if clients.is_empty() {
@@ -473,8 +514,12 @@ pub struct LiveSteamCmBackend {
     session: StdMutex<SteamSession>,
     session_refreshed: AtomicBool,
     http_clients: Vec<(&'static str, reqwest::Client)>,
+    cdn_clients: Vec<(&'static str, reqwest::Client)>,
+    webapi_base_url: String,
     conn: Mutex<Option<CmConnectionState>>,
+    cell_id: AtomicU32,
     cdn_tokens: StdMutex<HashMap<(u32, String), (String, Instant)>>,
+    cached_cdn_servers: StdMutex<Option<(Vec<CdnServer>, Instant)>>,
     claimed_free_apps: StdMutex<HashSet<u32>>,
 }
 
@@ -482,16 +527,26 @@ impl LiveSteamCmBackend {
     pub fn new(session: SteamSession) -> Result<Self, SteamError> {
         super::ensure_crypto_provider();
         let mut http_clients = Vec::new();
-        if let Ok(c) = super::build_steam_http_client(10, true, false) {
+        if let Ok(c) = super::build_steam_http_client_with_timeouts(4, 8, true, false) {
             http_clients.push(("direct_v4", c));
         }
-        if let Ok(c) = super::build_steam_http_client(10, false, false) {
+        if let Ok(c) = super::build_steam_http_client_with_timeouts(4, 8, false, false) {
             http_clients.push(("direct_dual", c));
         }
-        if let Ok(c) = super::build_steam_http_client(10, false, true) {
+        if let Ok(c) = super::build_steam_http_client_with_timeouts(4, 8, false, true) {
             http_clients.push(("env_proxy", c));
         }
-        if http_clients.is_empty() {
+        let mut cdn_clients = Vec::new();
+        if let Ok(c) = super::build_steam_http_client_with_timeouts(3, 15, true, false) {
+            cdn_clients.push(("direct_v4", c));
+        }
+        if let Ok(c) = super::build_steam_http_client_with_timeouts(3, 15, false, false) {
+            cdn_clients.push(("direct_dual", c));
+        }
+        if let Ok(c) = super::build_steam_http_client_with_timeouts(3, 15, false, true) {
+            cdn_clients.push(("env_proxy", c));
+        }
+        if http_clients.is_empty() || cdn_clients.is_empty() {
             return Err(SteamError::Network(
                 "cm http client init: all transport modes failed".to_string(),
             ));
@@ -505,10 +560,22 @@ impl LiveSteamCmBackend {
             session: StdMutex::new(normalized),
             session_refreshed: AtomicBool::new(false),
             http_clients,
+            cdn_clients,
+            webapi_base_url: "https://api.steampowered.com".to_string(),
             conn: Mutex::new(None),
+            cell_id: AtomicU32::new(0),
             cdn_tokens: StdMutex::new(HashMap::new()),
+            cached_cdn_servers: StdMutex::new(None),
             claimed_free_apps: StdMutex::new(HashSet::new()),
         })
+    }
+
+    pub fn with_webapi_base_url(mut self, base_url: impl Into<String>) -> Self {
+        let trimmed = base_url.into().trim_end_matches('/').to_string();
+        if !trimmed.is_empty() {
+            self.webapi_base_url = trimmed;
+        }
+        self
     }
 
     pub fn current_session(&self) -> SteamSession {
@@ -555,15 +622,22 @@ impl LiveSteamCmBackend {
         }
     }
 
-    async fn http_get_bytes_with_clients(&self, cand_url: &str, label: &str) -> Result<Vec<u8>, SteamError> {
+    async fn http_get_bytes_from(
+        &self,
+        clients: &[(&'static str, reqwest::Client)],
+        cand_url: &str,
+        label: &str,
+    ) -> Result<Vec<u8>, SteamError> {
         let mut last_err = format!("{label} failed: no HTTP client");
-        let prefer_proxy = super::has_env_proxy() && cand_url.contains("api.steampowered.com");
+        let prefer_proxy = super::has_env_proxy()
+            && (cand_url.contains("api.steampowered.com")
+                || cand_url.starts_with(&self.webapi_base_url));
         let ordered: Vec<&(&'static str, reqwest::Client)> = if prefer_proxy {
-            let mut v: Vec<_> = self.http_clients.iter().filter(|(m, _)| *m == "env_proxy").collect();
-            v.extend(self.http_clients.iter().filter(|(m, _)| *m != "env_proxy"));
+            let mut v: Vec<_> = clients.iter().filter(|(m, _)| *m == "env_proxy").collect();
+            v.extend(clients.iter().filter(|(m, _)| *m != "env_proxy"));
             v
         } else {
-            self.http_clients.iter().collect()
+            clients.iter().collect()
         };
         for (mode, client) in ordered {
             match client.get(cand_url).send().await {
@@ -597,6 +671,15 @@ impl LiveSteamCmBackend {
         Err(SteamError::Network(last_err))
     }
 
+    async fn http_get_bytes_with_clients(&self, cand_url: &str, label: &str) -> Result<Vec<u8>, SteamError> {
+        self.http_get_bytes_from(&self.http_clients, cand_url, label)
+            .await
+    }
+
+    async fn http_get_cdn_bytes(&self, url: &str, label: &str) -> Result<Vec<u8>, SteamError> {
+        self.http_get_bytes_from(&self.cdn_clients, url, label).await
+    }
+
     async fn http_get_bytes(&self, url: &str, label: &str) -> Result<Vec<u8>, SteamError> {
         // Strictly use international Steam endpoints; never fall back to api.steamchina.com.
         self.http_get_bytes_with_clients(url, label).await
@@ -609,9 +692,12 @@ impl LiveSteamCmBackend {
     }
 
     async fn get_cm_hosts(&self) -> Result<Vec<String>, SteamError> {
-        let url = "https://api.steampowered.com/ISteamDirectory/GetCMListForConnect/v1/?cmtype=websockets&maxcount=20&realm=steamglobal";
+        let url = format!(
+            "{}/ISteamDirectory/GetCMListForConnect/v1/?cmtype=websockets&maxcount=20&realm=steamglobal",
+            self.webapi_base_url
+        );
         let mut filtered = Vec::new();
-        if let Ok(bytes) = self.http_get_bytes_with_clients(url, "GetCMListForConnect").await {
+        if let Ok(bytes) = self.http_get_bytes_with_clients(&url, "GetCMListForConnect").await {
             if let Ok(val) = serde_json::from_slice::<serde_json::Value>(&bytes) {
                 filtered = parse_international_cm_serverlist(&val);
             }
@@ -908,7 +994,7 @@ impl LiveSteamCmBackend {
         steam_id: u64,
         account_name: &str,
         token: &str,
-    ) -> Result<(WsStream, i32, u64), (bool, SteamError)> {
+    ) -> Result<(WsStream, i32, u64, u32), (bool, SteamError)> {
         let mut last_err = SteamError::Network("no CM hosts reachable".to_string());
         for endpoint in hosts {
             let (host, port) = if let Some((h, p)) = endpoint.split_once(':') {
@@ -991,8 +1077,8 @@ impl LiveSteamCmBackend {
                 }
             };
 
-            let (eresult, _hb, assigned_id) =
-                decode_client_logon_resp(&logon_resp.body).map_err(|e| (false, e))?;
+            let (eresult, _hb, assigned_id, cell_id) =
+                decode_client_logon_resp_with_cell(&logon_resp.body).map_err(|e| (false, e))?;
             if eresult == 48 {
                 // EResult::TryAnotherCM -> rotate to next CM server
                 last_err = SteamError::Network(format!("CM {endpoint} asked TryAnotherCM (48)"));
@@ -1011,7 +1097,7 @@ impl LiveSteamCmBackend {
 
             let session_id = logon_resp.header.client_sessionid;
             let final_steam_id = if assigned_id != 0 { assigned_id } else { steam_id };
-            return Ok((ws, session_id, final_steam_id));
+            return Ok((ws, session_id, final_steam_id, cell_id));
         }
 
         Err((false, last_err))
@@ -1048,7 +1134,10 @@ impl LiveSteamCmBackend {
             .connect_once_with_token(&hosts, &connector, plan.steam_id, &acct_name, &plan.primary_token)
             .await
         {
-            Ok((ws, session_id, final_steam_id)) => {
+            Ok((ws, session_id, final_steam_id, cell_id)) => {
+                if cell_id != 0 {
+                    self.cell_id.store(cell_id, Ordering::Relaxed);
+                }
                 *guard = Some(CmConnectionState {
                     ws,
                     steam_id: final_steam_id,
@@ -1070,7 +1159,10 @@ impl LiveSteamCmBackend {
                     .connect_once_with_token(&hosts, &connector, plan.steam_id, &acct_name, &tok2)
                     .await
                 {
-                    Ok((ws, session_id, final_steam_id)) => {
+                    Ok((ws, session_id, final_steam_id, cell_id)) => {
+                        if cell_id != 0 {
+                            self.cell_id.store(cell_id, Ordering::Relaxed);
+                        }
                         *guard = Some(CmConnectionState {
                             ws,
                             steam_id: final_steam_id,
@@ -1308,7 +1400,7 @@ impl SteamBackend for LiveSteamCmBackend {
 
             let servers = self.fetch_cdn_servers().await?;
             let mut last_err = "no CDN server returned manifest".to_string();
-            for srv in servers.iter().take(5) {
+            for srv in servers.iter().take(8) {
                 let scheme = if srv.https_supported { "https" } else { "http" };
                 let base_url = match manifest_req_code {
                     Some(code) => format!(
@@ -1327,7 +1419,7 @@ impl SteamBackend for LiveSteamCmBackend {
                     .flatten();
                 let url = append_cdn_token(&base_url, token.as_deref());
                 match self
-                    .http_get_bytes(&url, &format!("manifest({depot_id}) from {}", srv.host))
+                    .http_get_cdn_bytes(&url, &format!("manifest({depot_id}) from {}", srv.host))
                     .await
                 {
                     Ok(bytes) => return parse_depot_manifest(&bytes, depot_key),
@@ -1419,8 +1511,63 @@ impl SteamBackend for LiveSteamCmBackend {
 
     fn fetch_cdn_servers<'a>(&'a self) -> BoxFuture<'a, Result<Vec<CdnServer>, SteamError>> {
         Box::pin(async move {
-            let url = "https://api.steampowered.com/IContentServerDirectoryService/GetServersForSteamPipe/v1/?cell_id=0&max_servers=12";
-            let val = self.http_get_json(url, "GetServersForSteamPipe").await?;
+            if let Ok(mut guard) = self.cached_cdn_servers.lock() {
+                if let Some((ref cached, fetched_at)) = *guard {
+                    if !cached.is_empty() && fetched_at.elapsed() < CDN_SERVERS_TTL {
+                        return Ok(cached.clone());
+                    }
+                    *guard = None;
+                }
+            }
+
+            let cell_id = self.cell_id.load(Ordering::Relaxed);
+            // Primary: active CM WebSocket Unified Service RPC so direct-connect / LocalDevVPN users
+            // do not stall on api.steampowered.com WebAPI.
+            let mut cm_err: Option<SteamError> = None;
+            let req_cell = self.cell_id.load(Ordering::Relaxed);
+            let try_cells: &[u32] = if req_cell != 0 { &[req_cell, 0] } else { &[0] };
+            for &cid in try_cells {
+                let req_body = encode_get_servers_for_steampipe_req(cid, 24);
+                match self
+                    .rpc_service_method("ContentServerDirectory.GetServersForSteamPipe#1", req_body)
+                    .await
+                {
+                    Ok(pkt) => {
+                        if pkt.header.eresult != 0 && pkt.header.eresult != 1 {
+                            cm_err = Some(SteamError::Network(format!(
+                                "CM GetServersForSteamPipe#1 failed (EResult={})",
+                                pkt.header.eresult
+                            )));
+                            continue;
+                        }
+                        if let Ok(servers) = parse_cdn_servers_from_steampipe_proto(&pkt.body) {
+                            if !servers.is_empty() {
+                                if let Ok(mut guard) = self.cached_cdn_servers.lock() {
+                                    *guard = Some((servers.clone(), Instant::now()));
+                                }
+                                return Ok(servers);
+                            }
+                        }
+                    }
+                    Err(e) => {
+                        cm_err = Some(e);
+                        break;
+                    }
+                }
+            }
+
+            // Secondary fallback: HTTP WebAPI (short 4s connect timeout) when CM RPC yielded nothing.
+            let fallback_cid = if cell_id != 0 { cell_id } else { self.cell_id.load(Ordering::Relaxed) };
+            let url = format!(
+                "{}/IContentServerDirectoryService/GetServersForSteamPipe/v1/?cell_id={fallback_cid}&max_servers=24",
+                self.webapi_base_url
+            );
+            let val = match self.http_get_json(&url, "GetServersForSteamPipe").await {
+                Ok(v) => v,
+                Err(http_err) => {
+                    return Err(cm_err.unwrap_or(http_err));
+                }
+            };
 
             let list = val
                 .get("response")
@@ -1446,13 +1593,14 @@ impl SteamBackend for LiveSteamCmBackend {
                     continue;
                 }
                 let Some(host) = item
-                    .get("host")
+                    .get("vhost")
                     .and_then(|v| v.as_str())
-                    .or_else(|| item.get("vhost").and_then(|v| v.as_str()))
+                    .filter(|s| !s.trim().is_empty())
+                    .or_else(|| item.get("host").and_then(|v| v.as_str()))
                 else {
                     continue;
                 };
-                if is_steam_china_endpoint(host) {
+                if is_steam_china_cdn_host(host) {
                     continue;
                 }
                 let https_supported = item
@@ -1473,7 +1621,10 @@ impl SteamBackend for LiveSteamCmBackend {
             if out.is_empty() {
                 return Err(SteamError::Network("Steam returned 0 CDN servers".to_string()));
             }
-            out.sort_by_key(|s| s.priority);
+            out.sort_by_key(|s| (!s.https_supported, s.priority));
+            if let Ok(mut guard) = self.cached_cdn_servers.lock() {
+                *guard = Some((out.clone(), Instant::now()));
+            }
             Ok(out)
         })
     }
@@ -1777,4 +1928,145 @@ pub async fn probe_live_international_qr_and_poll() -> Result<LiveInternationalQ
         second_poll_status: poll2.status,
         third_poll_status: poll3.status,
     })
+}
+
+#[derive(Clone, Debug, PartialEq)]
+pub struct LiveSteamPipeProbeReport {
+    pub cm_endpoint: String,
+    pub cell_id: u32,
+    pub servers: Vec<CdnServer>,
+    pub first_reachable_host: Option<String>,
+    pub first_reachable_ms: Option<u128>,
+}
+
+/// Read-only live probe calling `ContentServerDirectory.GetServersForSteamPipe#1` over an
+/// anonymous international CM WebSocket (`cmp1-*.steamserver.net:443`) and measuring TCP
+/// reachability to returned CDN nodes.
+pub async fn probe_live_cm_steampipe_servers() -> Result<LiveSteamPipeProbeReport, SteamError> {
+    let hosts: Vec<String> = FALLBACK_INTERNATIONAL_CM_HOSTS
+        .iter()
+        .map(|s| (*s).to_string())
+        .collect();
+    let connector = LiveSteamCmBackend::build_rustls_connector()?;
+    let mut last_err = "no international CM hosts reachable".to_string();
+
+    for endpoint in &hosts {
+        let (host, port) = if let Some((h, p)) = endpoint.split_once(':') {
+            (h.to_string(), p.parse::<u16>().unwrap_or(443))
+        } else {
+            (endpoint.clone(), 443)
+        };
+        let Ok(Ok(tcp)) =
+            tokio::time::timeout(Duration::from_secs(6), TcpStream::connect((host.as_str(), port))).await
+        else {
+            last_err = format!("TCP connect failed to {endpoint}");
+            continue;
+        };
+        let Ok(server_name) = rustls::pki_types::ServerName::try_from(host.clone()) else {
+            continue;
+        };
+        let Ok(Ok(tls)) =
+            tokio::time::timeout(Duration::from_secs(6), connector.connect(server_name, tcp)).await
+        else {
+            last_err = format!("TLS handshake failed to {endpoint}");
+            continue;
+        };
+        let ws_url = format!("wss://{endpoint}/cmsocket/");
+        let Ok(Ok((mut ws, _))) =
+            tokio::time::timeout(Duration::from_secs(6), tokio_tungstenite::client_async(ws_url, tls)).await
+        else {
+            last_err = format!("WebSocket upgrade failed to {endpoint}");
+            continue;
+        };
+
+        let logon_pkt = ProtoPacket {
+            emsg: EMSG_CLIENT_LOGON,
+            header: CMsgProtoBufHeader {
+                steamid: ANON_STEAM_ID,
+                client_sessionid: 0,
+                ..Default::default()
+            },
+            body: encode_client_logon("", ""),
+        };
+        if ws.send(Message::Binary(logon_pkt.encode().into())).await.is_err() {
+            last_err = format!("anonymous ClientLogon send failed on {endpoint}");
+            continue;
+        }
+        let logon_resp = match tokio::time::timeout(
+            Duration::from_secs(12),
+            LiveSteamCmBackend::wait_for_emsg(&mut ws, EMSG_CLIENT_LOGON_RESPONSE, None),
+        )
+        .await
+        {
+            Ok(Ok(p)) => p,
+            _ => {
+                last_err = format!("anonymous ClientLogon timed out on {endpoint}");
+                continue;
+            }
+        };
+        let (eresult, _hb, assigned_id, cell_id) = decode_client_logon_resp_with_cell(&logon_resp.body)?;
+        if eresult != 1 {
+            last_err = format!("anonymous ClientLogon rejected on {endpoint} (EResult={eresult})");
+            continue;
+        }
+        let steam_id = if assigned_id != 0 {
+            assigned_id
+        } else {
+            logon_resp.header.steamid
+        };
+        let session_id = logon_resp.header.client_sessionid;
+
+        let req_pkt = ProtoPacket {
+            emsg: EMSG_SERVICE_METHOD_CALL_FROM_CLIENT,
+            header: CMsgProtoBufHeader {
+                steamid: steam_id,
+                client_sessionid: session_id,
+                jobid_source: 1001,
+                target_job_name: "ContentServerDirectory.GetServersForSteamPipe#1".to_string(),
+                ..Default::default()
+            },
+            body: encode_get_servers_for_steampipe_req(cell_id, 24),
+        };
+        if ws.send(Message::Binary(req_pkt.encode().into())).await.is_err() {
+            let _ = ws.close(None).await;
+            return Err(SteamError::Network("GetServersForSteamPipe send failed".to_string()));
+        }
+        let resp_pkt = tokio::time::timeout(
+            Duration::from_secs(10),
+            LiveSteamCmBackend::wait_for_emsg(&mut ws, EMSG_SERVICE_METHOD_RESPONSE, Some(1001)),
+        )
+        .await
+        .map_err(|_| SteamError::Network("CM GetServersForSteamPipe timed out".to_string()))??;
+        let _ = ws.close(None).await;
+        if resp_pkt.header.eresult != 0 && resp_pkt.header.eresult != 1 {
+            return Err(SteamError::Protocol(format!(
+                "CM GetServersForSteamPipe failed (EResult={})",
+                resp_pkt.header.eresult
+            )));
+        }
+        let servers = parse_cdn_servers_from_steampipe_proto(&resp_pkt.body)?;
+        let mut first_reachable_host = None;
+        let mut first_reachable_ms = None;
+        for srv in servers.iter().take(10) {
+            let port = if srv.https_supported { 443 } else { 80 };
+            let t0 = Instant::now();
+            if let Ok(Ok(_stream)) =
+                tokio::time::timeout(Duration::from_secs(3), TcpStream::connect((srv.host.as_str(), port)))
+                    .await
+            {
+                first_reachable_host = Some(srv.host.clone());
+                first_reachable_ms = Some(t0.elapsed().as_millis());
+                break;
+            }
+        }
+        return Ok(LiveSteamPipeProbeReport {
+            cm_endpoint: endpoint.clone(),
+            cell_id,
+            servers,
+            first_reachable_host,
+            first_reachable_ms,
+        });
+    }
+
+    Err(SteamError::Network(last_err))
 }

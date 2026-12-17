@@ -497,6 +497,7 @@ where
     let fd_pool = Arc::new(BoundedFdPool::new(MAX_OPEN_WRITE_FDS));
     let mem_sem = Arc::new(Semaphore::new(max_mem));
     let server_list = Arc::new(servers.to_vec());
+    let server_penalties = Arc::new(std::sync::Mutex::new(vec![0u32; servers.len()]));
     let depot_id = manifest.depot_id;
     let key = *depot_key;
     let max_retries = config.max_cdn_retries.max(1);
@@ -531,6 +532,7 @@ where
         let cdn = cdn.clone();
         let token_backend = token_backend.clone();
         let servers = server_list.clone();
+        let server_penalties = server_penalties.clone();
         let cancel = cancel.clone();
         let shared_state = shared_state.clone();
         let downloaded_counter = downloaded_counter.clone();
@@ -546,12 +548,30 @@ where
 
             let mut last_err = SteamError::Network("chunk retries exhausted".to_string());
             let mut plain_chunk: Option<Vec<u8>> = None;
+            let mut prev_srv_idx: Option<usize> = None;
 
             for attempt in 0..max_retries {
                 if cancel.load(Ordering::SeqCst) {
                     return Err(SteamError::Cancelled);
                 }
-                let srv = &servers[(seq + attempt) % servers.len()];
+                let srv_idx = {
+                    let n = servers.len();
+                    let start = (seq + attempt) % n;
+                    if let Ok(penalties) = server_penalties.lock() {
+                        (0..n)
+                            .filter(|&offset| Some((start + offset) % n) != prev_srv_idx || n == 1)
+                            .min_by_key(|&offset| {
+                                let idx = (start + offset) % n;
+                                (penalties[idx], offset)
+                            })
+                            .map(|offset| (start + offset) % n)
+                            .unwrap_or(start)
+                    } else {
+                        start
+                    }
+                };
+                prev_srv_idx = Some(srv_idx);
+                let srv = &servers[srv_idx];
                 match cdn
                     .fetch_chunk(srv, depot_id, &item.sha_hex, &cancel)
                     .await
@@ -564,14 +584,25 @@ where
                             item.crc_adler32,
                         ) {
                             Ok(plain) => {
+                                if let Ok(mut penalties) = server_penalties.lock() {
+                                    penalties[srv_idx] = 0;
+                                }
                                 plain_chunk = Some(plain);
                                 break;
                             }
-                            Err(e) => last_err = e,
+                            Err(e) => {
+                                if let Ok(mut penalties) = server_penalties.lock() {
+                                    penalties[srv_idx] = penalties[srv_idx].saturating_add(1);
+                                }
+                                last_err = e;
+                            }
                         }
                     }
                     Err(SteamError::Cancelled) => return Err(SteamError::Cancelled),
                     Err(SteamError::AuthRequired(e)) => {
+                        if let Ok(mut penalties) = server_penalties.lock() {
+                            penalties[srv_idx] = penalties[srv_idx].saturating_add(1);
+                        }
                         cdn.clear_auth_token(depot_id, &srv.host);
                         if let Some(ref bk) = token_backend {
                             bk.invalidate_cdn_auth_token(depot_id, &srv.host);
@@ -581,10 +612,18 @@ where
                         }
                         last_err = SteamError::Network(e);
                     }
-                    Err(e) => last_err = e,
+                    Err(e) => {
+                        if let Ok(mut penalties) = server_penalties.lock() {
+                            penalties[srv_idx] = penalties[srv_idx].saturating_add(2);
+                        }
+                        last_err = e;
+                    }
                 }
 
-                if attempt + 1 < max_retries && base_backoff_ms > 0 {
+                let should_sleep = attempt + 1 < max_retries
+                    && base_backoff_ms > 0
+                    && (servers.len() <= 1 || attempt + 1 >= servers.len());
+                if should_sleep {
                     let wait = base_backoff_ms.saturating_mul(1u64 << attempt.min(5));
                     tokio::time::sleep(Duration::from_millis(wait)).await;
                 }

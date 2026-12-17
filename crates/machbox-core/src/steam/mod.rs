@@ -134,8 +134,9 @@ pub(crate) fn has_env_proxy() -> bool {
     false
 }
 
-/// Builds a `reqwest::Client` configured for Steam WebAPI with direct no-proxy or env-proxy mode and optional IPv4+HTTP/1.1 fallback.
-pub(crate) fn build_steam_http_client(
+/// Builds a `reqwest::Client` configured for Steam WebAPI/CDN with custom connect and total timeouts.
+pub(crate) fn build_steam_http_client_with_timeouts(
+    connect_timeout_secs: u64,
     timeout_secs: u64,
     force_ipv4_http1: bool,
     use_env_proxy: bool,
@@ -144,8 +145,8 @@ pub(crate) fn build_steam_http_client(
     let mut builder = reqwest::Client::builder()
         .user_agent("MachBox/0.4.0 (iOS/macOS)")
         .pool_max_idle_per_host(8)
-        .connect_timeout(std::time::Duration::from_secs(8))
-        .timeout(std::time::Duration::from_secs(timeout_secs));
+        .connect_timeout(std::time::Duration::from_secs(connect_timeout_secs.max(1)))
+        .timeout(std::time::Duration::from_secs(timeout_secs.max(1)));
 
     if !use_env_proxy {
         builder = builder.no_proxy();
@@ -179,6 +180,15 @@ pub(crate) fn build_steam_http_client(
     builder
         .build()
         .map_err(|e| SteamError::Network(format!("http client init: {e}")))
+}
+
+/// Builds a `reqwest::Client` configured for Steam WebAPI with direct no-proxy or env-proxy mode and optional IPv4+HTTP/1.1 fallback.
+pub(crate) fn build_steam_http_client(
+    timeout_secs: u64,
+    force_ipv4_http1: bool,
+    use_env_proxy: bool,
+) -> Result<reqwest::Client, SteamError> {
+    build_steam_http_client_with_timeouts(8, timeout_secs, force_ipv4_http1, use_env_proxy)
 }
 
 /// Returns the process-wide shared Tokio runtime with bounded worker threads (2 on iOS, 4 elsewhere).
