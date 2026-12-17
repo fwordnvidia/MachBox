@@ -8,7 +8,7 @@
 extern "C" {
 #endif
 
-#define BB_MACHBOX_ABI_VERSION 4u
+#define BB_MACHBOX_ABI_VERSION 5u
 
 #define BB_MACHBOX_OK               0
 #define BB_MACHBOX_ERR_INVALID_ARG -1
@@ -31,6 +31,16 @@ extern "C" {
 #define BB_MACHBOX_FX_SSAO               (1u << 3)
 #define BB_MACHBOX_FX_DYNAMIC_SHADOWS    (1u << 4)
 #define BB_MACHBOX_FX_SHARPEN            (1u << 5)
+#define BB_MACHBOX_FX_GAME_AA            (1u << 6)
+#define BB_MACHBOX_FX_SSR                (1u << 7)
+#define BB_MACHBOX_FX_BLOOM              (1u << 8)
+#define BB_MACHBOX_FX_SKIP_INTRO         (1u << 9)
+
+#define BB_MACHBOX_JIT_REASON_ACTIVE     0u
+#define BB_MACHBOX_JIT_REASON_MANUAL     1u
+#define BB_MACHBOX_JIT_REASON_TIMEOUT    2u
+#define BB_MACHBOX_JIT_REASON_NO_PAIRING 3u
+#define BB_MACHBOX_JIT_REASON_POOL_FAIL  4u
 
 #define BB_MACHBOX_ACTION_TOGGLE_ENGINE_MENU 1
 #define BB_MACHBOX_ACTION_TOUCH_HIDE         2
@@ -47,6 +57,7 @@ extern "C" {
 
 typedef void (*bb_machbox_lifecycle_cb)(int event_code, int exit_status, void *userdata);
 typedef void (*bb_machbox_vibration_cb)(uint8_t large_motor, uint8_t small_motor, void *userdata);
+typedef void (*bb_machbox_text_prompt_cb)(int active, const char *prompt, const char *initial_text, void *userdata);
 
 struct bb_machbox_launch_config {
     uint32_t struct_size;
@@ -131,6 +142,64 @@ struct bb_machbox_effects_config {
     int32_t sharpen;
 };
 
+typedef struct bb_machbox_telemetry_v5 {
+    uint32_t struct_size;
+    uint32_t abi_version;
+    int32_t cpu_jit_active;
+    uint32_t jit_fallback_reason;    /* BB_MACHBOX_JIT_REASON_* */
+    uint32_t jit_blocks;
+    uint32_t jit_pool_used_kb;
+    uint32_t jit_pool_total_kb;
+    uint32_t translator_calls_per_sec;
+    float sim_fps;
+    float sim_p50_ms;
+    float sim_p95_ms;
+    float present_fps;
+    float present_p50_ms;
+    float present_p95_ms;
+    uint32_t fi_active;
+    uint64_t fi_encoded_frames;
+    uint64_t fi_bypassed_frames;
+    uint32_t hdr_mode_active;
+    uint32_t audio_channels_active;
+    uint32_t render_width;
+    uint32_t render_height;
+    uint32_t output_width;
+    uint32_t output_height;
+    uint32_t metal_allocated_mb;
+    int32_t thermal_state;
+    float die_temp_c;
+} bb_machbox_telemetry_v5_t;
+
+typedef struct bb_machbox_live_effects_v5 {
+    uint32_t struct_size;
+    int32_t chromatic_aberration; /* <0 leave unchanged, 0 off, 1 on */
+    int32_t motion_blur;
+    int32_t dof;
+    int32_t ssao;
+    int32_t dynamic_shadows;
+    int32_t sharpen;
+    int32_t game_aa;
+    int32_t ssr;
+    int32_t bloom;
+    int32_t skip_intro;
+    int32_t model_lod; /* < -2 leave unchanged, else -2..2 (0 default) */
+    int32_t fps_limit; /* < 0 leave unchanged, 0 unlimited, else target FPS */
+} bb_machbox_live_effects_v5_t;
+
+typedef struct bb_machbox_external_pad {
+    uint32_t struct_size;
+    uint32_t buttons;          /* Orbis SCE_PAD_BUTTON_* bitmask */
+    uint8_t left_x;            /* 0..255, 128 center */
+    uint8_t left_y;            /* 0..255, 128 center (0=up, 255=down) */
+    uint8_t right_x;           /* 0..255, 128 center */
+    uint8_t right_y;           /* 0..255, 128 center (0=up, 255=down) */
+    uint8_t l2;                /* 0..255 */
+    uint8_t r2;                /* 0..255 */
+    uint8_t connected;         /* 0 or 1 */
+    uint8_t suppress_sdl_pad;  /* 1 = host supplies physical pads (prevent SDL double-read) */
+} bb_machbox_external_pad_t;
+
 uint32_t bb_machbox_abi_version(void);
 
 /* Verifies constructor(101) locked [0x7000000000, 0x7180000000) (6 GiB). */
@@ -157,6 +226,14 @@ int bb_machbox_set_audio_mode(uint32_t spatial_7_1, uint32_t route_max_ch);
 int bb_machbox_set_swap_ox(int enabled);
 int bb_machbox_set_vibration_cb(bb_machbox_vibration_cb cb, void *userdata);
 
+/* ABI v5: Unified telemetry v5, MetalFX FI toggle, extended effects/LOD/FPS, external pad (Switch 2 NS2BLE), native ImeDialog. */
+int bb_machbox_get_telemetry_v5(bb_machbox_telemetry_v5_t *out);
+int bb_machbox_set_metalfx_fi(int enabled);
+int bb_machbox_set_live_effects_v5(const bb_machbox_live_effects_v5_t *fx);
+int bb_machbox_set_external_pad(const bb_machbox_external_pad_t *pad);
+int bb_machbox_set_text_prompt_callback(bb_machbox_text_prompt_cb cb, void *userdata);
+int bb_machbox_submit_text_prompt(int accepted, const char *utf8_text);
+
 typedef uint32_t (*bb_machbox_abi_version_fn)(void);
 typedef int (*bb_machbox_check_early_va_fn)(uint64_t *out_base, uint64_t *out_size);
 typedef int (*bb_machbox_preload_recomp_fn)(const char *recomp_dylib_realpath, char *err_buf, size_t err_len);
@@ -170,6 +247,12 @@ typedef int (*bb_machbox_set_hdr_config_fn)(uint32_t hdr_mode, float current_edr
 typedef int (*bb_machbox_set_audio_mode_fn)(uint32_t spatial_7_1, uint32_t route_max_ch);
 typedef int (*bb_machbox_set_swap_ox_fn)(int enabled);
 typedef int (*bb_machbox_set_vibration_cb_fn)(bb_machbox_vibration_cb cb, void *userdata);
+typedef int (*bb_machbox_get_telemetry_v5_fn)(bb_machbox_telemetry_v5_t *out);
+typedef int (*bb_machbox_set_metalfx_fi_fn)(int enabled);
+typedef int (*bb_machbox_set_live_effects_v5_fn)(const bb_machbox_live_effects_v5_t *fx);
+typedef int (*bb_machbox_set_external_pad_fn)(const bb_machbox_external_pad_t *pad);
+typedef int (*bb_machbox_set_text_prompt_callback_fn)(bb_machbox_text_prompt_cb cb, void *userdata);
+typedef int (*bb_machbox_submit_text_prompt_fn)(int accepted, const char *utf8_text);
 
 #ifdef __cplusplus
 }

@@ -1877,6 +1877,14 @@ static NSString * _Nullable mc_find_active_utun_with_ipv4(const char *ipStr) {
     return found;
 }
 
+BOOL MCBuiltinJITHasActiveLoopbackUtun(NSString * _Nullable * _Nullable outIfName) {
+    NSString *ifname = mc_find_active_utun_with_ipv4("10.7.0.2");
+    if (outIfName) {
+        *outIfName = ifname;
+    }
+    return (ifname.length > 0);
+}
+
 - (void)probeLoopbackWithCompletion:(void (^)(MCLoopbackStatus status, NSString *detail))completion {
     BOOL localWgMode = self.isLocalWireGuardEnabled;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{

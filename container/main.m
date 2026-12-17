@@ -83,6 +83,71 @@ static bb_machbox_set_hdr_config_fn gBBSetHdrFn = NULL;
 static bb_machbox_set_audio_mode_fn gBBSetAudioModeFn = NULL;
 static bb_machbox_set_swap_ox_fn gBBSetSwapOxFn = NULL;
 static bb_machbox_set_vibration_cb_fn gBBSetVibrationCbFn = NULL;
+static bb_machbox_get_telemetry_v5_fn gBBTelemetryV5Fn = NULL;
+static bb_machbox_set_metalfx_fi_fn gBBSetMetalFxFiFn = NULL;
+static bb_machbox_set_live_effects_v5_fn gBBSetEffectsV5Fn = NULL;
+static bb_machbox_set_external_pad_fn gBBSetExternalPadFn = NULL;
+static bb_machbox_set_text_prompt_callback_fn gBBSetTextPromptCbFn = NULL;
+static bb_machbox_submit_text_prompt_fn gBBSubmitTextPromptFn = NULL;
+
+static uint8_t MCBBAxisToOrbis(int16_t v, BOOL invertY) {
+    double norm = (double)v / 32768.0;
+    if (invertY) norm = -norm;
+    long r = lround(128.0 + norm * 127.0);
+    if (r < 0) r = 0;
+    if (r > 255) r = 255;
+    return (uint8_t)r;
+}
+
+static void MCBBForwardGamepadToEngine(const MachBoxGamepadState *st, BOOL suppressSdlPad) {
+    if (!gBBSetExternalPadFn) return;
+    bb_machbox_external_pad_t ext;
+    memset(&ext, 0, sizeof(ext));
+    ext.struct_size = sizeof(ext);
+    ext.left_x = 128u;
+    ext.left_y = 128u;
+    ext.right_x = 128u;
+    ext.right_y = 128u;
+    ext.suppress_sdl_pad = suppressSdlPad ? 1u : 0u;
+    if (st && st->connected) {
+        uint32_t btn = 0;
+        const uint16_t x = st->buttons;
+        if (x & 0x0001u) btn |= 0x00000010u; /* DPAD UP */
+        if (x & 0x0008u) btn |= 0x00000020u; /* DPAD RIGHT */
+        if (x & 0x0002u) btn |= 0x00000040u; /* DPAD DOWN */
+        if (x & 0x0004u) btn |= 0x00000080u; /* DPAD LEFT */
+        if (x & 0x0010u) btn |= 0x00000008u; /* START -> OPTIONS */
+        if (x & 0x0020u) btn |= 0x00100000u; /* BACK -> TOUCHPAD */
+        if (x & 0x0040u) btn |= 0x00000002u; /* LS -> L3 */
+        if (x & 0x0080u) btn |= 0x00000004u; /* RS -> R3 */
+        if (x & 0x0100u) btn |= 0x00000400u; /* LB -> L1 */
+        if (x & 0x0200u) btn |= 0x00000800u; /* RB -> R1 */
+        if (x & 0x1000u) btn |= 0x00004000u; /* A -> CROSS */
+        if (x & 0x2000u) btn |= 0x00002000u; /* B -> CIRCLE */
+        if (x & 0x4000u) btn |= 0x00008000u; /* X -> SQUARE */
+        if (x & 0x8000u) btn |= 0x00001000u; /* Y -> TRIANGLE */
+        if (st->left_trigger > 30u) btn |= 0x00000100u;  /* L2 */
+        if (st->right_trigger > 30u) btn |= 0x00000200u; /* R2 */
+        ext.buttons = btn;
+        ext.left_x = MCBBAxisToOrbis(st->lx, NO);
+        ext.left_y = MCBBAxisToOrbis(st->ly, YES);
+        ext.right_x = MCBBAxisToOrbis(st->rx, NO);
+        ext.right_y = MCBBAxisToOrbis(st->ry, YES);
+        ext.l2 = st->left_trigger;
+        ext.r2 = st->right_trigger;
+        ext.connected = 1u;
+    }
+    gBBSetExternalPadFn(&ext);
+}
+
+static void MCBBTextPromptBridgeCallback(int active, const char *prompt, const char *initialText, void *userdata) {
+    (void)userdata;
+    NSString *pStr = (prompt && prompt[0]) ? @(prompt) : @"";
+    NSString *tStr = (initialText && initialText[0]) ? @(initialText) : @"";
+    [[BBMachBoxHUDController shared] presentNativeTextPromptWithActive:(active != 0)
+                                                                prompt:pStr
+                                                           initialText:tStr];
+}
 static struct bb_machbox_launch_config gBBLaunchConfig;
 static BBMachBoxProfile gBBActiveProfile;
 static BOOL gBBHighMemAvailable = NO;
@@ -1372,7 +1437,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     self.heroPlayBtn = playBtn;
 
     MCGlassButton *gBtn = [MCGlassButton buttonWithTitle:MCLoc(@"控制中心预设", @"Control Center") symbolName:@"slider.horizontal.3" style:MCGlassButtonStyleGlass];
-    [gBtn addTarget:self action:@selector(openGraphicsSettings) forControlEvents:UIControlEventTouchUpInside];
+    [gBtn addTarget:self action:@selector(openSelectedGameControlCenter) forControlEvents:UIControlEventTouchUpInside];
     self.heroGfxBtn = gBtn;
 
     MCGlassButton *moreBtn = [MCGlassButton buttonWithTitle:MCLoc(@"更多", @"More") symbolName:@"ellipsis" style:MCGlassButtonStyleGlass];
@@ -1404,7 +1469,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     [engCard setBorderColor:[UIColor colorWithWhite:1.0 alpha:0.17] width:0.75];
     self.engineCardWidthConstraint = [engCard.widthAnchor constraintEqualToConstant:264];
     self.engineCardWidthConstraint.active = YES;
-    UITapGestureRecognizer *engTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(openGraphicsSettings)];
+    UITapGestureRecognizer *engTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(openSelectedGameControlCenter)];
     [engCard addGestureRecognizer:engTap];
     self.engineSummaryCard = engCard;
 
@@ -2055,6 +2120,79 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
         : [UIColor colorWithWhite:0.72 alpha:1.0];
 
     [self refreshHeroSpotlight];
+    [self syncBBEngineSummaryCardIfSelected];
+}
+
+- (void)syncBBEngineSummaryCardIfSelected {
+    if (self.selectedIndex < 0 || self.selectedIndex >= (NSInteger)self.games.count) return;
+    MCGameEntry *g = self.games[(NSUInteger)self.selectedIndex];
+    BOOL isBB = [[g.manifest[@"execution_mode"] description] isEqualToString:@"bb_native"];
+    if (!isBB) {
+        self.engUpscaleTitle.text = MCLoc(@"超分锐化", @"Scale & RCAS");
+        self.engPacingTitle.text = MCLoc(@"锁帧插帧", @"Cap & FG");
+        self.engHdrTitle.text = MCLoc(@"自动 HDR", @"Auto HDR");
+        self.engMirrorTitle.text = MCLoc(@"外屏输出", @"External");
+        self.engHudTitle.text = MCLoc(@"实时 HUD", @"PerfHUD");
+        return;
+    }
+
+    MCPreflightMemoryStatus memSt = MCPreflightCheckMemoryForMode(@"bb_native", NO);
+    BOOL highMem = (memSt.availableMB >= 4608ULL);
+    BBMachBoxProfile prof;
+    BBMachBoxLoadProfile(g.dirPath, highMem, &prof);
+    NSString *utun = nil;
+    BOOL wgReady = MCBuiltinJITHasActiveLoopbackUtun(&utun);
+
+    self.engUpscaleTitle.text = MCLoc(@"CPU 模式", @"CPU Mode");
+    if (prof.cpu_mode == BBProfileCpuModePureStatic) {
+        self.engUpscaleValue.text = MCLoc(@"🛡 纯静态 (免VPN)", @"🛡 Pure Static");
+        self.engUpscaleValue.textColor = [UIColor colorWithWhite:0.86 alpha:1.0];
+    } else if (prof.cpu_mode == BBProfileCpuModeForceJIT) {
+        self.engUpscaleValue.text = wgReady
+            ? [NSString stringWithFormat:MCLoc(@"🔥 强制 JIT · %@", @"🔥 Force JIT · %@"), utun]
+            : MCLoc(@"🔥 强制 JIT (待连WG)", @"🔥 Force JIT (No WG)");
+        self.engUpscaleValue.textColor = wgReady
+            ? [UIColor colorWithRed:0.35 green:0.94 blue:0.58 alpha:1.0]
+            : [UIColor colorWithRed:1.0 green:0.72 blue:0.30 alpha:1.0];
+    } else {
+        self.engUpscaleValue.text = wgReady
+            ? MCLoc(@"⚡ 自动 JIT · 10.7.0.2", @"⚡ Auto JIT · 10.7.0.2")
+            : MCLoc(@"⚡ 自动 JIT (未连转静态)", @"⚡ Auto JIT (Static Fallback)");
+        self.engUpscaleValue.textColor = wgReady
+            ? [UIColor colorWithRed:0.35 green:0.94 blue:0.58 alpha:1.0]
+            : [UIColor colorWithRed:0.96 green:0.82 blue:0.42 alpha:1.0];
+    }
+
+    self.engPacingTitle.text = MCLoc(@"超分 / 60帧", @"Scale / FI");
+    self.engPacingValue.text = [NSString stringWithFormat:@"%@ · %@",
+        BBMachBoxPresetDisplayTitle(prof.preset, highMem),
+        (prof.metalfx_fi ? @"MetalFX 60" : (prof.fps_limit >= 1000 ? MCLoc(@"不限帧", @"Unlim") : [NSString stringWithFormat:@"%d FPS", prof.fps_limit ?: 30]))];
+    self.engPacingValue.textColor = prof.metalfx_fi
+        ? [UIColor colorWithRed:0.46 green:0.94 blue:0.88 alpha:1.0]
+        : [UIColor colorWithWhite:0.92 alpha:1.0];
+
+    self.engHdrTitle.text = MCLoc(@"自动 HDR", @"Auto HDR");
+    self.engHdrValue.text = (prof.hdr_mode == BB_MACHBOX_HDR_OFF) ? MCLoc(@"关闭 (SDR)", @"Off")
+        : (prof.hdr_mode == BB_MACHBOX_HDR_NHDR ? @"NHDR" : (prof.hdr_mode == BB_MACHBOX_HDR_BT2446A ? @"BT.2446A" : @"Pumbo"));
+    self.engHdrValue.textColor = (prof.hdr_mode > BB_MACHBOX_HDR_OFF)
+        ? [UIColor colorWithRed:0.46 green:0.94 blue:0.88 alpha:1.0]
+        : [UIColor colorWithWhite:0.72 alpha:1.0];
+
+    self.engMirrorTitle.text = MCLoc(@"隧道 / 音频", @"WG / Audio");
+    self.engMirrorValue.text = [NSString stringWithFormat:@"%@ · %@",
+        wgReady ? MCLoc(@"🟢 10.7.0.2", @"🟢 10.7.0.2") : MCLoc(@"⚪ 无隧道", @"⚪ Offline"),
+        (prof.audio_mode == BB_MACHBOX_AUDIO_STEREO ? @"2.0" : @"7.1")];
+
+    self.engHudTitle.text = MCLoc(@"触感手柄", @"Haptics/Pad");
+    static NSString *kHapShort[] = {@"自动", @"原生", @"音频", @"关闭"};
+    uint32_t hm = prof.haptics_mode <= 3u ? prof.haptics_mode : 0u;
+    NSString *ns2 = [[MCGamepadBus shared] ns2Connected] ? @"NS2" : (prof.touch_controls ? MCLoc(@"触控", @"Touch") : @"MFi");
+    self.engHudValue.text = [NSString stringWithFormat:@"%@ · %@", kHapShort[hm], ns2];
+
+    NSString *bbChipText = wgReady
+        ? [NSString stringWithFormat:@"MetalFX · %@ · 🟢 JIT", prof.metalfx_fi ? @"60 FI" : @"Native"]
+        : [NSString stringWithFormat:@"MetalFX · %@", prof.cpu_mode == BBProfileCpuModePureStatic ? @"Static" : @"AutoJIT"];
+    [self.heroEnhancerChip updateWithDotColor:nil symbolName:@"sparkles" text:bbChipText textColor:[UIColor colorWithWhite:0.88 alpha:1.0]];
 }
 
 - (void)refreshHeroSpotlight {
@@ -2158,6 +2296,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
         self.wideBackdropBlurView.hidden = YES;
         self.wideBackdropImageView.image = nil;
     }
+    [self syncBBEngineSummaryCardIfSelected];
 }
 
 - (UIColor *)currentAccentColor {
@@ -2858,6 +2997,22 @@ static dispatch_queue_t mc_library_scan_queue(void) {
     vc.modalPresentationStyle = UIModalPresentationOverFullScreen;
     vc.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
     [self presentViewController:vc animated:YES completion:nil];
+}
+
+- (void)openSelectedGameControlCenter {
+    if (self.selectedIndex >= 0 && self.selectedIndex < (NSInteger)self.games.count) {
+        MCGameEntry *g = self.games[(NSUInteger)self.selectedIndex];
+        if ([[g.manifest[@"execution_mode"] description] isEqualToString:@"bb_native"]) {
+            MCPreflightMemoryStatus memSt = MCPreflightCheckMemoryForMode(@"bb_native", NO);
+            BOOL highMem = (memSt.availableMB >= 4608ULL);
+            __weak typeof(self) weakSelf = self;
+            BBMachBoxPresentProfileSheet(self, g.dirPath, highMem, ^{
+                [weakSelf syncBBEngineSummaryCardIfSelected];
+            });
+            return;
+        }
+    }
+    [self openGraphicsSettingsAtTab:0 focusItemId:nil];
 }
 
 - (void)openGraphicsSettings {
@@ -3793,6 +3948,37 @@ static void MCPopulateBootTicketInMemory(MCGameEntry *g,
                         MCLoc(@"未检测到 .p12 证书。请先导入 .p12 进行流式端侧重签，或在 Mac 端运行 tools/presign_bb_runner.sh（mc_sign_mac），使用团队证书 (%@) 预签 libBloodborneEngine.dylib (%@) 与 librecomp.dylib (%@) 后放入 Documents/Runners/Bloodborne/。",
                               @"No .p12 certificate imported. Import a .p12 for streaming on-device re-signing, or run tools/presign_bb_runner.sh (mc_sign_mac) on Mac with team %@ to pre-sign libBloodborneEngine.dylib (%@) and librecomp.dylib (%@) before placing them in Documents/Runners/Bloodborne/."),
                         self.hostTeam, engTeamStr, recTeamStr]];
+            return;
+        }
+        MCPreflightMemoryStatus bbMem = MCPreflightCheckMemoryForMode(@"bb_native", NO);
+        BOOL bbHi = (bbMem.availableMB >= 4608ULL);
+        BBMachBoxProfile bbProf;
+        BBMachBoxLoadProfile(g.dirPath, bbHi, &bbProf);
+        if (bbProf.cpu_mode == BBProfileCpuModeForceJIT &&
+            !MCBuiltinJITHasActiveLoopbackUtun(NULL) &&
+            !machbox_is_jit_enabled()) {
+            UIAlertController *al = [UIAlertController alertControllerWithTitle:MCLoc(@"需要 WireGuard 回环隧道以启用 Hybrid JIT", @"WireGuard Loopback Required for Hybrid JIT")
+                                                                        message:MCLoc(@"你已将《血源诅咒》CPU 模式设为「🔥 强制混合 JIT」，但当前未检测到本机 10.7.0.2 WireGuard 隧道。\n\n请先打开 WireGuard 连接回环，或本次改用纯静态免 JIT 启动。",
+                                                                                      @"Bloodborne CPU mode is set to [Force Hybrid JIT], but the 10.7.0.2 WireGuard loopback tunnel is inactive.\n\nConnect WireGuard first, or switch to Pure Static for this launch.")
+                                                                 preferredStyle:UIAlertControllerStyleAlert];
+            __weak typeof(self) weakSelf = self;
+            [al addAction:[UIAlertAction actionWithTitle:MCLoc(@"打开 WireGuard", @"Open WireGuard") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+                NSURL *wgURL = [NSURL URLWithString:@"wireguard://"];
+                if ([UIApplication.sharedApplication canOpenURL:wgURL]) {
+                    [UIApplication.sharedApplication openURL:wgURL options:@{} completionHandler:nil];
+                } else {
+                    [weakSelf openGraphicsSettingsAtTab:2 focusItemId:nil];
+                }
+            }]];
+            [al addAction:[UIAlertAction actionWithTitle:MCLoc(@"切为纯静态并启动", @"Use Pure Static & Launch") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction *a) {
+                BBMachBoxProfile p = bbProf;
+                p.cpu_mode = BBProfileCpuModePureStatic;
+                BBMachBoxSaveProfile(g.dirPath, &p);
+                [weakSelf syncBBEngineSummaryCardIfSelected];
+                syncThenLaunch();
+            }]];
+            [al addAction:[UIAlertAction actionWithTitle:MCLoc(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+            [self presentViewController:al animated:YES completion:nil];
             return;
         }
         syncThenLaunch();
@@ -5710,6 +5896,9 @@ static void MCSimDiagLatchStatic(void) {
     (void)options;
 }
 - (void)launchResolvedBBGameOnScene:(nullable UIWindowScene *)ws {
+    if (gBBLaunchConfig.cpu_jit_mode != 0) {
+        setenv("BB_JIT_FALLBACK_REASON", "active", 1);
+    }
     gBBAudioRouteMaxCh = MCConfigureBBAudioSession(gBBActiveProfile.audio_mode);
     gBBLaunchConfig.audio_mode = gBBActiveProfile.audio_mode;
     gBBLaunchConfig.audio_route_max_ch = gBBAudioRouteMaxCh;
@@ -5721,9 +5910,17 @@ static void MCSimDiagLatchStatic(void) {
     gBBLaunchConfig.swap_ox = (uint32_t)(gBBActiveProfile.swap_ox ? 1u : 0u);
     gBBLaunchConfig.vibration_cb = BBMachBoxVibrationCallback;
     gBBLaunchConfig.vibration_userdata = NULL;
-    [[BBHapticsManager shared] setEnabled:(gBBActiveProfile.haptics_enabled != 0)];
+    [[BBHapticsManager shared] setHapticsMode:(BBHapticsMode)(gBBActiveProfile.haptics_mode <= 3u ? gBBActiveProfile.haptics_mode : 0u)];
     if (gBBSetVibrationCbFn) {
         gBBSetVibrationCbFn(BBMachBoxVibrationCallback, NULL);
+    }
+    if (gBBSetTextPromptCbFn) {
+        gBBSetTextPromptCbFn(MCBBTextPromptBridgeCallback, NULL);
+    }
+    if (gBBSetExternalPadFn) {
+        [[MCGamepadBus shared] startForBloodborneWithStateHandler:^(const MachBoxGamepadState *state, BOOL suppressSdlPad) {
+            MCBBForwardGamepadToEngine(state, suppressSdlPad);
+        }];
     }
     if (!gBBAudioRouteObserver) {
         gBBAudioRouteObserver = [NSNotificationCenter.defaultCenter
@@ -5775,15 +5972,21 @@ static void MCSimDiagLatchStatic(void) {
             gBBActiveProfile.haptics_enabled = enabled ? 1 : 0;
         }
                                               restartHandler:^{
+            [[MCGamepadBus shared] stopSession];
             MCBBLifecycleCallback(BB_MACHBOX_EVENT_RESTART, 0, NULL);
             fflush(NULL);
             _exit(0);
         }
                                                  exitHandler:^{
+            [[MCGamepadBus shared] stopSession];
             MCBBLifecycleCallback(BB_MACHBOX_EVENT_EXIT, 0, NULL);
             fflush(NULL);
             _exit(0);
         }];
+        [[BBMachBoxHUDController shared] configureV5WithTelemetryV5Fn:gBBTelemetryV5Fn
+                                                       setMetalFxFiFn:gBBSetMetalFxFiFn
+                                                        setEffectsV5Fn:gBBSetEffectsV5Fn
+                                                    submitTextPromptFn:gBBSubmitTextPromptFn];
     });
 }
 
@@ -5799,6 +6002,7 @@ static void MCSimDiagLatchStatic(void) {
                                    (gBBActiveProfile.cpu_mode == BBProfileCpuModePureStatic &&
                                     !(envCpuJit && envCpuJit[0] == '1'));
                 if (forceStatic) {
+                    setenv("BB_JIT_FALLBACK_REASON", "manual", 1);
                     if (gBBLatchStaticCpuFn) gBBLatchStaticCpuFn();
                     gBBLaunchConfig.cpu_jit_mode = 0;
                     fprintf(stderr, "[BOOT_MODE_BB] CPU mode=STATIC (forced/profile)\n");
@@ -5811,6 +6015,7 @@ static void MCSimDiagLatchStatic(void) {
                     uint64_t rx = 0, rw = 0, psz = 0;
                     int prc = gBBPrepareJitPoolFn ? gBBPrepareJitPoolFn(16u, &rx, &rw, &psz) : -1;
                     gBBLaunchConfig.cpu_jit_mode = (prc == 0) ? 1u : 0u;
+                    setenv("BB_JIT_FALLBACK_REASON", (prc == 0) ? "active" : "pool_fail", 1);
                     if (gBBLaunchConfig.cpu_jit_mode == 0 && gBBLatchStaticCpuFn) {
                         gBBLatchStaticCpuFn();
                     }
@@ -5825,6 +6030,7 @@ static void MCSimDiagLatchStatic(void) {
 
                 BOOL canTryBuiltin = MCBuiltinJITHelperIsEmbedded() && (MCKeychainLoadJitPairingData().length > 0);
                 if (!canTryBuiltin) {
+                    setenv("BB_JIT_FALLBACK_REASON", "no_pairing", 1);
                     if (gBBLatchStaticCpuFn) gBBLatchStaticCpuFn();
                     gBBLaunchConfig.cpu_jit_mode = 0;
                     fprintf(stderr, "[BOOT_MODE_BB] auto_jit: no pairing/helper, silent fallback to STATIC\n");
@@ -5833,6 +6039,7 @@ static void MCSimDiagLatchStatic(void) {
                     return;
                 }
 
+                setenv("BB_JIT_FALLBACK_REASON", "timeout", 1);
                 const char *timeoutEnv = getenv("BB_JIT_HANDSHAKE_TIMEOUT_MS");
                 int timeoutMs = (timeoutEnv && atoi(timeoutEnv) > 0) ? atoi(timeoutEnv) : 3500;
                 if (timeoutMs > 5000) timeoutMs = 5000;
@@ -5844,8 +6051,9 @@ static void MCSimDiagLatchStatic(void) {
                         uint64_t rx = 0, rw = 0, psz = 0;
                         int prc = gBBPrepareJitPoolFn ? gBBPrepareJitPoolFn(16u, &rx, &rw, &psz) : -1;
                         gBBLaunchConfig.cpu_jit_mode = (prc == 0) ? 1u : 0u;
-                        if (gBBLaunchConfig.cpu_jit_mode == 0 && gBBLatchStaticCpuFn) {
-                            gBBLatchStaticCpuFn();
+                        if (gBBLaunchConfig.cpu_jit_mode == 0) {
+                            setenv("BB_JIT_FALLBACK_REASON", "pool_fail", 1);
+                            if (gBBLatchStaticCpuFn) gBBLatchStaticCpuFn();
                         }
                         fprintf(stderr,
                                 "[BOOT_MODE_BB] auto_jit handshake OK (%s) pool_rc=%d rx=0x%llx size=%lluMiB\n",
@@ -6123,6 +6331,12 @@ int main(int argc, char *argv[]) {
                 gBBSetAudioModeFn = (bb_machbox_set_audio_mode_fn)dlsym(gBBEngineHandle, "bb_machbox_set_audio_mode");
                 gBBSetSwapOxFn = (bb_machbox_set_swap_ox_fn)dlsym(gBBEngineHandle, "bb_machbox_set_swap_ox");
                 gBBSetVibrationCbFn = (bb_machbox_set_vibration_cb_fn)dlsym(gBBEngineHandle, "bb_machbox_set_vibration_cb");
+                gBBTelemetryV5Fn = (bb_machbox_get_telemetry_v5_fn)dlsym(gBBEngineHandle, "bb_machbox_get_telemetry_v5");
+                gBBSetMetalFxFiFn = (bb_machbox_set_metalfx_fi_fn)dlsym(gBBEngineHandle, "bb_machbox_set_metalfx_fi");
+                gBBSetEffectsV5Fn = (bb_machbox_set_live_effects_v5_fn)dlsym(gBBEngineHandle, "bb_machbox_set_live_effects_v5");
+                gBBSetExternalPadFn = (bb_machbox_set_external_pad_fn)dlsym(gBBEngineHandle, "bb_machbox_set_external_pad");
+                gBBSetTextPromptCbFn = (bb_machbox_set_text_prompt_callback_fn)dlsym(gBBEngineHandle, "bb_machbox_set_text_prompt_callback");
+                gBBSubmitTextPromptFn = (bb_machbox_submit_text_prompt_fn)dlsym(gBBEngineHandle, "bb_machbox_submit_text_prompt");
 
                 uint32_t abiVer = abiFn ? abiFn() : 0;
                 uint64_t vaBase = 0, vaSize = 0;
@@ -6346,7 +6560,13 @@ int main(int argc, char *argv[]) {
             gBBLaunchConfig.render_height = gBBActiveProfile.render_height;
             gBBLaunchConfig.output_width = gBBActiveProfile.output_width;
             gBBLaunchConfig.output_height = gBBActiveProfile.output_height;
-            gBBLaunchConfig.fps_limit = 30;
+            gBBLaunchConfig.fps_limit = (uint32_t)(gBBActiveProfile.fps_limit > 0 ? gBBActiveProfile.fps_limit : 30);
+            setenv("BB_METALFX_FI", gBBActiveProfile.metalfx_fi ? "1" : "0", 0);
+            {
+                char lodStr[16];
+                snprintf(lodStr, sizeof(lodStr), "%d", (int)gBBActiveProfile.model_lod);
+                setenv("BB_INITIAL_MODEL_LOD", lodStr, 0);
+            }
             gBBLaunchConfig.dmem_mb = 4608;
             gBBLaunchConfig.dmem_extra_mb = 0;
             gBBLaunchConfig.touch_controls = gBBActiveProfile.touch_controls;
@@ -6357,7 +6577,7 @@ int main(int argc, char *argv[]) {
             gBBLaunchConfig.show_native_fps = 0;
             gBBLaunchConfig.initial_effects_valid = 1;
             gBBLaunchConfig.initial_effects_mask = gBBActiveProfile.effects_mask;
-            gBBLaunchConfig.cpu_jit_mode = (gBBActiveProfile.cpu_mode == BBProfileCpuModeAutoJIT) ? 1u : 0u;
+            gBBLaunchConfig.cpu_jit_mode = (gBBActiveProfile.cpu_mode != BBProfileCpuModePureStatic) ? 1u : 0u;
             gBBLaunchConfig.hdr_mode = gBBActiveProfile.hdr_mode;
             gBBLaunchConfig.edr_current = 1.0f;
             gBBLaunchConfig.edr_potential = 1.0f;

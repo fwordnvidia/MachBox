@@ -3,10 +3,19 @@
 
 NS_ASSUME_NONNULL_BEGIN
 
+typedef NS_ENUM(NSInteger, BBHapticsMode) {
+    BBHapticsModeAuto = 0,
+    BBHapticsModeNative = 1,
+    BBHapticsModeAudio = 2,
+    BBHapticsModeOff = 3,
+};
+
 @interface BBHapticsManager : NSObject
 
 + (instancetype)shared;
 
+- (void)setHapticsMode:(BBHapticsMode)mode;
+- (BBHapticsMode)hapticsMode;
 - (void)setEnabled:(BOOL)enabled;
 - (BOOL)isEnabled;
 - (BOOL)hasActiveTapticEngine;

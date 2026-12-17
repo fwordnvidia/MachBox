@@ -68,6 +68,8 @@ void machbox_gamepad_kbm_tick(MCGamepadKbmTracker *tracker,
 
 /// Starts scanning `GCController.controllers` and publishing to Madeira x86 (if `madeiraHandle != NULL`).
 - (void)startForMadeiraHandle:(void * _Nullable)madeiraHandle;
+/// Starts scanning `GCController.controllers` + Switch 2 `NS2BLE` (Slot 0) and forwarding merged state to Bloodborne (`BOOT_MODE_BB`).
+- (void)startForBloodborneWithStateHandler:(nullable void (^)(const MachBoxGamepadState * _Nullable state, BOOL suppressSdlPad))handler;
 - (void)stopSession;
 - (void)setHudModalOpen:(BOOL)open;
 - (void)reloadRumbleSettings;

@@ -285,6 +285,8 @@ static void mc_emit_kbm_mouse(uint32_t kind, int32_t x, int32_t y, void *ctx) {
 @property (nonatomic, assign, nullable) mc_madeira_bind_slot_fn_t fnBindSlot;
 @property (nonatomic, assign, nullable) mc_madeira_key_fn_t fnKey;
 @property (nonatomic, assign, nullable) mc_madeira_mouse_fn_t fnMouse;
+@property (nonatomic, copy, nullable) void (^bbPadHandler)(const MachBoxGamepadState * _Nullable state, BOOL suppressSdlPad);
+@property (nonatomic, assign) BOOL bbBridgeActive;
 
 @property (nonatomic, assign, nullable) void *ns2Handle;
 @property (nonatomic, assign, nullable) mc_ns2_start_fn_t ns2Start;
@@ -337,7 +339,7 @@ static void mc_emit_kbm_mouse(uint32_t kind, int32_t x, int32_t y, void *ctx) {
 
 - (void)setHudModalOpen:(BOOL)open {
     atomic_store(&_hudModalOpen, open ? true : false);
-    if (self.madeiraHandle) {
+    if (self.madeiraHandle || self.bbBridgeActive) {
         [self publishTick];
     }
 }
@@ -393,7 +395,7 @@ static void mc_emit_kbm_mouse(uint32_t kind, int32_t x, int32_t y, void *ctx) {
         for (int i = 0; i < 4; i++) {
             if (self.fnSetPad) self.fnSetPad(i, NULL);
         }
-    } else if (self.madeiraHandle) {
+    } else if (self.madeiraHandle || self.bbBridgeActive) {
         [self publishTick];
     }
     [NSNotificationCenter.defaultCenter postNotificationName:MCGamepadBusDidChangeNotification object:nil];
@@ -422,7 +424,7 @@ static void mc_emit_kbm_mouse(uint32_t kind, int32_t x, int32_t y, void *ctx) {
     (void)n;
     [self refreshSlots];
     [self syncPhysicalBindingsToMadeira];
-    if (self.madeiraHandle) {
+    if (self.madeiraHandle || self.bbBridgeActive) {
         [self publishTick];
     }
     dispatch_async(dispatch_get_main_queue(), ^{
@@ -596,11 +598,48 @@ static void mc_emit_kbm_mouse(uint32_t kind, int32_t x, int32_t y, void *ctx) {
     dispatch_resume(timer);
 }
 
+- (void)startForBloodborneWithStateHandler:(void (^)(const MachBoxGamepadState * _Nullable state, BOOL suppressSdlPad))handler {
+    [self refreshSlots];
+    self.madeiraHandle = NULL;
+    self.fnSetPad = NULL;
+    self.fnEnablePad = NULL;
+    self.fnRumbleEnable = NULL;
+    self.fnBindSlot = NULL;
+    self.fnKey = NULL;
+    self.fnMouse = NULL;
+    self.bbPadHandler = handler;
+    self.bbBridgeActive = (handler != nil);
+    [self syncX86NS2OptionsAndBoot];
+
+    if (self.pollTimer) {
+        dispatch_source_cancel(self.pollTimer);
+        self.pollTimer = nil;
+    }
+    if (!self.bbBridgeActive) return;
+
+    [self publishTick];
+
+    dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+    dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, 8ULL * NSEC_PER_MSEC, 1ULL * NSEC_PER_MSEC);
+    __weak typeof(self) weakSelf = self;
+    dispatch_source_set_event_handler(timer, ^{
+        [weakSelf publishTick];
+    });
+    self.pollTimer = timer;
+    dispatch_resume(timer);
+}
+
 - (void)stopSession {
     if (self.pollTimer) {
         dispatch_source_cancel(self.pollTimer);
         self.pollTimer = nil;
     }
+    if (self.bbBridgeActive && self.bbPadHandler) {
+        self.bbPadHandler(NULL, NO);
+    }
+    self.bbPadHandler = nil;
+    self.bbBridgeActive = NO;
     MCKbmEmitCtx ectx = { self.fnKey, self.fnMouse };
     pthread_mutex_lock(&_lock);
     machbox_gamepad_kbm_tick(&_kbmTracker, NULL, mc_emit_kbm_key, mc_emit_kbm_mouse, &ectx);
@@ -639,12 +678,56 @@ static void mc_emit_kbm_mouse(uint32_t kind, int32_t x, int32_t y, void *ctx) {
         memset(&_virtualState, 0, sizeof(_virtualState));
     }
     pthread_mutex_unlock(&_lock);
-    if (self.madeiraHandle) {
+    if (self.madeiraHandle || self.bbBridgeActive) {
         [self publishTick];
     }
 }
 
 - (void)publishTick {
+    if (self.bbBridgeActive && self.bbPadHandler) {
+        bool ctrlOn = [self isControlEnabled] ? true : false;
+        if (!ctrlOn || atomic_load(&_hudModalOpen)) {
+            self.bbPadHandler(NULL, ctrlOn ? YES : NO);
+            return;
+        }
+        NSArray<GCController *> *curSlots = [GCController controllers];
+        NSMutableArray<GCController *> *pads = [NSMutableArray arrayWithCapacity:4];
+        for (GCController *c in curSlots) {
+            if (pads.count >= 4) break;
+            if (c.extendedGamepad || c.microGamepad) [pads addObject:c];
+        }
+        MachBoxGamepadState p0;
+        memset(&p0, 0, sizeof(p0));
+        BOOL anyPhys = NO;
+        if (pads.count > 0) {
+            [self sampleGCController:pads[0] into:&p0];
+            if (p0.connected) anyPhys = YES;
+        }
+        if (self.ns2Poll && [self ns2Enabled]) {
+            MachBoxGamepadState ns2St;
+            if (self.ns2Poll(0, &ns2St) && ns2St.connected) {
+                MachBoxGamepadState merged;
+                machbox_gamepad_merge_states(&p0, &ns2St, &merged);
+                p0 = merged;
+                anyPhys = YES;
+            }
+        }
+        pthread_mutex_lock(&_lock);
+        bool vConn = _virtualConnected;
+        MachBoxGamepadState vSt = _virtualState;
+        pthread_mutex_unlock(&_lock);
+        if (vConn) {
+            MachBoxGamepadState merged;
+            machbox_gamepad_merge_states(&p0, &vSt, &merged);
+            p0 = merged;
+        }
+        if (anyPhys || vConn) {
+            self.bbPadHandler(&p0, anyPhys);
+        } else {
+            self.bbPadHandler(NULL, NO);
+        }
+        return;
+    }
     if (!self.madeiraHandle || !self.fnSetPad) return;
 
     MCKbmEmitCtx ectx = { self.fnKey, self.fnMouse };

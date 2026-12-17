@@ -52,6 +52,9 @@ NSURL * _Nullable MCWriteWireGuardConfTempFile(NSString *confText);
 /// Default UDP port (`51821`) for single-device offline WireGuard JIT loopback (avoids relay `51820`).
 #define MCLocalWireGuardPort 51821
 
+/// Returns YES if an active UP|RUNNING `utun*` interface holds `10.7.0.2` (zero socket bind).
+BOOL MCBuiltinJITHasActiveLoopbackUtun(NSString * _Nullable * _Nullable outIfName);
+
 /// Writes `MachBox-LocalJIT.conf` in temp directory for offline Share Sheet / WireGuard import.
 NSURL * _Nullable MCWriteLocalWireGuardConfTempFile(NSString *confText);
 

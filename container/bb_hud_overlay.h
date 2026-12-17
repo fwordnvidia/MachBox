@@ -14,6 +14,7 @@ typedef NS_ENUM(NSInteger, BBProfilePreset) {
 typedef NS_ENUM(NSInteger, BBProfileCpuMode) {
     BBProfileCpuModePureStatic = 0, /* BB_CPU_JIT=0 (instant boot, zero handshake) */
     BBProfileCpuModeAutoJIT = 1,    /* Seamless same-PID handshake -> hybrid ARM64 JIT, silent fallback */
+    BBProfileCpuModeForceJIT = 2,   /* Require active 10.7.0.2 WireGuard loopback / CS_DEBUGGED before launch */
 };
 
 typedef struct {
@@ -24,12 +25,17 @@ typedef struct {
     uint32_t render_height;
     uint32_t output_width;
     uint32_t output_height;
-    uint32_t effects_mask;         /* BB_MACHBOX_FX_* bitmask */
+    uint32_t effects_mask;         /* BB_MACHBOX_FX_* bitmask (bits 0..9) */
     int32_t touch_controls;        /* 0 or 1 */
     uint32_t hdr_mode;             /* BB_MACHBOX_HDR_* */
     uint32_t audio_mode;           /* BB_MACHBOX_AUDIO_* */
-    int32_t haptics_enabled;       /* 0 or 1 */
+    int32_t haptics_enabled;       /* 0 or 1 (derived from haptics_mode != Off) */
     int32_t swap_ox;               /* 0 or 1 */
+    int32_t metalfx_fi;            /* 0 or 1 (MetalFX 30->60 Frame Interpolation) */
+    int32_t model_lod;             /* -2 (Ultra) .. 2 (Low), 0 default */
+    int32_t fps_limit;             /* 30 (default), 60, or 1000 (unlimited -> 0) */
+    uint32_t haptics_mode;         /* BBHapticsMode: 0=Auto, 1=Native, 2=Audio, 3=Off */
+    int32_t show_debug_imgui_btn;  /* 0 default (hidden), 1 shown */
 } BBMachBoxProfile;
 
 /* Resolve active profile from <dataDir>/machbox_bb_profile.json (enforcing <4.5 GiB safe lock). */
@@ -71,11 +77,22 @@ void BBMachBoxQueryScreenEDR(UIWindowScene * _Nullable scene, float * _Nullable 
                 exitHandler:(dispatch_block_t)exitHandler;
 
 - (void)updateAudioRouteMaxChannels:(uint32_t)routeMaxCh;
+- (void)configureV5WithTelemetryV5Fn:(nullable bb_machbox_get_telemetry_v5_fn)telemetryV5Fn
+                      setMetalFxFiFn:(nullable bb_machbox_set_metalfx_fi_fn)setMetalFxFiFn
+                       setEffectsV5Fn:(nullable bb_machbox_set_live_effects_v5_fn)setEffectsV5Fn
+                   submitTextPromptFn:(nullable bb_machbox_submit_text_prompt_fn)submitTextPromptFn;
+- (void)presentNativeTextPromptWithActive:(BOOL)active
+                                   prompt:(nullable NSString *)prompt
+                              initialText:(nullable NSString *)initialText;
 - (void)detach;
 
 @end
 
-/* Pre-launch Bloodborne Retina profile configuration sheet from game library menu. */
+/* Localized short label helper for preset/CPU mode. */
+NSString *BBMachBoxPresetDisplayTitle(BBProfilePreset preset, BOOL highMemoryAvailable);
+NSString *BBMachBoxCpuModeShortTitle(BBProfileCpuMode mode);
+
+/* Pre-launch Bloodborne Control Center modal sheet from game library menu / inspector. */
 void BBMachBoxPresentProfileSheet(UIViewController *presenter,
                                   NSString *dataDir,
                                   BOOL highMemoryAvailable,

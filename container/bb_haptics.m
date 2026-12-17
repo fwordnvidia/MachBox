@@ -13,6 +13,7 @@
 @property (nonatomic, strong, nullable) id<CHHapticAdvancedPatternPlayer> gcLargePlayer;
 @property (nonatomic, strong, nullable) id<CHHapticAdvancedPatternPlayer> gcSmallPlayer;
 @property (nonatomic, assign) BOOL enabledFlag;
+@property (nonatomic, assign) BBHapticsMode modeValue;
 @property (nonatomic, assign) BOOL inBackground;
 @property (nonatomic, assign) BOOL engineStarted;
 @property (nonatomic, assign) uint8_t lastLarge;
@@ -34,8 +35,24 @@
     self = [super init];
     if (self) {
         _enabledFlag = YES;
+        _modeValue = BBHapticsModeAuto;
     }
     return self;
+}
+
+- (void)setHapticsMode:(BBHapticsMode)mode {
+    if (mode < BBHapticsModeAuto || mode > BBHapticsModeOff) mode = BBHapticsModeAuto;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        self.modeValue = mode;
+        self.enabledFlag = (mode != BBHapticsModeOff);
+        if (!self.enabledFlag) {
+            [self stopAllPlayersLocked];
+        }
+    });
+}
+
+- (BBHapticsMode)hapticsMode {
+    return self.modeValue;
 }
 
 - (BOOL)isEnabled {
@@ -47,12 +64,7 @@
 }
 
 - (void)setEnabled:(BOOL)enabled {
-    dispatch_async(dispatch_get_main_queue(), ^{
-        self.enabledFlag = enabled;
-        if (!enabled) {
-            [self stopAllPlayersLocked];
-        }
-    });
+    [self setHapticsMode:enabled ? (self.modeValue == BBHapticsModeOff ? BBHapticsModeAuto : self.modeValue) : BBHapticsModeOff];
 }
 
 - (void)stopAllPlayersLocked {
@@ -157,17 +169,18 @@
 
 - (void)applyMotorLarge:(uint8_t)large small:(uint8_t)small {
     dispatch_async(dispatch_get_main_queue(), ^{
-        if (!self.enabledFlag || self.inBackground) {
+        if (!self.enabledFlag || self.modeValue == BBHapticsModeOff || self.inBackground) {
             [self stopAllPlayersLocked];
             return;
         }
         self.lastLarge = large;
         self.lastSmall = small;
-        const float lVal = (float)large / 255.0f;
-        const float sVal = (float)small / 255.0f;
+        const float boost = (self.modeValue == BBHapticsModeAudio) ? 1.15f : 1.0f;
+        const float lVal = fminf(1.0f, ((float)large / 255.0f) * boost);
+        const float sVal = fminf(1.0f, ((float)small / 255.0f) * boost);
 
         GCController *gc = GCController.current;
-        if (gc && [self ensureControllerHapticsFor:gc]) {
+        if (self.modeValue != BBHapticsModeAudio && gc && [self ensureControllerHapticsFor:gc]) {
             [self drivePlayer:self.gcLargePlayer intensity:lVal sharpness:0.15f];
             [self drivePlayer:self.gcSmallPlayer intensity:sVal sharpness:0.75f];
             NSError *err = nil;
@@ -176,8 +189,10 @@
             return;
         }
         if ([self ensureTapticEngineReady]) {
-            [self drivePlayer:self.largePlayer intensity:lVal sharpness:0.15f];
-            [self drivePlayer:self.smallPlayer intensity:sVal sharpness:0.75f];
+            const float sharpL = (self.modeValue == BBHapticsModeAudio) ? 0.28f : 0.15f;
+            const float sharpS = (self.modeValue == BBHapticsModeAudio) ? 0.90f : 0.75f;
+            [self drivePlayer:self.largePlayer intensity:lVal sharpness:sharpL];
+            [self drivePlayer:self.smallPlayer intensity:sVal sharpness:sharpS];
         }
     });
 }
