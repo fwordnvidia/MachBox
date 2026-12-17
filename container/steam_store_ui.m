@@ -10,8 +10,16 @@
 #import <CFNetwork/CFNetwork.h>
 #import <CoreImage/CoreImage.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
+#include <arpa/inet.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <netinet/in.h>
+#include <poll.h>
 #include <stdatomic.h>
 #include <stdlib.h>
+#include <string.h>
+#include <sys/socket.h>
+#include <unistd.h>
 
 @interface MCSteamStoreViewController ()
 
@@ -96,30 +104,219 @@ static dispatch_queue_t mc_steam_audio_queue(void) {
     return q;
 }
 
+static int mc_parse_loopback_proxy_url(const char *val, int *out_port, int *out_is_ipv6) {
+    if (!val || !val[0]) return 0;
+    const char *p = val;
+    while (*p == ' ' || *p == '\t') p++;
+    const char *scheme = strstr(p, "://");
+    if (scheme) p = scheme + 3;
+    const char *slash = strchr(p, '/');
+    size_t authority_len = slash ? (size_t)(slash - p) : strlen(p);
+    if (authority_len == 0 || authority_len >= 256) return 0;
+
+    char buf[256];
+    memcpy(buf, p, authority_len);
+    buf[authority_len] = '\0';
+
+    char *at = strrchr(buf, '@');
+    char *hp = at ? (at + 1) : buf;
+    char *host = hp;
+    char *port_str = NULL;
+    int is_ipv6 = 0;
+
+    if (hp[0] == '[') {
+        char *rb = strchr(hp, ']');
+        if (!rb) return 0;
+        *rb = '\0';
+        host = hp + 1;
+        is_ipv6 = 1;
+        if (rb[1] == ':') port_str = rb + 2;
+    } else {
+        char *last_colon = strrchr(hp, ':');
+        char *first_colon = strchr(hp, ':');
+        if (last_colon && first_colon == last_colon) {
+            *last_colon = '\0';
+            port_str = last_colon + 1;
+        } else if (first_colon && first_colon != last_colon) {
+            // Bare unbracketed IPv6 without port (e.g. ::1)
+            is_ipv6 = 1;
+        }
+    }
+
+    if (strcasecmp(host, "127.0.0.1") == 0) {
+        is_ipv6 = 0;
+    } else if (strcasecmp(host, "::1") == 0) {
+        is_ipv6 = 1;
+    } else if (strcasecmp(host, "localhost") == 0) {
+        is_ipv6 = 0;
+    } else {
+        return 0;
+    }
+
+    if (!port_str || !port_str[0]) return 0;
+    char *endp = NULL;
+    long port = strtol(port_str, &endp, 10);
+    if (!endp || *endp != '\0' || port <= 0 || port > 65535) return 0;
+
+    if (out_port) *out_port = (int)port;
+    if (out_is_ipv6) *out_is_ipv6 = is_ipv6;
+    return 1;
+}
+
+static int mc_loopback_port_is_listening(int port, int is_ipv6) {
+    if (port <= 0 || port > 65535) return 0;
+    int family = is_ipv6 ? AF_INET6 : AF_INET;
+    int fd = socket(family, SOCK_STREAM, 0);
+    if (fd < 0) return 0;
+
+    int one = 1;
+#ifdef SO_NOSIGPIPE
+    setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &one, sizeof(one));
+#endif
+    int flags = fcntl(fd, F_GETFL, 0);
+    if (flags >= 0) fcntl(fd, F_SETFL, flags | O_NONBLOCK);
+
+    int rc = -1;
+    if (is_ipv6) {
+        struct sockaddr_in6 addr6;
+        memset(&addr6, 0, sizeof(addr6));
+        addr6.sin6_family = AF_INET6;
+        addr6.sin6_port = htons((uint16_t)port);
+        addr6.sin6_addr = in6addr_loopback;
+        rc = connect(fd, (const struct sockaddr *)&addr6, sizeof(addr6));
+    } else {
+        struct sockaddr_in addr4;
+        memset(&addr4, 0, sizeof(addr4));
+        addr4.sin_family = AF_INET;
+        addr4.sin_port = htons((uint16_t)port);
+        addr4.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        rc = connect(fd, (const struct sockaddr *)&addr4, sizeof(addr4));
+    }
+
+    int ok = 0;
+    if (rc == 0) {
+        ok = 1;
+    } else if (errno == EINPROGRESS) {
+        struct pollfd pfd;
+        pfd.fd = fd;
+        pfd.events = POLLOUT;
+        pfd.revents = 0;
+        if (poll(&pfd, 1, 150) > 0 && (pfd.revents & POLLOUT)) {
+            int so_err = 0;
+            socklen_t slen = sizeof(so_err);
+            if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 && so_err == 0) {
+                ok = 1;
+            }
+        }
+    }
+    close(fd);
+    return ok;
+}
+
+void MCSanitizeDeadLoopbackProxyEnv(void) {
+    static const char *const kProxyVars[] = {
+        "HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY",
+        "http_proxy", "https_proxy", "all_proxy",
+    };
+    for (size_t i = 0; i < sizeof(kProxyVars) / sizeof(kProxyVars[0]); i++) {
+        const char *key = kProxyVars[i];
+        const char *val = getenv(key);
+        if (!val || !val[0]) continue;
+        int port = 0;
+        int is_ipv6 = 0;
+        if (mc_parse_loopback_proxy_url(val, &port, &is_ipv6) &&
+            !mc_loopback_port_is_listening(port, is_ipv6)) {
+            NSString *valCopy = [NSString stringWithUTF8String:val] ?: @"(non-utf8)";
+            unsetenv(key);
+            NSLog(@"[MCProxy] Cleared unreachable loopback %s=%@", key, valCopy);
+        }
+    }
+}
+
+void MCSanitizeWinePrefixProxyRegistry(NSString *prefixDir) {
+    MCSanitizeDeadLoopbackProxyEnv();
+    if (!prefixDir.length) return;
+
+    const char *httpProxy = getenv("HTTP_PROXY") ?: getenv("http_proxy");
+    const char *httpsProxy = getenv("HTTPS_PROXY") ?: getenv("https_proxy");
+    if ((httpProxy && httpProxy[0]) || (httpsProxy && httpsProxy[0])) {
+        return;
+    }
+
+    NSString *userRegPath = [prefixDir stringByAppendingPathComponent:@"user.reg"];
+    if (![NSFileManager.defaultManager fileExistsAtPath:userRegPath]) return;
+
+    NSError *readErr = nil;
+    NSString *regText = [NSString stringWithContentsOfFile:userRegPath
+                                                  encoding:NSUTF8StringEncoding
+                                                     error:&readErr];
+    if (!regText.length || readErr) return;
+    if (![regText containsString:@"\"ProxyEnable\"=dword:00000001"]) return;
+
+    NSString *updated = [regText stringByReplacingOccurrencesOfString:@"\"ProxyEnable\"=dword:00000001"
+                                                           withString:@"\"ProxyEnable\"=dword:00000000"];
+    NSError *writeErr = nil;
+    if ([updated writeToFile:userRegPath atomically:YES encoding:NSUTF8StringEncoding error:&writeErr]) {
+        NSLog(@"[MCProxy] Reset ProxyEnable=0 in %@", userRegPath);
+    }
+}
+
+static BOOL mc_proxy_target_is_usable(NSString *host, NSInteger port) {
+    if (![host isKindOfClass:NSString.class] || !host.length || port <= 0 || port > 65535) {
+        return NO;
+    }
+    NSString *candidate = [NSString stringWithFormat:@"http://%@:%ld", host, (long)port];
+    int parsedPort = 0;
+    int isIPv6 = 0;
+    if (mc_parse_loopback_proxy_url(candidate.UTF8String, &parsedPort, &isIPv6)) {
+        return mc_loopback_port_is_listening(parsedPort, isIPv6) ? YES : NO;
+    }
+    return YES;
+}
+
 static void mc_sync_system_proxy_env(void) {
-    const char *cur = getenv("HTTPS_PROXY");
-    if (cur && cur[0]) return;
+    static BOOL sManagedHttpsProxy = NO;
+    static BOOL sManagedHttpProxy = NO;
+
+    MCSanitizeDeadLoopbackProxyEnv();
+
     CFDictionaryRef cfSettings = CFNetworkCopySystemProxySettings();
     if (!cfSettings) return;
     NSDictionary *settings = (__bridge_transfer NSDictionary *)cfSettings;
+
     BOOL httpsOn = [settings[(__bridge NSString *)CFSTR("HTTPSEnable")] boolValue];
     NSString *httpsHost = settings[(__bridge NSString *)CFSTR("HTTPSProxy")];
     NSInteger httpsPort = [settings[(__bridge NSString *)CFSTR("HTTPSPort")] integerValue];
-    if (httpsOn && [httpsHost isKindOfClass:NSString.class] && httpsHost.length && httpsPort > 0) {
-        NSString *url = [NSString stringWithFormat:@"http://%@:%ld", httpsHost, (long)httpsPort];
-        setenv("HTTPS_PROXY", url.UTF8String, 0);
-        NSLog(@"MC Steam proxy env HTTPS_PROXY=%@:%ld", httpsHost, (long)httpsPort);
-    }
+
     BOOL httpOn = [settings[(__bridge NSString *)CFSTR("HTTPEnable")] boolValue];
     NSString *httpHost = settings[(__bridge NSString *)CFSTR("HTTPProxy")];
     NSInteger httpPort = [settings[(__bridge NSString *)CFSTR("HTTPPort")] integerValue];
-    if (httpOn && [httpHost isKindOfClass:NSString.class] && httpHost.length && httpPort > 0) {
+
+    BOOL httpsUsable = httpsOn && mc_proxy_target_is_usable(httpsHost, httpsPort);
+    BOOL httpUsable = httpOn && mc_proxy_target_is_usable(httpHost, httpPort);
+
+    if (httpsUsable) {
+        NSString *url = [NSString stringWithFormat:@"http://%@:%ld", httpsHost, (long)httpsPort];
+        setenv("HTTPS_PROXY", url.UTF8String, 1);
+        sManagedHttpsProxy = YES;
+        NSLog(@"MC Steam proxy env HTTPS_PROXY=%@:%ld", httpsHost, (long)httpsPort);
+    } else if (httpUsable) {
         NSString *url = [NSString stringWithFormat:@"http://%@:%ld", httpHost, (long)httpPort];
-        setenv("HTTP_PROXY", url.UTF8String, 0);
-        if (!getenv("HTTPS_PROXY")) {
-            setenv("HTTPS_PROXY", url.UTF8String, 0);
-            NSLog(@"MC Steam proxy env HTTPS_PROXY(via HTTP)=%@:%ld", httpHost, (long)httpPort);
-        }
+        setenv("HTTPS_PROXY", url.UTF8String, 1);
+        sManagedHttpsProxy = YES;
+        NSLog(@"MC Steam proxy env HTTPS_PROXY(via HTTP)=%@:%ld", httpHost, (long)httpPort);
+    } else if (sManagedHttpsProxy) {
+        unsetenv("HTTPS_PROXY");
+        sManagedHttpsProxy = NO;
+    }
+
+    if (httpUsable) {
+        NSString *url = [NSString stringWithFormat:@"http://%@:%ld", httpHost, (long)httpPort];
+        setenv("HTTP_PROXY", url.UTF8String, 1);
+        sManagedHttpProxy = YES;
+    } else if (sManagedHttpProxy) {
+        unsetenv("HTTP_PROXY");
+        sManagedHttpProxy = NO;
     }
 }
 

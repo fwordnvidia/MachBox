@@ -659,6 +659,122 @@ class RealDeviceFixesV040Test(unittest.TestCase):
         self.assertIn("_suppressedMultiTouch", abs_m)
         self.assertIn("_gestureGen", rel_m)
 
+    def test_dead_loopback_proxy_sanitization_before_wine_launch(self) -> None:
+        steam_h = _read("container/steam_store_ui.h")
+        steam_ui = _read("container/steam_store_ui.m")
+        main_m = _read("container/main.m")
+
+        self.assertIn("extern void MCSanitizeDeadLoopbackProxyEnv(void);", steam_h)
+        self.assertIn("extern void MCSanitizeWinePrefixProxyRegistry(NSString *prefixDir);", steam_h)
+        self.assertIn("mc_loopback_port_is_listening(", steam_ui)
+        self.assertIn("MCSanitizeDeadLoopbackProxyEnv();", steam_ui)
+        self.assertNotIn("const char *cur = getenv(\"HTTPS_PROXY\");\n    if (cur && cur[0]) return;", steam_ui)
+        self.assertIn("MCSanitizeWinePrefixProxyRegistry(prefixDir);", main_m)
+        idx_sanitize = main_m.index("MCSanitizeWinePrefixProxyRegistry(prefixDir);")
+        idx_launch = main_m.index("int32_t rc = launchFn(&cfg, outErr, outErrLen);")
+        self.assertLess(idx_sanitize, idx_launch)
+
+        # Extract the pure Foundation+POSIX functions from container/steam_store_ui.m
+        # and run a real compiled host harness with live & closed loopback TCP sockets.
+        start_marker = "static int mc_parse_loopback_proxy_url("
+        end_marker = "static void mc_sync_system_proxy_env(void)"
+        self.assertIn(start_marker, steam_ui)
+        self.assertIn(end_marker, steam_ui)
+        slice_objc = steam_ui[steam_ui.index(start_marker):steam_ui.index(end_marker)]
+
+        import socket
+        import tempfile
+
+        sock_live = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock_live.bind(("127.0.0.1", 0))
+        sock_live.listen(4)
+        live_port = sock_live.getsockname()[1]
+
+        sock_closed = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        sock_closed.bind(("127.0.0.1", 0))
+        closed_port = sock_closed.getsockname()[1]
+        sock_closed.close()
+
+        try:
+            with tempfile.TemporaryDirectory() as tmp:
+                prefix_dir = os.path.join(tmp, "wineprefix")
+                os.makedirs(prefix_dir, exist_ok=True)
+                user_reg = os.path.join(prefix_dir, "user.reg")
+                with open(user_reg, "w", encoding="utf-8") as f:
+                    f.write(
+                        "[Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\Internet Settings] 1776969665\n"
+                        "\"ProxyEnable\"=dword:00000001\n"
+                        "\"ProxyServer\"=\"127.0.0.1:1082\"\n"
+                    )
+
+                harness_m = os.path.join(tmp, "proxy_harness.m")
+                out_bin = os.path.join(tmp, "proxy_harness")
+                with open(harness_m, "w", encoding="utf-8") as f:
+                    f.write(
+                        "#import <Foundation/Foundation.h>\n"
+                        "#include <arpa/inet.h>\n"
+                        "#include <assert.h>\n"
+                        "#include <errno.h>\n"
+                        "#include <fcntl.h>\n"
+                        "#include <netinet/in.h>\n"
+                        "#include <poll.h>\n"
+                        "#include <stdio.h>\n"
+                        "#include <stdlib.h>\n"
+                        "#include <string.h>\n"
+                        "#include <sys/socket.h>\n"
+                        "#include <unistd.h>\n\n"
+                        + slice_objc
+                        + "\n"
+                        "int main(int argc, const char **argv) {\n"
+                        "    @autoreleasepool {\n"
+                        "        assert(argc == 4);\n"
+                        "        int deadPort = atoi(argv[1]);\n"
+                        "        int livePort = atoi(argv[2]);\n"
+                        "        NSString *prefixDir = [NSString stringWithUTF8String:argv[3]];\n\n"
+                        "        char deadUrl[64], liveUrl[64];\n"
+                        "        snprintf(deadUrl, sizeof(deadUrl), \"http://127.0.0.1:%d\", deadPort);\n"
+                        "        snprintf(liveUrl, sizeof(liveUrl), \"http://127.0.0.1:%d\", livePort);\n\n"
+                        "        setenv(\"HTTP_PROXY\", deadUrl, 1);\n"
+                        "        setenv(\"HTTPS_PROXY\", liveUrl, 1);\n"
+                        "        setenv(\"ALL_PROXY\", \"socks5://localhost:1\", 1);\n"
+                        "        setenv(\"http_proxy\", \"http://192.168.1.2:8080\", 1);\n"
+                        "        MCSanitizeDeadLoopbackProxyEnv();\n"
+                        "        assert(getenv(\"HTTP_PROXY\") == NULL);\n"
+                        "        assert(strcmp(getenv(\"HTTPS_PROXY\"), liveUrl) == 0);\n"
+                        "        assert(getenv(\"ALL_PROXY\") == NULL);\n"
+                        "        assert(strcmp(getenv(\"http_proxy\"), \"http://192.168.1.2:8080\") == 0);\n"
+                        "        assert(!mc_proxy_target_is_usable(@\"127.0.0.1\", deadPort));\n"
+                        "        assert(mc_proxy_target_is_usable(@\"127.0.0.1\", livePort));\n"
+                        "        assert(mc_proxy_target_is_usable(@\"192.168.1.2\", 8080));\n\n"
+                        "        unsetenv(\"HTTPS_PROXY\");\n"
+                        "        unsetenv(\"http_proxy\");\n"
+                        "        setenv(\"HTTPS_PROXY\", deadUrl, 1);\n"
+                        "        MCSanitizeWinePrefixProxyRegistry(prefixDir);\n"
+                        "        assert(getenv(\"HTTPS_PROXY\") == NULL);\n"
+                        "        NSString *reg = [NSString stringWithContentsOfFile:[prefixDir stringByAppendingPathComponent:@\"user.reg\"] encoding:NSUTF8StringEncoding error:nil];\n"
+                        "        assert([reg containsString:@\"\\\"ProxyEnable\\\"=dword:00000000\"]);\n"
+                        "        printf(\"host_proxy_sanitize_tests=OK\\n\");\n"
+                        "    }\n"
+                        "    return 0;\n"
+                        "}\n"
+                    )
+                res = subprocess.run(
+                    ["clang", "-fobjc-arc", "-Wall", "-Wextra", "-Werror", harness_m, "-framework", "Foundation", "-o", out_bin],
+                    cwd=ROOT,
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(res.returncode, 0, f"clang failed:\n{res.stderr}\n{res.stdout}")
+                run_res = subprocess.run(
+                    [out_bin, str(closed_port), str(live_port), prefix_dir],
+                    capture_output=True,
+                    text=True,
+                )
+                self.assertEqual(run_res.returncode, 0, f"harness failed:\n{run_res.stderr}\n{run_res.stdout}")
+                self.assertIn("host_proxy_sanitize_tests=OK", run_res.stdout)
+        finally:
+            sock_live.close()
+
 
 if __name__ == "__main__":
     unittest.main()

@@ -4414,6 +4414,7 @@ static int32_t MCExecuteMadeiraLaunchWithCurrentTicket(const MCPreflightMemorySt
         }
     }
     cfg.shift_jis_locale = useShiftJIS ? true : false;
+    MCSanitizeWinePrefixProxyRegistry(prefixDir);
 
     int32_t rc = launchFn(&cfg, outErr, outErrLen);
     if (rc == MACHBOX_MADEIRA_OK) {
