@@ -1215,15 +1215,23 @@ impl SteamBackend for LiveSteamCmBackend {
                 Ok((_, key)) => Ok(key),
                 Err(first_err) if first_err.to_string().contains("eresult=15") => {
                     if self.request_free_license(app_id).await.unwrap_or(false) {
-                        let pkt2 = self
-                            .rpc_packet(
-                                EMSG_CLIENT_GET_DEPOT_KEY,
-                                EMSG_CLIENT_GET_DEPOT_KEY_RESP,
-                                encode_get_depot_key_req(app_id, depot_id),
-                            )
-                            .await?;
-                        let (_, key) = decode_get_depot_key_resp(&pkt2.body)?;
-                        return Ok(key);
+                        for attempt in 0..2 {
+                            if attempt > 0 {
+                                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                            }
+                            let pkt2 = self
+                                .rpc_packet(
+                                    EMSG_CLIENT_GET_DEPOT_KEY,
+                                    EMSG_CLIENT_GET_DEPOT_KEY_RESP,
+                                    encode_get_depot_key_req(app_id, depot_id),
+                                )
+                                .await?;
+                            match decode_get_depot_key_resp(&pkt2.body) {
+                                Ok((_, key)) => return Ok(key),
+                                Err(e2) if attempt == 0 && e2.to_string().contains("eresult=15") => continue,
+                                Err(e2) => return Err(e2),
+                            }
+                        }
                     }
                     Err(first_err)
                 }
@@ -1387,9 +1395,6 @@ impl SteamBackend for LiveSteamCmBackend {
                     return Ok(false);
                 }
             }
-            if let Ok(mut guard) = self.claimed_free_apps.lock() {
-                guard.insert(app_id);
-            }
             let pkt = self
                 .rpc_packet(
                     EMSG_CLIENT_REQUEST_FREE_LICENSE,
@@ -1398,9 +1403,17 @@ impl SteamBackend for LiveSteamCmBackend {
                 )
                 .await?;
             let resp = decode_request_free_license_resp(&pkt.body)?;
-            Ok(resp.eresult == 1
+            let granted = resp.eresult == 1
                 || !resp.granted_packageids.is_empty()
-                || !resp.granted_appids.is_empty())
+                || !resp.granted_appids.is_empty();
+            if granted {
+                if let Ok(mut guard) = self.claimed_free_apps.lock() {
+                    guard.insert(app_id);
+                }
+                // Give Valve CM brief time to propagate the newly granted license before depot retry.
+                tokio::time::sleep(std::time::Duration::from_millis(250)).await;
+            }
+            Ok(granted)
         })
     }
 

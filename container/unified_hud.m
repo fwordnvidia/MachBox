@@ -1712,8 +1712,8 @@ typedef NS_ENUM(NSInteger, MCPerfOverlayMode) {
     x86GfxLbl.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
     x86GfxLbl.textColor = [UIColor colorWithWhite:0.86 alpha:1.0];
     x86GfxLbl.numberOfLines = 0;
-    x86GfxLbl.text = MCLoc(@"DXMT / Wine 渲染管线 · Win32 客户区触控对齐已启用",
-                           @"DXMT / Wine rendering pipeline · Win32 client-rect touch alignment active");
+    x86GfxLbl.text = MCLoc(@"DXMT / Wine 渲染管线 · Win32 客户区触控对齐已启用 · Auto HDR 仅 ARM/BB 原生管线支持",
+                           @"DXMT / Wine pipeline · Win32 client-rect touch aligned · Auto HDR is ARM/BB native only");
     [x86Gfx addSubview:x86GfxLbl];
     [NSLayoutConstraint activateConstraints:@[
         [x86GfxLbl.topAnchor constraintEqualToAnchor:x86Gfx.topAnchor constant:8],
