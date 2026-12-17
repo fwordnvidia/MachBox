@@ -2181,11 +2181,15 @@ typedef NS_ENUM(NSInteger, MCPerfOverlayMode) {
     }
     self.hudHotkeySeg.selectedSegmentIndex = hkIdx;
 
-    static NSString *const hapModeKeys[] = {@"auto", @"rumble", @"audio_assist", @"off"};
     NSString *curHap = ([ud stringForKey:@"MCHapticsMode"] ?: @"auto").lowercaseString;
     NSInteger hapIdx = 0;
-    for (NSInteger i = 0; i < 4; i++) {
-        if ([hapModeKeys[(NSUInteger)i] isEqualToString:curHap]) { hapIdx = i; break; }
+    if ([curHap isEqualToString:@"native"] || [curHap isEqualToString:@"native_only"] ||
+        [curHap isEqualToString:@"rumble"] || [curHap isEqualToString:@"rumble_only"]) {
+        hapIdx = 1;
+    } else if ([curHap isEqualToString:@"audio"] || [curHap isEqualToString:@"audio_assist"]) {
+        hapIdx = 2;
+    } else if ([curHap isEqualToString:@"off"] || [curHap isEqualToString:@"0"] || [curHap isEqualToString:@"false"]) {
+        hapIdx = 3;
     }
     self.hapticsModeSeg.selectedSegmentIndex = hapIdx;
 
@@ -2612,7 +2616,7 @@ typedef NS_ENUM(NSInteger, MCPerfOverlayMode) {
 }
 
 - (void)onHapticsModeSegChanged:(UISegmentedControl *)seg {
-    static NSString *const keys[] = {@"auto", @"rumble", @"audio_assist", @"off"};
+    static NSString *const keys[] = {@"auto", @"native", @"audio", @"off"};
     NSInteger idx = MAX(0, MIN(3, seg.selectedSegmentIndex));
     [NSUserDefaults.standardUserDefaults setObject:keys[(NSUInteger)idx] forKey:@"MCHapticsMode"];
     [NSUserDefaults.standardUserDefaults synchronize];

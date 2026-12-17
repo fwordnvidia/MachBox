@@ -429,6 +429,38 @@ class GamepadAndHudConsolidationTest(unittest.TestCase):
         self.assertIn("madeira_runtime_payload", doc_py)
         self.assertIn("host_signed_copy", shim_m)
 
+    def test_unified_hud_hdr_haptics_canonical_and_kbd_capsule_avoidance(self) -> None:
+        hud_m = _read("container/unified_hud.m")
+        hap_m = _read("shim/overrides/AppKit_HapticsEngine.m")
+        gp_m = _read("container/gamepad_bus.m")
+        ui_m = _read("container/ui_components.m")
+
+        # 3-mode HDR hot-syncs defaults + ShimSetGraphicsControls + ShimEnhancerReloadSettings + MCThermalGuard
+        hdr_idx = hud_m.index("- (void)onHdrModeSegChanged:(UISegmentedControl *)seg")
+        hdr_fn = hud_m[hdr_idx : hdr_idx + 700]
+        for key in ('@"off"', '@"nhdr"', '@"pumbo"', '@"bt2446a"', '@"MCAutoHDRMode"'):
+            self.assertIn(key, hdr_fn)
+        self.assertIn("ShimSetGraphicsControls(-1, (int)idx, -1, -1);", hdr_fn)
+        self.assertIn("ShimEnhancerReloadSettings();", hdr_fn)
+        self.assertIn("[MCThermalGuard.shared syncControlBlockNow];", hdr_fn)
+
+        # Canonical MCHapticsMode across HUD, Settings, GamepadBus, and AppKit_HapticsEngine
+        self.assertIn('@"auto", @"native", @"audio", @"off"', hud_m)
+        self.assertIn('@"auto", @"native", @"audio", @"off"', ui_m)
+        self.assertNotIn('keys[] = {@"auto", @"rumble", @"audio_assist", @"off"}', hud_m)
+        hap_fn_idx = hud_m.index("- (void)onHapticsModeSegChanged:(UISegmentedControl *)seg")
+        hap_fn = hud_m[hap_fn_idx : hap_fn_idx + 500]
+        self.assertIn("[[MCGamepadBus shared] reloadRumbleSettings];", hap_fn)
+        self.assertIn("ShimHapticsReloadSettings();", hap_fn)
+        self.assertIn("[MCThermalGuard.shared syncControlBlockNow];", hap_fn)
+        self.assertIn("machbox_madeira_set_rumble_enabled", gp_m)
+        self.assertIn('[s isEqualToString:@"native"] || [s isEqualToString:@"native_only"]', hap_m)
+        self.assertIn('[s isEqualToString:@"rumble"]', hap_m)
+
+        # Floating built-in keyboard capsule avoidance wired across all 3 entry points
+        self.assertIn("- (void)positionBuiltinKeyboardAvoidingCapsule", hud_m)
+        self.assertGreaterEqual(hud_m.count("[self positionBuiltinKeyboardAvoidingCapsule];"), 3)
+
 
 if __name__ == "__main__":
     unittest.main()

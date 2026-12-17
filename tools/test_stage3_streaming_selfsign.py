@@ -3,6 +3,7 @@ import re
 import shutil
 import subprocess
 import tempfile
+import time
 import unittest
 from pathlib import Path
 
@@ -73,6 +74,7 @@ class Stage3StreamingSelfSignTests(unittest.TestCase):
                     check=True,
                 )
 
+                t0 = time.monotonic()
                 res = subprocess.run(
                     [
                         "/usr/bin/time", "-l",
@@ -83,15 +85,19 @@ class Stage3StreamingSelfSignTests(unittest.TestCase):
                     capture_output=True,
                     text=True,
                 )
+                elapsed_s = time.monotonic() - t0
                 timing_text = res.stdout + "\n" + res.stderr
                 rss_m = re.search(r"^\s*(\d+)\s+maximum resident set size", timing_text, re.M)
                 foot_m = re.search(r"^\s*(\d+)\s+peak memory footprint", timing_text, re.M)
                 self.assertIsNotNone(rss_m, f"Missing max RSS in /usr/bin/time -l output:\n{timing_text}")
                 rss_bytes = int(rss_m.group(1))
                 foot_bytes = int(foot_m.group(1)) if foot_m else 0
+                new_inode = tmp_copy.stat().st_ino
                 print(
                     f"[STAGE3_STREAM_SIGN] file_mb={tmp_copy.stat().st_size / (1024*1024):.1f} "
-                    f"max_rss_mb={rss_bytes / (1024*1024):.2f} peak_footprint_mb={foot_bytes / (1024*1024):.2f}"
+                    f"elapsed_s={elapsed_s:.3f} "
+                    f"max_rss_mb={rss_bytes / (1024*1024):.2f} peak_footprint_mb={foot_bytes / (1024*1024):.2f} "
+                    f"old_inode={old_inode} new_inode={new_inode}"
                 )
                 self.assertLess(
                     rss_bytes,
@@ -101,11 +107,10 @@ class Stage3StreamingSelfSignTests(unittest.TestCase):
                 if foot_bytes > 0:
                     self.assertLess(
                         foot_bytes,
-                        16 * 1024 * 1024,
-                        f"Expected streaming selfsign peak memory footprint < 16 MiB, got {foot_bytes} bytes",
+                        8 * 1024 * 1024,
+                        f"Expected streaming selfsign peak memory footprint < 8 MiB, got {foot_bytes} bytes",
                     )
 
-                new_inode = tmp_copy.stat().st_ino
                 self.assertNotEqual(old_inode, new_inode, "Expected atomic new inode after streaming resign")
 
                 subprocess.run(["codesign", "-vvv", "--strict", str(tmp_copy)], check=True, capture_output=True)

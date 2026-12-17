@@ -45,7 +45,8 @@ static ShimHapticsMode ShimReadHapticsModePref(void) {
         s = ud ? [ud lowercaseString] : defMode;
     }
     if ([s isEqualToString:@"off"] || [s isEqualToString:@"0"] || [s isEqualToString:@"false"]) return SHIM_HAPTICS_OFF;
-    if ([s isEqualToString:@"native"] || [s isEqualToString:@"native_only"]) return SHIM_HAPTICS_NATIVE_ONLY;
+    if ([s isEqualToString:@"native"] || [s isEqualToString:@"native_only"] ||
+        [s isEqualToString:@"rumble"] || [s isEqualToString:@"rumble_only"]) return SHIM_HAPTICS_NATIVE_ONLY;
     if ([s isEqualToString:@"audio"] || [s isEqualToString:@"audio_assist"]) return SHIM_HAPTICS_AUDIO_ASSIST;
     return SHIM_HAPTICS_AUTO;
 }
