@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later WITH MachBox-Linking-Runtime-Exception
 #import "controller_haptics.h"
+#import "controller_haptics_core.h"
 #import "mc_i18n.h"
 
 #import <UIKit/UIKit.h>
@@ -30,11 +31,55 @@ static inline float mc_clamp01(float v) {
     return (v >= 1.0f) ? 1.0f : v;
 }
 
-static inline uint64_t mc_now_ms(void) {
-    struct timespec ts = {0};
-    clock_gettime(CLOCK_UPTIME_RAW, &ts);
-    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+static _Atomic uint64_t g_hp_pcm_calls = 0;
+static _Atomic uint64_t g_hp_pcm_dwell_ns = 0;
+static _Atomic uint64_t g_hp_pcm_dwell_max_ns = 0;
+static _Atomic uint64_t g_hp_burst_calls = 0;
+static _Atomic uint64_t g_hp_burst_alloc_players = 0;
+static _Atomic uint64_t g_hp_last_perf_log_ms = 0;
+
+static inline uint64_t mc_now_ns(void) { return mc_haptics_now_ns(); }
+static inline uint64_t mc_now_ms(void) { return mc_haptics_now_ms(); }
+
+static MCHapticsLockFreeAudioState g_hc_lf_audio;
+static dispatch_queue_t g_hc_wake_queue = nil;
+static __unsafe_unretained MCControllerHaptics *g_hc_wake_inst = nil;
+
+static inline void mc_atomic_max_u64(_Atomic uint64_t *slot, uint64_t val) {
+    uint64_t cur = atomic_load_explicit(slot, memory_order_relaxed);
+    while (val > cur && !atomic_compare_exchange_weak_explicit(slot, &cur, val, memory_order_relaxed, memory_order_relaxed)) {
+    }
 }
+
+static void mc_maybe_log_haptics_perf(uint64_t nowMs) {
+    uint64_t last = atomic_load_explicit(&g_hp_last_perf_log_ms, memory_order_relaxed);
+    if (last == 0) {
+        atomic_compare_exchange_strong_explicit(&g_hp_last_perf_log_ms, &last, nowMs, memory_order_relaxed, memory_order_relaxed);
+        return;
+    }
+    if (nowMs < last + 5000ULL) return;
+    if (!atomic_compare_exchange_strong_explicit(&g_hp_last_perf_log_ms, &last, nowMs, memory_order_acq_rel, memory_order_relaxed)) {
+        return;
+    }
+    uint64_t pcmCalls = atomic_exchange_explicit(&g_hp_pcm_calls, 0, memory_order_relaxed);
+    uint64_t pcmNs = atomic_exchange_explicit(&g_hp_pcm_dwell_ns, 0, memory_order_relaxed);
+    uint64_t pcmMaxNs = atomic_exchange_explicit(&g_hp_pcm_dwell_max_ns, 0, memory_order_relaxed);
+    uint64_t bursts = atomic_exchange_explicit(&g_hp_burst_calls, 0, memory_order_relaxed);
+    uint64_t allocs = atomic_exchange_explicit(&g_hp_burst_alloc_players, 0, memory_order_relaxed);
+    if (pcmCalls > 0 || bursts > 0) {
+        double dtS = (double)(nowMs - last) / 1000.0;
+        double avgUs = pcmCalls ? ((double)pcmNs / 1000.0) / (double)pcmCalls : 0.0;
+        double maxUs = (double)pcmMaxNs / 1000.0;
+        fprintf(stderr, "[MCControllerHaptics] perf (%.1fs): pcm_calls=%llu (%.1f/s, avg=%.2fus, max=%.2fus), bursts=%llu (%.1f/s), createPlayer=%llu\n",
+                dtS,
+                (unsigned long long)pcmCalls, dtS > 0.0 ? pcmCalls / dtS : 0.0, avgUs, maxUs,
+                (unsigned long long)bursts, dtS > 0.0 ? bursts / dtS : 0.0,
+                (unsigned long long)allocs);
+        fflush(stderr);
+    }
+}
+
+static void mc_haptics_wake_worker(void);
 
 static BOOL mc_string_is_joycon_left_loc(NSString *loc) {
     NSString *low = loc.lowercaseString;
@@ -139,7 +184,24 @@ static NSInteger mc_controller_joycon_side(GCController *gc) {
 
 @property (nonatomic, assign) BOOL ns2Active;
 @property (nonatomic, assign) NSUInteger loggedProbeCount;
+@property (nonatomic, strong) NSMutableArray<id> *leftBurstPool;
+@property (nonatomic, strong) NSMutableArray<id> *rightBurstPool;
 @end
+
+static NSMutableArray<id> *mc_make_empty_burst_pool(void) {
+    NSMutableArray<id> *arr = [NSMutableArray arrayWithCapacity:MC_HAPTICS_TIER_COUNT * 2];
+    for (int i = 0; i < MC_HAPTICS_TIER_COUNT * 2; ++i) {
+        [arr addObject:NSNull.null];
+    }
+    return arr;
+}
+
+static void mc_clear_burst_pool(NSMutableArray<id> *pool) {
+    if (!pool) return;
+    for (NSUInteger i = 0; i < pool.count; ++i) {
+        pool[i] = NSNull.null;
+    }
+}
 
 @implementation MCControllerHaptics
 
@@ -147,9 +209,20 @@ static NSInteger mc_controller_joycon_side(GCController *gc) {
     static MCControllerHaptics *s_inst = nil;
     static dispatch_once_t onceToken;
     dispatch_once(&onceToken, ^{
+        mc_haptics_lf_init(&g_hc_lf_audio);
         s_inst = [[MCControllerHaptics alloc] init];
+        g_hc_wake_inst = s_inst;
     });
     return s_inst;
+}
+
+static void mc_haptics_wake_worker(void) {
+    dispatch_queue_t q = g_hc_wake_queue;
+    MCControllerHaptics *inst = g_hc_wake_inst;
+    if (!q || !inst) return;
+    dispatch_async(q, ^{
+        [inst ensureCoalesceTimerRunningLocked];
+    });
 }
 
 - (instancetype)init {
@@ -161,7 +234,10 @@ static NSInteger mc_controller_joycon_side(GCController *gc) {
         _lowEma = 0.015f;
         _highEma = 0.012f;
         _hapticQueue = dispatch_queue_create("com.machbox.controller.haptics",
-            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_UTILITY, 0));
+        g_hc_wake_queue = _hapticQueue;
+        _leftBurstPool = mc_make_empty_burst_pool();
+        _rightBurstPool = mc_make_empty_burst_pool();
         _hardwareSummaryText = MCLoc(@"未连接震动手柄", @"No Haptic Controller");
         [self reloadPreferences];
 
@@ -199,6 +275,14 @@ static NSInteger mc_controller_joycon_side(GCController *gc) {
     if (mode < MCHapticsRouteModeAuto || mode > MCHapticsRouteModeOff) mode = MCHapticsRouteModeAuto;
     pthread_mutex_lock(&_lock);
     _mode = mode;
+    int32_t audioOn = (mode == MCHapticsRouteModeAuto || mode == MCHapticsRouteModeAudio) ? 1 : 0;
+    atomic_store_explicit(&g_hc_lf_audio.audio_enabled, audioOn, memory_order_release);
+    if (!audioOn) {
+        atomic_store_explicit(&g_hc_lf_audio.low_q16, 0, memory_order_release);
+        atomic_store_explicit(&g_hc_lf_audio.high_q16, 0, memory_order_release);
+        _audioLowPeak = 0.0f;
+        _audioHighPeak = 0.0f;
+    }
     if (mode == MCHapticsRouteModeOff) {
         _peakHoldLarge = 0.0f;
         _peakHoldSmall = 0.0f;
@@ -315,11 +399,13 @@ static NSInteger mc_controller_joycon_side(GCController *gc) {
                 if (ss.rightEngine == weakEng) {
                     ss.rightEngineStarted = NO;
                     ss.rightPlayerPlaying = NO;
+                    mc_clear_burst_pool(ss.rightBurstPool);
                 }
             } else {
                 if (ss.leftEngine == weakEng) {
                     ss.leftEngineStarted = NO;
                     ss.leftPlayerPlaying = NO;
+                    mc_clear_burst_pool(ss.leftBurstPool);
                 }
             }
         });
@@ -333,12 +419,14 @@ static NSInteger mc_controller_joycon_side(GCController *gc) {
                     ss.rightEngineStarted = NO;
                     ss.rightPlayerPlaying = NO;
                     ss.rightPlayer = nil;
+                    mc_clear_burst_pool(ss.rightBurstPool);
                 }
             } else {
                 if (ss.leftEngine == weakEng) {
                     ss.leftEngineStarted = NO;
                     ss.leftPlayerPlaying = NO;
                     ss.leftPlayer = nil;
+                    mc_clear_burst_pool(ss.leftBurstPool);
                 }
             }
         });
@@ -351,6 +439,8 @@ static NSInteger mc_controller_joycon_side(GCController *gc) {
     [self.rightPlayer stopAtTime:CHHapticTimeImmediate error:nil];
     self.leftPlayer = nil;
     self.rightPlayer = nil;
+    mc_clear_burst_pool(self.leftBurstPool);
+    mc_clear_burst_pool(self.rightBurstPool);
     self.leftPlayerPlaying = NO;
     self.rightPlayerPlaying = NO;
     [self.leftEngine stopWithCompletionHandler:nil];
@@ -592,7 +682,7 @@ static NSInteger mc_controller_joycon_side(GCController *gc) {
                       lastBurstMs:(uint64_t *)lastBurstMs
                         sharpEdge:(BOOL)sharpEdge {
     if (!eng || intensity <= 0.01f) return YES;
-    if (!sharpEdge && *lastBurstMs != 0 && nowMs < *lastBurstMs + 45ULL) {
+    if (!sharpEdge && *lastBurstMs != 0 && nowMs < *lastBurstMs + 50ULL) {
         return YES;
     }
     const char *sideTag = isRight ? "R" : "L";
@@ -611,35 +701,60 @@ static NSInteger mc_controller_joycon_side(GCController *gc) {
         }
         *startedFlag = YES;
     }
-    CHHapticEventParameter *pInt = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:mc_clamp01(intensity)];
-    CHHapticEventParameter *pShp = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:mc_clamp01(sharpness)];
-    CHHapticEvent *ev = [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous
-                                                      parameters:@[pInt, pShp]
-                                                    relativeTime:0.0
-                                                        duration:fmax(0.06, duration)];
-    NSError *patErr = nil;
-    CHHapticPattern *pat = [[CHHapticPattern alloc] initWithEvents:@[ev] parameters:@[] error:&patErr];
-    if (!pat || patErr) {
-        if (_burstErrorLogged < 16) {
-            _burstErrorLogged++;
-            fprintf(stderr, "[MCControllerHaptics] initWithEvents error side=%s loc=%s err=%s\n",
-                    sideTag, locTag, patErr ? patErr.localizedDescription.UTF8String : "nil");
-            fflush(stderr);
-        }
-        return NO;
-    }
+    atomic_fetch_add_explicit(&g_hp_burst_calls, 1, memory_order_relaxed);
     NSError *playErr = nil;
-    id<CHHapticPatternPlayer> player = [eng createPlayerWithPattern:pat error:&playErr];
-    if (!player || playErr) {
-        if (_burstErrorLogged < 16) {
-            _burstErrorLogged++;
-            fprintf(stderr, "[MCControllerHaptics] createPlayerWithPattern side=%s loc=%s err=%s\n",
-                    sideTag, locTag, playErr ? playErr.localizedDescription.UTF8String : "nil");
-            fflush(stderr);
+    id<CHHapticPatternPlayer> player = nil;
+    NSMutableArray<id> *pool = isRight ? self.rightBurstPool : self.leftBurstPool;
+    const BOOL canUsePool = (pool != nil && duration <= 0.12);
+    NSUInteger poolIdx = 0;
+    float effIntensity = mc_clamp01(intensity);
+    if (canUsePool) {
+        const int tier = mc_haptics_quantize_tier(effIntensity);
+        const int sharpBucket = (sharpness > 0.45f) ? 1 : 0;
+        poolIdx = (NSUInteger)(sharpBucket * MC_HAPTICS_TIER_COUNT + tier);
+        effIntensity = kMCHapticsTierIntensities[tier];
+        id cached = pool[poolIdx];
+        if (cached && cached != NSNull.null) {
+            player = cached;
         }
-        return NO;
+    }
+    if (!player) {
+        CHHapticEventParameter *pInt = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:effIntensity];
+        CHHapticEventParameter *pShp = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:mc_clamp01(sharpness)];
+        CHHapticEvent *ev = [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous
+                                                          parameters:@[pInt, pShp]
+                                                        relativeTime:0.0
+                                                            duration:canUsePool ? 0.095 : fmax(0.06, duration)];
+        NSError *patErr = nil;
+        CHHapticPattern *pat = [[CHHapticPattern alloc] initWithEvents:@[ev] parameters:@[] error:&patErr];
+        if (!pat || patErr) {
+            if (_burstErrorLogged < 16) {
+                _burstErrorLogged++;
+                fprintf(stderr, "[MCControllerHaptics] initWithEvents error side=%s loc=%s err=%s\n",
+                        sideTag, locTag, patErr ? patErr.localizedDescription.UTF8String : "nil");
+                fflush(stderr);
+            }
+            return NO;
+        }
+        atomic_fetch_add_explicit(&g_hp_burst_alloc_players, 1, memory_order_relaxed);
+        player = [eng createPlayerWithPattern:pat error:&playErr];
+        if (!player || playErr) {
+            if (_burstErrorLogged < 16) {
+                _burstErrorLogged++;
+                fprintf(stderr, "[MCControllerHaptics] createPlayerWithPattern side=%s loc=%s err=%s\n",
+                        sideTag, locTag, playErr ? playErr.localizedDescription.UTF8String : "nil");
+                fflush(stderr);
+            }
+            return NO;
+        }
+        if (canUsePool) {
+            pool[poolIdx] = player;
+        }
     }
     if (![player startAtTime:CHHapticTimeImmediate error:&playErr] || playErr) {
+        if (canUsePool) {
+            pool[poolIdx] = NSNull.null;
+        }
         if (_burstErrorLogged < 16) {
             _burstErrorLogged++;
             fprintf(stderr, "[MCControllerHaptics] startAtTime side=%s loc=%s err=%s\n",
@@ -652,7 +767,7 @@ static NSInteger mc_controller_joycon_side(GCController *gc) {
     if (_burstSuccessLogged < 12) {
         _burstSuccessLogged++;
         fprintf(stderr, "[MCControllerHaptics] burst OK side=%s loc=%s intensity=%.2f sharp=%.2f dur=%.2fs startError=nil playError=nil\n",
-                sideTag, locTag, intensity, sharpness, duration);
+                sideTag, locTag, effIntensity, sharpness, canUsePool ? 0.095 : duration);
         fflush(stderr);
     }
     return YES;
@@ -788,13 +903,14 @@ static inline float mc_map_intensity(float raw, BOOL isAlps, float strengthScale
     if (self.timerRunning) return;
     if (!self.coalesceTimer) {
         dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self.hapticQueue);
-        dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 0), 16ULL * NSEC_PER_MSEC, 2ULL * NSEC_PER_MSEC);
+        dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 0), 50ULL * NSEC_PER_MSEC, 5ULL * NSEC_PER_MSEC);
         __weak typeof(self) weakSelf = self;
         dispatch_source_set_event_handler(t, ^{
             [weakSelf flushCoalescedTick];
         });
         self.coalesceTimer = t;
     }
+    atomic_store_explicit(&g_hc_lf_audio.worker_armed, 1, memory_order_release);
     self.timerRunning = YES;
     dispatch_resume(self.coalesceTimer);
 }
@@ -816,15 +932,24 @@ static inline float mc_map_intensity(float raw, BOOL isAlps, float strengthScale
         _peakHoldSmall = 0.0f;
         _lastSentLarge = 0.0f;
         _lastSentSmall = 0.0f;
+        _audioLowPeak = 0.0f;
+        _audioHighPeak = 0.0f;
         shouldSuspend = YES;
         pthread_mutex_unlock(&_lock);
         [self stopAllOutputsLocked];
+        atomic_store_explicit(&g_hc_lf_audio.worker_armed, 0, memory_order_release);
         if (self.coalesceTimer && self.timerRunning) {
             dispatch_suspend(self.coalesceTimer);
             self.timerRunning = NO;
         }
         return;
     }
+
+    // Drain lock-free audio peaks written by pure-C audio callback thread
+    float lfLow = 0.0f, lfHigh = 0.0f;
+    mc_haptics_lf_consume_peaks(&g_hc_lf_audio, nowMs, &lfLow, &lfHigh);
+    if (lfLow > _audioLowPeak) { _audioLowPeak = lfLow; _audioLowMs = nowMs; }
+    if (lfHigh > _audioHighPeak) { _audioHighPeak = lfHigh; _audioHighMs = nowMs; }
 
     // Expire stale audio peaks cleanly (short crisp envelopes ~75ms)
     if (nowMs > _audioLowMs + 75ULL) _audioLowPeak = 0.0f;
@@ -952,9 +1077,17 @@ static inline float mc_map_intensity(float raw, BOOL isAlps, float strengthScale
     }
 
     if (shouldSuspend && self.coalesceTimer && self.timerRunning) {
-        dispatch_suspend(self.coalesceTimer);
-        self.timerRunning = NO;
+        atomic_store_explicit(&g_hc_lf_audio.worker_armed, 0, memory_order_release);
+        atomic_thread_fence(memory_order_seq_cst);
+        if (atomic_load_explicit(&g_hc_lf_audio.low_q16, memory_order_acquire) == 0 &&
+            atomic_load_explicit(&g_hc_lf_audio.high_q16, memory_order_acquire) == 0) {
+            dispatch_suspend(self.coalesceTimer);
+            self.timerRunning = NO;
+        } else {
+            atomic_store_explicit(&g_hc_lf_audio.worker_armed, 1, memory_order_release);
+        }
     }
+    mc_maybe_log_haptics_perf(nowMs);
 }
 
 #pragma mark - Input Submissions
@@ -1000,132 +1133,24 @@ static inline float mc_map_intensity(float raw, BOOL isAlps, float strengthScale
 }
 
 - (void)submitAudioImpulseLow:(float)low high:(float)high {
-    float l = mc_clamp01(low);
-    float h = mc_clamp01(high);
-    if (l <= 0.02f && h <= 0.02f) return;
     uint64_t nowMs = mc_now_ms();
-    BOOL sharp = NO;
-
-    pthread_mutex_lock(&_lock);
-    if (_mode == MCHapticsRouteModeOff || _mode == MCHapticsRouteModeNative || self.inBackground) {
-        pthread_mutex_unlock(&_lock);
-        return;
-    }
-    if (l > _audioLowPeak) {
-        if ((l - _audioLowPeak) > 0.28f) sharp = YES;
-        _audioLowPeak = l;
-        _audioLowMs = nowMs;
-    }
-    if (h > _audioHighPeak) {
-        if ((h - _audioHighPeak) > 0.28f) sharp = YES;
-        _audioHighPeak = h;
-        _audioHighMs = nowMs;
-    }
-    pthread_mutex_unlock(&_lock);
-
-    dispatch_async(_hapticQueue, ^{
-        if (sharp) {
-            [self flushCoalescedTick];
-        } else {
-            [self ensureCoalesceTimerRunningLocked];
-        }
-    });
-}
-
-- (void)processMonoWindow:(float)lowRms highRms:(float)highRms {
-    uint64_t nowMs = mc_now_ms();
-    float fireL = 0.0f, fireH = 0.0f;
-
-    pthread_mutex_lock(&_lock);
-    _lowEma = _lowEma * 0.92f + lowRms * 0.08f;
-    _highEma = _highEma * 0.90f + highRms * 0.10f;
-    if (_lowEma < 0.012f) _lowEma = 0.012f;
-    if (_highEma < 0.010f) _highEma = 0.010f;
-
-    if (lowRms > _lowEma * 1.9f && lowRms > 0.045f && nowMs > _lastDspLowFireMs + 55ULL) {
-        _lastDspLowFireMs = nowMs;
-        fireL = mc_clamp01((lowRms - _lowEma) * 3.2f);
-    }
-    if (highRms > _highEma * 2.1f && highRms > 0.030f && nowMs > _lastDspHighFireMs + 45ULL) {
-        _lastDspHighFireMs = nowMs;
-        fireH = mc_clamp01((highRms - _highEma) * 4.2f);
-    }
-    pthread_mutex_unlock(&_lock);
-
-    if (fireL > 0.04f || fireH > 0.04f) {
-        [self submitAudioImpulseLow:fireL high:fireH];
+    if (mc_haptics_lf_publish_impulse(&g_hc_lf_audio, low, high, nowMs)) {
+        mc_haptics_wake_worker();
     }
 }
 
 - (void)submitAudioPCMFloat:(const float *)pcm frames:(int)frames channels:(int)channels sampleRate:(int)sampleRate {
-    if (!pcm || frames <= 0 || channels <= 0) return;
-    MCHapticsRouteMode m = self.mode;
-    if (m == MCHapticsRouteModeOff || m == MCHapticsRouteModeNative || self.inBackground) return;
     (void)sampleRate;
-
-    const float lpAlpha = 0.022f; // ~150Hz at 48kHz
-    float lp = _lpState;
-    float hpPrev = _hpPrevIn;
-    float hp = _hpState;
-    double lowSq = 0.0, highSq = 0.0;
-    const int n = frames;
-    for (int i = 0; i < n; ++i) {
-        float mono = 0.0f;
-        const float *row = pcm + (size_t)i * (size_t)channels;
-        if (channels >= 2) {
-            mono = 0.5f * (row[0] + row[1]);
-        } else {
-            mono = row[0];
-        }
-        lp += lpAlpha * (mono - lp);
-        hp = 0.88f * (hp + mono - hpPrev);
-        hpPrev = mono;
-        lowSq += (double)lp * (double)lp;
-        highSq += (double)hp * (double)hp;
+    if (mc_haptics_lf_submit_pcm_f32(&g_hc_lf_audio, pcm, frames, channels, mc_now_ms())) {
+        mc_haptics_wake_worker();
     }
-    _lpState = lp;
-    _hpPrevIn = hpPrev;
-    _hpState = hp;
-
-    float lowRms = sqrtf((float)(lowSq / (double)n));
-    float highRms = sqrtf((float)(highSq / (double)n));
-    [self processMonoWindow:lowRms highRms:highRms];
 }
 
 - (void)submitAudioPCMS16:(const int16_t *)pcm frames:(int)frames channels:(int)channels sampleRate:(int)sampleRate {
-    if (!pcm || frames <= 0 || channels <= 0) return;
-    MCHapticsRouteMode m = self.mode;
-    if (m == MCHapticsRouteModeOff || m == MCHapticsRouteModeNative || self.inBackground) return;
     (void)sampleRate;
-
-    const float lpAlpha = 0.022f;
-    float lp = _lpState;
-    float hpPrev = _hpPrevIn;
-    float hp = _hpState;
-    double lowSq = 0.0, highSq = 0.0;
-    const int n = frames;
-    const float inv32768 = 1.0f / 32768.0f;
-    for (int i = 0; i < n; ++i) {
-        float mono = 0.0f;
-        const int16_t *row = pcm + (size_t)i * (size_t)channels;
-        if (channels >= 2) {
-            mono = 0.5f * ((float)row[0] + (float)row[1]) * inv32768;
-        } else {
-            mono = (float)row[0] * inv32768;
-        }
-        lp += lpAlpha * (mono - lp);
-        hp = 0.88f * (hp + mono - hpPrev);
-        hpPrev = mono;
-        lowSq += (double)lp * (double)lp;
-        highSq += (double)hp * (double)hp;
+    if (mc_haptics_lf_submit_pcm_s16(&g_hc_lf_audio, pcm, frames, channels, mc_now_ms())) {
+        mc_haptics_wake_worker();
     }
-    _lpState = lp;
-    _hpPrevIn = hpPrev;
-    _hpState = hp;
-
-    float lowRms = sqrtf((float)(lowSq / (double)n));
-    float highRms = sqrtf((float)(highSq / (double)n));
-    [self processMonoWindow:lowRms highRms:highRms];
 }
 
 #pragma mark - Stereo Test & Lifecycle
@@ -1206,12 +1231,15 @@ static inline float mc_map_intensity(float raw, BOOL isAlps, float strengthScale
 }
 
 - (void)pauseForBackground {
+    atomic_store_explicit(&g_hc_lf_audio.in_background, 1, memory_order_release);
     dispatch_async(_hapticQueue, ^{
         self.inBackground = YES;
         [self stopAllOutputsLocked];
         [self.leftEngine stopWithCompletionHandler:nil];
         [self.rightEngine stopWithCompletionHandler:nil];
         [self.tapticEngine stopWithCompletionHandler:nil];
+        mc_clear_burst_pool(self.leftBurstPool);
+        mc_clear_burst_pool(self.rightBurstPool);
         self.leftEngineStarted = NO;
         self.rightEngineStarted = NO;
         self.tapticStarted = NO;
@@ -1219,6 +1247,7 @@ static inline float mc_map_intensity(float raw, BOOL isAlps, float strengthScale
 }
 
 - (void)resumeForForeground {
+    atomic_store_explicit(&g_hc_lf_audio.in_background, 0, memory_order_release);
     dispatch_async(_hapticQueue, ^{
         self.inBackground = NO;
         [self refreshTopologyLocked];
@@ -1232,15 +1261,36 @@ void machbox_haptics_submit_native_f32(float large, float small) {
 }
 
 void machbox_haptics_submit_audio_impulse(float low, float high) {
-    [[MCControllerHaptics shared] submitAudioImpulseLow:low high:high];
+    uint64_t nowMs = mc_now_ms();
+    if (mc_haptics_lf_publish_impulse(&g_hc_lf_audio, low, high, nowMs)) {
+        mc_haptics_wake_worker();
+    }
 }
 
 void machbox_haptics_submit_audio_pcm_f32(const float *pcm, int frames, int channels, int sample_rate) {
-    [[MCControllerHaptics shared] submitAudioPCMFloat:pcm frames:frames channels:channels sampleRate:sample_rate];
+    (void)sample_rate;
+    uint64_t t0 = mc_now_ns();
+    if (mc_haptics_lf_submit_pcm_f32(&g_hc_lf_audio, pcm, frames, channels, mc_now_ms())) {
+        mc_haptics_wake_worker();
+    }
+    uint64_t dt = mc_now_ns() - t0;
+    atomic_fetch_add_explicit(&g_hp_pcm_calls, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_hp_pcm_dwell_ns, dt, memory_order_relaxed);
+    mc_atomic_max_u64(&g_hp_pcm_dwell_max_ns, dt);
+    mc_maybe_log_haptics_perf(mc_now_ms());
 }
 
 void machbox_haptics_submit_audio_pcm_s16(const int16_t *pcm, int frames, int channels, int sample_rate) {
-    [[MCControllerHaptics shared] submitAudioPCMS16:pcm frames:frames channels:channels sampleRate:sample_rate];
+    (void)sample_rate;
+    uint64_t t0 = mc_now_ns();
+    if (mc_haptics_lf_submit_pcm_s16(&g_hc_lf_audio, pcm, frames, channels, mc_now_ms())) {
+        mc_haptics_wake_worker();
+    }
+    uint64_t dt = mc_now_ns() - t0;
+    atomic_fetch_add_explicit(&g_hp_pcm_calls, 1, memory_order_relaxed);
+    atomic_fetch_add_explicit(&g_hp_pcm_dwell_ns, dt, memory_order_relaxed);
+    mc_atomic_max_u64(&g_hp_pcm_dwell_max_ns, dt);
+    mc_maybe_log_haptics_perf(mc_now_ms());
 }
 
 bool machbox_haptics_has_external(void) {

@@ -203,6 +203,96 @@ class V050HapticsAndJitTests(unittest.TestCase):
         self.assertIn("SDL_CloseGamepad", pad)
         self.assertIn("[BB_AUDIO_HAPTICS] pcm_tap_resolved=", aud)
 
+    def test_lockfree_audio_haptics_and_tier_pool(self) -> None:
+        container_dir = os.path.join(ROOT, "container")
+        test_c = r'''
+#include <assert.h>
+#include <math.h>
+#include <pthread.h>
+#include <stdio.h>
+#include "controller_haptics_core.h"
+
+static MCHapticsLockFreeAudioState g_st;
+static _Atomic int g_wake_count = 0;
+
+static void *producer_thread(void *arg) {
+    (void)arg;
+    float pcm[480 * 2];
+    for (int f = 0; f < 480; ++f) {
+        float v = sinf(2.0f * (float)M_PI * 75.0f * ((float)f / 48000.0f));
+        pcm[f * 2 + 0] = v;
+        pcm[f * 2 + 1] = v;
+    }
+    int16_t s16[480 * 2];
+    for (int f = 0; f < 480 * 2; ++f) {
+        s16[f] = (int16_t)(pcm[f] * 30000.0f);
+    }
+    for (int it = 0; it < 200; ++it) {
+        uint64_t t = 1000ULL + (uint64_t)it * 60ULL;
+        if ((it & 1) == 0) {
+            if (mc_haptics_lf_submit_pcm_f32(&g_st, pcm, 480, 2, t)) {
+                atomic_fetch_add(&g_wake_count, 1);
+            }
+        } else {
+            if (mc_haptics_lf_submit_pcm_s16(&g_st, s16, 480, 2, t)) {
+                atomic_fetch_add(&g_wake_count, 1);
+            }
+        }
+        float l = 0.0f, h = 0.0f;
+        if ((it % 10) == 0) {
+            mc_haptics_lf_consume_peaks(&g_st, t + 10ULL, &l, &h);
+            atomic_store(&g_st.worker_armed, 0);
+        }
+    }
+    return NULL;
+}
+
+int main(void) {
+    assert(mc_haptics_quantize_tier(0.10f) == 0);
+    assert(mc_haptics_quantize_tier(0.36f) == 0);
+    assert(mc_haptics_quantize_tier(0.45f) == 1);
+    assert(mc_haptics_quantize_tier(0.65f) == 2);
+    assert(mc_haptics_quantize_tier(0.85f) == 3);
+    assert(mc_haptics_quantize_tier(0.99f) == 4);
+
+    mc_haptics_lf_init(&g_st);
+    assert(mc_haptics_lf_publish_impulse(&g_st, 0.25f, 0.15f, 1000ULL) == true);
+    assert(mc_haptics_lf_publish_impulse(&g_st, 0.80f, 0.10f, 1005ULL) == false);
+    float lo = 0.0f, hi = 0.0f;
+    mc_haptics_lf_consume_peaks(&g_st, 1010ULL, &lo, &hi);
+    assert(fabsf(lo - 0.80f) < 0.002f);
+    assert(fabsf(hi - 0.15f) < 0.002f);
+
+    mc_haptics_lf_init(&g_st);
+    pthread_t th;
+    assert(pthread_create(&th, NULL, producer_thread, NULL) == 0);
+    pthread_join(th, NULL);
+    assert(atomic_load(&g_wake_count) >= 1);
+
+    printf("LOCKFREE_HAPTICS_CORE_OK wakes=%d\n", atomic_load(&g_wake_count));
+    return 0;
+}
+'''
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "test_lf.c")
+            exe = os.path.join(tmp, "test_lf")
+            with open(src, "w", encoding="utf-8") as fh:
+                fh.write(test_c)
+            subprocess.run(
+                ["clang", "-std=c11", "-O2", "-Wall", "-Wextra", "-Werror",
+                 f"-I{container_dir}", src, "-lpthread", "-lm", "-o", exe],
+                check=True,
+            )
+            res = subprocess.run([exe], check=True, capture_output=True, text=True)
+            self.assertIn("LOCKFREE_HAPTICS_CORE_OK", res.stdout)
+
+        m_src = _read("container/controller_haptics.m")
+        self.assertIn("mc_haptics_lf_submit_pcm_f32", m_src)
+        self.assertIn("mc_haptics_lf_submit_pcm_s16", m_src)
+        self.assertIn("leftBurstPool", m_src)
+        self.assertIn("QOS_CLASS_UTILITY", m_src)
+        self.assertIn("50ULL * NSEC_PER_MSEC", m_src)
+
 
 if __name__ == "__main__":
     unittest.main()
