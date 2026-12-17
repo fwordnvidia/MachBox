@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Host-compiled C verification and source contract guards for v0.5.0 JIT loopback & global ALPS haptics."""
+from __future__ import annotations
+import os as _os, sys as _sys
+if _os.path.dirname(_os.path.abspath(__file__)) not in _sys.path:
+    _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+from _host_clang import sanitize_host_clang_env as _sanitize_host_clang_env
+_sanitize_host_clang_env()
+
+import os
+import subprocess
+import tempfile
+import unittest
+
+ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+
+
+def _read(rel: str) -> str:
+    with open(os.path.join(ROOT, rel), "r", encoding="utf-8") as fh:
+        return fh.read()
+
+
+HOST_TEST_C = r'''
+#include <assert.h>
+#include <math.h>
+#include <stdbool.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+static inline float mc_clamp01(float v) {
+    return (v < 0.0f) ? 0.0f : ((v > 1.0f) ? 1.0f : v);
+}
+
+static inline float mc_map_intensity(float raw, bool is_alps, float strength_scale) {
+    if (raw <= 0.02f || strength_scale <= 0.01f) return 0.0f;
+    float norm = mc_clamp01((raw - 0.02f) / 0.98f);
+    float mapped = is_alps
+        ? (0.22f + 0.78f * powf(norm, 0.85f))
+        : (0.12f + 0.88f * norm);
+    return mc_clamp01(mapped * strength_scale);
+}
+
+int main(void) {
+    // 1. Deadzone & ALPS lift curve verification
+    assert(mc_map_intensity(0.015f, true, 1.0f) == 0.0f);
+    assert(mc_map_intensity(0.50f, true, 0.0f) == 0.0f);
+    float alps_low = mc_map_intensity(0.05f, true, 1.0f);
+    float std_low = mc_map_intensity(0.05f, false, 1.0f);
+    assert(alps_low >= 0.24f && alps_low > std_low);
+    assert(fabsf(mc_map_intensity(1.0f, true, 1.0f) - 1.0f) < 1e-5f);
+
+    // 2. Two-band low-pass + high-pass RMS DSP test (low bass vs crisp transient)
+    const int n = 480;
+    float bass_buf[480 * 2];
+    float sharp_buf[480 * 2];
+    for (int i = 0; i < n; ++i) {
+        float t = (float)i / 48000.0f;
+        float low = sinf(2.0f * (float)M_PI * 80.0f * t);
+        float hi = ((i % 4) < 2) ? 0.8f : -0.8f;
+        bass_buf[i * 2 + 0] = low;
+        bass_buf[i * 2 + 1] = low;
+        sharp_buf[i * 2 + 0] = hi;
+        sharp_buf[i * 2 + 1] = hi;
+    }
+
+    auto eval_rms = [&](const float *pcm, float *out_low, float *out_high) {
+        const float lp_alpha = 0.022f;
+        float lp = 0.0f, hp_prev = 0.0f, hp = 0.0f;
+        double low_sq = 0.0, high_sq = 0.0;
+        for (int i = 0; i < n; ++i) {
+            float mono = 0.5f * (pcm[i * 2] + pcm[i * 2 + 1]);
+            lp += lp_alpha * (mono - lp);
+            hp = 0.88f * (hp + mono - hp_prev);
+            hp_prev = mono;
+            low_sq += (double)lp * (double)lp;
+            high_sq += (double)hp * (double)hp;
+        }
+        *out_low = sqrtf((float)(low_sq / (double)n));
+        *out_high = sqrtf((float)(high_sq / (double)n));
+    };
+
+    float bass_lo = 0.0f, bass_hi = 0.0f;
+    float sharp_lo = 0.0f, sharp_hi = 0.0f;
+    eval_rms(bass_buf, &bass_lo, &bass_hi);
+    eval_rms(sharp_buf, &sharp_lo, &sharp_hi);
+    assert(bass_lo > bass_hi * 4.0f);
+    assert(sharp_hi > sharp_lo * 5.0f);
+
+    printf("HOST_V050_HAPTICS_OK\n");
+    return 0;
+}
+'''
+
+
+class V050HapticsAndJitTests(unittest.TestCase):
+    def test_host_alps_curve_and_dsp(self) -> None:
+        with tempfile.TemporaryDirectory() as tmp:
+            src = os.path.join(tmp, "test_v050.cpp")
+            exe = os.path.join(tmp, "test_v050")
+            with open(src, "w", encoding="utf-8") as fh:
+                fh.write(HOST_TEST_C)
+            subprocess.run(
+                ["clang++", "-std=c++17", "-O2", "-Wall", "-Wextra", "-Werror", src, "-o", exe],
+                check=True,
+            )
+            res = subprocess.run([exe], check=True, capture_output=True, text=True)
+            self.assertIn("HOST_V050_HAPTICS_OK", res.stdout)
+
+    def test_fix2_cold_boot_loopback_and_topbar_jit_pill(self) -> None:
+        jit_h = _read("container/builtin_jit.h")
+        jit_m = _read("container/builtin_jit.m")
+        guard_h = _read("container/preflight_guard.h")
+        guard_m = _read("container/preflight_guard.m")
+        main_m = _read("container/main.m")
+
+        self.assertIn("MCBuiltinJITHasLocalWireGuardConfig", jit_h)
+        self.assertIn("MCLocalWireGuardPort 51821", jit_h)
+        self.assertIn("if (timeoutMs <= 0) timeoutMs = 3500;", jit_m)
+        self.assertIn("10000", jit_m)
+        self.assertIn("NEVER touch 10.7.0.1:62078 TCP", jit_m)
+
+        self.assertIn("standalonePanelMode", guard_h)
+        self.assertIn("tapSetupLocalOfflineWireGuard", guard_m)
+
+        self.assertIn("jitTopBtn", main_m)
+        self.assertIn("refreshTopBarJitPill", main_m)
+        self.assertIn("openJitControlPanel", main_m)
+        self.assertIn("if (hasUtun && !timeoutEnv)", main_m)
+        self.assertIn("timeoutMs = 7500;", main_m)
+        self.assertIn('setenv("BB_JIT_FALLBACK_REASON", "no_utun", 1);', main_m)
+
+    def test_fix3_global_controller_haptics_wiring(self) -> None:
+        h_src = _read("container/controller_haptics.h")
+        m_src = _read("container/controller_haptics.m")
+        bb_hap = _read("container/bb_haptics.m")
+        bus_m = _read("container/gamepad_bus.m")
+        madeira_full = _read("container/madeira_full_plugin.mm")
+        madeira_stub = _read("container/madeira_stub_plugin.c")
+        shim_hap = _read("shim/overrides/AppKit_HapticsEngine.m")
+        bb_hud = _read("container/bb_hud_overlay.m")
+        uni_hud = _read("container/unified_hud.m")
+        build_py = _read("tools/build_container.py")
+
+        self.assertIn("machbox_haptics_submit_native_f32", h_src)
+        self.assertIn("machbox_haptics_submit_audio_pcm_f32", h_src)
+        self.assertIn("machbox_haptics_submit_audio_pcm_s16", h_src)
+        self.assertIn("machbox_haptics_has_external", h_src)
+
+        self.assertIn("JoyCon (L)", m_src)
+        self.assertIn("JoyCon (R)", m_src)
+        self.assertIn("0.20f", m_src)
+        self.assertIn("0.72f", m_src)
+        self.assertIn("playTestMotorLarge:", m_src)
+        self.assertIn("CHHapticEventTypeHapticTransient", m_src)
+
+        self.assertIn("MCControllerHaptics", bb_hap)
+        self.assertIn("machbox_madeira_set_rumble_callback", bus_m)
+        self.assertIn("MCControllerHaptics", bus_m)
+        self.assertIn("machbox_madeira_set_rumble_callback", madeira_full)
+        self.assertIn("AudioUnitSetProperty", madeira_full)
+        self.assertIn("machbox_madeira_set_rumble_callback", madeira_stub)
+        self.assertIn("machbox_haptics_submit_native_f32", shim_hap)
+        self.assertIn("machbox_haptics_submit_audio_impulse", shim_hap)
+        self.assertIn("playStereoTestSequence", bb_hud)
+        self.assertIn("playStereoTestSequence", uni_hud)
+        self.assertIn('"controller_haptics.m"', build_py)
+
+
+if __name__ == "__main__":
+    unittest.main()

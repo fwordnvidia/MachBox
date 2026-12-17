@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later WITH MachBox-Linking-Runtime-Exception
 #import "gamepad_bus.h"
+#import "controller_haptics.h"
 #import "mc_i18n.h"
 #import "shim_loader.h"
 #import "unified_hud.h"
@@ -242,6 +243,7 @@ void machbox_gamepad_enforce_slot0_residency(bool control_enabled,
 typedef void (*mc_madeira_set_pad_fn_t)(int32_t, const MachBoxGamepadState *);
 typedef void (*mc_madeira_enable_pad_fn_t)(bool, bool);
 typedef void (*mc_madeira_rumble_enable_fn_t)(bool);
+typedef void (*mc_madeira_rumble_cb_fn_t)(MachBoxMadeiraRumbleCallback, void *);
 typedef void (*mc_madeira_bind_slot_fn_t)(int32_t, void *);
 typedef void (*mc_madeira_key_fn_t)(int32_t, bool);
 typedef int32_t (*mc_madeira_mouse_fn_t)(uint32_t, int32_t, int32_t, uint32_t);
@@ -282,6 +284,7 @@ static void mc_emit_kbm_mouse(uint32_t kind, int32_t x, int32_t y, void *ctx) {
 @property (nonatomic, assign, nullable) mc_madeira_set_pad_fn_t fnSetPad;
 @property (nonatomic, assign, nullable) mc_madeira_enable_pad_fn_t fnEnablePad;
 @property (nonatomic, assign, nullable) mc_madeira_rumble_enable_fn_t fnRumbleEnable;
+@property (nonatomic, assign, nullable) mc_madeira_rumble_cb_fn_t fnRumbleCallback;
 @property (nonatomic, assign, nullable) mc_madeira_bind_slot_fn_t fnBindSlot;
 @property (nonatomic, assign, nullable) mc_madeira_key_fn_t fnKey;
 @property (nonatomic, assign, nullable) mc_madeira_mouse_fn_t fnMouse;
@@ -351,12 +354,14 @@ static void mc_emit_kbm_mouse(uint32_t kind, int32_t x, int32_t y, void *ctx) {
 }
 
 - (void)syncPhysicalBindingsToMadeira {
+    [[MCControllerHaptics shared] reloadPreferences];
+    [[MCControllerHaptics shared] refreshTopology];
     if (!self.madeiraHandle) return;
     if (self.fnRumbleEnable) {
         BOOL en = [self isControlEnabled] && [self mc_isRumbleEnabledFromDefaults];
         self.fnRumbleEnable(en ? true : false);
     }
-    if (self.fnBindSlot) {
+    if (self.fnBindSlot && !self.fnRumbleCallback) {
         NSArray<GCController *> *live = [GCController controllers];
         NSMutableArray<GCController *> *pads = [NSMutableArray arrayWithCapacity:4];
         for (GCController *c in live) {
@@ -368,6 +373,13 @@ static void mc_emit_kbm_mouse(uint32_t kind, int32_t x, int32_t y, void *ctx) {
             self.fnBindSlot(i, (__bridge void *)c);
         }
     }
+}
+
+static void mc_gamepad_bus_madeira_rumble_cb(int32_t slot, uint16_t left, uint16_t right, void *ctx) {
+    (void)slot;
+    (void)ctx;
+    [[MCControllerHaptics shared] submitNativeLarge:((float)left / 65535.0f)
+                                              small:((float)right / 65535.0f)];
 }
 
 - (void)reloadRumbleSettings {
@@ -568,9 +580,13 @@ static void mc_emit_kbm_mouse(uint32_t kind, int32_t x, int32_t y, void *ctx) {
         self.fnSetPad = (mc_madeira_set_pad_fn_t)dlsym(madeiraHandle, "machbox_madeira_set_gamepad_state");
         self.fnEnablePad = (mc_madeira_enable_pad_fn_t)dlsym(madeiraHandle, "machbox_madeira_set_gamepad_enabled");
         self.fnRumbleEnable = (mc_madeira_rumble_enable_fn_t)dlsym(madeiraHandle, "machbox_madeira_set_rumble_enabled");
+        self.fnRumbleCallback = (mc_madeira_rumble_cb_fn_t)dlsym(madeiraHandle, "machbox_madeira_set_rumble_callback");
         self.fnBindSlot = (mc_madeira_bind_slot_fn_t)dlsym(madeiraHandle, "machbox_madeira_bind_gamepad_slot");
         self.fnKey = (mc_madeira_key_fn_t)dlsym(madeiraHandle, "machbox_madeira_key_event");
         self.fnMouse = (mc_madeira_mouse_fn_t)dlsym(madeiraHandle, "machbox_madeira_inject_mouse_event");
+        if (self.fnRumbleCallback) {
+            self.fnRumbleCallback(mc_gamepad_bus_madeira_rumble_cb, NULL);
+        }
         if (self.fnEnablePad) {
             self.fnEnablePad([self isControlEnabled] ? true : false, [self isControlEnabled] ? true : false);
         }
@@ -604,6 +620,7 @@ static void mc_emit_kbm_mouse(uint32_t kind, int32_t x, int32_t y, void *ctx) {
     self.fnSetPad = NULL;
     self.fnEnablePad = NULL;
     self.fnRumbleEnable = NULL;
+    self.fnRumbleCallback = NULL;
     self.fnBindSlot = NULL;
     self.fnKey = NULL;
     self.fnMouse = NULL;
@@ -646,9 +663,13 @@ static void mc_emit_kbm_mouse(uint32_t kind, int32_t x, int32_t y, void *ctx) {
     _virtualConnected = false;
     memset(&_virtualState, 0, sizeof(_virtualState));
     pthread_mutex_unlock(&_lock);
+    if (self.fnRumbleCallback) {
+        self.fnRumbleCallback(NULL, NULL);
+    }
     if (self.fnRumbleEnable) {
         self.fnRumbleEnable(false);
     }
+    [[MCControllerHaptics shared] submitNativeLarge:0.0f small:0.0f];
     if (self.fnBindSlot) {
         for (int i = 0; i < 4; i++) {
             self.fnBindSlot(i, NULL);
@@ -663,6 +684,7 @@ static void mc_emit_kbm_mouse(uint32_t kind, int32_t x, int32_t y, void *ctx) {
     self.fnSetPad = NULL;
     self.fnEnablePad = NULL;
     self.fnRumbleEnable = NULL;
+    self.fnRumbleCallback = NULL;
     self.fnBindSlot = NULL;
     self.fnKey = NULL;
     self.fnMouse = NULL;

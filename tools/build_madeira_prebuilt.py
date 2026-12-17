@@ -197,6 +197,7 @@ def main():
         "_machbox_madeira_set_gamepad_state",
         "_machbox_madeira_set_gamepad_enabled",
         "_machbox_madeira_set_rumble_enabled",
+        "_machbox_madeira_set_rumble_callback",
         "_machbox_madeira_bind_gamepad_slot",
         "_macdrv_functions",
     ):

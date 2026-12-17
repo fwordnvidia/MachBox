@@ -828,6 +828,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
 @property (nonatomic, strong) MCStatusChipView *padTopChip;
 @property (nonatomic, strong) UISegmentedControl *viewModeSeg;
 @property (nonatomic, strong) MCGlassSurfaceView *viewModePill;
+@property (nonatomic, strong) MCGlassButton *jitTopBtn;
 @property (nonatomic, strong) MCGlassButton *gfxTopBtn;
 @property (nonatomic, strong) MCGlassButton *toolsTopBtn;
 @property (nonatomic, strong) MCGlassButton *doctorTopBtn;
@@ -1126,6 +1127,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     appTitle.textColor = UIColor.whiteColor;
     appTitle.text = @"MachBox";
 
+    [appTitle setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     UIStackView *brandRow = [[UIStackView alloc] initWithArrangedSubviews:@[emblem, appTitle]];
     brandRow.axis = UILayoutConstraintAxisHorizontal;
     brandRow.alignment = UIStackViewAlignmentCenter;
@@ -1173,39 +1175,58 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
                        forState:UIControlStateSelected];
     [seg addTarget:self action:@selector(viewModeChanged:) forControlEvents:UIControlEventValueChanged];
     [modePill.contentContainer addSubview:seg];
+    BOOL compactPhone = (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone);
     [NSLayoutConstraint activateConstraints:@[
         [seg.topAnchor constraintEqualToAnchor:modePill.contentContainer.topAnchor constant:3],
         [seg.bottomAnchor constraintEqualToAnchor:modePill.contentContainer.bottomAnchor constant:-3],
         [seg.leadingAnchor constraintEqualToAnchor:modePill.contentContainer.leadingAnchor constant:3],
         [seg.trailingAnchor constraintEqualToAnchor:modePill.contentContainer.trailingAnchor constant:-3],
-        [seg.widthAnchor constraintGreaterThanOrEqualToConstant:104],
+        [seg.widthAnchor constraintGreaterThanOrEqualToConstant:compactPhone ? 88 : 104],
     ]];
     self.viewModeSeg = seg;
 
-    MCGlassButton *gfxBtn = [MCGlassButton buttonWithTitle:MCLoc(@"控制中心", @"Control Center") symbolName:@"slider.horizontal.3" style:MCGlassButtonStyleGlass];
+    MCGlassButton *jitBtn = [MCGlassButton buttonWithTitle:@"⚡ JIT" symbolName:nil style:MCGlassButtonStyleGlass];
+    [jitBtn addTarget:self action:@selector(openJitControlPanel) forControlEvents:UIControlEventTouchUpInside];
+    self.jitTopBtn = jitBtn;
+
+    MCGlassButton *gfxBtn = [MCGlassButton buttonWithTitle:(compactPhone ? MCLoc(@"控制", @"Ctrl") : MCLoc(@"控制中心", @"Control Center"))
+                                                symbolName:(compactPhone ? nil : @"slider.horizontal.3")
+                                                     style:MCGlassButtonStyleGlass];
     [gfxBtn addTarget:self action:@selector(openGraphicsSettings) forControlEvents:UIControlEventTouchUpInside];
     self.gfxTopBtn = gfxBtn;
 
-    MCGlassButton *toolsBtn = [MCGlassButton buttonWithTitle:MCLoc(@"工具与存档", @"Tools") symbolName:@"square.grid.2x2" style:MCGlassButtonStyleGlass];
+    MCGlassButton *toolsBtn = [MCGlassButton buttonWithTitle:(compactPhone ? MCLoc(@"工具", @"Tools") : MCLoc(@"工具与存档", @"Tools"))
+                                                  symbolName:(compactPhone ? nil : @"square.grid.2x2")
+                                                       style:MCGlassButtonStyleGlass];
     [toolsBtn addTarget:self action:@selector(openQuickToolsMenu) forControlEvents:UIControlEventTouchUpInside];
     self.toolsTopBtn = toolsBtn;
 
-    MCGlassButton *doctorBtn = [MCGlassButton buttonWithTitle:MCLoc(@"一键自检", @"Doctor") symbolName:@"wrench.and.screwdriver" style:MCGlassButtonStyleGlass];
+    MCGlassButton *doctorBtn = [MCGlassButton buttonWithTitle:(compactPhone ? MCLoc(@"自检", @"Doctor") : MCLoc(@"一键自检", @"Doctor"))
+                                                   symbolName:(compactPhone ? nil : @"wrench.and.screwdriver")
+                                                        style:MCGlassButtonStyleGlass];
     [doctorBtn addTarget:self action:@selector(openRuntimeDoctor) forControlEvents:UIControlEventTouchUpInside];
     self.doctorTopBtn = doctorBtn;
 
-    MCGlassButton *steamBtn = [MCGlassButton buttonWithTitle:MCLoc(@"Steam 直装", @"Steam") symbolName:@"arrow.down.circle.fill" style:MCGlassButtonStylePrimary];
+    MCGlassButton *steamBtn = [MCGlassButton buttonWithTitle:(compactPhone ? @"Steam" : MCLoc(@"Steam 直装", @"Steam"))
+                                                  symbolName:(compactPhone ? nil : @"arrow.down.circle.fill")
+                                                       style:MCGlassButtonStylePrimary];
     [steamBtn addTarget:self action:@selector(openSteamStore) forControlEvents:UIControlEventTouchUpInside];
     self.steamTopBtn = steamBtn;
 
-    MCGlassButton *impBtn = [MCGlassButton buttonWithTitle:MCLoc(@"导入游戏", @"Import") symbolName:@"plus" style:MCGlassButtonStyleGlass];
+    MCGlassButton *impBtn = [MCGlassButton buttonWithTitle:(compactPhone ? MCLoc(@"导入", @"Import") : MCLoc(@"导入游戏", @"Import"))
+                                                symbolName:@"plus"
+                                                     style:MCGlassButtonStyleGlass];
     [impBtn addTarget:self action:@selector(pickGame) forControlEvents:UIControlEventTouchUpInside];
     self.importTopBtn = impBtn;
 
-    UIStackView *rightGroup = [[UIStackView alloc] initWithArrangedSubviews:@[modePill, gfxBtn, toolsBtn, doctorBtn, steamBtn, impBtn]];
+    for (UIView *tb in @[jitBtn, gfxBtn, toolsBtn, doctorBtn, steamBtn, impBtn]) {
+        [tb setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    }
+
+    UIStackView *rightGroup = [[UIStackView alloc] initWithArrangedSubviews:@[modePill, jitBtn, gfxBtn, toolsBtn, doctorBtn, steamBtn, impBtn]];
     rightGroup.axis = UILayoutConstraintAxisHorizontal;
     rightGroup.alignment = UIStackViewAlignmentCenter;
-    rightGroup.spacing = 8;
+    rightGroup.spacing = compactPhone ? 4 : 6;
     rightGroup.translatesAutoresizingMaskIntoConstraints = NO;
 
     [bar addSubview:leftGroup];
@@ -1218,6 +1239,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
         [rightGroup.centerYAnchor constraintEqualToAnchor:bar.centerYAnchor],
         [rightGroup.leadingAnchor constraintGreaterThanOrEqualToAnchor:leftGroup.trailingAnchor constant:10],
         [modePill.heightAnchor constraintEqualToConstant:34],
+        [jitBtn.heightAnchor constraintEqualToConstant:34],
         [gfxBtn.heightAnchor constraintEqualToConstant:34],
         [toolsBtn.heightAnchor constraintEqualToConstant:34],
         [doctorBtn.heightAnchor constraintEqualToConstant:34],
@@ -1634,6 +1656,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     BOOL phoneLandscape = (safeSz.height < 500.0);
     BOOL compactH = (safeSz.height < 680.0);
     BOOL compactW = (safeSz.width < 700.0);
+    BOOL compactTitles = (safeSz.width > 1.0 && safeSz.width < 880.0);
 
     self.topBarTopConstraint.constant = phoneLandscape ? 6.0 : 10.0;
     self.topBarHeightConstraint.constant = phoneLandscape ? 36.0 : 42.0;
@@ -1641,9 +1664,14 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     self.heroGuideBottomConstraint.constant = phoneLandscape ? -2.0 : -6.0;
     self.cvBottomConstraint.constant = phoneLandscape ? -2.0 : -8.0;
 
-    [self.gfxTopBtn setTitleText:(compactW ? nil : MCLoc(@"控制中心", @"Control Center")) symbolName:@"slider.horizontal.3"];
-    [self.toolsTopBtn setTitleText:(compactW ? nil : MCLoc(@"工具与存档", @"Tools")) symbolName:@"square.grid.2x2"];
-    [self.doctorTopBtn setTitleText:(compactW ? nil : MCLoc(@"一键自检", @"Doctor")) symbolName:@"wrench.and.screwdriver"];
+    [self.gfxTopBtn setTitleText:(compactW ? nil : (compactTitles ? MCLoc(@"控制", @"Ctrl") : MCLoc(@"控制中心", @"Control Center")))
+                        symbolName:(compactTitles && !compactW ? nil : @"slider.horizontal.3")];
+    [self.toolsTopBtn setTitleText:(compactW ? nil : (compactTitles ? MCLoc(@"工具", @"Tools") : MCLoc(@"工具与存档", @"Tools")))
+                          symbolName:(compactTitles && !compactW ? nil : @"square.grid.2x2")];
+    [self.doctorTopBtn setTitleText:(compactW ? nil : (compactTitles ? MCLoc(@"自检", @"Doctor") : MCLoc(@"一键自检", @"Doctor")))
+                           symbolName:(compactTitles && !compactW ? nil : @"wrench.and.screwdriver")];
+    [self.steamTopBtn setTitleText:(compactTitles ? @"Steam" : MCLoc(@"Steam 直装", @"Steam"))
+                          symbolName:(compactTitles ? nil : @"arrow.down.circle.fill")];
     [self.importTopBtn setTitleText:(safeSz.width < 940.0 ? nil : MCLoc(@"导入游戏", @"Import")) symbolName:@"plus"];
     self.padTopChip.hidden = compactW || (safeSz.width < 680.0);
     self.dockHintLabel.hidden = (safeSz.width < 680.0);
@@ -1777,6 +1805,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     [[MCGamepadNavigator shared] pushTarget:self];
+    [self refreshTopBarJitPill];
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
@@ -1951,9 +1980,15 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     [self.viewModeSeg setTitle:MCLoc(@"网格", @"Grid") forSegmentAtIndex:1];
     CGSize safeSz = self.view.safeAreaLayoutGuide.layoutFrame.size;
     BOOL compactW = (safeSz.width > 1.0 && safeSz.width < 700.0);
-    [self.gfxTopBtn setTitleText:(compactW ? nil : MCLoc(@"控制中心", @"Control Center")) symbolName:@"slider.horizontal.3"];
-    [self.toolsTopBtn setTitleText:(compactW ? nil : MCLoc(@"工具与存档", @"Tools")) symbolName:@"square.grid.2x2"];
-    [self.doctorTopBtn setTitleText:(compactW ? nil : MCLoc(@"一键自检", @"Doctor")) symbolName:@"wrench.and.screwdriver"];
+    BOOL compactTitles = (safeSz.width > 1.0 && safeSz.width < 880.0);
+    [self.gfxTopBtn setTitleText:(compactW ? nil : (compactTitles ? MCLoc(@"控制", @"Ctrl") : MCLoc(@"控制中心", @"Control Center")))
+                        symbolName:(compactTitles && !compactW ? nil : @"slider.horizontal.3")];
+    [self.toolsTopBtn setTitleText:(compactW ? nil : (compactTitles ? MCLoc(@"工具", @"Tools") : MCLoc(@"工具与存档", @"Tools")))
+                          symbolName:(compactTitles && !compactW ? nil : @"square.grid.2x2")];
+    [self.doctorTopBtn setTitleText:(compactW ? nil : (compactTitles ? MCLoc(@"自检", @"Doctor") : MCLoc(@"一键自检", @"Doctor")))
+                           symbolName:(compactTitles && !compactW ? nil : @"wrench.and.screwdriver")];
+    [self.steamTopBtn setTitleText:(compactTitles ? @"Steam" : MCLoc(@"Steam 直装", @"Steam"))
+                          symbolName:(compactTitles ? nil : @"arrow.down.circle.fill")];
     [self.importTopBtn setTitleText:(safeSz.width < 940.0 ? nil : MCLoc(@"导入游戏", @"Import")) symbolName:@"plus"];
     [self.heroPlayBtn setTitleText:MCLoc(@"立即启动", @"Play Now") symbolName:@"play.fill"];
     [self.heroGfxBtn setTitleText:MCLoc(@"控制中心预设", @"Control Center") symbolName:@"slider.horizontal.3"];
@@ -1979,6 +2014,43 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
 
 #pragma mark - Library, Engine Summary & 3-Zone Focus
 
+- (void)refreshTopBarJitPill {
+    if (!self.jitTopBtn) return;
+    BOOL compactPhone = (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone);
+    if (machbox_is_jit_enabled()) {
+        [self.jitTopBtn setTitleText:(compactPhone ? MCLoc(@"JIT 已开", @"JIT On") : MCLoc(@"JIT 已激活", @"JIT Active")) symbolName:nil];
+        self.jitTopBtn.statusDotColor = [UIColor systemGreenColor];
+        self.jitTopBtn.accentColor = [UIColor systemGreenColor];
+    } else if (MCBuiltinJITHasActiveLoopbackUtun(NULL)) {
+        [self.jitTopBtn setTitleText:(compactPhone ? MCLoc(@"⚡ JIT", @"⚡ JIT") : MCLoc(@"⚡ 回环在线", @"⚡ Loopback")) symbolName:nil];
+        self.jitTopBtn.statusDotColor = [UIColor colorWithRed:0.25 green:0.82 blue:1.0 alpha:1.0];
+        self.jitTopBtn.accentColor = [UIColor colorWithRed:0.25 green:0.82 blue:1.0 alpha:1.0];
+    } else {
+        [self.jitTopBtn setTitleText:(compactPhone ? @"⚡ JIT" : MCLoc(@"⚡ JIT 设置", @"⚡ JIT Setup")) symbolName:nil];
+        self.jitTopBtn.statusDotColor = [UIColor systemOrangeColor];
+        self.jitTopBtn.accentColor = [UIColor systemOrangeColor];
+    }
+}
+
+- (void)openJitControlPanel {
+    MCHapticImpact(UIImpactFeedbackStyleLight);
+    MCJitWizardViewController *wiz = [MCJitWizardViewController new];
+    wiz.standalonePanelMode = YES;
+    wiz.gameTitle = @"MachBox JIT";
+    wiz.accentColor = [self currentAccentColor];
+    wiz.modalPresentationStyle = UIModalPresentationOverFullScreen;
+    __weak typeof(self) weakSelf = self;
+    wiz.onJitReady = ^{
+        [weakSelf refreshTopBarJitPill];
+        [weakSelf syncBBEngineSummaryCardIfSelected];
+    };
+    wiz.onCancel = ^{
+        [weakSelf refreshTopBarJitPill];
+        [weakSelf syncBBEngineSummaryCardIfSelected];
+    };
+    [self presentViewController:wiz animated:YES completion:nil];
+}
+
 - (void)updateStatusUI {
     SecKeyRef k = NULL;
     CFArrayRef ch = NULL;
@@ -2002,6 +2074,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     self.toolsTopBtn.statusDotColor = lanOn
         ? [UIColor systemGreenColor]
         : (!self.hasCert ? [UIColor systemOrangeColor] : (cloudOn ? [UIColor systemTealColor] : nil));
+    [self refreshTopBarJitPill];
 
     self.dockCertChip.hidden = self.hasCert;
     self.shelfCountLabel.text = [NSString stringWithFormat:MCLoc(@"我的原生游戏库 (%lu)", @"My Native Library (%lu)"), (unsigned long)self.games.count];
@@ -2314,11 +2387,12 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     BOOL inTop = hw && (self.focusZone == MCFocusZoneTopBar);
     [self.viewModePill setBorderColor:(inTop && self.topBarFocusIndex == 0) ? accent : [UIColor colorWithWhite:1.0 alpha:0.18]
                                 width:(inTop && self.topBarFocusIndex == 0) ? 2.0 : 0.75];
-    [self.gfxTopBtn setKeyboardFocused:(inTop && self.topBarFocusIndex == 1) accentColor:accent];
-    [self.toolsTopBtn setKeyboardFocused:(inTop && self.topBarFocusIndex == 2) accentColor:accent];
-    [self.doctorTopBtn setKeyboardFocused:(inTop && self.topBarFocusIndex == 3) accentColor:accent];
-    [self.steamTopBtn setKeyboardFocused:(inTop && self.topBarFocusIndex == 4) accentColor:accent];
-    [self.importTopBtn setKeyboardFocused:(inTop && self.topBarFocusIndex == 5) accentColor:accent];
+    [self.jitTopBtn setKeyboardFocused:(inTop && self.topBarFocusIndex == 1) accentColor:accent];
+    [self.gfxTopBtn setKeyboardFocused:(inTop && self.topBarFocusIndex == 2) accentColor:accent];
+    [self.toolsTopBtn setKeyboardFocused:(inTop && self.topBarFocusIndex == 3) accentColor:accent];
+    [self.doctorTopBtn setKeyboardFocused:(inTop && self.topBarFocusIndex == 4) accentColor:accent];
+    [self.steamTopBtn setKeyboardFocused:(inTop && self.topBarFocusIndex == 5) accentColor:accent];
+    [self.importTopBtn setKeyboardFocused:(inTop && self.topBarFocusIndex == 6) accentColor:accent];
 
     // Zone 1: Hero Actions
     BOOL inHero = hw && (self.focusZone == MCFocusZoneHeroActions) && !self.heroStage.hidden;
@@ -2632,14 +2706,16 @@ static dispatch_queue_t mc_library_scan_queue(void) {
         self.viewModeSeg.selectedSegmentIndex = (self.viewMode == MCLibraryViewModeCarousel) ? 1 : 0;
         [self viewModeChanged:self.viewModeSeg];
     } else if (idx == 1) {
-        [self openGraphicsSettings];
+        [self openJitControlPanel];
     } else if (idx == 2) {
-        [self openQuickToolsMenu];
+        [self openGraphicsSettings];
     } else if (idx == 3) {
-        [self openRuntimeDoctor];
+        [self openQuickToolsMenu];
     } else if (idx == 4) {
-        [self openSteamStore];
+        [self openRuntimeDoctor];
     } else if (idx == 5) {
+        [self openSteamStore];
+    } else if (idx == 6) {
         [self pickGame];
     }
 }
@@ -2691,7 +2767,7 @@ static dispatch_queue_t mc_library_scan_queue(void) {
             MCHapticSelection();
             [self refreshAllFocusRingsAnimated:YES];
         } else if (action == MCGamepadActionRight) {
-            self.topBarFocusIndex = MIN(5, self.topBarFocusIndex + 1);
+            self.topBarFocusIndex = MIN(6, self.topBarFocusIndex + 1);
             MCHapticSelection();
             [self refreshAllFocusRingsAnimated:YES];
         } else if (action == MCGamepadActionDown) {
@@ -6042,7 +6118,26 @@ static void MCSimDiagLatchStatic(void) {
                 setenv("BB_JIT_FALLBACK_REASON", "timeout", 1);
                 const char *timeoutEnv = getenv("BB_JIT_HANDSHAKE_TIMEOUT_MS");
                 int timeoutMs = (timeoutEnv && atoi(timeoutEnv) > 0) ? atoi(timeoutEnv) : 3500;
-                if (timeoutMs > 5000) timeoutMs = 5000;
+                NSString *utunIf = nil;
+                BOOL hasUtun = MCBuiltinJITHasActiveLoopbackUtun(&utunIf);
+                if (!hasUtun && !timeoutEnv) {
+                    setenv("BB_JIT_FALLBACK_REASON", "no_utun", 1);
+                    if (gBBLatchStaticCpuFn) gBBLatchStaticCpuFn();
+                    gBBLaunchConfig.cpu_jit_mode = 0;
+                    fprintf(stderr, "[BOOT_MODE_BB] auto_jit: no active utun loopback, instant fallback to STATIC\n");
+                    fflush(stderr);
+                    [self launchResolvedBBGameOnScene:ws];
+                    return;
+                }
+                if (hasUtun && !timeoutEnv) {
+                    timeoutMs = 7500;
+                }
+                if (timeoutMs > 10000) timeoutMs = 10000;
+                fprintf(stderr, "[BOOT_MODE_BB] auto_jit: utun=%s localWg=%d timeoutMs=%d\n",
+                        utunIf ? utunIf.UTF8String : "(none)",
+                        MCBuiltinJITManager.shared.isLocalWireGuardEnabled ? 1 : 0,
+                        timeoutMs);
+                fflush(stderr);
                 [[MCBuiltinJITManager shared] enableJITForCurrentProcessWithTimeoutMs:timeoutMs
                                                                    latchStaticBlock:^{
                     if (gBBLatchStaticCpuFn) gBBLatchStaticCpuFn();

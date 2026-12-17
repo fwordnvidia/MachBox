@@ -92,6 +92,8 @@ void machbox_madeira_set_gamepad_state(int32_t slot, const MachBoxGamepadState *
 void machbox_madeira_set_gamepad_enabled(bool enabled, bool dinput_enabled);
 void machbox_madeira_set_rumble_enabled(bool enabled);
 void machbox_madeira_bind_gamepad_slot(int32_t slot, void *gc_controller_ptr);
+typedef void (*MachBoxMadeiraRumbleCallback)(int32_t slot, uint16_t left, uint16_t right, void *ctx);
+void machbox_madeira_set_rumble_callback(MachBoxMadeiraRumbleCallback cb, void *ctx);
 
 #ifdef __cplusplus
 }

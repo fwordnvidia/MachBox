@@ -18,6 +18,21 @@ typedef void (*ShimAudioNotifyFn)(uint64_t nowMs);
 typedef int (*ShimAudioPollFn)(float *outIntensity, float *outSharpness);
 typedef BOOL (*ShimNS2IsConnectedFn)(void);
 typedef void (*ShimNS2SendRumbleFn)(float lowAmp, float highAmp);
+typedef void (*MCHapticsSubmitNativeFn)(float large, float small);
+typedef void (*MCHapticsSubmitAudioFn)(float low, float high);
+typedef bool (*MCHapticsHasExternalFn)(void);
+
+static inline MCHapticsSubmitNativeFn ShimResolveMCSubmitNative(void) {
+    return (MCHapticsSubmitNativeFn)dlsym(RTLD_DEFAULT, "machbox_haptics_submit_native_f32");
+}
+
+static inline MCHapticsSubmitAudioFn ShimResolveMCSubmitAudio(void) {
+    return (MCHapticsSubmitAudioFn)dlsym(RTLD_DEFAULT, "machbox_haptics_submit_audio_impulse");
+}
+
+static inline MCHapticsHasExternalFn ShimResolveMCHasExternal(void) {
+    return (MCHapticsHasExternalFn)dlsym(RTLD_DEFAULT, "machbox_haptics_has_external");
+}
 
 static inline ShimNS2IsConnectedFn ShimResolveNS2IsConnected(void) {
     return (ShimNS2IsConnectedFn)dlsym(RTLD_DEFAULT, "ShimNS2IsConnected");
@@ -341,8 +356,10 @@ static void ShimFireUIKitImpactFallback(float intensity, float sharpness) {
 
 - (void)ensureTickTimerRunningLocked {
     ShimNS2IsConnectedFn ns2IsConn = ShimResolveNS2IsConnected();
+    MCHapticsHasExternalFn mcHasExt = ShimResolveMCHasExternal();
     BOOL ns2Connected = ns2IsConn ? ns2IsConn() : NO;
-    if (self.timerRunning || (!self.supportsHardwareHaptics && !self.simTelemetryEnabled && !ns2Connected) || self.mode == SHIM_HAPTICS_OFF) return;
+    BOOL extConnected = mcHasExt ? (mcHasExt() ? YES : NO) : NO;
+    if (self.timerRunning || (!self.supportsHardwareHaptics && !self.simTelemetryEnabled && !ns2Connected && !extConnected) || self.mode == SHIM_HAPTICS_OFF) return;
     if (!self.tickTimer) {
         dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self.queue);
         dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 0), 16ULL * NSEC_PER_MSEC, 2ULL * NSEC_PER_MSEC);
@@ -363,11 +380,16 @@ static void ShimFireUIKitImpactFallback(float intensity, float sharpness) {
     ShimHapticsStrength strength = self.strength;
     ShimNS2IsConnectedFn ns2IsConn = ShimResolveNS2IsConnected();
     ShimNS2SendRumbleFn ns2Send = ShimResolveNS2SendRumble();
+    MCHapticsHasExternalFn mcHasExt = ShimResolveMCHasExternal();
+    MCHapticsSubmitNativeFn mcNative = ShimResolveMCSubmitNative();
+    MCHapticsSubmitAudioFn mcAudio = ShimResolveMCSubmitAudio();
     BOOL ns2Connected = ns2IsConn ? ns2IsConn() : NO;
-    BOOL canProcess = self.supportsHardwareHaptics || self.simTelemetryEnabled || ns2Connected;
+    BOOL extConnected = mcHasExt ? (mcHasExt() ? YES : NO) : NO;
+    BOOL canProcess = self.supportsHardwareHaptics || self.simTelemetryEnabled || ns2Connected || extConnected;
 
     if (!canProcess || mode == SHIM_HAPTICS_OFF) {
         [self stopBedLocked];
+        if (mcNative) mcNative(0.0f, 0.0f);
         if (self.ns2RumbleActive && ns2Send) {
             ns2Send(0.0f, 0.0f);
             self.ns2RumbleActive = NO;
@@ -388,7 +410,11 @@ static void ShimFireUIKitImpactFallback(float intensity, float sharpness) {
                           (mode == SHIM_HAPTICS_AUTO && (self.lastNativeRumbleMs == 0ULL || nowMs > self.lastNativeRumbleMs + 1200ULL));
         if (allowAudio) {
             float scale = shim_haptics_strength_scale(strength);
-            if (self.supportsHardwareHaptics) {
+            if (extConnected && mcAudio) {
+                float lowComp = (tSharp < 0.45f) ? (tInt * scale) : (tInt * scale * 0.45f);
+                float highComp = (tSharp >= 0.45f) ? (tInt * scale) : (tInt * scale * 0.65f);
+                mcAudio(lowComp, highComp);
+            } else if (self.supportsHardwareHaptics) {
                 [self playOneShotTransientLockedWithIntensity:tInt * scale sharpness:tSharp];
             }
             self.totalAudioFires += 1ULL;
@@ -396,13 +422,19 @@ static void ShimFireUIKitImpactFallback(float intensity, float sharpness) {
             self.lastDurationMs = 20ULL;
             self.lastTriggerSource = @"audio_transient";
             if (self.totalAudioFires == 1ULL) {
-                NSLog(@"SHIM HAPTICS first audio-transient pulse fired (int=%.2f sharp=%.2f sim=%d)", tInt * scale, tSharp, (int)self.simTelemetryEnabled);
+                NSLog(@"SHIM HAPTICS first audio-transient pulse fired (int=%.2f sharp=%.2f ext=%d sim=%d)", tInt * scale, tSharp, (int)extConnected, (int)self.simTelemetryEnabled);
             }
         }
     }
 
     ShimDualLayerCmd cmd;
     shim_dual_motor_step(&_motorState, strength, nowMs, &cmd);
+    if (extConnected && mcNative) {
+        float scale = shim_haptics_strength_scale(strength);
+        float leftAmp = shim_haptics_clamp01(fmaxf(_motorState.leftMotor, _motorState.triggerMotor * 0.5f)) * scale;
+        float rightAmp = shim_haptics_clamp01(fmaxf(_motorState.rightMotor, _motorState.triggerMotor * 0.5f)) * scale;
+        mcNative(cmd.anyActive ? leftAmp : 0.0f, cmd.anyActive ? rightAmp : 0.0f);
+    }
     if (ns2Connected && ns2Send) {
         float scale = shim_haptics_strength_scale(strength);
         float leftAmp = shim_haptics_clamp01(fmaxf(_motorState.leftMotor, _motorState.triggerMotor * 0.5f)) * scale;
@@ -428,7 +460,7 @@ static void ShimFireUIKitImpactFallback(float intensity, float sharpness) {
         self.activeSinceMs = 0ULL;
     }
 
-    if (cmd.contIntensity > 0.01f && self.supportsHardwareHaptics) {
+    if (!extConnected && cmd.contIntensity > 0.01f && self.supportsHardwareHaptics) {
         [self ensureEngineReadyLocked];
         if (self.bedPlayer && self.engineRunning) {
             CHHapticDynamicParameter *dpInt = [[CHHapticDynamicParameter alloc] initWithParameterID:CHHapticDynamicParameterIDHapticIntensityControl
@@ -464,7 +496,7 @@ static void ShimFireUIKitImpactFallback(float intensity, float sharpness) {
         [self stopBedLocked];
     }
 
-    if (cmd.emitTransient && cmd.transientIntensity >= 0.05f && self.supportsHardwareHaptics) {
+    if (!extConnected && cmd.emitTransient && cmd.transientIntensity >= 0.05f && self.supportsHardwareHaptics) {
         [self playOneShotTransientLockedWithIntensity:cmd.transientIntensity sharpness:cmd.transientSharpness];
     }
 

@@ -197,8 +197,10 @@ static NSString *const kMCLastWgConfKey = @"mc_last_wg_conf_text";
     titleLbl.translatesAutoresizingMaskIntoConstraints = NO;
     titleLbl.font = [UIFont systemFontOfSize:19 weight:UIFontWeightBold];
     titleLbl.textColor = UIColor.whiteColor;
-    titleLbl.text = [NSString stringWithFormat:MCLoc(@"开启 JIT · %@", @"Enable JIT · %@"),
-                     self.gameTitle ?: @"x86 Game"];
+    titleLbl.text = self.standalonePanelMode
+        ? MCLoc(@"⚡ JIT 激活与回环控制面板", @"⚡ JIT & Loopback Control Panel")
+        : [NSString stringWithFormat:MCLoc(@"开启 JIT · %@", @"Enable JIT · %@"),
+           self.gameTitle ?: @"x86 Game"];
     titleLbl.lineBreakMode = NSLineBreakByTruncatingTail;
 
     UIButton *closeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -254,6 +256,24 @@ static NSString *const kMCLastWgConfKey = @"mc_last_wg_conf_text";
     [builtinBtn.heightAnchor constraintEqualToConstant:44].active = YES;
     self.builtinJitBtn = builtinBtn;
     [bodyStack addArrangedSubview:builtinBtn];
+
+    UIButton *localWgBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    localWgBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    localWgBtn.backgroundColor = [UIColor colorWithRed:0.12 green:0.20 blue:0.30 alpha:1.0];
+    localWgBtn.layer.cornerRadius = 11.0;
+    localWgBtn.layer.cornerCurve = kCACornerCurveContinuous;
+    localWgBtn.layer.borderWidth = 0.8;
+    localWgBtn.layer.borderColor = [UIColor colorWithRed:0.32 green:0.80 blue:0.98 alpha:0.45].CGColor;
+    localWgBtn.titleLabel.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightBold];
+    localWgBtn.titleLabel.adjustsFontSizeToFitWidth = YES;
+    localWgBtn.titleLabel.minimumScaleFactor = 0.8;
+    [localWgBtn setTitle:MCLoc(@"⚡ 本机单机 WireGuard 回环 (127.0.0.1:51821 · 导出/配置)",
+                               @"⚡ Offline Local WireGuard (127.0.0.1:51821 · Export/Setup)")
+                forState:UIControlStateNormal];
+    [localWgBtn setTitleColor:[UIColor colorWithRed:0.56 green:0.92 blue:1.0 alpha:1.0] forState:UIControlStateNormal];
+    [localWgBtn addTarget:self action:@selector(tapSetupLocalOfflineWireGuard) forControlEvents:UIControlEventTouchUpInside];
+    [localWgBtn.heightAnchor constraintEqualToConstant:38].active = YES;
+    [bodyStack addArrangedSubview:localWgBtn];
 
     // Live on-device pairing banner (hidden until active/paired/failed)
     UIView *pBanner = [UIView new];
@@ -411,7 +431,7 @@ static NSString *const kMCLastWgConfKey = @"mc_last_wg_conf_text";
     cancelBtn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.08];
     cancelBtn.layer.cornerRadius = 12.0;
     cancelBtn.titleLabel.font = [UIFont systemFontOfSize:14 weight:UIFontWeightSemibold];
-    [cancelBtn setTitle:MCLoc(@"返回游戏库", @"Back") forState:UIControlStateNormal];
+    [cancelBtn setTitle:(self.standalonePanelMode ? MCLoc(@"关闭", @"Close") : MCLoc(@"返回游戏库", @"Back")) forState:UIControlStateNormal];
     [cancelBtn setTitleColor:[UIColor colorWithWhite:0.85 alpha:1.0] forState:UIControlStateNormal];
     [cancelBtn addTarget:self action:@selector(tapCancel) forControlEvents:UIControlEventTouchUpInside];
 
@@ -1202,9 +1222,12 @@ static NSString *const kMCLastWgConfKey = @"mc_last_wg_conf_text";
         self.statusBadge.textColor = [UIColor colorWithRed:0.46 green:0.96 blue:0.65 alpha:1.0];
         self.launchBtn.enabled = YES;
         self.launchBtn.backgroundColor = [UIColor colorWithRed:0.16 green:0.68 blue:0.38 alpha:1.0];
-        [self.launchBtn setTitle:MCLoc(@"已就绪，立即启动", @"JIT Ready · Launch") forState:UIControlStateNormal];
+        [self.launchBtn setTitle:(self.standalonePanelMode
+                                  ? MCLoc(@"完成并返回大厅", @"Done · Back to Library")
+                                  : MCLoc(@"已就绪，立即启动", @"JIT Ready · Launch"))
+                        forState:UIControlStateNormal];
         [self.launchBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-        if (self.autoLaunchSwitch.isOn && !self.didAutoTriggerLaunch) {
+        if (!self.standalonePanelMode && self.autoLaunchSwitch.isOn && !self.didAutoTriggerLaunch) {
             self.didAutoTriggerLaunch = YES;
             self.statusBadge.text = [NSString stringWithFormat:MCLoc(@"✅ JIT 已激活 (0x%08x) · 正在自动进入游戏...", @"✅ JIT Active (0x%08x) · Auto-launching..."), flags];
             __weak typeof(self) weakSelf = self;
@@ -1214,7 +1237,7 @@ static NSString *const kMCLastWgConfKey = @"mc_last_wg_conf_text";
                 }
             });
         } else if (!self.didAutoTriggerLaunch) {
-            self.statusBadge.text = [NSString stringWithFormat:MCLoc(@"✅ JIT 已就绪 (CS_DEBUGGED=1 · 0x%08x)", @"✅ JIT Active (CS_DEBUGGED=1 · 0x%08x)"), flags];
+            self.statusBadge.text = [NSString stringWithFormat:MCLoc(@"✅ JIT 已激活 (CS_DEBUGGED=1 · 0x%08x)", @"✅ JIT Active (CS_DEBUGGED=1 · 0x%08x)"), flags];
         }
     } else {
         self.didAutoTriggerLaunch = NO;

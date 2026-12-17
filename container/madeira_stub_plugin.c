@@ -234,3 +234,8 @@ void machbox_madeira_bind_gamepad_slot(int32_t slot, void *gc_controller_ptr) {
     (void)slot;
     (void)gc_controller_ptr;
 }
+
+void machbox_madeira_set_rumble_callback(MachBoxMadeiraRumbleCallback cb, void *ctx) {
+    (void)cb;
+    (void)ctx;
+}

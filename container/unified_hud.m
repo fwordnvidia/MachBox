@@ -2,6 +2,7 @@
 #import "unified_hud.h"
 #import "builtin_soft_kbd.h"
 #import "cloud_saves.h"
+#import "controller_haptics.h"
 #import "crash_blackbox.h"
 #import "diag_ring.h"
 #import "gamepad_bus.h"
@@ -868,6 +869,7 @@ typedef NS_ENUM(NSInteger, MCPerfOverlayMode) {
 @property (nonatomic, strong) UILabel *connectedPadLabel;
 @property (nonatomic, strong) UISegmentedControl *hapticsModeSeg;
 @property (nonatomic, strong) UISegmentedControl *hapticsStrengthSeg;
+@property (nonatomic, strong) UILabel *hapticsHwLabel;
 @property (nonatomic, strong) UISwitch *ns2Switch;
 @property (nonatomic, strong) UIButton *ns2ScanBtn;
 @property (nonatomic, strong) UILabel *ns2StatusLabel;
@@ -990,6 +992,10 @@ typedef NS_ENUM(NSInteger, MCPerfOverlayMode) {
     [NSNotificationCenter.defaultCenter addObserver:self
                                            selector:@selector(onTouchCrosshairNotification:)
                                                name:MCTouchMouseCrosshairNotification
+                                             object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self
+                                           selector:@selector(onControllerHapticsChangedNotification:)
+                                               name:MCControllerHapticsDidChangeNotification
                                              object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self
                                            selector:@selector(onBuiltinKeyboardSetVisibleNotification:)
@@ -1488,6 +1494,36 @@ typedef NS_ENUM(NSInteger, MCPerfOverlayMode) {
     self.hapticsStrengthSeg = hapStrSeg;
     [hapStrSeg addTarget:self action:@selector(onHapticsStrengthSegChanged:) forControlEvents:UIControlEventValueChanged];
     [tab0 addArrangedSubview:[self rowLabeled:MCLoc(@"震动反馈强度", @"Haptics Strength") control:hapStrSeg]];
+
+    UIStackView *hapHwRow = [UIStackView new];
+    hapHwRow.axis = UILayoutConstraintAxisHorizontal;
+    hapHwRow.spacing = 8;
+    hapHwRow.alignment = UIStackViewAlignmentCenter;
+    UILabel *hapHwLbl = [UILabel new];
+    hapHwLbl.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
+    hapHwLbl.textColor = [UIColor colorWithRed:0.65 green:0.92 blue:0.86 alpha:0.95];
+    hapHwLbl.numberOfLines = 1;
+    hapHwLbl.adjustsFontSizeToFitWidth = YES;
+    hapHwLbl.minimumScaleFactor = 0.78;
+    [hapHwLbl setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    self.hapticsHwLabel = hapHwLbl;
+    UIButton *hapTestBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    hapTestBtn.backgroundColor = [UIColor colorWithRed:0.16 green:0.36 blue:0.52 alpha:1.0];
+    hapTestBtn.layer.cornerRadius = 8;
+    if (@available(iOS 15.0, *)) {
+        UIButtonConfiguration *tcfg = [UIButtonConfiguration plainButtonConfiguration];
+        tcfg.contentInsets = NSDirectionalEdgeInsetsMake(5, 10, 5, 10);
+        tcfg.baseForegroundColor = UIColor.whiteColor;
+        tcfg.titleLineBreakMode = NSLineBreakByClipping;
+        hapTestBtn.configuration = tcfg;
+    }
+    [hapTestBtn setTitle:MCLoc(@"测试左右震动", @"Test L/R Rumble") forState:UIControlStateNormal];
+    [hapTestBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    hapTestBtn.titleLabel.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
+    [hapTestBtn addTarget:self action:@selector(onTapTestHaptics) forControlEvents:UIControlEventTouchUpInside];
+    [hapHwRow addArrangedSubview:hapHwLbl];
+    [hapHwRow addArrangedSubview:hapTestBtn];
+    [tab0 addArrangedSubview:hapHwRow];
 
     UIView *ns2Card = [UIView new];
     ns2Card.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.05];
@@ -2200,6 +2236,11 @@ typedef NS_ENUM(NSInteger, MCPerfOverlayMode) {
         if ([hsKeys[(NSUInteger)i] isEqualToString:curHs]) { hsIdx = i; break; }
     }
     self.hapticsStrengthSeg.selectedSegmentIndex = hsIdx;
+    if (self.hapticsHwLabel) {
+        self.hapticsHwLabel.text = [NSString stringWithFormat:@"%@: %@",
+                                    MCLoc(@"马达通道", @"Actuator"),
+                                    [[MCControllerHaptics shared] activeHardwareSummary]];
+    }
 
     self.ns2Switch.on = [gpb ns2Enabled];
     self.ns2SplitSeg.selectedSegmentIndex = [gpb ns2SplitPlayers] ? 1 : 0;
@@ -2615,11 +2656,25 @@ typedef NS_ENUM(NSInteger, MCPerfOverlayMode) {
     [MCThermalGuard.shared syncControlBlockNow];
 }
 
+- (void)onControllerHapticsChangedNotification:(NSNotification *)note {
+    (void)note;
+    if (self.hapticsHwLabel) {
+        self.hapticsHwLabel.text = [NSString stringWithFormat:@"%@: %@",
+                                    MCLoc(@"马达通道", @"Actuator"),
+                                    [[MCControllerHaptics shared] activeHardwareSummary]];
+    }
+}
+
+- (void)onTapTestHaptics {
+    [[MCControllerHaptics shared] playStereoTestSequence];
+}
+
 - (void)onHapticsModeSegChanged:(UISegmentedControl *)seg {
     static NSString *const keys[] = {@"auto", @"native", @"audio", @"off"};
     NSInteger idx = MAX(0, MIN(3, seg.selectedSegmentIndex));
     [NSUserDefaults.standardUserDefaults setObject:keys[(NSUInteger)idx] forKey:@"MCHapticsMode"];
     [NSUserDefaults.standardUserDefaults synchronize];
+    [[MCControllerHaptics shared] reloadPreferences];
     [[MCGamepadBus shared] reloadRumbleSettings];
     ShimHapticsReloadSettings();
     [MCThermalGuard.shared syncControlBlockNow];
@@ -2630,6 +2685,7 @@ typedef NS_ENUM(NSInteger, MCPerfOverlayMode) {
     NSInteger idx = MAX(0, MIN(2, seg.selectedSegmentIndex));
     [NSUserDefaults.standardUserDefaults setObject:keys[(NSUInteger)idx] forKey:@"MCHapticsStrength"];
     [NSUserDefaults.standardUserDefaults synchronize];
+    [[MCControllerHaptics shared] reloadPreferences];
     [[MCGamepadBus shared] reloadRumbleSettings];
     ShimHapticsReloadSettings();
     [MCThermalGuard.shared syncControlBlockNow];

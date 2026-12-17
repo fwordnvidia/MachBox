@@ -219,7 +219,7 @@ class TestBBStage2CMergeGuards(unittest.TestCase):
         self.assertIn("!ok && !fromAbort && allowLateJitRescue && machbox_is_jit_enabled()", timeout_body)
 
         bb_timeout_m = re.search(
-            r'const char \*timeoutEnv = getenv\("BB_JIT_HANDSHAKE_TIMEOUT_MS"\);[\s\S]{0,1800}launchResolvedBBGameOnScene:',
+            r'const char \*timeoutEnv = getenv\("BB_JIT_HANDSHAKE_TIMEOUT_MS"\);[\s\S]{0,3000}auto_jit silent fallback to STATIC',
             main_txt,
         )
         self.assertIsNotNone(bb_timeout_m)

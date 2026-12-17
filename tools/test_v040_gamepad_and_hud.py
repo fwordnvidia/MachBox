@@ -455,7 +455,7 @@ class GamepadAndHudConsolidationTest(unittest.TestCase):
         self.assertIn('@"auto", @"native", @"audio", @"off"', ui_m)
         self.assertNotIn('keys[] = {@"auto", @"rumble", @"audio_assist", @"off"}', hud_m)
         hap_fn_idx = hud_m.index("- (void)onHapticsModeSegChanged:(UISegmentedControl *)seg")
-        hap_fn = hud_m[hap_fn_idx : hap_fn_idx + 500]
+        hap_fn = hud_m[hap_fn_idx : hap_fn_idx + 650]
         self.assertIn("[[MCGamepadBus shared] reloadRumbleSettings];", hap_fn)
         self.assertIn("ShimHapticsReloadSettings();", hap_fn)
         self.assertIn("[MCThermalGuard.shared syncControlBlockNow];", hap_fn)

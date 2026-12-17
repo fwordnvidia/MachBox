@@ -28,6 +28,7 @@ void MCPresentMemoryGuardAlertOnVC(UIViewController *vc,
 @interface MCJitWizardViewController : UIViewController
 @property (nonatomic, copy) NSString *gameTitle;
 @property (nonatomic, strong, nullable) UIColor *accentColor;
+@property (nonatomic, assign) BOOL standalonePanelMode;
 @property (nonatomic, copy, nullable) void (^onJitReady)(void);
 @property (nonatomic, copy, nullable) void (^onCancel)(void);
 @end

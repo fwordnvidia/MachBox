@@ -1,0 +1,1071 @@
+// SPDX-License-Identifier: GPL-3.0-or-later WITH MachBox-Linking-Runtime-Exception
+#import "controller_haptics.h"
+#import "mc_i18n.h"
+
+#import <UIKit/UIKit.h>
+#import <CoreHaptics/CoreHaptics.h>
+#import <GameController/GameController.h>
+#import <dlfcn.h>
+#import <math.h>
+#import <pthread.h>
+#import <stdatomic.h>
+#import <time.h>
+
+NSNotificationName const MCControllerHapticsDidChangeNotification = @"MCControllerHapticsDidChangeNotification";
+
+typedef NS_ENUM(NSInteger, MCHapticsTopologyKind) {
+    MCHapticsTopologyNone = 0,
+    MCHapticsTopologyTapticOnly = 1,
+    MCHapticsTopologyExternalSingle = 2,
+    MCHapticsTopologyDualHandles = 3,
+    MCHapticsTopologyJoyConDual = 4,
+    MCHapticsTopologyNS2BLE = 5,
+};
+
+typedef BOOL (*MCShimNS2IsConnFn)(void);
+typedef void (*MCShimNS2SendRumbleFn)(float lowAmp, float highAmp);
+
+static inline float mc_clamp01(float v) {
+    if (!isfinite(v) || v <= 0.0f) return 0.0f;
+    return (v >= 1.0f) ? 1.0f : v;
+}
+
+static inline uint64_t mc_now_ms(void) {
+    struct timespec ts = {0};
+    clock_gettime(CLOCK_UPTIME_RAW, &ts);
+    return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)(ts.tv_nsec / 1000000L);
+}
+
+static BOOL mc_string_is_joycon_left_loc(NSString *loc) {
+    NSString *low = loc.lowercaseString;
+    if ([loc isEqualToString:@"JoyCon (L)"] || [low isEqualToString:@"joycon (l)"]) return YES;
+    return ([low containsString:@"joycon"] || [low containsString:@"joy-con"]) &&
+           ([low containsString:@"(l)"] || [low containsString:@"left"]);
+}
+
+static BOOL mc_string_is_joycon_right_loc(NSString *loc) {
+    NSString *low = loc.lowercaseString;
+    if ([loc isEqualToString:@"JoyCon (R)"] || [low isEqualToString:@"joycon (r)"]) return YES;
+    return ([low containsString:@"joycon"] || [low containsString:@"joy-con"]) &&
+           ([low containsString:@"(r)"] || [low containsString:@"right"]);
+}
+
+static NSInteger mc_controller_joycon_side(GCController *gc) {
+    // Returns -1 for Left Joy-Con, +1 for Right Joy-Con, 0 otherwise
+    NSString *cat = (gc.productCategory ?: @"").lowercaseString;
+    NSString *ven = (gc.vendorName ?: @"").lowercaseString;
+    NSSet<GCHapticsLocality> *locs = gc.haptics.supportedLocalities;
+    BOOL hasL = NO, hasR = NO;
+    for (GCHapticsLocality l in locs) {
+        if (mc_string_is_joycon_left_loc(l)) hasL = YES;
+        if (mc_string_is_joycon_right_loc(l)) hasR = YES;
+    }
+    if (hasL && !hasR) return -1;
+    if (hasR && !hasL) return +1;
+    BOOL looksLikeJoyCon = [cat containsString:@"joy-con"] || [cat containsString:@"joycon"] ||
+                           [ven containsString:@"joy-con"] || [ven containsString:@"joycon"] ||
+                           [ven containsString:@"mobapad"] || [ven containsString:@"switch"];
+    if (looksLikeJoyCon) {
+        if ([ven containsString:@"(l)"] || [cat containsString:@"(l)"] || [ven containsString:@"left"]) return -1;
+        if ([ven containsString:@"(r)"] || [cat containsString:@"(r)"] || [ven containsString:@"right"]) return +1;
+    }
+    return 0;
+}
+
+@interface MCControllerHaptics () {
+    pthread_mutex_t _lock;
+    MCHapticsRouteMode _mode;
+    float _strengthScale;
+
+    float _nativeLarge;
+    float _nativeSmall;
+    uint64_t _nativeLastUpdateMs;
+
+    float _audioLowPeak;
+    float _audioHighPeak;
+    uint64_t _audioLowMs;
+    uint64_t _audioHighMs;
+
+    float _peakHoldLarge;
+    float _peakHoldSmall;
+    float _lastSentLarge;
+    float _lastSentSmall;
+    uint64_t _lastNonZeroMs;
+    uint64_t _testOverrideUntilMs;
+    float _testLarge;
+    float _testSmall;
+
+    // 2-band DSP filter state
+    float _lpState;
+    float _hpPrevIn;
+    float _hpState;
+    float _lowEma;
+    float _highEma;
+    uint64_t _lastDspLowFireMs;
+    uint64_t _lastDspHighFireMs;
+}
+
+@property (nonatomic, strong) dispatch_queue_t hapticQueue;
+@property (nonatomic, strong, nullable) dispatch_source_t coalesceTimer;
+@property (nonatomic, assign) BOOL timerRunning;
+@property (nonatomic, assign) BOOL inBackground;
+
+@property (nonatomic, assign) MCHapticsTopologyKind topologyKind;
+@property (nonatomic, copy) NSString *hardwareSummaryText;
+
+@property (nonatomic, strong, nullable) GCController *leftController;
+@property (nonatomic, strong, nullable) GCController *rightController;
+@property (nonatomic, copy, nullable) NSString *leftLocality;
+@property (nonatomic, copy, nullable) NSString *rightLocality;
+
+@property (nonatomic, strong, nullable) CHHapticEngine *leftEngine;
+@property (nonatomic, strong, nullable) CHHapticEngine *rightEngine;
+@property (nonatomic, assign) BOOL leftEngineStarted;
+@property (nonatomic, assign) BOOL rightEngineStarted;
+@property (nonatomic, strong, nullable) id<CHHapticAdvancedPatternPlayer> leftPlayer;
+@property (nonatomic, strong, nullable) id<CHHapticAdvancedPatternPlayer> rightPlayer;
+@property (nonatomic, assign) BOOL leftPlayerPlaying;
+@property (nonatomic, assign) BOOL rightPlayerPlaying;
+
+@property (nonatomic, strong, nullable) CHHapticEngine *tapticEngine;
+@property (nonatomic, assign) BOOL tapticStarted;
+@property (nonatomic, strong, nullable) id<CHHapticAdvancedPatternPlayer> tapticPlayer;
+@property (nonatomic, assign) BOOL tapticPlaying;
+
+@property (nonatomic, assign) BOOL ns2Active;
+@property (nonatomic, assign) NSUInteger loggedProbeCount;
+@end
+
+@implementation MCControllerHaptics
+
++ (instancetype)shared {
+    static MCControllerHaptics *s_inst = nil;
+    static dispatch_once_t onceToken;
+    dispatch_once(&onceToken, ^{
+        s_inst = [[MCControllerHaptics alloc] init];
+    });
+    return s_inst;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        pthread_mutex_init(&_lock, NULL);
+        _mode = MCHapticsRouteModeAuto;
+        _strengthScale = 0.85f;
+        _lowEma = 0.015f;
+        _highEma = 0.012f;
+        _hapticQueue = dispatch_queue_create("com.machbox.controller.haptics",
+            dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INTERACTIVE, 0));
+        _hardwareSummaryText = MCLoc(@"未连接震动手柄", @"No Haptic Controller");
+        [self reloadPreferences];
+
+        NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+        [nc addObserver:self selector:@selector(onControllersChanged:) name:GCControllerDidConnectNotification object:nil];
+        [nc addObserver:self selector:@selector(onControllersChanged:) name:GCControllerDidDisconnectNotification object:nil];
+        [nc addObserver:self selector:@selector(onDidBecomeActive:) name:UIApplicationDidBecomeActiveNotification object:nil];
+
+        dispatch_async(_hapticQueue, ^{
+            [self refreshTopologyLocked];
+        });
+    }
+    return self;
+}
+
+- (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
+    if (_coalesceTimer) {
+        dispatch_source_cancel(_coalesceTimer);
+        _coalesceTimer = nil;
+    }
+    pthread_mutex_destroy(&_lock);
+}
+
+#pragma mark - Preferences & Accessors
+
+- (MCHapticsRouteMode)mode {
+    pthread_mutex_lock(&_lock);
+    MCHapticsRouteMode m = _mode;
+    pthread_mutex_unlock(&_lock);
+    return m;
+}
+
+- (void)setMode:(MCHapticsRouteMode)mode {
+    if (mode < MCHapticsRouteModeAuto || mode > MCHapticsRouteModeOff) mode = MCHapticsRouteModeAuto;
+    pthread_mutex_lock(&_lock);
+    _mode = mode;
+    if (mode == MCHapticsRouteModeOff) {
+        _peakHoldLarge = 0.0f;
+        _peakHoldSmall = 0.0f;
+        _nativeLarge = 0.0f;
+        _nativeSmall = 0.0f;
+        _audioLowPeak = 0.0f;
+        _audioHighPeak = 0.0f;
+    }
+    pthread_mutex_unlock(&_lock);
+    if (mode == MCHapticsRouteModeOff) {
+        dispatch_async(_hapticQueue, ^{
+            [self stopAllOutputsLocked];
+        });
+    }
+}
+
+- (float)strengthScale {
+    pthread_mutex_lock(&_lock);
+    float s = _strengthScale;
+    pthread_mutex_unlock(&_lock);
+    return s;
+}
+
+- (void)setStrengthScale:(float)strengthScale {
+    pthread_mutex_lock(&_lock);
+    _strengthScale = mc_clamp01(strengthScale);
+    pthread_mutex_unlock(&_lock);
+}
+
+- (void)reloadPreferences {
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    NSString *modeRaw = ([ud stringForKey:@"MCHapticsMode"] ?: @"auto").lowercaseString;
+    MCHapticsRouteMode m = MCHapticsRouteModeAuto;
+    if ([modeRaw isEqualToString:@"off"] || [modeRaw isEqualToString:@"0"] || [modeRaw isEqualToString:@"false"]) {
+        m = MCHapticsRouteModeOff;
+    } else if ([modeRaw isEqualToString:@"native"] || [modeRaw isEqualToString:@"native_only"] ||
+               [modeRaw isEqualToString:@"rumble"] || [modeRaw isEqualToString:@"rumble_only"]) {
+        m = MCHapticsRouteModeNative;
+    } else if ([modeRaw isEqualToString:@"audio"] || [modeRaw isEqualToString:@"audio_assist"]) {
+        m = MCHapticsRouteModeAudio;
+    }
+
+    NSString *strRaw = ([ud stringForKey:@"MCHapticsStrength"] ?: @"medium").lowercaseString;
+    float sc = 0.85f;
+    if ([strRaw isEqualToString:@"low"] || [strRaw isEqualToString:@"weak"] || [strRaw isEqualToString:@"light"]) {
+        sc = 0.55f;
+    } else if ([strRaw isEqualToString:@"high"] || [strRaw isEqualToString:@"strong"]) {
+        sc = 1.0f;
+    }
+
+    [self setStrengthScale:sc];
+    [self setMode:m];
+}
+
+- (BOOL)hasExternalHaptics {
+    MCHapticsTopologyKind k = self.topologyKind;
+    return (k == MCHapticsTopologyExternalSingle ||
+            k == MCHapticsTopologyDualHandles ||
+            k == MCHapticsTopologyJoyConDual ||
+            k == MCHapticsTopologyNS2BLE);
+}
+
+- (BOOL)isAlpsLinearDualChannel {
+    return self.topologyKind == MCHapticsTopologyJoyConDual;
+}
+
+- (BOOL)hasActiveTapticEngine {
+    return self.tapticEngine != nil || CHHapticEngine.capabilitiesForHardware.supportsHaptics;
+}
+
+- (NSString *)activeHardwareSummary {
+    return self.hardwareSummaryText ?: MCLoc(@"未连接震动手柄", @"No Haptic Controller");
+}
+
+#pragma mark - Notifications & Topology Discovery
+
+- (void)onControllersChanged:(NSNotification *)note {
+    (void)note;
+    [self refreshTopology];
+}
+
+- (void)onDidBecomeActive:(NSNotification *)note {
+    (void)note;
+    [self resumeForForeground];
+}
+
+- (void)refreshTopology {
+    dispatch_async(_hapticQueue, ^{
+        [self refreshTopologyLocked];
+    });
+}
+
+- (nullable CHHapticEngine *)createEngineForController:(GCController *)gc
+                                              locality:(nullable GCHapticsLocality)loc
+                                               isRight:(BOOL)isRight {
+    if (!gc || !gc.haptics) return nil;
+    CHHapticEngine *eng = loc.length
+        ? [gc.haptics createEngineWithLocality:loc]
+        : [gc.haptics createEngineWithLocality:GCHapticsLocalityDefault];
+    if (!eng && loc.length && ![loc isEqualToString:GCHapticsLocalityDefault]) {
+        eng = [gc.haptics createEngineWithLocality:GCHapticsLocalityDefault];
+    }
+    if (!eng) return nil;
+    eng.playsHapticsOnly = YES;
+    eng.autoShutdownEnabled = NO;
+    __weak typeof(self) weakSelf = self;
+    __weak CHHapticEngine *weakEng = eng;
+    eng.stoppedHandler = ^(CHHapticEngineStoppedReason reason) {
+        (void)reason;
+        MCControllerHaptics *ss = weakSelf;
+        if (!ss) return;
+        dispatch_async(ss.hapticQueue, ^{
+            if (isRight) {
+                if (ss.rightEngine == weakEng) {
+                    ss.rightEngineStarted = NO;
+                    ss.rightPlayerPlaying = NO;
+                }
+            } else {
+                if (ss.leftEngine == weakEng) {
+                    ss.leftEngineStarted = NO;
+                    ss.leftPlayerPlaying = NO;
+                }
+            }
+        });
+    };
+    eng.resetHandler = ^{
+        MCControllerHaptics *ss = weakSelf;
+        if (!ss) return;
+        dispatch_async(ss.hapticQueue, ^{
+            if (isRight) {
+                if (ss.rightEngine == weakEng) {
+                    ss.rightEngineStarted = NO;
+                    ss.rightPlayerPlaying = NO;
+                    ss.rightPlayer = nil;
+                }
+            } else {
+                if (ss.leftEngine == weakEng) {
+                    ss.leftEngineStarted = NO;
+                    ss.leftPlayerPlaying = NO;
+                    ss.leftPlayer = nil;
+                }
+            }
+        });
+    };
+    return eng;
+}
+
+- (void)teardownExternalEnginesLocked {
+    [self.leftPlayer stopAtTime:CHHapticTimeImmediate error:nil];
+    [self.rightPlayer stopAtTime:CHHapticTimeImmediate error:nil];
+    self.leftPlayer = nil;
+    self.rightPlayer = nil;
+    self.leftPlayerPlaying = NO;
+    self.rightPlayerPlaying = NO;
+    [self.leftEngine stopWithCompletionHandler:nil];
+    [self.rightEngine stopWithCompletionHandler:nil];
+    self.leftEngine = nil;
+    self.rightEngine = nil;
+    self.leftEngineStarted = NO;
+    self.rightEngineStarted = NO;
+    self.leftController = nil;
+    self.rightController = nil;
+    self.leftLocality = nil;
+    self.rightLocality = nil;
+}
+
+- (void)refreshTopologyLocked {
+    NSArray<GCController *> *controllers = [GCController controllers];
+
+    // Log discovered controllers and supported localities cleanly
+    for (GCController *c in controllers) {
+        NSSet<GCHapticsLocality> *locs = c.haptics.supportedLocalities;
+        NSString *locDesc = locs.count ? [[locs.allObjects sortedArrayUsingSelector:@selector(compare:)] componentsJoinedByString:@","] : @"none";
+        if (self.loggedProbeCount < 16) {
+            self.loggedProbeCount++;
+            fprintf(stderr, "[MCControllerHaptics] probe controller vendor='%s' category='%s' hasHaptics=%d localities=[%s]\n",
+                    (c.vendorName ?: @"").UTF8String,
+                    (c.productCategory ?: @"").UTF8String,
+                    c.haptics != nil ? 1 : 0,
+                    locDesc.UTF8String);
+            fflush(stderr);
+        }
+    }
+
+    // Tier 1: Single synthetic/combined controller exposing both JoyCon (L) & JoyCon (R) localities
+    GCController *tier1Ctrl = nil;
+    GCHapticsLocality tier1LeftLoc = nil, tier1RightLoc = nil;
+    for (GCController *c in controllers) {
+        if (!c.haptics) continue;
+        GCHapticsLocality foundL = nil, foundR = nil;
+        for (GCHapticsLocality l in c.haptics.supportedLocalities) {
+            if (!foundL && mc_string_is_joycon_left_loc(l)) foundL = l;
+            if (!foundR && mc_string_is_joycon_right_loc(l)) foundR = l;
+        }
+        if (foundL && foundR) {
+            tier1Ctrl = c;
+            tier1LeftLoc = foundL;
+            tier1RightLoc = foundR;
+            break;
+        }
+    }
+
+    // Tier 2: Two separate split Joy-Con controllers (Left + Right)
+    GCController *tier2Left = nil, *tier2Right = nil;
+    if (!tier1Ctrl) {
+        for (GCController *c in controllers) {
+            if (!c.haptics) continue;
+            NSInteger side = mc_controller_joycon_side(c);
+            if (side < 0 && !tier2Left) tier2Left = c;
+            else if (side > 0 && !tier2Right) tier2Right = c;
+        }
+    }
+
+    // Tier 3: Standard LeftHandle + RightHandle
+    GCController *tier3Ctrl = nil;
+    if (!tier1Ctrl && !(tier2Left && tier2Right)) {
+        for (GCController *c in controllers) {
+            if (!c.haptics) continue;
+            NSSet<GCHapticsLocality> *locs = c.haptics.supportedLocalities;
+            if ([locs containsObject:GCHapticsLocalityLeftHandle] &&
+                [locs containsObject:GCHapticsLocalityRightHandle]) {
+                tier3Ctrl = c;
+                break;
+            }
+        }
+    }
+
+    // Tier 4: Single-locality external controller
+    GCController *tier4Ctrl = nil;
+    GCHapticsLocality tier4Loc = nil;
+    if (!tier1Ctrl && !(tier2Left && tier2Right) && !tier3Ctrl) {
+        for (GCController *c in controllers) {
+            if (!c.haptics) continue;
+            NSSet<GCHapticsLocality> *locs = c.haptics.supportedLocalities;
+            tier4Ctrl = c;
+            if ([locs containsObject:GCHapticsLocalityHandles]) tier4Loc = GCHapticsLocalityHandles;
+            else if ([locs containsObject:GCHapticsLocalityDefault]) tier4Loc = GCHapticsLocalityDefault;
+            else tier4Loc = locs.anyObject ?: GCHapticsLocalityDefault;
+            break;
+        }
+    }
+
+    MCHapticsTopologyKind nextKind = MCHapticsTopologyNone;
+    NSString *nextSummary = nil;
+
+    if (tier1Ctrl) {
+        nextKind = MCHapticsTopologyJoyConDual;
+        nextSummary = MCLoc(@"Joy-Con (L/R) · 双通道 HD 线性 (ALPS)", @"Joy-Con (L/R) · Dual ALPS HD Linear");
+        if (self.topologyKind != nextKind || self.leftController != tier1Ctrl ||
+            ![self.leftLocality isEqualToString:tier1LeftLoc] || ![self.rightLocality isEqualToString:tier1RightLoc]) {
+            [self teardownExternalEnginesLocked];
+            self.leftController = tier1Ctrl;
+            self.rightController = tier1Ctrl;
+            self.leftLocality = tier1LeftLoc;
+            self.rightLocality = tier1RightLoc;
+            self.leftEngine = [self createEngineForController:tier1Ctrl locality:tier1LeftLoc isRight:NO];
+            self.rightEngine = [self createEngineForController:tier1Ctrl locality:tier1RightLoc isRight:YES];
+        }
+    } else if (tier2Left && tier2Right) {
+        nextKind = MCHapticsTopologyJoyConDual;
+        nextSummary = MCLoc(@"分体 Joy-Con (L)+(R) · 双通道 HD 线性 (ALPS)", @"Split Joy-Con (L)+(R) · Dual ALPS HD");
+        if (self.topologyKind != nextKind || self.leftController != tier2Left || self.rightController != tier2Right) {
+            [self teardownExternalEnginesLocked];
+            self.leftController = tier2Left;
+            self.rightController = tier2Right;
+            self.leftLocality = GCHapticsLocalityDefault;
+            self.rightLocality = GCHapticsLocalityDefault;
+            for (GCHapticsLocality l in tier2Left.haptics.supportedLocalities) {
+                if (mc_string_is_joycon_left_loc(l)) { self.leftLocality = l; break; }
+            }
+            for (GCHapticsLocality l in tier2Right.haptics.supportedLocalities) {
+                if (mc_string_is_joycon_right_loc(l)) { self.rightLocality = l; break; }
+            }
+            self.leftEngine = [self createEngineForController:tier2Left locality:self.leftLocality isRight:NO];
+            self.rightEngine = [self createEngineForController:tier2Right locality:self.rightLocality isRight:YES];
+        }
+    } else if (tier3Ctrl) {
+        nextKind = MCHapticsTopologyDualHandles;
+        NSString *name = tier3Ctrl.vendorName.length ? tier3Ctrl.vendorName : (tier3Ctrl.productCategory ?: @"Controller");
+        nextSummary = [NSString stringWithFormat:MCLoc(@"%@ · 双握把马达", @"%@ · Dual Handle"), name];
+        if (self.topologyKind != nextKind || self.leftController != tier3Ctrl) {
+            [self teardownExternalEnginesLocked];
+            self.leftController = tier3Ctrl;
+            self.rightController = tier3Ctrl;
+            self.leftLocality = GCHapticsLocalityLeftHandle;
+            self.rightLocality = GCHapticsLocalityRightHandle;
+            self.leftEngine = [self createEngineForController:tier3Ctrl locality:GCHapticsLocalityLeftHandle isRight:NO];
+            self.rightEngine = [self createEngineForController:tier3Ctrl locality:GCHapticsLocalityRightHandle isRight:YES];
+        }
+    } else if (tier4Ctrl) {
+        NSInteger side = mc_controller_joycon_side(tier4Ctrl);
+        nextKind = (side != 0) ? MCHapticsTopologyJoyConDual : MCHapticsTopologyExternalSingle;
+        NSString *name = tier4Ctrl.vendorName.length ? tier4Ctrl.vendorName : (tier4Ctrl.productCategory ?: @"Controller");
+        nextSummary = (side != 0)
+            ? [NSString stringWithFormat:MCLoc(@"%@ · 单侧 HD 线性 (ALPS)", @"%@ · Single ALPS HD"), name]
+            : [NSString stringWithFormat:MCLoc(@"%@ · 单通道混音震动", @"%@ · Single Channel"), name];
+        if (self.topologyKind != nextKind || self.leftController != tier4Ctrl) {
+            [self teardownExternalEnginesLocked];
+            self.leftController = tier4Ctrl;
+            self.rightController = nil;
+            self.leftLocality = tier4Loc;
+            self.rightLocality = nil;
+            self.leftEngine = [self createEngineForController:tier4Ctrl locality:tier4Loc isRight:NO];
+        }
+    } else {
+        [self teardownExternalEnginesLocked];
+        MCShimNS2IsConnFn ns2Conn = (MCShimNS2IsConnFn)dlsym(RTLD_DEFAULT, "ShimNS2IsConnected");
+        if (ns2Conn && ns2Conn()) {
+            nextKind = MCHapticsTopologyNS2BLE;
+            nextSummary = MCLoc(@"Switch 2 NS2BLE · 原生双侧 HD 线性", @"Switch 2 NS2BLE · Dual HD Linear");
+        } else if (CHHapticEngine.capabilitiesForHardware.supportsHaptics) {
+            nextKind = MCHapticsTopologyTapticOnly;
+            nextSummary = MCLoc(@"iPhone Taptic Engine (机身线性马达)", @"iPhone Taptic Engine");
+        } else {
+            nextKind = MCHapticsTopologyNone;
+            nextSummary = MCLoc(@"无可用震动马达（可连接双子星/外接手柄）", @"No Haptic Actuator (Connect Controller)");
+        }
+    }
+
+    BOOL changed = (self.topologyKind != nextKind) || ![self.hardwareSummaryText isEqualToString:nextSummary];
+    self.topologyKind = nextKind;
+    self.hardwareSummaryText = nextSummary;
+    if (changed) {
+        fprintf(stderr, "[MCControllerHaptics] active topology=%ld summary='%s'\n",
+                (long)nextKind, nextSummary.UTF8String);
+        fflush(stderr);
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [NSNotificationCenter.defaultCenter postNotificationName:MCControllerHapticsDidChangeNotification object:self];
+        });
+    }
+}
+
+#pragma mark - Engine Startup & Continuous Players
+
+- (nullable id<CHHapticAdvancedPatternPlayer>)makeContinuousPlayerForEngine:(CHHapticEngine *)engine
+                                                                sharpness:(float)sharpness {
+    if (!engine) return nil;
+    CHHapticEventParameter *pInt = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:0.0f];
+    CHHapticEventParameter *pShp = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:sharpness];
+    CHHapticEvent *ev = [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous
+                                                      parameters:@[pInt, pShp]
+                                                    relativeTime:0.0
+                                                        duration:600.0];
+    NSError *err = nil;
+    CHHapticPattern *pat = [[CHHapticPattern alloc] initWithEvents:@[ev] parameters:@[] error:&err];
+    if (!pat || err) return nil;
+    id<CHHapticAdvancedPatternPlayer> p = [engine createAdvancedPlayerWithPattern:pat error:&err];
+    if (p && !err) {
+        p.loopEnabled = YES;
+        return p;
+    }
+    return nil;
+}
+
+- (BOOL)ensureEngine:(CHHapticEngine *)eng
+         startedFlag:(BOOL *)startedFlag
+          playerSlot:(__strong id<CHHapticAdvancedPatternPlayer> *)playerSlot
+           sharpness:(float)sharpness {
+    if (!eng) return NO;
+    if (!*startedFlag) {
+        NSError *err = nil;
+        if (![eng startAndReturnError:&err] || err) {
+            return NO;
+        }
+        *startedFlag = YES;
+    }
+    if (!*playerSlot) {
+        *playerSlot = [self makeContinuousPlayerForEngine:eng sharpness:sharpness];
+    }
+    return (*playerSlot != nil);
+}
+
+- (BOOL)ensureTapticReadyLocked {
+    if (!CHHapticEngine.capabilitiesForHardware.supportsHaptics) return NO;
+    if (!self.tapticEngine) {
+        NSError *err = nil;
+        CHHapticEngine *eng = [[CHHapticEngine alloc] initAndReturnError:&err];
+        if (!eng || err) return NO;
+        eng.playsHapticsOnly = YES;
+        eng.autoShutdownEnabled = NO;
+        __weak typeof(self) weakSelf = self;
+        eng.stoppedHandler = ^(CHHapticEngineStoppedReason reason) {
+            (void)reason;
+            MCControllerHaptics *ss = weakSelf;
+            if (!ss) return;
+            dispatch_async(ss.hapticQueue, ^{
+                ss.tapticStarted = NO;
+                ss.tapticPlaying = NO;
+            });
+        };
+        eng.resetHandler = ^{
+            MCControllerHaptics *ss = weakSelf;
+            if (!ss) return;
+            dispatch_async(ss.hapticQueue, ^{
+                ss.tapticStarted = NO;
+                ss.tapticPlaying = NO;
+                ss.tapticPlayer = nil;
+            });
+        };
+        self.tapticEngine = eng;
+    }
+    return [self ensureEngine:self.tapticEngine
+                  startedFlag:&_tapticStarted
+                   playerSlot:&_tapticPlayer
+                    sharpness:0.35f];
+}
+
+#pragma mark - ALPS Curve Mapping, Continuous Drive & Step-Edge Transient Punch
+
+static inline float mc_map_intensity(float raw, BOOL isAlps, float strengthScale) {
+    if (raw <= 0.02f || strengthScale <= 0.01f) return 0.0f;
+    float norm = mc_clamp01((raw - 0.02f) / 0.98f);
+    float mapped = isAlps
+        ? (0.22f + 0.78f * powf(norm, 0.85f))
+        : (0.12f + 0.88f * norm);
+    return mc_clamp01(mapped * strengthScale);
+}
+
+- (void)driveContinuousPlayer:(id<CHHapticAdvancedPatternPlayer>)player
+                  playingFlag:(BOOL *)playingFlag
+                    intensity:(float)intensity
+                    sharpness:(float)sharpness {
+    if (!player) return;
+    NSError *err = nil;
+    if (intensity <= 0.01f) {
+        if (*playingFlag) {
+            [player stopAtTime:CHHapticTimeImmediate error:&err];
+            *playingFlag = NO;
+        }
+        return;
+    }
+    if (!*playingFlag) {
+        if (![player startAtTime:CHHapticTimeImmediate error:&err] || err) {
+            *playingFlag = NO;
+            return;
+        }
+        *playingFlag = YES;
+    }
+    CHHapticDynamicParameter *pInt = [[CHHapticDynamicParameter alloc] initWithParameterID:CHHapticDynamicParameterIDHapticIntensityControl
+                                                                                     value:intensity
+                                                                              relativeTime:0.0];
+    CHHapticDynamicParameter *pShp = [[CHHapticDynamicParameter alloc] initWithParameterID:CHHapticDynamicParameterIDHapticSharpnessControl
+                                                                                     value:sharpness
+                                                                              relativeTime:0.0];
+    if (![player sendParameters:@[pInt, pShp] atTime:CHHapticTimeImmediate error:&err] || err) {
+        *playingFlag = NO;
+    }
+}
+
+- (void)fireTransientOnEngine:(CHHapticEngine *)eng intensity:(float)intensity sharpness:(float)sharpness {
+    if (!eng || intensity < 0.08f) return;
+    CHHapticEventParameter *pInt = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:mc_clamp01(intensity)];
+    CHHapticEventParameter *pShp = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:mc_clamp01(sharpness)];
+    CHHapticEvent *ev = [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticTransient
+                                                       parameters:@[pInt, pShp]
+                                                     relativeTime:0.0];
+    NSError *err = nil;
+    CHHapticPattern *pat = [[CHHapticPattern alloc] initWithEvents:@[ev] parameters:@[] error:&err];
+    if (pat && !err) {
+        id<CHHapticPatternPlayer> p = [eng createPlayerWithPattern:pat error:&err];
+        if (p && !err) {
+            [p startAtTime:CHHapticTimeImmediate error:nil];
+        }
+    }
+}
+
+- (void)stopAllOutputsLocked {
+    [self.leftPlayer stopAtTime:CHHapticTimeImmediate error:nil];
+    [self.rightPlayer stopAtTime:CHHapticTimeImmediate error:nil];
+    [self.tapticPlayer stopAtTime:CHHapticTimeImmediate error:nil];
+    self.leftPlayerPlaying = NO;
+    self.rightPlayerPlaying = NO;
+    self.tapticPlaying = NO;
+    if (self.ns2Active) {
+        MCShimNS2SendRumbleFn ns2Send = (MCShimNS2SendRumbleFn)dlsym(RTLD_DEFAULT, "ShimNS2SendRumble");
+        if (ns2Send) ns2Send(0.0f, 0.0f);
+        self.ns2Active = NO;
+    }
+}
+
+- (void)ensureCoalesceTimerRunningLocked {
+    if (self.timerRunning) return;
+    if (!self.coalesceTimer) {
+        dispatch_source_t t = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, self.hapticQueue);
+        dispatch_source_set_timer(t, dispatch_time(DISPATCH_TIME_NOW, 0), 16ULL * NSEC_PER_MSEC, 2ULL * NSEC_PER_MSEC);
+        __weak typeof(self) weakSelf = self;
+        dispatch_source_set_event_handler(t, ^{
+            [weakSelf flushCoalescedTick];
+        });
+        self.coalesceTimer = t;
+    }
+    self.timerRunning = YES;
+    dispatch_resume(self.coalesceTimer);
+}
+
+- (void)flushCoalescedTick {
+    uint64_t nowMs = mc_now_ms();
+    MCHapticsRouteMode mode;
+    float scale;
+    float outL = 0.0f, outR = 0.0f;
+    float prevL = 0.0f, prevR = 0.0f;
+    BOOL shouldSuspend = NO;
+
+    pthread_mutex_lock(&_lock);
+    mode = _mode;
+    scale = _strengthScale;
+    BOOL testOverride = (_testOverrideUntilMs != 0 && nowMs <= _testOverrideUntilMs);
+    if ((mode == MCHapticsRouteModeOff && !testOverride) || self.inBackground) {
+        _peakHoldLarge = 0.0f;
+        _peakHoldSmall = 0.0f;
+        _lastSentLarge = 0.0f;
+        _lastSentSmall = 0.0f;
+        shouldSuspend = YES;
+        pthread_mutex_unlock(&_lock);
+        [self stopAllOutputsLocked];
+        if (self.coalesceTimer && self.timerRunning) {
+            dispatch_suspend(self.coalesceTimer);
+            self.timerRunning = NO;
+        }
+        return;
+    }
+
+    // Expire stale audio peaks cleanly (short crisp envelopes ~75ms)
+    if (nowMs > _audioLowMs + 75ULL) _audioLowPeak = 0.0f;
+    if (nowMs > _audioHighMs + 65ULL) _audioHighPeak = 0.0f;
+
+    float curNativeL = _nativeLarge;
+    float curNativeS = _nativeSmall;
+
+    if (testOverride) {
+        outL = _testLarge;
+        outR = _testSmall;
+        if (scale < 0.05f) scale = 0.85f;
+    } else if (mode == MCHapticsRouteModeNative) {
+        outL = fmaxf(curNativeL, _peakHoldLarge);
+        outR = fmaxf(curNativeS, _peakHoldSmall);
+    } else if (mode == MCHapticsRouteModeAudio) {
+        outL = _audioLowPeak;
+        outR = _audioHighPeak;
+    } else { // MCHapticsRouteModeAuto
+        float natL = fmaxf(curNativeL, _peakHoldLarge);
+        float natS = fmaxf(curNativeS, _peakHoldSmall);
+        BOOL nativeLIdle = (natL <= 0.02f) && (nowMs > _nativeLastUpdateMs + 120ULL);
+        outL = nativeLIdle ? _audioLowPeak : fmaxf(natL, _audioLowPeak * 0.55f);
+        outR = fmaxf(natS, _audioHighPeak);
+    }
+
+    _peakHoldLarge = 0.0f;
+    _peakHoldSmall = 0.0f;
+
+    prevL = _lastSentLarge;
+    prevR = _lastSentSmall;
+    _lastSentLarge = outL;
+    _lastSentSmall = outR;
+
+    if (outL > 0.01f || outR > 0.01f) {
+        _lastNonZeroMs = nowMs;
+    } else if (nowMs > _lastNonZeroMs + 140ULL) {
+        shouldSuspend = YES;
+    }
+    pthread_mutex_unlock(&_lock);
+
+    BOOL alps = (self.topologyKind == MCHapticsTopologyJoyConDual);
+    float mappedL = mc_map_intensity(outL, alps, scale);
+    float mappedR = mc_map_intensity(outR, alps, scale);
+    float deltaL = outL - prevL;
+    float deltaR = outR - prevR;
+
+    const float sharpL = alps ? 0.20f : 0.15f;
+    const float sharpR = alps ? 0.72f : 0.75f;
+
+    if (self.topologyKind == MCHapticsTopologyJoyConDual || self.topologyKind == MCHapticsTopologyDualHandles) {
+        if ([self ensureEngine:self.leftEngine startedFlag:&_leftEngineStarted playerSlot:&_leftPlayer sharpness:sharpL]) {
+            [self driveContinuousPlayer:self.leftPlayer playingFlag:&_leftPlayerPlaying intensity:mappedL sharpness:sharpL];
+            if (deltaL > 0.28f && mappedL > 0.25f) {
+                [self fireTransientOnEngine:self.leftEngine intensity:fminf(1.0f, mappedL * 1.15f) sharpness:(alps ? 0.22f : 0.18f)];
+            }
+        }
+        if ([self ensureEngine:self.rightEngine startedFlag:&_rightEngineStarted playerSlot:&_rightPlayer sharpness:sharpR]) {
+            [self driveContinuousPlayer:self.rightPlayer playingFlag:&_rightPlayerPlaying intensity:mappedR sharpness:sharpR];
+            if (deltaR > 0.28f && mappedR > 0.25f) {
+                [self fireTransientOnEngine:self.rightEngine intensity:fminf(1.0f, mappedR * 1.15f) sharpness:(alps ? 0.78f : 0.75f)];
+            }
+        }
+    } else if (self.topologyKind == MCHapticsTopologyExternalSingle) {
+        float mix = fmaxf(mappedL, mappedR);
+        float shp = (mappedR > mappedL * 1.15f) ? sharpR : sharpL;
+        if ([self ensureEngine:self.leftEngine startedFlag:&_leftEngineStarted playerSlot:&_leftPlayer sharpness:shp]) {
+            [self driveContinuousPlayer:self.leftPlayer playingFlag:&_leftPlayerPlaying intensity:mix sharpness:shp];
+            if ((deltaL > 0.28f || deltaR > 0.28f) && mix > 0.25f) {
+                [self fireTransientOnEngine:self.leftEngine intensity:fminf(1.0f, mix * 1.15f) sharpness:shp];
+            }
+        }
+    } else if (self.topologyKind == MCHapticsTopologyNS2BLE) {
+        MCShimNS2SendRumbleFn ns2Send = (MCShimNS2SendRumbleFn)dlsym(RTLD_DEFAULT, "ShimNS2SendRumble");
+        if (ns2Send) {
+            ns2Send(mappedL, mappedR);
+            self.ns2Active = (mappedL > 0.01f || mappedR > 0.01f);
+        }
+    } else if (self.topologyKind == MCHapticsTopologyTapticOnly) {
+        if ([self ensureTapticReadyLocked]) {
+            float mix = fmaxf(mappedL, mappedR * 0.85f);
+            float shp = (mappedL >= mappedR) ? 0.22f : 0.75f;
+            [self driveContinuousPlayer:self.tapticPlayer playingFlag:&_tapticPlaying intensity:mix sharpness:shp];
+            if ((deltaL > 0.28f || deltaR > 0.28f) && mix > 0.25f) {
+                [self fireTransientOnEngine:self.tapticEngine intensity:fminf(1.0f, mix * 1.1f) sharpness:shp];
+            }
+        }
+    }
+
+    if (shouldSuspend && self.coalesceTimer && self.timerRunning) {
+        dispatch_suspend(self.coalesceTimer);
+        self.timerRunning = NO;
+    }
+}
+
+#pragma mark - Input Submissions
+
+- (void)submitNativeLarge:(float)large small:(float)small {
+    float l = mc_clamp01(large);
+    float s = mc_clamp01(small);
+    uint64_t nowMs = mc_now_ms();
+    BOOL sharpEdge = NO;
+    BOOL needWake = NO;
+
+    pthread_mutex_lock(&_lock);
+    if (_mode == MCHapticsRouteModeOff || _mode == MCHapticsRouteModeAudio || self.inBackground) {
+        pthread_mutex_unlock(&_lock);
+        return;
+    }
+    if ((l - _lastSentLarge) > 0.28f || (s - _lastSentSmall) > 0.28f) {
+        sharpEdge = YES;
+    }
+    _nativeLarge = l;
+    _nativeSmall = s;
+    _nativeLastUpdateMs = nowMs;
+    if (l > _peakHoldLarge) _peakHoldLarge = l;
+    if (s > _peakHoldSmall) _peakHoldSmall = s;
+    if (l > 0.01f || s > 0.01f || _lastSentLarge > 0.01f || _lastSentSmall > 0.01f) {
+        needWake = YES;
+    }
+    pthread_mutex_unlock(&_lock);
+
+    if (needWake || sharpEdge) {
+        dispatch_async(_hapticQueue, ^{
+            if (sharpEdge) {
+                [self flushCoalescedTick];
+            } else {
+                [self ensureCoalesceTimerRunningLocked];
+            }
+        });
+    }
+}
+
+- (void)submitNativeU8Large:(uint8_t)large small:(uint8_t)small {
+    [self submitNativeLarge:(float)large / 255.0f small:(float)small / 255.0f];
+}
+
+- (void)submitAudioImpulseLow:(float)low high:(float)high {
+    float l = mc_clamp01(low);
+    float h = mc_clamp01(high);
+    if (l <= 0.02f && h <= 0.02f) return;
+    uint64_t nowMs = mc_now_ms();
+    BOOL sharp = NO;
+
+    pthread_mutex_lock(&_lock);
+    if (_mode == MCHapticsRouteModeOff || _mode == MCHapticsRouteModeNative || self.inBackground) {
+        pthread_mutex_unlock(&_lock);
+        return;
+    }
+    if (l > _audioLowPeak) {
+        if ((l - _audioLowPeak) > 0.28f) sharp = YES;
+        _audioLowPeak = l;
+        _audioLowMs = nowMs;
+    }
+    if (h > _audioHighPeak) {
+        if ((h - _audioHighPeak) > 0.28f) sharp = YES;
+        _audioHighPeak = h;
+        _audioHighMs = nowMs;
+    }
+    pthread_mutex_unlock(&_lock);
+
+    dispatch_async(_hapticQueue, ^{
+        if (sharp) {
+            [self flushCoalescedTick];
+        } else {
+            [self ensureCoalesceTimerRunningLocked];
+        }
+    });
+}
+
+- (void)processMonoWindow:(float)lowRms highRms:(float)highRms {
+    uint64_t nowMs = mc_now_ms();
+    float fireL = 0.0f, fireH = 0.0f;
+
+    pthread_mutex_lock(&_lock);
+    _lowEma = _lowEma * 0.92f + lowRms * 0.08f;
+    _highEma = _highEma * 0.90f + highRms * 0.10f;
+    if (_lowEma < 0.012f) _lowEma = 0.012f;
+    if (_highEma < 0.010f) _highEma = 0.010f;
+
+    if (lowRms > _lowEma * 1.9f && lowRms > 0.045f && nowMs > _lastDspLowFireMs + 55ULL) {
+        _lastDspLowFireMs = nowMs;
+        fireL = mc_clamp01((lowRms - _lowEma) * 3.2f);
+    }
+    if (highRms > _highEma * 2.1f && highRms > 0.030f && nowMs > _lastDspHighFireMs + 45ULL) {
+        _lastDspHighFireMs = nowMs;
+        fireH = mc_clamp01((highRms - _highEma) * 4.2f);
+    }
+    pthread_mutex_unlock(&_lock);
+
+    if (fireL > 0.04f || fireH > 0.04f) {
+        [self submitAudioImpulseLow:fireL high:fireH];
+    }
+}
+
+- (void)submitAudioPCMFloat:(const float *)pcm frames:(int)frames channels:(int)channels sampleRate:(int)sampleRate {
+    if (!pcm || frames <= 0 || channels <= 0) return;
+    MCHapticsRouteMode m = self.mode;
+    if (m == MCHapticsRouteModeOff || m == MCHapticsRouteModeNative || self.inBackground) return;
+    (void)sampleRate;
+
+    const float lpAlpha = 0.022f; // ~150Hz at 48kHz
+    float lp = _lpState;
+    float hpPrev = _hpPrevIn;
+    float hp = _hpState;
+    double lowSq = 0.0, highSq = 0.0;
+    const int n = frames;
+    for (int i = 0; i < n; ++i) {
+        float mono = 0.0f;
+        const float *row = pcm + (size_t)i * (size_t)channels;
+        if (channels >= 2) {
+            mono = 0.5f * (row[0] + row[1]);
+        } else {
+            mono = row[0];
+        }
+        lp += lpAlpha * (mono - lp);
+        hp = 0.88f * (hp + mono - hpPrev);
+        hpPrev = mono;
+        lowSq += (double)lp * (double)lp;
+        highSq += (double)hp * (double)hp;
+    }
+    _lpState = lp;
+    _hpPrevIn = hpPrev;
+    _hpState = hp;
+
+    float lowRms = sqrtf((float)(lowSq / (double)n));
+    float highRms = sqrtf((float)(highSq / (double)n));
+    [self processMonoWindow:lowRms highRms:highRms];
+}
+
+- (void)submitAudioPCMS16:(const int16_t *)pcm frames:(int)frames channels:(int)channels sampleRate:(int)sampleRate {
+    if (!pcm || frames <= 0 || channels <= 0) return;
+    MCHapticsRouteMode m = self.mode;
+    if (m == MCHapticsRouteModeOff || m == MCHapticsRouteModeNative || self.inBackground) return;
+    (void)sampleRate;
+
+    const float lpAlpha = 0.022f;
+    float lp = _lpState;
+    float hpPrev = _hpPrevIn;
+    float hp = _hpState;
+    double lowSq = 0.0, highSq = 0.0;
+    const int n = frames;
+    const float inv32768 = 1.0f / 32768.0f;
+    for (int i = 0; i < n; ++i) {
+        float mono = 0.0f;
+        const int16_t *row = pcm + (size_t)i * (size_t)channels;
+        if (channels >= 2) {
+            mono = 0.5f * ((float)row[0] + (float)row[1]) * inv32768;
+        } else {
+            mono = (float)row[0] * inv32768;
+        }
+        lp += lpAlpha * (mono - lp);
+        hp = 0.88f * (hp + mono - hpPrev);
+        hpPrev = mono;
+        lowSq += (double)lp * (double)lp;
+        highSq += (double)hp * (double)hp;
+    }
+    _lpState = lp;
+    _hpPrevIn = hpPrev;
+    _hpState = hp;
+
+    float lowRms = sqrtf((float)(lowSq / (double)n));
+    float highRms = sqrtf((float)(highSq / (double)n));
+    [self processMonoWindow:lowRms highRms:highRms];
+}
+
+#pragma mark - Stereo Test & Lifecycle
+
+- (void)playTestMotorLarge:(float)large small:(float)small clearOverride:(BOOL)clearOverride {
+    float l = mc_clamp01(large);
+    float s = mc_clamp01(small);
+    uint64_t nowMs = mc_now_ms();
+    pthread_mutex_lock(&_lock);
+    if (clearOverride) {
+        _testOverrideUntilMs = 0;
+        _testLarge = 0.0f;
+        _testSmall = 0.0f;
+    } else {
+        _testOverrideUntilMs = nowMs + 300ULL;
+        _testLarge = l;
+        _testSmall = s;
+    }
+    pthread_mutex_unlock(&_lock);
+    dispatch_async(_hapticQueue, ^{
+        [self flushCoalescedTick];
+    });
+}
+
+- (void)playStereoTestSequence {
+    dispatch_async(_hapticQueue, ^{
+        [self refreshTopologyLocked];
+    });
+    // 1) T=0.0s: Left low-frequency thump
+    [self playTestMotorLarge:0.85f small:0.0f clearOverride:NO];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(160 * NSEC_PER_MSEC)), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        [self playTestMotorLarge:0.0f small:0.0f clearOverride:NO];
+    });
+    // 2) T=0.28s: Right high-frequency crisp pulse
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(280 * NSEC_PER_MSEC)), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        [self playTestMotorLarge:0.0f small:0.85f clearOverride:NO];
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(430 * NSEC_PER_MSEC)), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        [self playTestMotorLarge:0.0f small:0.0f clearOverride:NO];
+    });
+    // 3) T=0.54s: Dual-motor visceral punch
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(540 * NSEC_PER_MSEC)), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        [self playTestMotorLarge:0.95f small:0.95f clearOverride:NO];
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(760 * NSEC_PER_MSEC)), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        [self playTestMotorLarge:0.0f small:0.0f clearOverride:YES];
+    });
+}
+
+- (void)pauseForBackground {
+    dispatch_async(_hapticQueue, ^{
+        self.inBackground = YES;
+        [self stopAllOutputsLocked];
+        [self.leftEngine stopWithCompletionHandler:nil];
+        [self.rightEngine stopWithCompletionHandler:nil];
+        [self.tapticEngine stopWithCompletionHandler:nil];
+        self.leftEngineStarted = NO;
+        self.rightEngineStarted = NO;
+        self.tapticStarted = NO;
+    });
+}
+
+- (void)resumeForForeground {
+    dispatch_async(_hapticQueue, ^{
+        self.inBackground = NO;
+        [self refreshTopologyLocked];
+    });
+}
+
+@end
+
+void machbox_haptics_submit_native_f32(float large, float small) {
+    [[MCControllerHaptics shared] submitNativeLarge:large small:small];
+}
+
+void machbox_haptics_submit_audio_impulse(float low, float high) {
+    [[MCControllerHaptics shared] submitAudioImpulseLow:low high:high];
+}
+
+void machbox_haptics_submit_audio_pcm_f32(const float *pcm, int frames, int channels, int sample_rate) {
+    [[MCControllerHaptics shared] submitAudioPCMFloat:pcm frames:frames channels:channels sampleRate:sample_rate];
+}
+
+void machbox_haptics_submit_audio_pcm_s16(const int16_t *pcm, int frames, int channels, int sample_rate) {
+    [[MCControllerHaptics shared] submitAudioPCMS16:pcm frames:frames channels:channels sampleRate:sample_rate];
+}
+
+bool machbox_haptics_has_external(void) {
+    return [[MCControllerHaptics shared] hasExternalHaptics] ? true : false;
+}

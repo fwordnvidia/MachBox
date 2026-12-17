@@ -278,8 +278,41 @@ static BOOL MCProcessIsTraced(void) {
     return self.pairingState == MCPairingStateWaiting || self.pairingState == MCPairingStatePin;
 }
 
+BOOL MCBuiltinJITHasLocalWireGuardConfig(void) {
+    NSString *saved = MCKeychainLoadLocalWgConfigJSON();
+    if (saved.length > 0) {
+        NSData *raw = [saved dataUsingEncoding:NSUTF8StringEncoding];
+        NSDictionary *obj = raw ? [NSJSONSerialization JSONObjectWithData:raw options:0 error:nil] : nil;
+        if ([obj isKindOfClass:NSDictionary.class] &&
+            [obj[@"serverPrivKey"] isKindOfClass:NSString.class] && [obj[@"serverPrivKey"] length] > 0 &&
+            [obj[@"clientPubKey"] isKindOfClass:NSString.class] && [obj[@"clientPubKey"] length] > 0) {
+            return YES;
+        }
+    }
+    NSString *gid = mc_resolve_app_group_id();
+    if (gid.length) {
+        NSURL *groupURL = [NSFileManager.defaultManager containerURLForSecurityApplicationGroupIdentifier:gid];
+        NSURL *cfgURL = [groupURL URLByAppendingPathComponent:@"MachBoxLocalWG/server_config.json"];
+        NSData *data = cfgURL ? [NSData dataWithContentsOfURL:cfgURL] : nil;
+        NSDictionary *obj = data ? [NSJSONSerialization JSONObjectWithData:data options:0 error:nil] : nil;
+        if ([obj isKindOfClass:NSDictionary.class] &&
+            [obj[@"serverPrivateKey"] isKindOfClass:NSString.class] && [obj[@"serverPrivateKey"] length] > 0 &&
+            [obj[@"clientPublicKey"] isKindOfClass:NSString.class] && [obj[@"clientPublicKey"] length] > 0) {
+            return YES;
+        }
+    }
+    return NO;
+}
+
 - (BOOL)isLocalWireGuardEnabled {
-    return [NSUserDefaults.standardUserDefaults boolForKey:kMCLocalWgEnabledKey];
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    if ([ud objectForKey:kMCLocalWgEnabledKey] != nil) {
+        return [ud boolForKey:kMCLocalWgEnabledKey];
+    }
+    if (MCBuiltinJITHasLocalWireGuardConfig() && MCBuiltinJITHasActiveLoopbackUtun(NULL)) {
+        return YES;
+    }
+    return NO;
 }
 
 - (void)setLocalWireGuardEnabled:(BOOL)enabled {
@@ -986,7 +1019,7 @@ static BOOL MCProcessIsTraced(void) {
                                latchStaticBlock:(void (^ _Nullable)(void))latchStatic
                                      completion:(void (^)(BOOL ok, NSString *reason))completion {
     if (timeoutMs <= 0) timeoutMs = 3500;
-    if (timeoutMs > 5000) timeoutMs = 5000;
+    if (timeoutMs > 10000) timeoutMs = 10000;
     __weak typeof(self) weakSelf = self;
     dispatch_async(self.handshakeQueue, ^{
         MCBuiltinJITManager *strongSelf = weakSelf;
@@ -1856,25 +1889,29 @@ static NSString * _Nullable mc_ifname_for_ipv4(in_addr_t ip) {
 }
 
 static NSString * _Nullable mc_find_active_utun_with_ipv4(const char *ipStr) {
-    if (!ipStr || !ipStr[0]) return nil;
     struct in_addr target;
-    if (inet_pton(AF_INET, ipStr, &target) != 1) return nil;
+    BOOL haveExact = (ipStr && ipStr[0] && inet_pton(AF_INET, ipStr, &target) == 1);
     struct ifaddrs *list = NULL;
     if (getifaddrs(&list) != 0 || !list) return nil;
-    NSString *found = nil;
+    NSString *exactMatch = nil;
+    NSString *subnetMatch = nil;
     for (struct ifaddrs *cur = list; cur != NULL; cur = cur->ifa_next) {
         if (!cur->ifa_addr || cur->ifa_addr->sa_family != AF_INET || !cur->ifa_name) continue;
         unsigned int flags = cur->ifa_flags;
         if ((flags & (IFF_UP | IFF_RUNNING)) != (IFF_UP | IFF_RUNNING)) continue;
         if (strncmp(cur->ifa_name, "utun", 4) != 0) continue;
         const struct sockaddr_in *sin = (const struct sockaddr_in *)cur->ifa_addr;
-        if (sin->sin_addr.s_addr == target.s_addr) {
-            found = [NSString stringWithUTF8String:cur->ifa_name];
+        if (haveExact && sin->sin_addr.s_addr == target.s_addr) {
+            exactMatch = [NSString stringWithUTF8String:cur->ifa_name];
             break;
+        }
+        uint32_t h = ntohl(sin->sin_addr.s_addr);
+        if (!subnetMatch && ((h & 0xFFFF0000u) == 0x0A070000u || (h & 0xFFFF0000u) == 0xAC120000u)) {
+            subnetMatch = [NSString stringWithUTF8String:cur->ifa_name];
         }
     }
     freeifaddrs(list);
-    return found;
+    return exactMatch ?: subnetMatch;
 }
 
 BOOL MCBuiltinJITHasActiveLoopbackUtun(NSString * _Nullable * _Nullable outIfName) {
@@ -1889,7 +1926,27 @@ BOOL MCBuiltinJITHasActiveLoopbackUtun(NSString * _Nullable * _Nullable outIfNam
     BOOL localWgMode = self.isLocalWireGuardEnabled;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         MCLoopbackStatus outStatus = MCLoopbackStatusNotConnected;
-        NSString *outDetail = MCLoc(@"LocalDevVPN 未连接", @"LocalDevVPN not connected");
+        NSString *outDetail = MCLoc(@"回环 VPN 未连接", @"Loopback VPN not connected");
+
+        if (localWgMode) {
+            // Strictly zero-bind preflight: NEVER touch 10.7.0.1:62078 TCP before MachBoxJITHelper
+            // binds 127.0.0.1:51821, or WireGuard triggers a 5.0s REKEY_TIMEOUT blackout.
+            NSString *localUtun = nil;
+            if (MCBuiltinJITHasActiveLoopbackUtun(&localUtun)) {
+                outStatus = MCLoopbackStatusConnected;
+                outDetail = [NSString stringWithFormat:
+                    MCLoc(@"已就绪 (本机单机回环 %@ · 127.0.0.1:51821)", @"Ready (Offline Local WG %@ · 127.0.0.1:51821)"),
+                    localUtun];
+            } else {
+                outStatus = MCLoopbackStatusNotConnected;
+                outDetail = MCLoc(@"本机单机回环已开启，请先在 WireGuard App 中打开 MachBox-LocalJIT 隧道",
+                                  @"Local WG mode enabled; switch ON MachBox-LocalJIT in WireGuard app");
+            }
+            dispatch_async(dispatch_get_main_queue(), ^{
+                if (completion) completion(outStatus, outDetail);
+            });
+            return;
+        }
 
         struct sockaddr_in addr;
         memset(&addr, 0, sizeof(addr));
@@ -1922,16 +1979,9 @@ BOOL MCBuiltinJITHasActiveLoopbackUtun(NSString * _Nullable * _Nullable outIfNam
         }
         close(ufd);
 
-        NSString *localUtun = localWgMode ? mc_find_active_utun_with_ipv4("10.7.0.2") : nil;
         BOOL isVPN = ([ifname hasPrefix:@"utun"] || [ifname hasPrefix:@"ipsec"] || [ifname hasPrefix:@"ppp"]);
         BOOL isLoopbackVPNSubnet = ([localIP hasPrefix:@"10.7."] || [localIP hasPrefix:@"172.18."]);
-        if (localWgMode && localUtun.length && [ifname isEqualToString:localUtun] && [localIP isEqualToString:@"10.7.0.2"]) {
-            // Zero-bind getifaddrs() preflight: MachBoxJITHelper.appex binds 127.0.0.1:51821 only during DDI/JIT attach.
-            outStatus = MCLoopbackStatusConnected;
-            outDetail = [NSString stringWithFormat:
-                MCLoc(@"已就绪 (本机单机回环 %@ 10.7.0.2 · 无需电脑)", @"Ready (Offline Local WG %@ 10.7.0.2)"),
-                localUtun];
-        } else if (!isVPN) {
+        if (!isVPN) {
             outStatus = MCLoopbackStatusNotConnected;
             outDetail = ifname.length
                 ? [NSString stringWithFormat:MCLoc(@"当前经由 %@ 路由，回环 VPN 未连接",

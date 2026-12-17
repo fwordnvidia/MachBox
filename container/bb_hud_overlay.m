@@ -2,6 +2,7 @@
 #import "bb_hud_overlay.h"
 #import "bb_haptics.h"
 #import "builtin_jit.h"
+#import "controller_haptics.h"
 #import "gamepad_bus.h"
 #import "mc_i18n.h"
 
@@ -475,6 +476,7 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
 @property (nonatomic, strong) UISegmentedControl *hdrSeg;
 @property (nonatomic, strong) UISegmentedControl *audioSeg;
 @property (nonatomic, strong) UISegmentedControl *hapticsSeg;
+@property (nonatomic, strong) UILabel *hapticsHwLabel;
 @property (nonatomic, strong) UILabel *ns2StatusLabel;
 @property (nonatomic, strong) UISwitch *swapOxSwitch;
 @property (nonatomic, strong) NSMutableArray<UISwitch *> *fxSwitches;
@@ -506,10 +508,24 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
         [weakSelf onTelemetryTick];
     }];
     [[NSRunLoop mainRunLoop] addTimer:self.pollTimer forMode:NSRunLoopCommonModes];
+    [NSNotificationCenter.defaultCenter addObserver:self
+                                           selector:@selector(onHapticsTopologyDidChange:)
+                                               name:MCControllerHapticsDidChangeNotification
+                                             object:nil];
 }
 
 - (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
     [self.pollTimer invalidate];
+}
+
+- (void)onHapticsTopologyDidChange:(NSNotification *)note {
+    (void)note;
+    if (self.hapticsHwLabel) {
+        self.hapticsHwLabel.text = [NSString stringWithFormat:@"%@: %@",
+                                    MCLoc(@"震动通道", @"Actuator"),
+                                    [[MCControllerHaptics shared] activeHardwareSummary]];
+    }
 }
 
 - (void)buildCapsule {
@@ -901,6 +917,25 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
     [stack addArrangedSubview:hapSeg];
     self.hapticsSeg = hapSeg;
 
+    UIStackView *hapHwRow = [[UIStackView alloc] init];
+    hapHwRow.axis = UILayoutConstraintAxisHorizontal;
+    hapHwRow.alignment = UIStackViewAlignmentCenter;
+    hapHwRow.spacing = 8.0;
+    UILabel *hapHwLbl = [[UILabel alloc] init];
+    hapHwLbl.font = [UIFont monospacedSystemFontOfSize:11.0 weight:UIFontWeightMedium];
+    hapHwLbl.textColor = [UIColor colorWithRed:0.65 green:0.92 blue:0.86 alpha:0.95];
+    hapHwLbl.numberOfLines = 1;
+    hapHwLbl.adjustsFontSizeToFitWidth = YES;
+    hapHwLbl.minimumScaleFactor = 0.78;
+    UIButton *hapTestBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [hapTestBtn setTitle:MCLoc(@"测试左右震动", @"Test L/R Rumble") forState:UIControlStateNormal];
+    hapTestBtn.titleLabel.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
+    [hapTestBtn addTarget:self action:@selector(onTestHaptics) forControlEvents:UIControlEventTouchUpInside];
+    [hapHwRow addArrangedSubview:hapHwLbl];
+    [hapHwRow addArrangedSubview:hapTestBtn];
+    [stack addArrangedSubview:hapHwRow];
+    self.hapticsHwLabel = hapHwLbl;
+
     UIStackView *ns2Row = [[UIStackView alloc] init];
     ns2Row.axis = UILayoutConstraintAxisHorizontal;
     ns2Row.alignment = UIStackViewAlignmentCenter;
@@ -1036,6 +1071,11 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
     self.audioSeg.selectedSegmentIndex = (self.editedProfile.audio_mode == BB_MACHBOX_AUDIO_STEREO) ? 0 : 1;
     self.hapticsSeg.selectedSegmentIndex = (self.editedProfile.haptics_mode <= BBHapticsModeOff)
         ? (NSInteger)self.editedProfile.haptics_mode : 0;
+    if (self.hapticsHwLabel) {
+        self.hapticsHwLabel.text = [NSString stringWithFormat:@"%@: %@",
+                                    MCLoc(@"震动通道", @"Actuator"),
+                                    [[MCControllerHaptics shared] activeHardwareSummary]];
+    }
     self.ns2StatusLabel.text = [NSString stringWithFormat:@"Switch 2 NS2BLE: %@", [[MCGamepadBus shared] ns2StatusSummary]];
     self.swapOxSwitch.on = (self.editedProfile.swap_ox != 0);
     for (UISwitch *sw in self.fxSwitches) {
@@ -1198,6 +1238,10 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
         self.hapticsToggledHandler(next.haptics_enabled != 0);
     }
     [self syncPanelUI];
+}
+
+- (void)onTestHaptics {
+    [[MCControllerHaptics shared] playStereoTestSequence];
 }
 
 - (void)onScanNs2 {
@@ -1923,6 +1967,10 @@ static NSString *BBFallbackReasonDesc(uint32_t reason) {
     BBMachBoxComputeDimensions(p.preset, p.aspect_mode, &p.render_width, &p.render_height, &p.output_width, &p.output_height);
     self.prof = p;
     [self refreshSummary];
+}
+
+- (void)onTestHaptics {
+    [[MCControllerHaptics shared] playStereoTestSequence];
 }
 
 - (void)onScanNs2 {

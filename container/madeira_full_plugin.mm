@@ -2,6 +2,7 @@
 #import "include/madeira_bridge.h"
 
 #import <Foundation/Foundation.h>
+#import <AudioToolbox/AudioToolbox.h>
 #import <GameController/GameController.h>
 #import <QuartzCore/QuartzCore.h>
 #import <dlfcn.h>
@@ -143,15 +144,198 @@ extern "C" void machbox_madeira_set_gamepad_enabled(bool enabled, bool dinput_en
     }
 }
 
+static int g_rumble_cb_active = 0;
+static pthread_mutex_t g_rumble_cb_lock = PTHREAD_MUTEX_INITIALIZER;
+static MachBoxMadeiraRumbleCallback g_rumble_cb = NULL;
+static void *g_rumble_cb_ctx = NULL;
+
+static void mc_madeira_pad_notify_bridge(void) {
+    MachBoxMadeiraRumbleCallback cb = NULL;
+    void *ctx = NULL;
+    pthread_mutex_lock(&g_rumble_cb_lock);
+    cb = g_rumble_cb;
+    ctx = g_rumble_cb_ctx;
+    pthread_mutex_unlock(&g_rumble_cb_lock);
+    if (!cb) return;
+
+    struct winios_gamepad_vibration motors;
+    memset(&motors, 0, sizeof(motors));
+    if (winios_gamepad_get_vibration(0, &motors) != 0) {
+        cb(0, motors.left, motors.right, ctx);
+        return;
+    }
+    struct winios_hidpad_output out;
+    memset(&out, 0, sizeof(out));
+    if (winios_hidpad_get_output(0, &out) && out.rumble_valid) {
+        cb(0, (uint16_t)out.rumble_left * 257u, (uint16_t)out.rumble_right * 257u, ctx);
+    }
+}
+
 extern "C" void machbox_madeira_set_rumble_enabled(bool enabled) {
+    if (g_rumble_cb_active) {
+        winios_gamepad_set_rumble_caps(enabled ? 1 : 0);
+        winios_pad_output_set_notify(enabled ? mc_madeira_pad_notify_bridge : NULL);
+        if (!enabled) {
+            MachBoxMadeiraRumbleCallback cb = NULL;
+            void *ctx = NULL;
+            pthread_mutex_lock(&g_rumble_cb_lock);
+            cb = g_rumble_cb;
+            ctx = g_rumble_cb_ctx;
+            pthread_mutex_unlock(&g_rumble_cb_lock);
+            if (cb) cb(0, 0, 0, ctx);
+        }
+        return;
+    }
     madeira_pad_output_configure(enabled ? 1 : 0, 0);
     madeira_pad_output_set_active(enabled ? 1 : 0);
 }
 
+extern "C" void machbox_madeira_set_rumble_callback(MachBoxMadeiraRumbleCallback cb, void *ctx) {
+    pthread_mutex_lock(&g_rumble_cb_lock);
+    g_rumble_cb = cb;
+    g_rumble_cb_ctx = ctx;
+    pthread_mutex_unlock(&g_rumble_cb_lock);
+    g_rumble_cb_active = (cb != NULL) ? 1 : 0;
+    if (cb) {
+        // Route XInput/HID rumble cleanly through host MCControllerHaptics without duplicate Madeira engines
+        madeira_pad_output_configure(0, 0);
+        madeira_pad_output_set_active(0);
+        winios_gamepad_set_rumble_caps(1);
+        winios_pad_output_set_notify(mc_madeira_pad_notify_bridge);
+    } else {
+        winios_pad_output_set_notify(NULL);
+    }
+}
+
 extern "C" void machbox_madeira_bind_gamepad_slot(int32_t slot, void *gc_controller_ptr) {
     if (slot < 0 || slot >= WINIOS_GAMEPAD_MAX) return;
+    if (g_rumble_cb_active) {
+        madeira_pad_output_set_slot((int)slot, nil);
+        return;
+    }
     GCController *ctrl = gc_controller_ptr ? (__bridge GCController *)gc_controller_ptr : nil;
     madeira_pad_output_set_slot((int)slot, ctrl);
+}
+
+// Audio-to-Haptics tap wrapping AudioToolbox AudioUnitSetProperty inside libMadeiraEngine
+typedef struct {
+    AudioUnit unit;
+    AURenderCallback orig_cb;
+    void *orig_ref;
+    bool is_float;
+    bool is_interleaved;
+    uint32_t channels;
+    uint32_t bits;
+    uint32_t sample_rate;
+} MCMadeiraAuSlot;
+
+static pthread_mutex_t g_au_lock = PTHREAD_MUTEX_INITIALIZER;
+static MCMadeiraAuSlot g_au_slots[16];
+typedef void (*mc_au_pcm_f32_fn)(const float *, int, int, int);
+typedef void (*mc_au_pcm_s16_fn)(const int16_t *, int, int, int);
+static mc_au_pcm_f32_fn g_au_f32 = NULL;
+static mc_au_pcm_s16_fn g_au_s16 = NULL;
+static int g_au_fns_resolved = 0;
+
+static void mc_resolve_host_haptics_pcm_fns(void) {
+    if (__atomic_load_n(&g_au_fns_resolved, __ATOMIC_ACQUIRE) == 0) {
+        g_au_f32 = (mc_au_pcm_f32_fn)dlsym(RTLD_DEFAULT, "machbox_haptics_submit_audio_pcm_f32");
+        g_au_s16 = (mc_au_pcm_s16_fn)dlsym(RTLD_DEFAULT, "machbox_haptics_submit_audio_pcm_s16");
+        __atomic_store_n(&g_au_fns_resolved, 1, __ATOMIC_RELEASE);
+    }
+}
+
+static int mc_au_find_or_alloc_slot_locked(AudioUnit unit) {
+    int free_idx = -1;
+    for (int i = 0; i < 16; ++i) {
+        if (g_au_slots[i].unit == unit) return i;
+        if (free_idx < 0 && g_au_slots[i].unit == NULL) free_idx = i;
+    }
+    if (free_idx >= 0) {
+        memset(&g_au_slots[free_idx], 0, sizeof(g_au_slots[free_idx]));
+        g_au_slots[free_idx].unit = unit;
+        g_au_slots[free_idx].is_float = true;
+        g_au_slots[free_idx].is_interleaved = true;
+        g_au_slots[free_idx].channels = 2;
+        g_au_slots[free_idx].bits = 32;
+        g_au_slots[free_idx].sample_rate = 48000;
+    }
+    return free_idx;
+}
+
+static OSStatus mc_au_render_proxy(void *inRefCon,
+                                   AudioUnitRenderActionFlags *ioActionFlags,
+                                   const AudioTimeStamp *inTimeStamp,
+                                   UInt32 inBusNumber,
+                                   UInt32 inNumberFrames,
+                                   AudioBufferList *ioData) {
+    int idx = (int)(intptr_t)inRefCon;
+    if (idx < 0 || idx >= 16) return noErr;
+    MCMadeiraAuSlot snap = g_au_slots[idx];
+    OSStatus st = noErr;
+    if (snap.orig_cb) {
+        st = snap.orig_cb(snap.orig_ref, ioActionFlags, inTimeStamp, inBusNumber, inNumberFrames, ioData);
+    }
+    if (st == noErr && ioData && ioData->mNumberBuffers > 0 && inNumberFrames > 0) {
+        mc_resolve_host_haptics_pcm_fns();
+        const void *buf0 = ioData->mBuffers[0].mData;
+        if (buf0) {
+            int ch = snap.is_interleaved ? (int)(snap.channels ?: ioData->mBuffers[0].mNumberChannels ?: 2) : 1;
+            int sr = (int)(snap.sample_rate ?: 48000);
+            if (snap.is_float && g_au_f32) {
+                g_au_f32((const float *)buf0, (int)inNumberFrames, ch, sr);
+            } else if (!snap.is_float && snap.bits == 16 && g_au_s16) {
+                g_au_s16((const int16_t *)buf0, (int)inNumberFrames, ch, sr);
+            }
+        }
+    }
+    return st;
+}
+
+extern "C" OSStatus AudioUnitSetProperty(AudioUnit inUnit,
+                                         AudioUnitPropertyID inID,
+                                         AudioUnitScope inScope,
+                                         AudioUnitElement inElement,
+                                         const void *inData,
+                                         UInt32 inDataSize) {
+    typedef OSStatus (*RealAudioUnitSetPropertyFn)(AudioUnit, AudioUnitPropertyID, AudioUnitScope,
+                                                   AudioUnitElement, const void *, UInt32);
+    static RealAudioUnitSetPropertyFn s_real = NULL;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        void *h = dlopen("/System/Library/Frameworks/AudioToolbox.framework/AudioToolbox", RTLD_LAZY | RTLD_LOCAL);
+        if (h) s_real = (RealAudioUnitSetPropertyFn)dlsym(h, "AudioUnitSetProperty");
+    });
+    if (!s_real) return -1;
+
+    if (inID == kAudioUnitProperty_StreamFormat && inData && inDataSize >= sizeof(AudioStreamBasicDescription)) {
+        const AudioStreamBasicDescription *asbd = (const AudioStreamBasicDescription *)inData;
+        pthread_mutex_lock(&g_au_lock);
+        int idx = mc_au_find_or_alloc_slot_locked(inUnit);
+        if (idx >= 0) {
+            g_au_slots[idx].is_float = (asbd->mFormatFlags & kAudioFormatFlagIsFloat) != 0;
+            g_au_slots[idx].is_interleaved = (asbd->mFormatFlags & kAudioFormatFlagIsNonInterleaved) == 0;
+            g_au_slots[idx].channels = asbd->mChannelsPerFrame ? asbd->mChannelsPerFrame : 2;
+            g_au_slots[idx].bits = asbd->mBitsPerChannel ? asbd->mBitsPerChannel : 32;
+            g_au_slots[idx].sample_rate = (uint32_t)(asbd->mSampleRate > 1000.0 ? asbd->mSampleRate : 48000.0);
+        }
+        pthread_mutex_unlock(&g_au_lock);
+    } else if (inID == kAudioUnitProperty_SetRenderCallback && inData && inDataSize >= sizeof(AURenderCallbackStruct)) {
+        const AURenderCallbackStruct *rc = (const AURenderCallbackStruct *)inData;
+        if (rc->inputProc && (void *)rc->inputProc != (void *)mc_au_render_proxy) {
+            pthread_mutex_lock(&g_au_lock);
+            int idx = mc_au_find_or_alloc_slot_locked(inUnit);
+            if (idx >= 0) {
+                g_au_slots[idx].orig_cb = rc->inputProc;
+                g_au_slots[idx].orig_ref = rc->inputProcRefCon;
+                pthread_mutex_unlock(&g_au_lock);
+                AURenderCallbackStruct wrapped = { (AURenderCallback)(void *)mc_au_render_proxy, (void *)(intptr_t)idx };
+                return s_real(inUnit, inID, inScope, inElement, &wrapped, sizeof(wrapped));
+            }
+            pthread_mutex_unlock(&g_au_lock);
+        }
+    }
+    return s_real(inUnit, inID, inScope, inElement, inData, inDataSize);
 }
 
 int winios_mouse_routing_enabled(void) {
