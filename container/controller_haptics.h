@@ -36,6 +36,9 @@ extern NSNotificationName const MCControllerHapticsDidChangeNotification;
 
 /// Runs a 3-stage stereo self-test: Left low-freq thump -> Right high-freq crisp pulse -> Dual punch.
 - (void)playStereoTestSequence;
+- (void)playLeftMotorTestPulse;
+- (void)playRightMotorTestPulse;
+- (void)playDualVisceralTestPulse;
 - (void)pauseForBackground;
 - (void)resumeForForeground;
 

@@ -1,5 +1,6 @@
 #import "ui_components.h"
 #import "cloud_saves.h"
+#import "controller_haptics.h"
 #import "gamepad_bus.h"
 #import "lan_import.h"
 #import "mc_i18n.h"
@@ -41,7 +42,7 @@ NSString *MCDefaultExperimentalModeForKey(NSString *key) {
     BOOL stable = [MCReleaseChannel() isEqualToString:@"stable"];
     if ([key isEqualToString:@"MCDebandMode"]) return stable ? @"off" : @"low";
     if ([key isEqualToString:@"MCSpatialAudioMode"]) return stable ? @"off" : @"auto";
-    if ([key isEqualToString:@"MCHapticsMode"]) return stable ? @"off" : @"auto";
+    if ([key isEqualToString:@"MCHapticsMode"]) return @"auto";
     return @"off";
 }
 
@@ -1574,6 +1575,7 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
 @property (nonatomic, strong) MCGlassButton *vpadResetGlobalBtn;
 @property (nonatomic, strong) MCGlassButton *vpadManageOverridesBtn;
 @property (nonatomic, strong) UISegmentedControl *hapticsModeSeg;
+@property (nonatomic, strong) UILabel *hapticsHwLabel;
 @property (nonatomic, strong) UILabel *hapticsDescLabel;
 @property (nonatomic, strong) UISegmentedControl *hapticsStrengthSeg;
 @property (nonatomic, strong) UISegmentedControl *languageSeg;
@@ -1649,6 +1651,10 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
     [NSNotificationCenter.defaultCenter addObserver:self
                                            selector:@selector(onDisplaySnapshotChanged:)
                                                name:@"SHIMHapticsTelemetryDidChangeNotification"
+                                             object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self
+                                           selector:@selector(onDisplaySnapshotChanged:)
+                                               name:MCControllerHapticsDidChangeNotification
                                              object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self
                                            selector:@selector(onNS2StatusChanged:)
@@ -2411,12 +2417,32 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
     hapSeg.selectedSegmentIndex = (hapIdx != NSNotFound) ? (NSInteger)hapIdx : 0;
     [hapSeg addTarget:self action:@selector(settingsChanged) forControlEvents:UIControlEventValueChanged];
     self.hapticsModeSeg = hapSeg;
+    UILabel *hapHwLbl = [UILabel new];
+    hapHwLbl.font = [UIFont monospacedSystemFontOfSize:11.5 weight:UIFontWeightSemibold];
+    hapHwLbl.textColor = [UIColor colorWithRed:0.46 green:0.94 blue:0.88 alpha:1.0];
+    hapHwLbl.numberOfLines = 0;
+    self.hapticsHwLabel = hapHwLbl;
+
+    UIStackView *hapTestRow = [UIStackView new];
+    hapTestRow.axis = UILayoutConstraintAxisHorizontal;
+    hapTestRow.distribution = UIStackViewDistributionFillEqually;
+    hapTestRow.spacing = 6.0;
+    MCGlassButton *tL = [MCGlassButton buttonWithTitle:MCLoc(@"测试左马达", @"Test Left") symbolName:nil style:MCGlassButtonStylePrimary];
+    MCGlassButton *tR = [MCGlassButton buttonWithTitle:MCLoc(@"测试右马达", @"Test Right") symbolName:nil style:MCGlassButtonStylePrimary];
+    MCGlassButton *tD = [MCGlassButton buttonWithTitle:MCLoc(@"测试处决双震", @"Test Dual") symbolName:nil style:MCGlassButtonStylePrimary];
+    [tL addTarget:self action:@selector(onTapTestLeftHaptics) forControlEvents:UIControlEventTouchUpInside];
+    [tR addTarget:self action:@selector(onTapTestRightHaptics) forControlEvents:UIControlEventTouchUpInside];
+    [tD addTarget:self action:@selector(onTapTestDualHaptics) forControlEvents:UIControlEventTouchUpInside];
+    [hapTestRow addArrangedSubview:tL];
+    [hapTestRow addArrangedSubview:tR];
+    [hapTestRow addArrangedSubview:tD];
+
     UILabel *hapDesc = [UILabel new];
     hapDesc.font = [UIFont systemFontOfSize:12];
     hapDesc.textColor = [UIColor colorWithWhite:0.74 alpha:1.0];
     hapDesc.numberOfLines = 0;
     self.hapticsDescLabel = hapDesc;
-    UIStackView *hapStack = [[UIStackView alloc] initWithArrangedSubviews:@[hapTitle, hapSeg, hapDesc]];
+    UIStackView *hapStack = [[UIStackView alloc] initWithArrangedSubviews:@[hapTitle, hapHwLbl, hapSeg, hapTestRow, hapDesc]];
     hapStack.axis = UILayoutConstraintAxisVertical;
     hapStack.spacing = 7;
     UIView *hapRow = [self wrapGlassRow:hapStack];
@@ -3055,6 +3081,11 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
                     @"[Off (Fixed)] Locks the 7.1 soundstage centered to the screen for consistent directional cues.");
     }
 
+    if (self.hapticsHwLabel) {
+        self.hapticsHwLabel.text = [NSString stringWithFormat:@"%@: %@",
+                                    MCLoc(@"已识别震动通道", @"Detected Actuator"),
+                                    [[MCControllerHaptics shared] activeHardwareSummary]];
+    }
     NSDictionary *htap = ShimGetHapticsTelemetry() ?: @{};
     BOOL hasTaptic = [htap[@"supports_taptic"] boolValue];
     long fpRules = [htap[@"fingerprint_rules"] longValue];
@@ -3379,6 +3410,18 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
     }
 }
 
+- (void)onTapTestLeftHaptics {
+    [[MCControllerHaptics shared] playLeftMotorTestPulse];
+}
+
+- (void)onTapTestRightHaptics {
+    [[MCControllerHaptics shared] playRightMotorTestPulse];
+}
+
+- (void)onTapTestDualHaptics {
+    [[MCControllerHaptics shared] playDualVisceralTestPulse];
+}
+
 - (void)settingsChanged {
     NSArray<NSString *> *uKeys = [self.class upscaleKeys];
     NSArray<NSString *> *sKeys = [self.class sharpnessKeys];
@@ -3423,6 +3466,7 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
     [MCGamepadBus shared].workMode = (self.gamepadWorkModeSeg.selectedSegmentIndex == 1)
         ? MCGamepadWorkModeKBM
         : MCGamepadWorkModeNative;
+    [[MCControllerHaptics shared] reloadPreferences];
     [[MCGamepadBus shared] reloadRumbleSettings];
     ShimVirtualPadSetGlobalLayout(vKeys[(NSUInteger)vi]);
     ShimEnhancerReloadSettings();

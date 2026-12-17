@@ -464,6 +464,7 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
 @property (nonatomic, strong) UIButton *edgeStripView;
 @property (nonatomic, strong) UIView *panelBackdrop;
 @property (nonatomic, strong) UIView *panelCard;
+@property (nonatomic, strong) UIScrollView *panelScrollView;
 @property (nonatomic, strong) UIView *dirtyBanner;
 @property (nonatomic, strong) UILabel *statsHeaderLabel;
 @property (nonatomic, strong) UILabel *cpuFallbackLabel;
@@ -476,6 +477,7 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
 @property (nonatomic, strong) UISegmentedControl *hdrSeg;
 @property (nonatomic, strong) UISegmentedControl *audioSeg;
 @property (nonatomic, strong) UISegmentedControl *hapticsSeg;
+@property (nonatomic, strong) UISegmentedControl *hapticsStrengthSeg;
 @property (nonatomic, strong) UILabel *hapticsHwLabel;
 @property (nonatomic, strong) UILabel *ns2StatusLabel;
 @property (nonatomic, strong) UISwitch *swapOxSwitch;
@@ -657,7 +659,10 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
 
     UIScrollView *scroll = [[UIScrollView alloc] init];
     scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    scroll.showsVerticalScrollIndicator = YES;
+    scroll.indicatorStyle = UIScrollViewIndicatorStyleWhite;
     [card.contentView addSubview:scroll];
+    self.panelScrollView = scroll;
     [NSLayoutConstraint activateConstraints:@[
         [scroll.topAnchor constraintEqualToAnchor:card.contentView.topAnchor],
         [scroll.bottomAnchor constraintEqualToAnchor:card.contentView.bottomAnchor],
@@ -854,58 +859,15 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
     [stack addArrangedSubview:lodSeg];
     self.lodSeg = lodSeg;
 
-    /* Section C: Live Effects */
-    [stack addArrangedSubview:[self sectionLabel:MCLoc(@"C. 画面特效与启动选项（即时 / 下次生效）", @"C. Effects & Launch Toggles")]];
-    NSArray<NSDictionary *> *fxList = @[
-        @{@"bit": @(BB_MACHBOX_FX_CA), @"name": MCLoc(@"色差 (Chromatic Aberration)", @"Chromatic Aberration")},
-        @{@"bit": @(BB_MACHBOX_FX_MOTION_BLUR), @"name": MCLoc(@"动态模糊 (Motion Blur)", @"Motion Blur")},
-        @{@"bit": @(BB_MACHBOX_FX_DOF), @"name": MCLoc(@"景深 (Depth of Field)", @"Depth of Field")},
-        @{@"bit": @(BB_MACHBOX_FX_SSAO), @"name": MCLoc(@"环境光遮蔽 (SSAO)", @"SSAO")},
-        @{@"bit": @(BB_MACHBOX_FX_GAME_AA), @"name": MCLoc(@"游戏内抗锯齿 (Game AA)", @"Game Anti-Aliasing")},
-        @{@"bit": @(BB_MACHBOX_FX_DYNAMIC_SHADOWS), @"name": MCLoc(@"动态阴影 (Dynamic Shadows)", @"Dynamic Shadows")},
-        @{@"bit": @(BB_MACHBOX_FX_BLOOM), @"name": MCLoc(@"泛光辉光 (Bloom)", @"Bloom")},
-        @{@"bit": @(BB_MACHBOX_FX_SSR), @"name": MCLoc(@"屏幕空间反射 (SSR)", @"Screen-Space Reflections (SSR)")},
-        @{@"bit": @(BB_MACHBOX_FX_SHARPEN), @"name": MCLoc(@"MetalFX 锐化 (Sharpen)", @"MetalFX Sharpen")},
-        @{@"bit": @(BB_MACHBOX_FX_SKIP_INTRO), @"name": MCLoc(@"跳过开场徽标动画 (重启生效)", @"Skip Startup Intros (Restart)")},
-    ];
-    for (NSDictionary *fx in fxList) {
-        UIStackView *row = [[UIStackView alloc] init];
-        row.axis = UILayoutConstraintAxisHorizontal;
-        row.alignment = UIStackViewAlignmentCenter;
-        UILabel *l = [[UILabel alloc] init];
-        l.text = fx[@"name"];
-        l.font = [UIFont systemFontOfSize:13.0];
-        l.textColor = [UIColor colorWithWhite:0.92 alpha:1.0];
-        UISwitch *sw = [[UISwitch alloc] init];
-        sw.tag = [fx[@"bit"] integerValue];
-        sw.transform = CGAffineTransformMakeScale(0.82, 0.82);
-        [sw addTarget:self action:@selector(onEffectToggled:) forControlEvents:UIControlEventValueChanged];
-        [row addArrangedSubview:l];
-        [row addArrangedSubview:sw];
-        [stack addArrangedSubview:row];
-        [self.fxSwitches addObject:sw];
-    }
+    /* Prominent External Controller & ALPS HD Haptics Controls (always visible above long FX list) */
+    [stack addArrangedSubview:[self sectionLabel:MCLoc(@"🎮 手柄与 HD 震动（免重启 · 实时生效）", @"🎮 Controller & HD Haptics (Instant)")]];
 
-    /* Section D: Immersion (Auto HDR, 7.1 Spatial Audio, CoreHaptics, O/X Swap) */
-    [stack addArrangedSubview:[self sectionLabel:MCLoc(@"D. 沉浸增强 · HDR / 空间音频 / 触感 / 按键（免重启）", @"D. Immersion · Auto HDR / Spatial Audio / Haptics (Instant)")]];
-
-    UISegmentedControl *hdrSeg = [[UISegmentedControl alloc] initWithItems:@[
-        MCLoc(@"关闭 (SDR)", @"Off (SDR)"),
-        @"NHDR",
-        @"Pumbo",
-        @"BT.2446A",
-    ]];
-    [hdrSeg addTarget:self action:@selector(onHdrChanged:) forControlEvents:UIControlEventValueChanged];
-    [stack addArrangedSubview:hdrSeg];
-    self.hdrSeg = hdrSeg;
-
-    UISegmentedControl *audioSeg = [[UISegmentedControl alloc] initWithItems:@[
-        MCLoc(@"立体声 (2.0)", @"Stereo (2.0)"),
-        MCLoc(@"原生 7.1 空间音频", @"Native 7.1 Spatial"),
-    ]];
-    [audioSeg addTarget:self action:@selector(onAudioModeChanged:) forControlEvents:UIControlEventValueChanged];
-    [stack addArrangedSubview:audioSeg];
-    self.audioSeg = audioSeg;
+    UILabel *hapHwLbl = [[UILabel alloc] init];
+    hapHwLbl.font = [UIFont monospacedSystemFontOfSize:11.5 weight:UIFontWeightSemibold];
+    hapHwLbl.textColor = [UIColor colorWithRed:0.46 green:0.94 blue:0.88 alpha:1.0];
+    hapHwLbl.numberOfLines = 0;
+    [stack addArrangedSubview:hapHwLbl];
+    self.hapticsHwLabel = hapHwLbl;
 
     UISegmentedControl *hapSeg = [[UISegmentedControl alloc] initWithItems:@[
         MCLoc(@"触感自动", @"Auto"),
@@ -917,24 +879,42 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
     [stack addArrangedSubview:hapSeg];
     self.hapticsSeg = hapSeg;
 
-    UIStackView *hapHwRow = [[UIStackView alloc] init];
-    hapHwRow.axis = UILayoutConstraintAxisHorizontal;
-    hapHwRow.alignment = UIStackViewAlignmentCenter;
-    hapHwRow.spacing = 8.0;
-    UILabel *hapHwLbl = [[UILabel alloc] init];
-    hapHwLbl.font = [UIFont monospacedSystemFontOfSize:11.0 weight:UIFontWeightMedium];
-    hapHwLbl.textColor = [UIColor colorWithRed:0.65 green:0.92 blue:0.86 alpha:0.95];
-    hapHwLbl.numberOfLines = 1;
-    hapHwLbl.adjustsFontSizeToFitWidth = YES;
-    hapHwLbl.minimumScaleFactor = 0.78;
-    UIButton *hapTestBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    [hapTestBtn setTitle:MCLoc(@"测试左右震动", @"Test L/R Rumble") forState:UIControlStateNormal];
-    hapTestBtn.titleLabel.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
-    [hapTestBtn addTarget:self action:@selector(onTestHaptics) forControlEvents:UIControlEventTouchUpInside];
-    [hapHwRow addArrangedSubview:hapHwLbl];
-    [hapHwRow addArrangedSubview:hapTestBtn];
-    [stack addArrangedSubview:hapHwRow];
-    self.hapticsHwLabel = hapHwLbl;
+    UISegmentedControl *hapStrSeg = [[UISegmentedControl alloc] initWithItems:@[
+        MCLoc(@"弱 55%", @"Low 55%"),
+        MCLoc(@"中 85%", @"Med 85%"),
+        MCLoc(@"强 100%", @"High 100%"),
+    ]];
+    [hapStrSeg addTarget:self action:@selector(onHapticsStrengthChanged:) forControlEvents:UIControlEventValueChanged];
+    [stack addArrangedSubview:hapStrSeg];
+    self.hapticsStrengthSeg = hapStrSeg;
+
+    UIStackView *hapTestRow = [[UIStackView alloc] init];
+    hapTestRow.axis = UILayoutConstraintAxisHorizontal;
+    hapTestRow.distribution = UIStackViewDistributionFillEqually;
+    hapTestRow.spacing = 6.0;
+    const struct { const char *zh; const char *en; SEL sel; } testSpecs[3] = {
+        {"测试左马达", "Test Left", @selector(onTestHapticsLeft)},
+        {"测试右马达", "Test Right", @selector(onTestHapticsRight)},
+        {"测试处决双震", "Test Dual", @selector(onTestHapticsDual)},
+    };
+    for (int i = 0; i < 3; i++) {
+        UIButton *tb = [UIButton buttonWithType:UIButtonTypeSystem];
+        UIButtonConfiguration *tCfg = [UIButtonConfiguration plainButtonConfiguration];
+        tCfg.title = MCLoc(@(testSpecs[i].zh), @(testSpecs[i].en));
+        tCfg.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *inAttr) {
+            NSMutableDictionary *m = [inAttr mutableCopy];
+            m[NSFontAttributeName] = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
+            return m;
+        };
+        tCfg.baseForegroundColor = UIColor.whiteColor;
+        tCfg.contentInsets = NSDirectionalEdgeInsetsMake(7, 6, 7, 6);
+        tCfg.background.backgroundColor = [UIColor colorWithRed:0.14 green:0.42 blue:0.78 alpha:0.42];
+        tCfg.background.cornerRadius = 8.0;
+        tb.configuration = tCfg;
+        [tb addTarget:self action:testSpecs[i].sel forControlEvents:UIControlEventTouchUpInside];
+        [hapTestRow addArrangedSubview:tb];
+    }
+    [stack addArrangedSubview:hapTestRow];
 
     UIStackView *ns2Row = [[UIStackView alloc] init];
     ns2Row.axis = UILayoutConstraintAxisHorizontal;
@@ -967,6 +947,59 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
     [oxRow addArrangedSubview:oxSw];
     [stack addArrangedSubview:oxRow];
     self.swapOxSwitch = oxSw;
+
+    /* Section C: Live Effects */
+    [stack addArrangedSubview:[self sectionLabel:MCLoc(@"C. 画面特效与启动选项（即时 / 下次生效）", @"C. Effects & Launch Toggles")]];
+    NSArray<NSDictionary *> *fxList = @[
+        @{@"bit": @(BB_MACHBOX_FX_CA), @"name": MCLoc(@"色差 (Chromatic Aberration)", @"Chromatic Aberration")},
+        @{@"bit": @(BB_MACHBOX_FX_MOTION_BLUR), @"name": MCLoc(@"动态模糊 (Motion Blur)", @"Motion Blur")},
+        @{@"bit": @(BB_MACHBOX_FX_DOF), @"name": MCLoc(@"景深 (Depth of Field)", @"Depth of Field")},
+        @{@"bit": @(BB_MACHBOX_FX_SSAO), @"name": MCLoc(@"环境光遮蔽 (SSAO)", @"SSAO")},
+        @{@"bit": @(BB_MACHBOX_FX_GAME_AA), @"name": MCLoc(@"游戏内抗锯齿 (Game AA)", @"Game Anti-Aliasing")},
+        @{@"bit": @(BB_MACHBOX_FX_DYNAMIC_SHADOWS), @"name": MCLoc(@"动态阴影 (Dynamic Shadows)", @"Dynamic Shadows")},
+        @{@"bit": @(BB_MACHBOX_FX_BLOOM), @"name": MCLoc(@"泛光辉光 (Bloom)", @"Bloom")},
+        @{@"bit": @(BB_MACHBOX_FX_SSR), @"name": MCLoc(@"屏幕空间反射 (SSR)", @"Screen-Space Reflections (SSR)")},
+        @{@"bit": @(BB_MACHBOX_FX_SHARPEN), @"name": MCLoc(@"MetalFX 锐化 (Sharpen)", @"MetalFX Sharpen")},
+        @{@"bit": @(BB_MACHBOX_FX_SKIP_INTRO), @"name": MCLoc(@"跳过开场徽标动画 (重启生效)", @"Skip Startup Intros (Restart)")},
+    ];
+    for (NSDictionary *fx in fxList) {
+        UIStackView *row = [[UIStackView alloc] init];
+        row.axis = UILayoutConstraintAxisHorizontal;
+        row.alignment = UIStackViewAlignmentCenter;
+        UILabel *l = [[UILabel alloc] init];
+        l.text = fx[@"name"];
+        l.font = [UIFont systemFontOfSize:13.0];
+        l.textColor = [UIColor colorWithWhite:0.92 alpha:1.0];
+        UISwitch *sw = [[UISwitch alloc] init];
+        sw.tag = [fx[@"bit"] integerValue];
+        sw.transform = CGAffineTransformMakeScale(0.82, 0.82);
+        [sw addTarget:self action:@selector(onEffectToggled:) forControlEvents:UIControlEventValueChanged];
+        [row addArrangedSubview:l];
+        [row addArrangedSubview:sw];
+        [stack addArrangedSubview:row];
+        [self.fxSwitches addObject:sw];
+    }
+
+    /* Section D: Immersion (Auto HDR, 7.1 Spatial Audio) */
+    [stack addArrangedSubview:[self sectionLabel:MCLoc(@"D. 沉浸增强 · HDR / 空间音频（免重启）", @"D. Immersion · Auto HDR / Spatial Audio (Instant)")]];
+
+    UISegmentedControl *hdrSeg = [[UISegmentedControl alloc] initWithItems:@[
+        MCLoc(@"关闭 (SDR)", @"Off (SDR)"),
+        @"NHDR",
+        @"Pumbo",
+        @"BT.2446A",
+    ]];
+    [hdrSeg addTarget:self action:@selector(onHdrChanged:) forControlEvents:UIControlEventValueChanged];
+    [stack addArrangedSubview:hdrSeg];
+    self.hdrSeg = hdrSeg;
+
+    UISegmentedControl *audioSeg = [[UISegmentedControl alloc] initWithItems:@[
+        MCLoc(@"立体声 (2.0)", @"Stereo (2.0)"),
+        MCLoc(@"原生 7.1 空间音频", @"Native 7.1 Spatial"),
+    ]];
+    [audioSeg addTarget:self action:@selector(onAudioModeChanged:) forControlEvents:UIControlEventValueChanged];
+    [stack addArrangedSubview:audioSeg];
+    self.audioSeg = audioSeg;
 
     /* Section E: Quick Controls */
     [stack addArrangedSubview:[self sectionLabel:MCLoc(@"E. 快捷控制", @"E. Quick Controls")]];
@@ -1071,6 +1104,12 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
     self.audioSeg.selectedSegmentIndex = (self.editedProfile.audio_mode == BB_MACHBOX_AUDIO_STEREO) ? 0 : 1;
     self.hapticsSeg.selectedSegmentIndex = (self.editedProfile.haptics_mode <= BBHapticsModeOff)
         ? (NSInteger)self.editedProfile.haptics_mode : 0;
+    if (self.hapticsStrengthSeg) {
+        NSString *sRaw = ([NSUserDefaults.standardUserDefaults stringForKey:@"MCHapticsStrength"] ?: @"medium").lowercaseString;
+        self.hapticsStrengthSeg.selectedSegmentIndex =
+            ([sRaw isEqualToString:@"low"] || [sRaw isEqualToString:@"weak"] || [sRaw isEqualToString:@"light"]) ? 0 :
+            (([sRaw isEqualToString:@"high"] || [sRaw isEqualToString:@"strong"]) ? 2 : 1);
+    }
     if (self.hapticsHwLabel) {
         self.hapticsHwLabel.text = [NSString stringWithFormat:@"%@: %@",
                                     MCLoc(@"震动通道", @"Actuator"),
@@ -1095,6 +1134,7 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
     self.panelBackdrop.hidden = NO;
     self.overlayWindow.panelExpanded = YES;
     [self syncPanelUI];
+    [self.panelScrollView flashScrollIndicators];
 }
 
 - (void)closePanel {
@@ -1240,8 +1280,28 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
     [self syncPanelUI];
 }
 
+- (void)onHapticsStrengthChanged:(UISegmentedControl *)seg {
+    static NSString *const keys[] = {@"low", @"medium", @"high"};
+    NSInteger idx = MAX(0, MIN(2, seg.selectedSegmentIndex));
+    [NSUserDefaults.standardUserDefaults setObject:keys[(NSUInteger)idx] forKey:@"MCHapticsStrength"];
+    [NSUserDefaults.standardUserDefaults synchronize];
+    [[MCControllerHaptics shared] reloadPreferences];
+}
+
 - (void)onTestHaptics {
     [[MCControllerHaptics shared] playStereoTestSequence];
+}
+
+- (void)onTestHapticsLeft {
+    [[MCControllerHaptics shared] playLeftMotorTestPulse];
+}
+
+- (void)onTestHapticsRight {
+    [[MCControllerHaptics shared] playRightMotorTestPulse];
+}
+
+- (void)onTestHapticsDual {
+    [[MCControllerHaptics shared] playDualVisceralTestPulse];
 }
 
 - (void)onScanNs2 {
@@ -1685,6 +1745,7 @@ static NSString *BBFallbackReasonDesc(uint32_t reason) {
 @property (nonatomic, strong) UISegmentedControl *hdrSeg;
 @property (nonatomic, strong) UISegmentedControl *audioSeg;
 @property (nonatomic, strong) UISegmentedControl *hapSeg;
+@property (nonatomic, strong) UILabel *hapHwLbl;
 @property (nonatomic, strong) NSMutableArray<UISwitch *> *fxSwitches;
 @property (nonatomic, strong) UISwitch *touchSwitch;
 @property (nonatomic, strong) UISwitch *swapOxSwitch;
@@ -1829,6 +1890,36 @@ static NSString *BBFallbackReasonDesc(uint32_t reason) {
     [st addArrangedSubview:hapSeg];
     self.hapSeg = hapSeg;
 
+    UILabel *hapHwLbl = [UILabel new];
+    hapHwLbl.font = [UIFont monospacedSystemFontOfSize:11.5 weight:UIFontWeightSemibold];
+    hapHwLbl.textColor = [UIColor colorWithRed:0.46 green:0.94 blue:0.88 alpha:1.0];
+    hapHwLbl.numberOfLines = 0;
+    [st addArrangedSubview:hapHwLbl];
+    self.hapHwLbl = hapHwLbl;
+
+    UIStackView *hapTestRow = [UIStackView new];
+    hapTestRow.axis = UILayoutConstraintAxisHorizontal;
+    hapTestRow.distribution = UIStackViewDistributionFillEqually;
+    hapTestRow.spacing = 6.0;
+    const struct { const char *zh; const char *en; SEL sel; } preTestSpecs[3] = {
+        {"测试左马达", "Test Left", @selector(onTestHapticsLeft)},
+        {"测试右马达", "Test Right", @selector(onTestHapticsRight)},
+        {"测试处决双震", "Test Dual", @selector(onTestHapticsDual)},
+    };
+    for (int i = 0; i < 3; i++) {
+        UIButton *tb = [UIButton buttonWithType:UIButtonTypeSystem];
+        UIButtonConfiguration *tCfg = [UIButtonConfiguration plainButtonConfiguration];
+        tCfg.title = MCLoc(@(preTestSpecs[i].zh), @(preTestSpecs[i].en));
+        tCfg.baseForegroundColor = UIColor.whiteColor;
+        tCfg.contentInsets = NSDirectionalEdgeInsetsMake(7, 6, 7, 6);
+        tCfg.background.backgroundColor = [UIColor colorWithRed:0.14 green:0.42 blue:0.78 alpha:0.45];
+        tCfg.background.cornerRadius = 8.0;
+        tb.configuration = tCfg;
+        [tb addTarget:self action:preTestSpecs[i].sel forControlEvents:UIControlEventTouchUpInside];
+        [hapTestRow addArrangedSubview:tb];
+    }
+    [st addArrangedSubview:hapTestRow];
+
     [st addArrangedSubview:[self hdrLabel:MCLoc(@"4. 画面特效与补丁 / 手柄触控", @"4. Effects, Patches & Controller")]];
     NSArray<NSDictionary *> *fxList = @[
         @{@"bit": @(BB_MACHBOX_FX_CA), @"t": MCLoc(@"色差 (Chromatic Aberration)", @"Chromatic Aberration")},
@@ -1940,6 +2031,11 @@ static NSString *BBFallbackReasonDesc(uint32_t reason) {
         self.wgLbl.textColor = [UIColor colorWithRed:0.98 green:0.78 blue:0.32 alpha:1.0];
     }
     self.ns2Lbl.text = [NSString stringWithFormat:@"Switch 2 NS2BLE: %@", [[MCGamepadBus shared] ns2StatusSummary]];
+    if (self.hapHwLbl) {
+        self.hapHwLbl.text = [NSString stringWithFormat:@"%@: %@",
+                              MCLoc(@"震动通道", @"Actuator"),
+                              [[MCControllerHaptics shared] activeHardwareSummary]];
+    }
 }
 
 - (void)onValChanged {
@@ -1971,6 +2067,18 @@ static NSString *BBFallbackReasonDesc(uint32_t reason) {
 
 - (void)onTestHaptics {
     [[MCControllerHaptics shared] playStereoTestSequence];
+}
+
+- (void)onTestHapticsLeft {
+    [[MCControllerHaptics shared] playLeftMotorTestPulse];
+}
+
+- (void)onTestHapticsRight {
+    [[MCControllerHaptics shared] playRightMotorTestPulse];
+}
+
+- (void)onTestHapticsDual {
+    [[MCControllerHaptics shared] playDualVisceralTestPulse];
 }
 
 - (void)onScanNs2 {

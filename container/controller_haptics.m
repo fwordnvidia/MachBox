@@ -94,6 +94,11 @@ static NSInteger mc_controller_joycon_side(GCController *gc) {
     uint64_t _testOverrideUntilMs;
     float _testLarge;
     float _testSmall;
+    uint64_t _leftBurstMs;
+    uint64_t _rightBurstMs;
+    NSUInteger _burstSuccessLogged;
+    NSUInteger _burstErrorLogged;
+    BOOL _localityFallbackAttempted;
 
     // 2-band DSP filter state
     float _lpState;
@@ -531,7 +536,9 @@ static NSInteger mc_controller_joycon_side(GCController *gc) {
 - (nullable id<CHHapticAdvancedPatternPlayer>)makeContinuousPlayerForEngine:(CHHapticEngine *)engine
                                                                 sharpness:(float)sharpness {
     if (!engine) return nil;
-    CHHapticEventParameter *pInt = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:0.0f];
+    // Base intensity MUST be 1.0f because CHHapticDynamicParameterIDHapticIntensityControl
+    // scales the event amplitude multiplicatively on iOS CoreHaptics.
+    CHHapticEventParameter *pInt = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:1.0f];
     CHHapticEventParameter *pShp = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:sharpness];
     CHHapticEvent *ev = [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous
                                                       parameters:@[pInt, pShp]
@@ -546,6 +553,109 @@ static NSInteger mc_controller_joycon_side(GCController *gc) {
         return p;
     }
     return nil;
+}
+
+- (void)fallbackExternalLocalityLockedWithReason:(NSString *)reason {
+    if (_localityFallbackAttempted) return;
+    GCController *ctrl = self.leftController ?: self.rightController;
+    if (!ctrl || !ctrl.haptics) return;
+    _localityFallbackAttempted = YES;
+    NSSet<GCHapticsLocality> *locs = ctrl.haptics.supportedLocalities;
+    GCHapticsLocality fbLoc = [locs containsObject:GCHapticsLocalityDefault]
+        ? GCHapticsLocalityDefault
+        : ([locs containsObject:GCHapticsLocalityAll] ? GCHapticsLocalityAll : (locs.anyObject ?: GCHapticsLocalityDefault));
+    fprintf(stderr, "[MCControllerHaptics] locality fallback -> %s (reason=%s)\n",
+            fbLoc.UTF8String, (reason ?: @"unknown").UTF8String);
+    fflush(stderr);
+    [self teardownExternalEnginesLocked];
+    self.leftController = ctrl;
+    self.rightController = nil;
+    self.leftLocality = fbLoc;
+    self.rightLocality = nil;
+    self.topologyKind = MCHapticsTopologyExternalSingle;
+    NSString *name = ctrl.vendorName.length ? ctrl.vendorName : (ctrl.productCategory ?: @"Controller");
+    self.hardwareSummaryText = [NSString stringWithFormat:MCLoc(@"%@ · 单通道回退震动", @"%@ · Single Fallback"), name];
+    self.leftEngine = [self createEngineForController:ctrl locality:fbLoc isRight:NO];
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [NSNotificationCenter.defaultCenter postNotificationName:MCControllerHapticsDidChangeNotification object:self];
+    });
+}
+
+- (BOOL)fireBurstOnExternalEngine:(CHHapticEngine *)eng
+                      startedFlag:(BOOL *)startedFlag
+                         locality:(nullable NSString *)loc
+                          isRight:(BOOL)isRight
+                        intensity:(float)intensity
+                        sharpness:(float)sharpness
+                         duration:(NSTimeInterval)duration
+                            nowMs:(uint64_t)nowMs
+                      lastBurstMs:(uint64_t *)lastBurstMs
+                        sharpEdge:(BOOL)sharpEdge {
+    if (!eng || intensity <= 0.01f) return YES;
+    if (!sharpEdge && *lastBurstMs != 0 && nowMs < *lastBurstMs + 45ULL) {
+        return YES;
+    }
+    const char *sideTag = isRight ? "R" : "L";
+    const char *locTag = (loc ?: GCHapticsLocalityDefault).UTF8String;
+    if (!*startedFlag) {
+        NSError *startErr = nil;
+        BOOL ok = [eng startAndReturnError:&startErr];
+        if (!ok || startErr) {
+            if (_burstErrorLogged < 16) {
+                _burstErrorLogged++;
+                fprintf(stderr, "[MCControllerHaptics] startAndReturnError side=%s loc=%s err=%s\n",
+                        sideTag, locTag, startErr ? startErr.localizedDescription.UTF8String : "false");
+                fflush(stderr);
+            }
+            return NO;
+        }
+        *startedFlag = YES;
+    }
+    CHHapticEventParameter *pInt = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:mc_clamp01(intensity)];
+    CHHapticEventParameter *pShp = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:mc_clamp01(sharpness)];
+    CHHapticEvent *ev = [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous
+                                                      parameters:@[pInt, pShp]
+                                                    relativeTime:0.0
+                                                        duration:fmax(0.06, duration)];
+    NSError *patErr = nil;
+    CHHapticPattern *pat = [[CHHapticPattern alloc] initWithEvents:@[ev] parameters:@[] error:&patErr];
+    if (!pat || patErr) {
+        if (_burstErrorLogged < 16) {
+            _burstErrorLogged++;
+            fprintf(stderr, "[MCControllerHaptics] initWithEvents error side=%s loc=%s err=%s\n",
+                    sideTag, locTag, patErr ? patErr.localizedDescription.UTF8String : "nil");
+            fflush(stderr);
+        }
+        return NO;
+    }
+    NSError *playErr = nil;
+    id<CHHapticPatternPlayer> player = [eng createPlayerWithPattern:pat error:&playErr];
+    if (!player || playErr) {
+        if (_burstErrorLogged < 16) {
+            _burstErrorLogged++;
+            fprintf(stderr, "[MCControllerHaptics] createPlayerWithPattern side=%s loc=%s err=%s\n",
+                    sideTag, locTag, playErr ? playErr.localizedDescription.UTF8String : "nil");
+            fflush(stderr);
+        }
+        return NO;
+    }
+    if (![player startAtTime:CHHapticTimeImmediate error:&playErr] || playErr) {
+        if (_burstErrorLogged < 16) {
+            _burstErrorLogged++;
+            fprintf(stderr, "[MCControllerHaptics] startAtTime side=%s loc=%s err=%s\n",
+                    sideTag, locTag, playErr ? playErr.localizedDescription.UTF8String : "nil");
+            fflush(stderr);
+        }
+        return NO;
+    }
+    *lastBurstMs = nowMs;
+    if (_burstSuccessLogged < 12) {
+        _burstSuccessLogged++;
+        fprintf(stderr, "[MCControllerHaptics] burst OK side=%s loc=%s intensity=%.2f sharp=%.2f dur=%.2fs startError=nil playError=nil\n",
+                sideTag, locTag, intensity, sharpness, duration);
+        fflush(stderr);
+    }
+    return YES;
 }
 
 - (BOOL)ensureEngine:(CHHapticEngine *)eng
@@ -726,7 +836,7 @@ static inline float mc_map_intensity(float raw, BOOL isAlps, float strengthScale
     if (testOverride) {
         outL = _testLarge;
         outR = _testSmall;
-        if (scale < 0.05f) scale = 0.85f;
+        if (scale < 0.75f) scale = 0.75f;
     } else if (mode == MCHapticsRouteModeNative) {
         outL = fmaxf(curNativeL, _peakHoldLarge);
         outR = fmaxf(curNativeS, _peakHoldSmall);
@@ -764,28 +874,65 @@ static inline float mc_map_intensity(float raw, BOOL isAlps, float strengthScale
 
     const float sharpL = alps ? 0.20f : 0.15f;
     const float sharpR = alps ? 0.72f : 0.75f;
+    const NSTimeInterval burstDur = testOverride ? 0.26 : 0.095;
 
     if (self.topologyKind == MCHapticsTopologyJoyConDual || self.topologyKind == MCHapticsTopologyDualHandles) {
-        if ([self ensureEngine:self.leftEngine startedFlag:&_leftEngineStarted playerSlot:&_leftPlayer sharpness:sharpL]) {
-            [self driveContinuousPlayer:self.leftPlayer playingFlag:&_leftPlayerPlaying intensity:mappedL sharpness:sharpL];
-            if (deltaL > 0.28f && mappedL > 0.25f) {
-                [self fireTransientOnEngine:self.leftEngine intensity:fminf(1.0f, mappedL * 1.15f) sharpness:(alps ? 0.22f : 0.18f)];
-            }
+        BOOL okL = YES, okR = YES;
+        if (mappedL > 0.01f) {
+            okL = [self fireBurstOnExternalEngine:self.leftEngine
+                                      startedFlag:&_leftEngineStarted
+                                         locality:self.leftLocality
+                                          isRight:NO
+                                        intensity:mappedL
+                                        sharpness:sharpL
+                                         duration:burstDur
+                                            nowMs:nowMs
+                                      lastBurstMs:&_leftBurstMs
+                                        sharpEdge:(deltaL > 0.28f || testOverride)];
         }
-        if ([self ensureEngine:self.rightEngine startedFlag:&_rightEngineStarted playerSlot:&_rightPlayer sharpness:sharpR]) {
-            [self driveContinuousPlayer:self.rightPlayer playingFlag:&_rightPlayerPlaying intensity:mappedR sharpness:sharpR];
-            if (deltaR > 0.28f && mappedR > 0.25f) {
-                [self fireTransientOnEngine:self.rightEngine intensity:fminf(1.0f, mappedR * 1.15f) sharpness:(alps ? 0.78f : 0.75f)];
+        if (mappedR > 0.01f) {
+            okR = [self fireBurstOnExternalEngine:self.rightEngine
+                                      startedFlag:&_rightEngineStarted
+                                         locality:self.rightLocality
+                                          isRight:YES
+                                        intensity:mappedR
+                                        sharpness:sharpR
+                                         duration:burstDur
+                                            nowMs:nowMs
+                                      lastBurstMs:&_rightBurstMs
+                                        sharpEdge:(deltaR > 0.28f || testOverride)];
+        }
+        if ((!okL || !okR) && !_localityFallbackAttempted) {
+            [self fallbackExternalLocalityLockedWithReason:@"dual_locality_error"];
+            if (self.leftEngine) {
+                float mix = fmaxf(mappedL, mappedR);
+                float shp = (mappedR > mappedL * 1.15f) ? sharpR : sharpL;
+                [self fireBurstOnExternalEngine:self.leftEngine
+                                    startedFlag:&_leftEngineStarted
+                                       locality:self.leftLocality
+                                        isRight:NO
+                                      intensity:mix
+                                      sharpness:shp
+                                       duration:burstDur
+                                          nowMs:nowMs
+                                    lastBurstMs:&_leftBurstMs
+                                      sharpEdge:YES];
             }
         }
     } else if (self.topologyKind == MCHapticsTopologyExternalSingle) {
         float mix = fmaxf(mappedL, mappedR);
         float shp = (mappedR > mappedL * 1.15f) ? sharpR : sharpL;
-        if ([self ensureEngine:self.leftEngine startedFlag:&_leftEngineStarted playerSlot:&_leftPlayer sharpness:shp]) {
-            [self driveContinuousPlayer:self.leftPlayer playingFlag:&_leftPlayerPlaying intensity:mix sharpness:shp];
-            if ((deltaL > 0.28f || deltaR > 0.28f) && mix > 0.25f) {
-                [self fireTransientOnEngine:self.leftEngine intensity:fminf(1.0f, mix * 1.15f) sharpness:shp];
-            }
+        if (mix > 0.01f) {
+            [self fireBurstOnExternalEngine:self.leftEngine
+                                startedFlag:&_leftEngineStarted
+                                   locality:self.leftLocality
+                                    isRight:NO
+                                  intensity:mix
+                                  sharpness:shp
+                                   duration:burstDur
+                                      nowMs:nowMs
+                                lastBurstMs:&_leftBurstMs
+                                  sharpEdge:(deltaL > 0.28f || deltaR > 0.28f || testOverride)];
         }
     } else if (self.topologyKind == MCHapticsTopologyNS2BLE) {
         MCShimNS2SendRumbleFn ns2Send = (MCShimNS2SendRumbleFn)dlsym(RTLD_DEFAULT, "ShimNS2SendRumble");
@@ -1003,27 +1150,57 @@ static inline float mc_map_intensity(float raw, BOOL isAlps, float strengthScale
     });
 }
 
+- (void)playLeftMotorTestPulse {
+    dispatch_async(_hapticQueue, ^{
+        [self refreshTopologyLocked];
+    });
+    [self playTestMotorLarge:0.92f small:0.0f clearOverride:NO];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(280 * NSEC_PER_MSEC)), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        [self playTestMotorLarge:0.0f small:0.0f clearOverride:YES];
+    });
+}
+
+- (void)playRightMotorTestPulse {
+    dispatch_async(_hapticQueue, ^{
+        [self refreshTopologyLocked];
+    });
+    [self playTestMotorLarge:0.0f small:0.92f clearOverride:NO];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(260 * NSEC_PER_MSEC)), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        [self playTestMotorLarge:0.0f small:0.0f clearOverride:YES];
+    });
+}
+
+- (void)playDualVisceralTestPulse {
+    dispatch_async(_hapticQueue, ^{
+        [self refreshTopologyLocked];
+    });
+    [self playTestMotorLarge:1.0f small:0.95f clearOverride:NO];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(340 * NSEC_PER_MSEC)), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        [self playTestMotorLarge:0.0f small:0.0f clearOverride:YES];
+    });
+}
+
 - (void)playStereoTestSequence {
     dispatch_async(_hapticQueue, ^{
         [self refreshTopologyLocked];
     });
     // 1) T=0.0s: Left low-frequency thump
-    [self playTestMotorLarge:0.85f small:0.0f clearOverride:NO];
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(160 * NSEC_PER_MSEC)), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+    [self playTestMotorLarge:0.92f small:0.0f clearOverride:NO];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(260 * NSEC_PER_MSEC)), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
         [self playTestMotorLarge:0.0f small:0.0f clearOverride:NO];
     });
-    // 2) T=0.28s: Right high-frequency crisp pulse
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(280 * NSEC_PER_MSEC)), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-        [self playTestMotorLarge:0.0f small:0.85f clearOverride:NO];
+    // 2) T=0.38s: Right high-frequency crisp pulse
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(380 * NSEC_PER_MSEC)), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        [self playTestMotorLarge:0.0f small:0.92f clearOverride:NO];
     });
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(430 * NSEC_PER_MSEC)), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(640 * NSEC_PER_MSEC)), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
         [self playTestMotorLarge:0.0f small:0.0f clearOverride:NO];
     });
-    // 3) T=0.54s: Dual-motor visceral punch
-    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(540 * NSEC_PER_MSEC)), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
-        [self playTestMotorLarge:0.95f small:0.95f clearOverride:NO];
-    });
+    // 3) T=0.76s: Dual-motor visceral punch
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(760 * NSEC_PER_MSEC)), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
+        [self playTestMotorLarge:1.0f small:0.95f clearOverride:NO];
+    });
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1080 * NSEC_PER_MSEC)), dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0), ^{
         [self playTestMotorLarge:0.0f small:0.0f clearOverride:YES];
     });
 }

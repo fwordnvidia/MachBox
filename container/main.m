@@ -30,6 +30,7 @@
 #include "include/bb_bridge_env_policy.h"
 #include "bb_fingerprint.h"
 #import "bb_haptics.h"
+#import "controller_haptics.h"
 #if defined(__APPLE__) && TARGET_OS_IPHONE && __has_include(<os/proc.h>)
 #include <os/proc.h>
 #endif
@@ -1144,6 +1145,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     MCStatusChipView *padChip = [[MCStatusChipView alloc] initWithDotColor:[UIColor systemGrayColor]
                                                                 symbolName:@"gamecontroller"
                                                                       text:MCLoc(@"触控模式", @"Touch Mode")];
+    [padChip addTapTarget:self action:@selector(openHapticsSettingsTab)];
     self.padTopChip = padChip;
 
     UIStackView *leftGroup = [[UIStackView alloc] initWithArrangedSubviews:@[brandPill, padChip]];
@@ -1873,6 +1875,12 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [[MCAotOptimizer shared] startIdleOptimizationForGamesDir:MCGamesDir() appSupportDir:MCAppSupportDir()];
         });
+        const char *hapSelfTest = getenv("MC_HAPTICS_SELF_TEST");
+        if (hapSelfTest && hapSelfTest[0] == '1') {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [[MCControllerHaptics shared] playStereoTestSequence];
+            });
+        }
     }
 
     static BOOL vpadPreviewed;
@@ -3093,6 +3101,11 @@ static dispatch_queue_t mc_library_scan_queue(void) {
 
 - (void)openGraphicsSettings {
     [self openGraphicsSettingsAtTab:0 focusItemId:nil];
+}
+
+- (void)openHapticsSettingsTab {
+    MCHapticImpact(UIImpactFeedbackStyleLight);
+    [self openGraphicsSettingsAtTab:2 focusItemId:nil];
 }
 
 - (void)openGraphicsSettingsAtTab:(NSInteger)tabIdx {

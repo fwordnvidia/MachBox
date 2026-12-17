@@ -152,6 +152,12 @@ class V050HapticsAndJitTests(unittest.TestCase):
         self.assertIn("0.20f", m_src)
         self.assertIn("0.72f", m_src)
         self.assertIn("playTestMotorLarge:", m_src)
+        self.assertIn("playLeftMotorTestPulse", m_src)
+        self.assertIn("playRightMotorTestPulse", m_src)
+        self.assertIn("playDualVisceralTestPulse", m_src)
+        self.assertIn("fireBurstOnExternalEngine:", m_src)
+        self.assertIn("CHHapticEventParameterIDHapticIntensity value:1.0f", m_src)
+        self.assertIn("fallbackExternalLocalityLockedWithReason:", m_src)
         self.assertIn("CHHapticEventTypeHapticTransient", m_src)
 
         self.assertIn("MCControllerHaptics", bb_hap)
@@ -162,9 +168,40 @@ class V050HapticsAndJitTests(unittest.TestCase):
         self.assertIn("machbox_madeira_set_rumble_callback", madeira_stub)
         self.assertIn("machbox_haptics_submit_native_f32", shim_hap)
         self.assertIn("machbox_haptics_submit_audio_impulse", shim_hap)
-        self.assertIn("playStereoTestSequence", bb_hud)
+        self.assertIn("playLeftMotorTestPulse", bb_hud)
+        self.assertIn("playDualVisceralTestPulse", bb_hud)
+        self.assertIn("playLeftMotorTestPulse", _read("container/ui_components.m"))
+        self.assertIn("openHapticsSettingsTab", _read("container/main.m"))
         self.assertIn("playStereoTestSequence", uni_hud)
+        self.assertIn('"-Wl,-export_dynamic"', build_py)
         self.assertIn('"controller_haptics.m"', build_py)
+
+    def test_bb_fi_anti_flicker_and_deadlock_guards(self) -> None:
+        bb_root = "/Volumes/2tb（游戏）/kurosaki/Developer/_research/bloodborne-native/bloodborne-runtime"
+        if not os.path.isdir(bb_root):
+            self.skipTest("local bloodborne-runtime checkout not present")
+
+        def _read_bb(rel: str) -> str:
+            with open(os.path.join(bb_root, rel), "r", encoding="utf-8") as f:
+                return f.read()
+
+        mfx = _read_bb("gpu/shim/bbport_metalfx.mm")
+        mtl = _read_bb("gpu/shadps4/video_core/renderer_metal/mtl_present.mm")
+        pad = _read_bb("src/runtime_pad.c")
+        aud = _read_bb("src/runtime_audio.c")
+
+        self.assertNotIn("s.slow_streak >= 3", mfx)
+        self.assertIn("0.085", mfx)
+        self.assertIn("0.075", mfx)
+        self.assertIn("ReclaimStaleSlots", mfx)
+        self.assertIn("[fi setUITexture:s.ui_ring[curr]]", mfx)
+
+        self.assertIn("overlay_composite_fragment", mtl)
+        self.assertIn("AcquireOverlayTexture", mtl)
+        self.assertIn("interp_guard", mtl)
+        self.assertIn("real_guard", mtl)
+        self.assertIn("SDL_CloseGamepad", pad)
+        self.assertIn("[BB_AUDIO_HAPTICS] pcm_tap_resolved=", aud)
 
 
 if __name__ == "__main__":
