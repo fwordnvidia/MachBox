@@ -71,6 +71,13 @@ private struct MachBoxJITRequest: Codable {
     let scriptBase64: String?
     let deviceAddress: String?
     let rsdPort: UInt16?
+    let localWgEnabled: Bool?
+    let localWgServerPrivateKey: String?
+    let localWgClientPublicKey: String?
+    let localWgPort: UInt16?
+    let localWgClientIP: String?
+    let localWgLoopbackIP: String?
+    let appGroupID: String?
 }
 
 private struct MachBoxJITResponse: Codable {
@@ -126,6 +133,31 @@ private enum MachBoxJITWork {
         }
     }
 
+    static func resolveLocalWgConfig(_ request: MachBoxJITRequest) -> (serverPriv: String, clientPub: String, port: UInt16, clientIP: String, loopbackIP: String)? {
+        let port = (request.localWgPort ?? 0) > 0 ? request.localWgPort! : 51821
+        let clientIP = (request.localWgClientIP?.isEmpty == false) ? request.localWgClientIP! : "10.7.0.2"
+        let loopbackIP = (request.localWgLoopbackIP?.isEmpty == false) ? request.localWgLoopbackIP! : "10.7.0.1"
+
+        if let sPriv = request.localWgServerPrivateKey, !sPriv.isEmpty,
+           let cPub = request.localWgClientPublicKey, !cPub.isEmpty {
+            return (sPriv, cPub, port, clientIP, loopbackIP)
+        }
+        if let groupID = request.appGroupID, !groupID.isEmpty,
+           let groupURL = FileManager.default.containerURL(forSecurityApplicationGroupIdentifier: groupID) {
+            let cfgURL = groupURL.appendingPathComponent("MachBoxLocalWG/server_config.json")
+            if let data = try? Data(contentsOf: cfgURL),
+               let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+               let sPriv = obj["serverPrivateKey"] as? String, !sPriv.isEmpty,
+               let cPub = obj["clientPublicKey"] as? String, !cPub.isEmpty {
+                let jsonPort = (obj["port"] as? NSNumber)?.uint16Value ?? port
+                let jsonClientIP = (obj["clientIP"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? clientIP
+                let jsonLoopbackIP = (obj["loopbackIP"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? loopbackIP
+                return (sPriv, cPub, jsonPort > 0 ? jsonPort : port, jsonClientIP, jsonLoopbackIP)
+            }
+        }
+        return nil
+    }
+
     static func handle(_ request: MachBoxJITRequest, deadlineUptime: TimeInterval?) -> MachBoxJITResponse {
         let fm = FileManager.default
         let root = fm.urls(for: .libraryDirectory, in: .userDomainMask)[0]
@@ -149,6 +181,39 @@ private enum MachBoxJITWork {
             let pairingURL = root.appendingPathComponent("pairingFile-\(UUID().uuidString).plist")
             try pairingData.write(to: pairingURL, options: .atomic)
             defer { try? fm.removeItem(at: pairingURL) }
+
+            var wgHandle: UnsafeMutableRawPointer? = nil
+            if request.localWgEnabled == true {
+                guard let wgCfg = resolveLocalWgConfig(request) else {
+                    throw NSError(domain: "MachBoxJITHelper", code: 5, userInfo: [
+                        NSLocalizedDescriptionKey: "Local WireGuard enabled but keys are missing."
+                    ])
+                }
+                var errBuf = [CChar](repeating: 0, count: 256)
+                wgHandle = wgCfg.serverPriv.withCString { sPrivPtr in
+                    wgCfg.clientPub.withCString { cPubPtr in
+                        wgCfg.clientIP.withCString { cliPtr in
+                            wgCfg.loopbackIP.withCString { loPtr in
+                                machbox_wg_local_start(sPrivPtr, cPubPtr, cliPtr, loPtr, wgCfg.port, &errBuf, errBuf.count)
+                            }
+                        }
+                    }
+                }
+                if wgHandle == nil {
+                    let errMsg = String(cString: errBuf)
+                    throw NSError(domain: "MachBoxJITHelper", code: 6, userInfo: [
+                        NSLocalizedDescriptionKey: errMsg.isEmpty ? "Failed to bind 127.0.0.1:\(wgCfg.port)." : errMsg
+                    ])
+                }
+                let boundPort = machbox_wg_local_bound_port(wgHandle)
+                NSLog("[MachBoxJITHelper] local WG reflector bound on 127.0.0.1:%u", boundPort)
+            }
+            defer {
+                if let h = wgHandle {
+                    machbox_wg_local_stop(h)
+                    NSLog("[MachBoxJITHelper] local WG reflector stopped cleanly")
+                }
+            }
 
             let cfg = StikJIT.Configuration(
                 deviceAddress: (request.deviceAddress?.isEmpty == false) ? request.deviceAddress! : "10.7.0.1",

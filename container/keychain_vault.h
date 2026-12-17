@@ -36,4 +36,11 @@ BOOL MCKeychainHasPeerJitPairingData(NSString *peerId);
 /// Deletes a remote peer device's pairing plist from iOS Keychain.
 void MCKeychainClearPeerJitPairingData(NSString *peerId);
 
+/// Securely persists single-device local WireGuard keypair config JSON in iOS Keychain.
+BOOL MCKeychainSaveLocalWgConfigJSON(NSString *configJSON);
+/// Loads previously persisted single-device local WireGuard keypair config JSON (or nil if absent).
+NSString * _Nullable MCKeychainLoadLocalWgConfigJSON(void);
+/// Clears stored single-device local WireGuard keypair config from iOS Keychain.
+void MCKeychainClearLocalWgConfig(void);
+
 NS_ASSUME_NONNULL_END

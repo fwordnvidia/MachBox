@@ -3,6 +3,7 @@
 #import "diag_ring.h"
 #import "jit_probe.h"
 #import "keychain_vault.h"
+#import "machbox_core.h"
 #import "mc_i18n.h"
 
 #import <UIKit/UIKit.h>
@@ -11,6 +12,7 @@
 #import <errno.h>
 #import <fcntl.h>
 #import <ifaddrs.h>
+#import <net/if.h>
 #import <netinet/in.h>
 #import <poll.h>
 #import <stdatomic.h>
@@ -31,6 +33,36 @@
 static NSString *const kMCJitReqKey = @"machbox-jit-request";
 static NSString *const kMCJitRespKey = @"machbox-jit-response";
 static NSString *const kMCHelperDirName = @"MachBoxJITHelper.appex";
+static NSString *const kMCLocalWgEnabledKey = @"mc_local_wg_enabled";
+
+static NSString * _Nullable mc_resolve_app_group_id(void) {
+    NSString *bid = NSBundle.mainBundle.bundleIdentifier;
+    if (!bid.length) return nil;
+    NSString *groupId = [NSString stringWithFormat:@"group.%@", bid];
+    NSURL *u = [NSFileManager.defaultManager containerURLForSecurityApplicationGroupIdentifier:groupId];
+    return u ? groupId : nil;
+}
+
+static void mc_persist_local_wg_app_group(NSDictionary *dict) {
+    NSString *groupId = mc_resolve_app_group_id();
+    if (!groupId.length) return;
+    NSURL *groupURL = [NSFileManager.defaultManager containerURLForSecurityApplicationGroupIdentifier:groupId];
+    if (!groupURL) return;
+    NSURL *dirURL = [groupURL URLByAppendingPathComponent:@"MachBoxLocalWG" isDirectory:YES];
+    [NSFileManager.defaultManager createDirectoryAtURL:dirURL withIntermediateDirectories:YES attributes:nil error:nil];
+    NSURL *cfgURL = [dirURL URLByAppendingPathComponent:@"server_config.json"];
+    NSDictionary *helperDict = @{
+        @"serverPrivateKey": dict[@"serverPrivKey"] ?: @"",
+        @"clientPublicKey": dict[@"clientPubKey"] ?: @"",
+        @"port": @(MCLocalWireGuardPort),
+        @"clientIP": @"10.7.0.2",
+        @"loopbackIP": @"10.7.0.1",
+    };
+    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:helperDict options:0 error:nil];
+    if (jsonData.length) {
+        [jsonData writeToURL:cfgURL options:NSDataWritingAtomic error:nil];
+    }
+}
 
 @interface NSObject (MCNSExtensionPrivateSPI)
 + (nullable id)extensionWithIdentifier:(NSString *)identifier error:(NSError **)error;
@@ -244,6 +276,112 @@ static BOOL MCProcessIsTraced(void) {
 
 - (BOOL)isPairingActive {
     return self.pairingState == MCPairingStateWaiting || self.pairingState == MCPairingStatePin;
+}
+
+- (BOOL)isLocalWireGuardEnabled {
+    return [NSUserDefaults.standardUserDefaults boolForKey:kMCLocalWgEnabledKey];
+}
+
+- (void)setLocalWireGuardEnabled:(BOOL)enabled {
+    [NSUserDefaults.standardUserDefaults setBool:enabled forKey:kMCLocalWgEnabledKey];
+    [NSUserDefaults.standardUserDefaults synchronize];
+}
+
+- (nullable NSDictionary *)loadOrCreateLocalWgDictCreating:(BOOL)forceRegen error:(NSError **)outError {
+    if (!forceRegen) {
+        NSString *saved = MCKeychainLoadLocalWgConfigJSON();
+        if (saved.length) {
+            NSData *raw = [saved dataUsingEncoding:NSUTF8StringEncoding];
+            NSDictionary *obj = raw ? [NSJSONSerialization JSONObjectWithData:raw options:0 error:nil] : nil;
+            if ([obj isKindOfClass:NSDictionary.class] &&
+                [obj[@"serverPrivKey"] isKindOfClass:NSString.class] && [obj[@"serverPrivKey"] length] > 0 &&
+                [obj[@"serverPubKey"] isKindOfClass:NSString.class] && [obj[@"serverPubKey"] length] > 0 &&
+                [obj[@"clientPrivKey"] isKindOfClass:NSString.class] && [obj[@"clientPrivKey"] length] > 0 &&
+                [obj[@"clientPubKey"] isKindOfClass:NSString.class] && [obj[@"clientPubKey"] length] > 0) {
+                mc_persist_local_wg_app_group(obj);
+                return obj;
+            }
+        }
+    }
+
+    char srvPriv[96] = "", srvPub[96] = "";
+    char cliPriv[96] = "", cliPub[96] = "";
+    if (machbox_core_x25519_generate_keypair(srvPriv, sizeof(srvPriv), srvPub, sizeof(srvPub)) != 0 ||
+        machbox_core_x25519_generate_keypair(cliPriv, sizeof(cliPriv), cliPub, sizeof(cliPub)) != 0) {
+        if (outError) {
+            *outError = [NSError errorWithDomain:@"MCBuiltinJIT"
+                                            code:201
+                                        userInfo:@{NSLocalizedDescriptionKey: MCLoc(@"生成 X25519 密钥对失败。", @"Failed to generate X25519 keypair.")}];
+        }
+        return nil;
+    }
+
+    NSDictionary *dict = @{
+        @"serverPrivKey": [NSString stringWithUTF8String:srvPriv],
+        @"serverPubKey": [NSString stringWithUTF8String:srvPub],
+        @"clientPrivKey": [NSString stringWithUTF8String:cliPriv],
+        @"clientPubKey": [NSString stringWithUTF8String:cliPub],
+        @"port": @(MCLocalWireGuardPort),
+        @"clientIP": @"10.7.0.2",
+        @"loopbackIP": @"10.7.0.1",
+    };
+    memset(srvPriv, 0, sizeof(srvPriv));
+    memset(cliPriv, 0, sizeof(cliPriv));
+
+    NSData *jsonData = [NSJSONSerialization dataWithJSONObject:dict options:0 error:outError];
+    NSString *jsonStr = jsonData ? [[NSString alloc] initWithData:jsonData encoding:NSUTF8StringEncoding] : nil;
+    if (!jsonStr.length || !MCKeychainSaveLocalWgConfigJSON(jsonStr)) {
+        if (outError && !*outError) {
+            *outError = [NSError errorWithDomain:@"MCBuiltinJIT"
+                                            code:202
+                                        userInfo:@{NSLocalizedDescriptionKey: MCLoc(@"保存本机 WireGuard 密钥失败。", @"Failed to store local WireGuard keys.")}];
+        }
+        return nil;
+    }
+    mc_persist_local_wg_app_group(dict);
+    return dict;
+}
+
+- (nullable NSString *)renderLocalWireGuardConfForcingRegen:(BOOL)forceRegen error:(NSError **)outError {
+    NSDictionary *dict = [self loadOrCreateLocalWgDictCreating:forceRegen error:outError];
+    if (!dict) return nil;
+    NSString *clientPriv = dict[@"clientPrivKey"];
+    NSString *serverPub = dict[@"serverPubKey"];
+    char confBuf[1024] = "";
+    if (machbox_core_render_local_wg_conf(clientPriv.UTF8String, serverPub.UTF8String,
+                                          (uint16_t)MCLocalWireGuardPort, confBuf, sizeof(confBuf)) != 0) {
+        if (outError) {
+            *outError = [NSError errorWithDomain:@"MCBuiltinJIT"
+                                            code:203
+                                        userInfo:@{NSLocalizedDescriptionKey: MCLoc(@"生成本地 WireGuard 配置文本失败。", @"Failed to render local WireGuard configuration.")}];
+        }
+        return nil;
+    }
+    return [NSString stringWithUTF8String:confBuf];
+}
+
+- (nullable NSString *)generateOrLoadLocalWireGuardConf:(NSError **)outError {
+    return [self renderLocalWireGuardConfForcingRegen:NO error:outError];
+}
+
+- (nullable NSString *)regenerateLocalWireGuardConf:(NSError **)outError {
+    return [self renderLocalWireGuardConfForcingRegen:YES error:outError];
+}
+
+- (void)attachLocalWireGuardFieldsToRequest:(NSMutableDictionary *)req {
+    if (!self.isLocalWireGuardEnabled) return;
+    NSDictionary *dict = [self loadOrCreateLocalWgDictCreating:NO error:nil];
+    if (!dict) return;
+    req[@"localWgEnabled"] = @YES;
+    req[@"localWgServerPrivateKey"] = dict[@"serverPrivKey"];
+    req[@"localWgClientPublicKey"] = dict[@"clientPubKey"];
+    req[@"localWgPort"] = @(MCLocalWireGuardPort);
+    req[@"localWgClientIP"] = @"10.7.0.2";
+    req[@"localWgLoopbackIP"] = @"10.7.0.1";
+    NSString *gid = mc_resolve_app_group_id();
+    if (gid.length) {
+        req[@"appGroupID"] = gid;
+    }
 }
 
 #pragma mark - Helper Extension IPC
@@ -553,10 +691,11 @@ static BOOL MCProcessIsTraced(void) {
                           completion:completion];
             return;
         }
-        NSDictionary *req = @{
+        NSMutableDictionary *req = [@{
             @"operation": @"prepare",
             @"pairingData": [pairingData base64EncodedStringWithOptions:0],
-        };
+        } mutableCopy];
+        [self attachLocalWireGuardFieldsToRequest:req];
         [self sendHelperRequestDict:req
                           operation:@"prepare"
                        requestState:reqState
@@ -689,6 +828,7 @@ static BOOL MCProcessIsTraced(void) {
         @"targetPID": @((int32_t)getpid()),
         @"pairingData": [pairingData base64EncodedStringWithOptions:0],
     } mutableCopy];
+    [self attachLocalWireGuardFieldsToRequest:req];
 
     NSString *jsPath = [NSBundle.mainBundle pathForResource:@"madeira-jit" ofType:@"js"];
     if (jsPath.length) {
@@ -1626,6 +1766,15 @@ NSURL * _Nullable MCWriteWireGuardConfTempFile(NSString *confText) {
     return [NSURL fileURLWithPath:path];
 }
 
+NSURL * _Nullable MCWriteLocalWireGuardConfTempFile(NSString *confText) {
+    if (!confText.length) return nil;
+    NSString *path = [NSTemporaryDirectory() stringByAppendingPathComponent:@"MachBox-LocalJIT.conf"];
+    NSData *data = [confText dataUsingEncoding:NSUTF8StringEncoding];
+    if (!data.length) return nil;
+    if (![data writeToFile:path options:NSDataWritingAtomic error:nil]) return nil;
+    return [NSURL fileURLWithPath:path];
+}
+
 - (void)provisionWireGuardRelayFromURL:(NSString *)baseURL
                             completion:(void (^)(BOOL ok, NSString * _Nullable confText, NSString *message))completion {
     NSString *trimmed = [baseURL stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
@@ -1706,7 +1855,30 @@ static NSString * _Nullable mc_ifname_for_ipv4(in_addr_t ip) {
     return found;
 }
 
+static NSString * _Nullable mc_find_active_utun_with_ipv4(const char *ipStr) {
+    if (!ipStr || !ipStr[0]) return nil;
+    struct in_addr target;
+    if (inet_pton(AF_INET, ipStr, &target) != 1) return nil;
+    struct ifaddrs *list = NULL;
+    if (getifaddrs(&list) != 0 || !list) return nil;
+    NSString *found = nil;
+    for (struct ifaddrs *cur = list; cur != NULL; cur = cur->ifa_next) {
+        if (!cur->ifa_addr || cur->ifa_addr->sa_family != AF_INET || !cur->ifa_name) continue;
+        unsigned int flags = cur->ifa_flags;
+        if ((flags & (IFF_UP | IFF_RUNNING)) != (IFF_UP | IFF_RUNNING)) continue;
+        if (strncmp(cur->ifa_name, "utun", 4) != 0) continue;
+        const struct sockaddr_in *sin = (const struct sockaddr_in *)cur->ifa_addr;
+        if (sin->sin_addr.s_addr == target.s_addr) {
+            found = [NSString stringWithUTF8String:cur->ifa_name];
+            break;
+        }
+    }
+    freeifaddrs(list);
+    return found;
+}
+
 - (void)probeLoopbackWithCompletion:(void (^)(MCLoopbackStatus status, NSString *detail))completion {
+    BOOL localWgMode = self.isLocalWireGuardEnabled;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         MCLoopbackStatus outStatus = MCLoopbackStatusNotConnected;
         NSString *outDetail = MCLoc(@"LocalDevVPN 未连接", @"LocalDevVPN not connected");
@@ -1742,9 +1914,16 @@ static NSString * _Nullable mc_ifname_for_ipv4(in_addr_t ip) {
         }
         close(ufd);
 
+        NSString *localUtun = localWgMode ? mc_find_active_utun_with_ipv4("10.7.0.2") : nil;
         BOOL isVPN = ([ifname hasPrefix:@"utun"] || [ifname hasPrefix:@"ipsec"] || [ifname hasPrefix:@"ppp"]);
         BOOL isLoopbackVPNSubnet = ([localIP hasPrefix:@"10.7."] || [localIP hasPrefix:@"172.18."]);
-        if (!isVPN) {
+        if (localWgMode && localUtun.length && [ifname isEqualToString:localUtun] && [localIP isEqualToString:@"10.7.0.2"]) {
+            // Zero-bind getifaddrs() preflight: MachBoxJITHelper.appex binds 127.0.0.1:51821 only during DDI/JIT attach.
+            outStatus = MCLoopbackStatusConnected;
+            outDetail = [NSString stringWithFormat:
+                MCLoc(@"已就绪 (本机单机回环 %@ 10.7.0.2 · 无需电脑)", @"Ready (Offline Local WG %@ 10.7.0.2)"),
+                localUtun];
+        } else if (!isVPN) {
             outStatus = MCLoopbackStatusNotConnected;
             outDetail = ifname.length
                 ? [NSString stringWithFormat:MCLoc(@"当前经由 %@ 路由，回环 VPN 未连接",

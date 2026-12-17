@@ -49,6 +49,12 @@ NSURL *MCWireGuardAppStoreURL(void);
 /// Writes `machbox-jit-loopback.conf` in temp directory for Share Sheet / WireGuard import.
 NSURL * _Nullable MCWriteWireGuardConfTempFile(NSString *confText);
 
+/// Default UDP port (`51821`) for single-device offline WireGuard JIT loopback (avoids relay `51820`).
+#define MCLocalWireGuardPort 51821
+
+/// Writes `MachBox-LocalJIT.conf` in temp directory for offline Share Sheet / WireGuard import.
+NSURL * _Nullable MCWriteLocalWireGuardConfTempFile(NSString *confText);
+
 @interface MCBuiltinJITManager : NSObject
 
 + (instancetype)shared;
@@ -119,8 +125,17 @@ NSURL * _Nullable MCWriteWireGuardConfTempFile(NSString *confText);
 /// Cancels any active on-device pairing session.
 - (void)cancelOnDevicePairing;
 
-/// Probes LocalDevVPN's 10.7.0.1:62078 loopback route and lockdownd TCP reachability asynchronously.
+/// Probes LocalDevVPN / WireGuard loopback route and lockdownd reachability asynchronously.
 - (void)probeLoopbackWithCompletion:(void (^)(MCLoopbackStatus status, NSString *detail))completion;
+
+/// Whether single-device offline WireGuard loopback (`127.0.0.1:51821` inside MachBoxJITHelper) is enabled.
+@property (nonatomic, getter=isLocalWireGuardEnabled) BOOL localWireGuardEnabled;
+
+/// Generates (if needed) and renders `MachBox-LocalJIT.conf` (`10.7.0.2/32` -> `127.0.0.1:51821`, `10.7.0.1/32`).
+- (nullable NSString *)generateOrLoadLocalWireGuardConf:(NSError * _Nullable * _Nullable)outError;
+
+/// Forces fresh X25519 keypair rotation and renders a new `MachBox-LocalJIT.conf`.
+- (nullable NSString *)regenerateLocalWireGuardConf:(NSError * _Nullable * _Nullable)outError;
 
 @end
 

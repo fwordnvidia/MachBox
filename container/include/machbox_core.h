@@ -200,6 +200,25 @@ char *machbox_save_vault_plan_sync_json(const char *device_state_json,
                                         const char *desktop_state_json,
                                         const char *last_synced_sha256);
 
+/**
+ * Generates an RFC 7748 X25519 WireGuard keypair encoded as base64 C strings.
+ * Returns `0` (`MACHBOX_OK`) on success, or a negative `MACHBOX_ERR_*` code.
+ */
+int32_t machbox_core_x25519_generate_keypair(char *out_priv_b64,
+                                             size_t priv_cap,
+                                             char *out_pub_b64,
+                                             size_t pub_cap);
+
+/**
+ * Renders an offline single-device WireGuard `.conf` (`10.7.0.2/32` -> `127.0.0.1:<port>`, `AllowedIPs = 10.7.0.1/32`).
+ * Returns `0` (`MACHBOX_OK`) on success, or a negative `MACHBOX_ERR_*` code.
+ */
+int32_t machbox_core_render_local_wg_conf(const char *client_priv_b64,
+                                          const char *server_pub_b64,
+                                          uint16_t port,
+                                          char *out_conf,
+                                          size_t out_cap);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus

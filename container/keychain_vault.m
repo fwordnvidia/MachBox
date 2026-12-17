@@ -192,3 +192,20 @@ void MCKeychainClearPeerJitPairingData(NSString *peerId) {
     NSString *acct = mc_peer_pairing_account(peerId);
     if (acct.length) mc_kc_delete(acct);
 }
+
+static NSString *const kMCAcctLocalWgConfig = @"jit_local_wg_config_json";
+
+BOOL MCKeychainSaveLocalWgConfigJSON(NSString *configJSON) {
+    NSData *d = [configJSON dataUsingEncoding:NSUTF8StringEncoding];
+    return d.length ? mc_kc_set_data_attr(kMCAcctLocalWgConfig, d, kSecAttrAccessibleWhenUnlockedThisDeviceOnly) : NO;
+}
+
+NSString * _Nullable MCKeychainLoadLocalWgConfigJSON(void) {
+    NSData *d = mc_kc_get_data(kMCAcctLocalWgConfig);
+    if (!d.length) return nil;
+    return [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+}
+
+void MCKeychainClearLocalWgConfig(void) {
+    mc_kc_delete(kMCAcctLocalWgConfig);
+}

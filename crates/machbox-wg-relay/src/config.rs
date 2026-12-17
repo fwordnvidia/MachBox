@@ -1,10 +1,13 @@
+#[cfg(feature = "server")]
 use std::net::Ipv4Addr;
 
 use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use boringtun::x25519::{PublicKey, StaticSecret};
 use rand_core::OsRng;
+#[cfg(feature = "server")]
 use serde::{Deserialize, Serialize};
 
+#[cfg(feature = "server")]
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct PeerConfig {
     pub name: String,
@@ -12,6 +15,7 @@ pub struct PeerConfig {
     pub assigned_ip: String,
 }
 
+#[cfg(feature = "server")]
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RelayConfig {
     pub server_private_key: String,
@@ -23,6 +27,7 @@ pub struct RelayConfig {
     pub peers: Vec<PeerConfig>,
 }
 
+#[cfg(feature = "server")]
 fn default_loopback_ip() -> String {
     "10.7.0.1".to_string()
 }
@@ -55,6 +60,7 @@ pub fn decode_public_key(b64: &str) -> Result<PublicKey, String> {
 }
 
 /// Renders a zero-credential WireGuard `.conf` routing ONLY `<loopback_ip>/32` through the relay.
+#[cfg(feature = "server")]
 pub fn render_wireguard_conf(
     client_private_key: &str,
     client_ip: &str,
@@ -68,6 +74,7 @@ pub fn render_wireguard_conf(
 }
 
 /// Allocates sequential peer IPs starting at `10.7.0.2` through `10.7.254.254`, skipping `target_ip`.
+#[cfg(feature = "server")]
 pub fn allocate_next_peer_ip(existing: &[PeerConfig], target_ip: Ipv4Addr) -> Option<Ipv4Addr> {
     let mut used: std::collections::HashSet<u32> =
         std::collections::HashSet::with_capacity(existing.len() + 2);
@@ -92,6 +99,7 @@ pub fn allocate_next_peer_ip(existing: &[PeerConfig], target_ip: Ipv4Addr) -> Op
     None
 }
 
+#[cfg(feature = "server")]
 impl RelayConfig {
     pub fn init_new(endpoint: impl Into<String>) -> Self {
         let (priv_b64, pub_b64) = generate_keypair_b64();

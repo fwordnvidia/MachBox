@@ -872,8 +872,8 @@ static NSString *const kMCLastWgConfKey = @"mc_last_wg_conf_text";
     [self presentViewController:vc animated:YES completion:nil];
 }
 
-- (void)presentWireGuardConfShare:(NSString *)confText {
-    NSURL *fileURL = MCWriteWireGuardConfTempFile(confText);
+- (void)presentWireGuardConfShare:(NSString *)confText localMode:(BOOL)localMode {
+    NSURL *fileURL = localMode ? MCWriteLocalWireGuardConfTempFile(confText) : MCWriteWireGuardConfTempFile(confText);
     if (!fileURL) {
         UIPasteboard.generalPasteboard.string = confText;
         [self showWizardAlertTitle:MCLoc(@"✅ 已复制 WireGuard 配置", @"✅ Copied WireGuard Config")
@@ -889,6 +889,61 @@ static NSString *const kMCLastWgConfKey = @"mc_last_wg_conf_text";
         pop.sourceRect = self.vpnBtn ? self.vpnBtn.bounds : CGRectMake(CGRectGetMidX(self.view.bounds), CGRectGetMidY(self.view.bounds), 1, 1);
     }
     [self presentViewController:av animated:YES completion:nil];
+}
+
+- (void)presentWireGuardConfShare:(NSString *)confText {
+    [self presentWireGuardConfShare:confText localMode:NO];
+}
+
+- (void)tapSetupLocalOfflineWireGuard {
+    NSError *err = nil;
+    NSString *confText = [[MCBuiltinJITManager shared] generateOrLoadLocalWireGuardConf:&err];
+    if (!confText.length) {
+        [self showWizardAlertTitle:MCLoc(@"生成单机 WireGuard 配置失败", @"Local WG Error")
+                           message:err.localizedDescription ?: @"Unknown error"];
+        return;
+    }
+    [MCBuiltinJITManager shared].localWireGuardEnabled = YES;
+    [NSUserDefaults.standardUserDefaults setObject:confText forKey:kMCLastWgConfKey];
+    [self refreshJitStatus];
+
+    __weak typeof(self) weakSelf = self;
+    NSString *msg = MCLoc(
+        @"已启用「本机单机回环模式」(127.0.0.1:51821)：\n"
+        "• 完全离线运行，无需 Mac mini、电脑或公网服务器；\n"
+        "• UDP 反射器仅在激活 JIT 的几秒内于辅助扩展中临时启动，游戏期 0 常驻后台；\n"
+        "• 请导出 MachBox-LocalJIT.conf 到官方 WireGuard App 导入并开启隧道（仅拦截 10.7.0.1/32）。",
+        @"Offline Single-Device Loopback enabled (127.0.0.1:51821):\n"
+        "• Zero companion PC or server required;\n"
+        "• Export MachBox-LocalJIT.conf to the official WireGuard app and turn the tunnel ON (routes 10.7.0.1/32 only).");
+    UIAlertController *doneAc = [UIAlertController alertControllerWithTitle:MCLoc(@"⚡ 本机单机 WireGuard 已就绪", @"⚡ Offline Local WG Ready")
+                                                                    message:msg
+                                                             preferredStyle:UIAlertControllerStyleAlert];
+    [doneAc addAction:[UIAlertAction actionWithTitle:MCLoc(@"📤 拷贝 MachBox-LocalJIT.conf 到 WireGuard", @"📤 Share MachBox-LocalJIT.conf")
+                                               style:UIAlertActionStyleDefault
+                                             handler:^(__unused UIAlertAction *a) {
+        [weakSelf presentWireGuardConfShare:confText localMode:YES];
+    }]];
+    [doneAc addAction:[UIAlertAction actionWithTitle:MCLoc(@"📱 生成扫描二维码", @"📱 Show QR Code")
+                                               style:UIAlertActionStyleDefault
+                                             handler:^(__unused UIAlertAction *a) {
+        [weakSelf presentWireGuardQRCode:confText];
+    }]];
+    [doneAc addAction:[UIAlertAction actionWithTitle:MCLoc(@"🔄 轮换密钥并重新生成", @"🔄 Rotate Keys")
+                                               style:UIAlertActionStyleDefault
+                                             handler:^(__unused UIAlertAction *a) {
+        NSError *rErr = nil;
+        NSString *newConf = [[MCBuiltinJITManager shared] regenerateLocalWireGuardConf:&rErr];
+        if (newConf.length) {
+            [NSUserDefaults.standardUserDefaults setObject:newConf forKey:kMCLastWgConfKey];
+            [weakSelf presentWireGuardConfShare:newConf localMode:YES];
+        } else {
+            [weakSelf showWizardAlertTitle:MCLoc(@"轮换密钥失败", @"Key Rotation Error")
+                               message:rErr.localizedDescription ?: @"Unknown error"];
+        }
+    }]];
+    [doneAc addAction:[UIAlertAction actionWithTitle:MCLoc(@"关闭", @"Close") style:UIAlertActionStyleCancel handler:nil]];
+    [self presentViewController:doneAc animated:YES completion:nil];
 }
 
 - (void)presentWireGuardQRCode:(NSString *)confText {
@@ -976,6 +1031,8 @@ static NSString *const kMCLastWgConfKey = @"mc_last_wg_conf_text";
                 return;
             }
             [NSUserDefaults.standardUserDefaults setObject:confText forKey:kMCLastWgConfKey];
+            [MCBuiltinJITManager shared].localWireGuardEnabled = NO;
+            [ss refreshJitStatus];
             UIAlertController *doneAc = [UIAlertController alertControllerWithTitle:MCLoc(@"✅ WireGuard 回环配置已生成", @"✅ WireGuard Config Ready")
                                                                             message:message
                                                                      preferredStyle:UIAlertControllerStyleAlert];
@@ -1004,26 +1061,41 @@ static NSString *const kMCLastWgConfKey = @"mc_last_wg_conf_text";
 
 - (void)tapOpenWireGuardRelay {
     UIApplication *app = [UIApplication sharedApplication];
+    BOOL localMode = [MCBuiltinJITManager shared].isLocalWireGuardEnabled;
     NSString *savedConf = [NSUserDefaults.standardUserDefaults stringForKey:kMCLastWgConfKey];
     __weak typeof(self) weakSelf = self;
     NSString *msg = MCLoc(
-        @"方案 1（零凭据官方 WireGuard）：不上传任何配对文件，仅把 10.7.0.1 回环折返本机。\n"
-        "• 支持从自建/公共 machbox-wg-relay 一键下发 .conf 并导入官方免费 WireGuard App。\n"
-        "• 若使用双机互助或 Mac USB，可完全免开 VPN。",
-        @"Scheme 1 (Official WireGuard + Zero-Credential Relay): reflects 10.7.0.1 only, zero pairing files leave your device.");
-    UIAlertController *ac = [UIAlertController alertControllerWithTitle:MCLoc(@"WireGuard 回环与中继配置", @"WireGuard Loopback Relay")
+        @"• 推荐「本机单机 WireGuard 回环」(127.0.0.1:51821)：完全离线免电脑、0 常驻耗电；\n"
+        "• 也支持从自建 machbox-wg-relay (局域网 51820) 下发配置。\n"
+        "均仅路由 10.7.0.1/32，不传配对文件。",
+        @"• Recommended: Offline Local Loopback (127.0.0.1:51821) — zero companion PC required;\n"
+        "• Or fetch from a LAN machbox-wg-relay HTTP URL (51820). Routes 10.7.0.1/32 only.");
+    UIAlertController *ac = [UIAlertController alertControllerWithTitle:MCLoc(@"WireGuard 回环配置", @"WireGuard Loopback Setup")
                                                                 message:msg
                                                          preferredStyle:UIAlertControllerStyleAlert];
-    [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"⚡ 从中继地址一键获取配置", @"⚡ Fetch Config from Relay URL")
+    [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"⚡ 本机单机 WireGuard 回环（免电脑 / 离线可用）", @"⚡ Offline Local WireGuard (Zero PC)")
+                                           style:UIAlertActionStyleDefault
+                                         handler:^(__unused UIAlertAction *a) {
+        [weakSelf tapSetupLocalOfflineWireGuard];
+    }]];
+    [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"📡 从局域网中继地址获取配置 (51820)", @"📡 Fetch Config from LAN Relay URL")
                                            style:UIAlertActionStyleDefault
                                          handler:^(__unused UIAlertAction *a) {
         [weakSelf promptProvisionWireGuardRelay];
     }]];
+    if (localMode) {
+        [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"🔁 切回局域网中继 / 其它 VPN 检测模式", @"🔁 Switch to LAN Relay Probe Mode")
+                                               style:UIAlertActionStyleDefault
+                                             handler:^(__unused UIAlertAction *a) {
+            [MCBuiltinJITManager shared].localWireGuardEnabled = NO;
+            [weakSelf refreshJitStatus];
+        }]];
+    }
     if (savedConf.length) {
         [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"📤 分享上次配置到 WireGuard (.conf)", @"📤 Share Saved .conf")
                                                style:UIAlertActionStyleDefault
                                              handler:^(__unused UIAlertAction *a) {
-            [weakSelf presentWireGuardConfShare:savedConf];
+            [weakSelf presentWireGuardConfShare:savedConf localMode:localMode];
         }]];
         [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"📱 显示上次配置二维码", @"📱 Show Saved QR Code")
                                                style:UIAlertActionStyleDefault

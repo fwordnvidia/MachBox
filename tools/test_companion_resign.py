@@ -123,6 +123,18 @@ class TestCompanionResign(unittest.TestCase):
             self.assertGreaterEqual(len(fw_dylibs), 21)
             self.assertIn(app_prefix + "LICENSES/LICENSE-MACHBOX-EXCEPTIONS.md", names)
 
+    def test_unsigned_entitlements_preserve_iml_and_omit_eva(self):
+        try:
+            import build_container
+            ents = build_container.build_unsigned_entitlements("com.macosgametoios.maccontainer", include_iml=True)
+            self.assertTrue(ents.get("com.apple.developer.kernel.increased-memory-limit") is True)
+            self.assertNotIn("com.apple.developer.kernel.extended-virtual-addressing", ents)
+            ents_no_iml = build_container.build_unsigned_entitlements("com.macosgametoios.maccontainer", include_iml=False)
+            self.assertNotIn("com.apple.developer.kernel.increased-memory-limit", ents_no_iml)
+            self.assertNotIn("com.apple.developer.kernel.extended-virtual-addressing", ents_no_iml)
+        finally:
+            _sanitize_host_clang_env()
+
 
 if __name__ == "__main__":
     unittest.main()

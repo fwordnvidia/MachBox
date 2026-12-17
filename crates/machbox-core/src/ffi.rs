@@ -942,3 +942,50 @@ pub unsafe extern "C" fn machbox_qa_run_mock_steam_download_cycles_json(
     })
 }
 
+unsafe fn write_c_buf(dst: *mut c_char, cap: usize, value: &str) -> Result<(), (i32, String)> {
+    if dst.is_null() || cap == 0 {
+        return Err((MACHBOX_ERR_NULL_PTR, "null or zero-capacity output buffer".to_string()));
+    }
+    let bytes = value.as_bytes();
+    if bytes.len() >= cap {
+        return Err((MACHBOX_ERR_OPERATION_FAILED, "output buffer too small".to_string()));
+    }
+    std::ptr::copy_nonoverlapping(bytes.as_ptr(), dst as *mut u8, bytes.len());
+    *dst.add(bytes.len()) = 0;
+    Ok(())
+}
+
+/// Generates an RFC 7748 X25519 WireGuard keypair encoded as base64 C strings.
+#[no_mangle]
+pub unsafe extern "C" fn machbox_core_x25519_generate_keypair(
+    out_priv_b64: *mut c_char,
+    priv_cap: usize,
+    out_pub_b64: *mut c_char,
+    pub_cap: usize,
+) -> i32 {
+    ffi_guard_i32(std::ptr::null_mut(), || {
+        let (priv_b64, pub_b64) = crate::wg_keygen::generate_keypair_b64();
+        write_c_buf(out_priv_b64, priv_cap, &priv_b64)?;
+        write_c_buf(out_pub_b64, pub_cap, &pub_b64)?;
+        Ok(())
+    })
+}
+
+/// Renders an offline single-device WireGuard `.conf` (`10.7.0.2/32` -> `127.0.0.1:<port>`, `AllowedIPs = 10.7.0.1/32`).
+#[no_mangle]
+pub unsafe extern "C" fn machbox_core_render_local_wg_conf(
+    client_priv_b64: *const c_char,
+    server_pub_b64: *const c_char,
+    port: u16,
+    out_conf: *mut c_char,
+    out_cap: usize,
+) -> i32 {
+    ffi_guard_i32(std::ptr::null_mut(), || {
+        let priv_s = read_required_str(client_priv_b64, "client_priv_b64")?;
+        let pub_s = read_required_str(server_pub_b64, "server_pub_b64")?;
+        let conf = crate::wg_keygen::render_local_wg_conf(&priv_s, &pub_s, port)
+            .map_err(|e| (MACHBOX_ERR_OPERATION_FAILED, e))?;
+        write_c_buf(out_conf, out_cap, &conf)
+    })
+}
+

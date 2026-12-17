@@ -18,6 +18,7 @@ pub mod stage;
 pub mod steam;
 pub mod stub;
 pub mod vdf;
+pub mod wg_keygen;
 
 #[cfg(feature = "ffi")]
 pub mod ffi;

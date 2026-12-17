@@ -220,6 +220,13 @@ pub fn inspect_mobileprovision(path: &str, now_ts: Option<u64>) -> Value {
         .unwrap_or("")
         .to_string();
 
+    let free_account_iml_ready = has_iml;
+    let iml_warning = if !has_iml {
+        Some("当前描述文件缺少 com.apple.developer.kernel.increased-memory-limit；免费 Personal Team 账号通常不含此高内存权限，重签将安全跳过以避免安装被拒（大型游戏请使用 3 GiB PoolPiece 模式或付费证书）。")
+    } else {
+        None
+    };
+
     serde_json::json!({
         "ok": true,
         "path": path,
@@ -235,6 +242,8 @@ pub fn inspect_mobileprovision(path: &str, now_ts: Option<u64>) -> Value {
         "is_free_account": is_free,
         "has_iml": has_iml,
         "has_eva": has_eva,
+        "free_account_iml_ready": free_account_iml_ready,
+        "iml_warning": iml_warning,
         "device_count": d.get("ProvisionedDevices").and_then(|v| v.as_array()).map(|a| a.len()).unwrap_or(0),
     })
 }
@@ -520,6 +529,15 @@ fn build_preserved_entitlements(
             );
             keys.push("application-identifier".to_string());
         }
+        if let Some(team_id) = info.get("team_id").and_then(|v| v.as_str()).filter(|s| !s.is_empty()) {
+            dict.insert(
+                "com.apple.developer.team-identifier".to_string(),
+                plist::Value::String(team_id.to_string()),
+            );
+            keys.push("com.apple.developer.team-identifier".to_string());
+        }
+        // Only emit increased-memory-limit when the provisioning profile authorizes it;
+        // NEVER emit extended-virtual-addressing (free Personal Team accounts reject it).
         if info.get("has_iml").and_then(|v| v.as_bool()).unwrap_or(false) {
             dict.insert(
                 "com.apple.developer.kernel.increased-memory-limit".to_string(),
@@ -530,6 +548,7 @@ fn build_preserved_entitlements(
         dict.insert("get-task-allow".to_string(), plist::Value::Boolean(true));
         keys.push("get-task-allow".to_string());
     } else {
+        // Ad-hoc / unsigned fallback preserves increased-memory-limit and omits extended-virtual-addressing.
         dict.insert(
             "com.apple.developer.kernel.increased-memory-limit".to_string(),
             plist::Value::Boolean(true),
@@ -538,6 +557,7 @@ fn build_preserved_entitlements(
         keys.push("com.apple.developer.kernel.increased-memory-limit".to_string());
         keys.push("get-task-allow".to_string());
     }
+    dict.remove("com.apple.developer.kernel.extended-virtual-addressing");
     let _ = plist::Value::Dictionary(dict).to_file_xml(out_ent_path);
     keys
 }
@@ -971,5 +991,78 @@ mod tests {
         assert!(inv.frameworks_dylibs.len() >= 21, "expected >=21 dylibs, got {}", inv.frameworks_dylibs.len());
         assert!(inv.license_files.contains(&"LICENSE-MACHBOX-EXCEPTIONS.md".to_string()));
         assert!(inv.url_schemes.contains(&"machbox".to_string()));
+    }
+
+    #[test]
+    fn free_personal_team_with_and_without_iml_handles_entitlements_safely() {
+        let tmp = std::env::temp_dir().join(format!("mb_free_team_iml_{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&tmp).unwrap();
+
+        // Case 1: 7-day Personal Team profile WITH increased-memory-limit (and without extended-virtual-addressing)
+        let prov_with_iml = tmp.join("free_with_iml.mobileprovision");
+        let xml_with = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CreationDate</key><date>2026-01-01T00:00:00Z</date>
+  <key>ExpirationDate</key><date>2026-01-08T00:00:00Z</date>
+  <key>TeamIdentifier</key><array><string>FREE123456</string></array>
+  <key>Entitlements</key><dict>
+    <key>application-identifier</key><string>FREE123456.com.user.machbox</string>
+    <key>com.apple.developer.team-identifier</key><string>FREE123456</string>
+    <key>com.apple.developer.kernel.increased-memory-limit</key><true/>
+    <key>get-task-allow</key><true/>
+  </dict>
+</dict></plist>"#;
+        let mut cms1 = b"\x30\x82\x01\x00CMS".to_vec();
+        cms1.extend_from_slice(xml_with.as_bytes());
+        fs::write(&prov_with_iml, cms1).unwrap();
+
+        let info1 = inspect_mobileprovision(&prov_with_iml.to_string_lossy(), Some(1767312000));
+        assert_eq!(info1["is_free_account"], true);
+        assert_eq!(info1["has_iml"], true);
+        assert_eq!(info1["free_account_iml_ready"], true);
+        assert!(info1["iml_warning"].is_null());
+
+        let ent1 = tmp.join("ent1.plist");
+        let keys1 = build_preserved_entitlements(Some(&prov_with_iml), &ent1);
+        assert!(keys1.contains(&"com.apple.developer.kernel.increased-memory-limit".to_string()));
+        assert!(keys1.contains(&"com.apple.developer.team-identifier".to_string()));
+        let parsed1 = plist::Value::from_file(&ent1).unwrap();
+        let d1 = parsed1.as_dictionary().unwrap();
+        assert_eq!(d1.get("com.apple.developer.kernel.increased-memory-limit").and_then(|v| v.as_boolean()), Some(true));
+        assert!(d1.get("com.apple.developer.kernel.extended-virtual-addressing").is_none());
+
+        // Case 2: 7-day Personal Team profile WITHOUT increased-memory-limit -> must NOT emit invalid IML key or EVA
+        let prov_no_iml = tmp.join("free_no_iml.mobileprovision");
+        let xml_no = r#"<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0"><dict>
+  <key>CreationDate</key><date>2026-01-01T00:00:00Z</date>
+  <key>ExpirationDate</key><date>2026-01-08T00:00:00Z</date>
+  <key>TeamIdentifier</key><array><string>FREE999999</string></array>
+  <key>Entitlements</key><dict>
+    <key>application-identifier</key><string>FREE999999.com.user.machbox</string>
+    <key>get-task-allow</key><true/>
+  </dict>
+</dict></plist>"#;
+        let mut cms2 = b"\x30\x82\x01\x00CMS".to_vec();
+        cms2.extend_from_slice(xml_no.as_bytes());
+        fs::write(&prov_no_iml, cms2).unwrap();
+
+        let info2 = inspect_mobileprovision(&prov_no_iml.to_string_lossy(), Some(1767312000));
+        assert_eq!(info2["is_free_account"], true);
+        assert_eq!(info2["has_iml"], false);
+        assert_eq!(info2["free_account_iml_ready"], false);
+        assert!(info2["iml_warning"].as_str().map(|s| !s.is_empty()).unwrap_or(false));
+
+        let ent2 = tmp.join("ent2.plist");
+        let keys2 = build_preserved_entitlements(Some(&prov_no_iml), &ent2);
+        assert!(!keys2.contains(&"com.apple.developer.kernel.increased-memory-limit".to_string()));
+        let parsed2 = plist::Value::from_file(&ent2).unwrap();
+        let d2 = parsed2.as_dictionary().unwrap();
+        assert!(d2.get("com.apple.developer.kernel.increased-memory-limit").is_none());
+        assert!(d2.get("com.apple.developer.kernel.extended-virtual-addressing").is_none());
+
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

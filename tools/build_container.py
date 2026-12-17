@@ -56,6 +56,29 @@ def ensure_machbox_core_lib(simulator: bool, qa_build: bool = False) -> str:
     return lib_path
 
 
+def ensure_wg_local_lib(simulator: bool) -> str:
+    """Build the minimal zero-tokio Rust WireGuard loopback reflector static library for MachBoxJITHelper.appex only."""
+    rust_target = "aarch64-apple-ios-sim" if simulator else "aarch64-apple-ios"
+    env = os.environ.copy()
+    env.setdefault("IPHONEOS_DEPLOYMENT_TARGET", "17.0")
+    cmd = [
+        "cargo",
+        "build",
+        "-p",
+        "machbox-wg-relay",
+        "--lib",
+        "--no-default-features",
+        "--target",
+        rust_target,
+        "--release",
+    ]
+    run(*cmd, cwd=ROOT, env=env)
+    lib_path = os.path.join(ROOT, "target", rust_target, "release", "libmachbox_wg_relay.a")
+    if not os.path.isfile(lib_path):
+        sys.exit(f"FAILED: expected static library at {lib_path}")
+    return lib_path
+
+
 def ensure_rppairing_lib():
     """Return path to libmadeira_rppairing.a, building it if needed."""
     lib_path = os.path.join(ROOT, "upstream", "madeira", "app", "Madeira", "libmadeira_rppairing.a")
@@ -156,6 +179,18 @@ def package_ipa(app_dir, ipa_path):
                 zinfo.external_attr = (st.st_mode & 0xFFFF) << 16
                 with open(full, "rb") as f:
                     zf.writestr(zinfo, f.read())
+
+
+def build_unsigned_entitlements(bundle_id: str, include_iml: bool = True) -> dict:
+    """Build ad-hoc/unsigned entitlements preserving increased-memory-limit and excluding EVA."""
+    ents = plistlib.loads(
+        open(os.path.join(SHIM_DIR, "entitlements.plist")).read()
+        .replace("TEAM", "UNSIGNED").replace("BID", bundle_id).encode()
+    )
+    ents.pop("com.apple.developer.kernel.extended-virtual-addressing", None)
+    if include_iml:
+        ents["com.apple.developer.kernel.increased-memory-limit"] = True
+    return ents
 
 
 def _collect_nested_dylibs(out_app: str) -> list:
@@ -417,18 +452,23 @@ def main():
     if embed_helper:
         appex_dir = os.path.join(out, "PlugIns", "MachBoxJITHelper.appex")
         os.makedirs(appex_dir, exist_ok=True)
+        wg_local_lib = ensure_wg_local_lib(a.simulator)
+        wg_bridging = os.path.join(CONTAINER_DIR, "jit_helper", "MachBoxJITHelper-Bridging-Header.h")
+        wg_include = os.path.join(ROOT, "crates", "machbox-wg-relay", "include")
         swift_target = "arm64-apple-ios17.4-simulator" if a.simulator else "arm64-apple-ios17.4"
         swift_cmd = [
             "xcrun", "-sdk", sdk_name, "swiftc",
             "-O", "-target", swift_target,
             "-application-extension",
+            "-import-objc-header", wg_bridging,
+            "-I", wg_include,
             "-framework", "Foundation",
             "-Xlinker", "-e", "-Xlinker", "_NSExtensionMain",
             "-Xlinker", "-rpath", "-Xlinker", "@executable_path/../../Frameworks",
         ]
         if not a.simulator and os.path.isdir(stikjit_src_fw):
             swift_cmd.extend(["-F", stikjit_xcfw_ios, "-framework", "StikJIT"])
-        swift_cmd.extend([helper_src, "-o", os.path.join(appex_dir, "MachBoxJITHelper")])
+        swift_cmd.extend([helper_src, wg_local_lib, "-o", os.path.join(appex_dir, "MachBoxJITHelper")])
         run(*swift_cmd)
         helper_plist = {
             "CFBundleExecutable": "MachBoxJITHelper",
@@ -641,12 +681,7 @@ def main():
         print(f"built simulator (ad-hoc) {out}")
     elif a.unsigned:
         ent_path = os.path.join(tmp, "mc_entitlements.plist")
-        ents = plistlib.loads(
-            open(os.path.join(SHIM_DIR, "entitlements.plist")).read()
-            .replace("TEAM", "UNSIGNED").replace("BID", a.bundle_id).encode()
-        )
-        if not a.no_increased_memory_limit:
-            ents["com.apple.developer.kernel.increased-memory-limit"] = True
+        ents = build_unsigned_entitlements(a.bundle_id, include_iml=not a.no_increased_memory_limit)
         plistlib.dump(ents, open(ent_path, "wb"))
         for f in sorted(os.listdir(fw_dir)):
             run("codesign", "-f", "-s", "-", os.path.join(fw_dir, f))
