@@ -2,11 +2,11 @@
 // Classic App Extension for MachBox Built-in StikJIT (com.apple.ar.viewer).
 
 import Foundation
-#if !targetEnvironment(simulator)
+#if !targetEnvironment(simulator) && canImport(StikJIT)
 import StikJIT
 #endif
 
-#if targetEnvironment(simulator)
+#if targetEnvironment(simulator) || !canImport(StikJIT)
 private struct DDIPaths {
     static func `default`(in directory: URL) -> DDIPaths { DDIPaths() }
 }
