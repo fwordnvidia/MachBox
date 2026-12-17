@@ -992,6 +992,13 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
     [hdrSeg addTarget:self action:@selector(onHdrChanged:) forControlEvents:UIControlEventValueChanged];
     [stack addArrangedSubview:hdrSeg];
     self.hdrSeg = hdrSeg;
+    UILabel *hdrWarn = [[UILabel alloc] init];
+    hdrWarn.text = MCLoc(@"Auto-HDR 使用 RGBA16Float（64-bit，约 2× 像素带宽），高发热；高温时会自动回退 SDR。",
+                         @"Auto-HDR uses RGBA16Float (64-bit, ~2x pixel bandwidth), runs hot; thermally falls back to SDR.");
+    hdrWarn.font = [UIFont systemFontOfSize:10.5];
+    hdrWarn.textColor = [UIColor colorWithRed:1.0 green:0.72 blue:0.30 alpha:1.0];
+    hdrWarn.numberOfLines = 0;
+    [stack addArrangedSubview:hdrWarn];
 
     UISegmentedControl *audioSeg = [[UISegmentedControl alloc] initWithItems:@[
         MCLoc(@"立体声 (2.0)", @"Stereo (2.0)"),
@@ -1501,17 +1508,23 @@ static NSString *BBFallbackReasonDesc(uint32_t reason) {
         : @"⚪ STATIC";
     NSString *hdrTag = (hdrActive > 0u) ? @" · HDR" : @"";
 
+    NSString *capsuleText;
     if (simFps > 0.01f) {
         if (fiActive && t5.fi_encoded_frames > 0ULL && presFps > simFps + 3.0f) {
-            self.capsuleLabel.text = [NSString stringWithFormat:@"%.0f→%.0f FPS FI · %@%@",
-                                      simFps, presFps, jitShort, hdrTag];
+            capsuleText = [NSString stringWithFormat:@"%.0f→%.0f FPS FI · %@%@",
+                           simFps, presFps, jitShort, hdrTag];
         } else {
-            self.capsuleLabel.text = [NSString stringWithFormat:@"%.1f FPS · %.0f ms · %@%@",
-                                      simFps, simP50, jitShort, hdrTag];
+            capsuleText = [NSString stringWithFormat:@"%.1f FPS · %.0f ms · %@%@",
+                           simFps, simP50, jitShort, hdrTag];
         }
     } else {
-        self.capsuleLabel.text = [NSString stringWithFormat:@"%ux%u · %@%@",
-                                  ow, oh, jitShort, hdrTag];
+        capsuleText = [NSString stringWithFormat:@"%ux%u · %@%@",
+                       ow, oh, jitShort, hdrTag];
+    }
+    // One label.text assignment per actual change. Unconditional 1 Hz updates forced
+    // backboardd to composite the 64-bit glass capsule even when the digits were identical.
+    if (![self.capsuleLabel.text isEqualToString:capsuleText]) {
+        self.capsuleLabel.text = capsuleText;
     }
 
     NSProcessInfoThermalState ts = NSProcessInfo.processInfo.thermalState;
@@ -1527,7 +1540,9 @@ static NSString *BBFallbackReasonDesc(uint32_t reason) {
         tsStr = "Critical";
         dotColor = [UIColor colorWithRed:0.95 green:0.22 blue:0.24 alpha:1.0];
     }
-    self.thermalDot.backgroundColor = dotColor;
+    if (![self.thermalDot.backgroundColor isEqual:dotColor]) {
+        self.thermalDot.backgroundColor = dotColor;
+    }
 
     NSString *nextPresetDesc = BBMachBoxCpuModeShortTitle(self.editedProfile.cpu_mode);
     NSString *cpuLine = jitActive
@@ -1546,7 +1561,7 @@ static NSString *BBFallbackReasonDesc(uint32_t reason) {
            simFps, simP50, simP95];
 
     const char *hdrName = BBHdrModeLabel(hdrActive);
-    self.statsHeaderLabel.text = [NSString stringWithFormat:
+    NSString *statsText = [NSString stringWithFormat:
         @"Render %ux%u → MetalFX %ux%u | Metal %u MiB | %s\n"
         @"%@\n"
         @"HDR %s (%.2f/%.2fx) | Audio %s (%uch)\n%@",
@@ -1555,6 +1570,9 @@ static NSString *BBFallbackReasonDesc(uint32_t reason) {
         hdrName, curEDR, potEDR,
         (activeCh >= 6u) ? "7.1 Spatial" : "2.0 Stereo", (unsigned)activeCh,
         cpuLine];
+    if (![self.statsHeaderLabel.text isEqualToString:statsText]) {
+        self.statsHeaderLabel.text = statsText;
+    }
 
     BOOL showFallback = ((rc5 == 0 || rc4 == 0) && !jitActive && self.activeProfile.cpu_mode != BBProfileCpuModePureStatic);
     self.cpuFallbackLabel.hidden = !showFallback;
@@ -1871,6 +1889,13 @@ static NSString *BBFallbackReasonDesc(uint32_t reason) {
     [hSeg addTarget:self action:@selector(onValChanged) forControlEvents:UIControlEventValueChanged];
     [st addArrangedSubview:hSeg];
     self.hdrSeg = hSeg;
+    UILabel *hdrWarn = [[UILabel alloc] init];
+    hdrWarn.text = MCLoc(@"RGBA16Float 为 64-bit 输出（约 2× 带宽），高发热；建议 SDR。",
+                         @"RGBA16Float is 64-bit output (~2x bandwidth), runs hot; SDR recommended.");
+    hdrWarn.font = [UIFont systemFontOfSize:10.5];
+    hdrWarn.textColor = [UIColor colorWithRed:1.0 green:0.72 blue:0.30 alpha:1.0];
+    hdrWarn.numberOfLines = 0;
+    [st addArrangedSubview:hdrWarn];
 
     UISegmentedControl *auSeg = [[UISegmentedControl alloc] initWithItems:@[
         MCLoc(@"立体声 2.0", @"Stereo 2.0"),
