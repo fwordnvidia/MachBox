@@ -4,6 +4,7 @@
 #import "keychain_vault.h"
 #import "mc_i18n.h"
 #import "ondevice_packager.h"
+#import "storage_manager.h"
 #import "ui_components.h"
 
 #import <AVFoundation/AVFoundation.h>
@@ -1929,6 +1930,11 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
                 return;
             }
             ss.progressLabel.text = [NSString stringWithFormat:MCLoc(@"✅ 已入库游戏库 (签名模块 %ld 个)", @"✅ Installed into Library (%ld signed binaries)"), (long)signedCnt];
+            if (![stagedDir.stringByStandardizingPath isEqualToString:rawDir.stringByStandardizingPath]) {
+                dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+                    MCRemovePathForcefully(rawDir, nil, nil);
+                });
+            }
             if (ss.onLibraryUpdated) ss.onLibraryUpdated();
             [ss showAlert:MCLoc(@"安装完成", @"Installation Complete")
                   message:ss.progressLabel.text];

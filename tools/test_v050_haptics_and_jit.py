@@ -191,8 +191,8 @@ class V050HapticsAndJitTests(unittest.TestCase):
         aud = _read_bb("src/runtime_audio.c")
 
         self.assertNotIn("s.slow_streak >= 3", mfx)
-        self.assertIn("0.085", mfx)
-        self.assertIn("0.075", mfx)
+        self.assertIn("0.120", mfx)
+        self.assertIn("0.100", mfx)
         self.assertIn("ReclaimStaleSlots", mfx)
         self.assertIn("[fi setUITexture:s.ui_ring[curr]]", mfx)
 

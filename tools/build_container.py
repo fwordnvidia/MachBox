@@ -557,6 +557,7 @@ def main():
         os.path.join(CONTAINER_DIR, "keychain_vault.m"),
         os.path.join(CONTAINER_DIR, "ondevice_packager.m"),
         os.path.join(CONTAINER_DIR, "steam_store_ui.m"),
+        os.path.join(CONTAINER_DIR, "storage_manager.m"),
         os.path.join(CONTAINER_DIR, "shim_loader.m"),
         os.path.join(CONTAINER_DIR, "builtin_jit.m"),
         os.path.join(CONTAINER_DIR, "p2p_jit.m"),

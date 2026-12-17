@@ -48,6 +48,7 @@
 #import "builtin_jit.h"
 #import "shim_loader.h"
 #import "steam_store_ui.h"
+#import "storage_manager.h"
 #import "aot_optimizer.h"
 #import "builtin_soft_kbd.h"
 #import "builtin_soft_kbd_core.h"
@@ -970,6 +971,9 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     [nc addObserver:self selector:@selector(onLibraryAsyncUpdate:) name:UIApplicationDidBecomeActiveNotification object:nil];
 
     [NSFileManager.defaultManager createDirectoryAtPath:MCGamesDir() withIntermediateDirectories:YES attributes:nil error:nil];
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_LOW, 0), ^{
+        MCRotateOversizedLogsIfNeeded(MCDefaultLogMaxBytes());
+    });
     [[MCGamepadNavigator shared] start];
     [self reloadLibrary];
 }
@@ -2892,6 +2896,21 @@ static dispatch_queue_t mc_library_scan_queue(void) {
                              symbolName:@"wrench.and.screwdriver.fill"
                             destructive:NO
                                 handler:^{ [weakSelf openRuntimeDoctor]; }],
+        [MCActionMenuItem itemWithTitle:MCLoc(@"💾 存储空间占用明细与残留清理", @"💾 Storage Ledger & Orphan Cleanup")
+                               subtitle:MCLoc(@"查看游戏、Steam 缓存、前缀与日志占用，一键清理卸载残留与 .Trash", @"Inspect games, Steam cache, Wine prefixes & logs; clean orphans & .Trash")
+                             symbolName:@"internaldrive.fill"
+                            destructive:NO
+                                handler:^{
+            MCStorageManagerViewController *vc = [MCStorageManagerViewController new];
+            if (weakSelf.selectedIndex >= 0 && weakSelf.selectedIndex < (NSInteger)weakSelf.games.count) {
+                vc.accentColor = weakSelf.games[(NSUInteger)weakSelf.selectedIndex].artwork.accentColor;
+            }
+            vc.onStorageChanged = ^{
+                [weakSelf reloadLibrary];
+            };
+            vc.modalPresentationStyle = UIModalPresentationFormSheet;
+            [weakSelf presentViewController:vc animated:YES completion:nil];
+        }],
         [MCActionMenuItem itemWithTitle:MCLoc(@"Steam 端侧直装 (免电脑换壳/签名)", @"On-Device Steam Store (Direct Download & Repack)")
                                subtitle:[MCRunnerRegistry runnerStatusSummary]
                              symbolName:@"arrow.down.circle.fill"
@@ -3242,14 +3261,50 @@ static dispatch_queue_t mc_library_scan_queue(void) {
             }];
         }]];
     }
-    [items addObject:[MCActionMenuItem itemWithTitle:MCLoc(@"移除游戏", @"Remove Game")
-                                            subtitle:MCLoc(@"删除 Documents/Games 中的本地游戏包", @"Deletes local game package from Documents/Games")
+    [items addObject:[MCActionMenuItem itemWithTitle:MCLoc(@"移除/卸载游戏", @"Uninstall / Remove Game")
+                                            subtitle:MCLoc(@"彻底物理删除游戏本体及关联 Steam/Wine 缓存（不入回收站）", @"Force-delete game payload & associated Steam/Wine caches")
                                           symbolName:@"trash"
                                          destructive:YES
                                              handler:^{
-        MCInvalidateArtworkCache(g.dirPath);
-        [NSFileManager.defaultManager removeItemAtPath:g.dirPath error:nil];
-        [weakSelf reloadLibrary];
+        void (^performUninstall)(BOOL) = ^(BOOL removePrefix) {
+            dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+                MCInvalidateArtworkCache(g.dirPath);
+                uint64_t reclaimed = 0;
+                NSError *rmErr = nil;
+                BOOL ok = MCUninstallGameCompletely(g.dirPath, g.manifest, g.gameId, removePrefix, &reclaimed, &rmErr);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [weakSelf reloadLibrary];
+                    NSString *sizeStr = (reclaimed >= 1000000000ULL)
+                        ? [NSString stringWithFormat:@"%.2f GB", (double)reclaimed / 1000000000.0]
+                        : [NSString stringWithFormat:@"%.1f MB", (double)reclaimed / (1024.0 * 1024.0)];
+                    if (ok) {
+                        [weakSelf showAlert:MCLoc(@"卸载完成", @"Uninstall Complete")
+                                    message:[NSString stringWithFormat:MCLoc(@"已永久移除《%@》，共释放 %@。", @"Permanently removed %@, reclaiming %@."),
+                                             g.manifest[@"name"] ?: g.gameId, sizeStr]];
+                    } else {
+                        [weakSelf showAlert:MCLoc(@"部分残留未能删除", @"Partial Uninstall Failure")
+                                    message:[NSString stringWithFormat:MCLoc(@"已释放 %@，但仍有文件删除失败：%@", @"Reclaimed %@, but some items failed: %@"),
+                                             sizeStr, rmErr.localizedDescription ?: @"Unknown error"]];
+                    }
+                });
+            });
+        };
+        UIAlertController *confirm = [UIAlertController alertControllerWithTitle:MCLoc(@"确认卸载游戏", @"Confirm Uninstall")
+                                                                         message:[NSString stringWithFormat:MCLoc(@"选择如何卸载《%@》？删除操作不经过回收站且可彻底清理对应 Steam 下载缓存。", @"How would you like to uninstall %@? Files are physically deleted without moving to .Trash."),
+                                                                                  g.manifest[@"name"] ?: g.gameId]
+                                                                  preferredStyle:UIAlertControllerStyleAlert];
+        [confirm addAction:[UIAlertAction actionWithTitle:MCLoc(@"彻底卸载（删本体 + 缓存 + 独立前缀）", @"Full Uninstall (Game + Cache + Prefix)")
+                                                    style:UIAlertActionStyleDestructive
+                                                  handler:^(__unused UIAlertAction *act) {
+            performUninstall(YES);
+        }]];
+        [confirm addAction:[UIAlertAction actionWithTitle:MCLoc(@"仅删游戏（保留 Wine 前缀存档）", @"Remove Game Only (Keep Wine Saves)")
+                                                    style:UIAlertActionStyleDefault
+                                                  handler:^(__unused UIAlertAction *act) {
+            performUninstall(NO);
+        }]];
+        [confirm addAction:[UIAlertAction actionWithTitle:MCLoc(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+        [weakSelf presentViewController:confirm animated:YES completion:nil];
     }]];
 
     [self presentMenuWithTitle:title subtitle:sub items:items];
@@ -4690,6 +4745,7 @@ static int32_t MCExecuteMadeiraLaunchWithCurrentTicket(const MCPreflightMemorySt
     }
     cfg.shift_jis_locale = useShiftJIS ? true : false;
     MCSanitizeWinePrefixProxyRegistry(prefixDir);
+    MCRotateOversizedLogsIfNeeded(MCDefaultLogMaxBytes());
 
     int32_t rc = launchFn(&cfg, outErr, outErrLen);
     if (rc == MACHBOX_MADEIRA_OK) {
