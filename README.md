@@ -150,29 +150,58 @@ python3 -m unittest discover -s tools -p 'test_*.py' -v
 
 ---
 
-## Acknowledgements & Open-Source Credits
+## 致谢与开源引用 / Acknowledgments & Upstream Projects
 
-This project stands on the shoulders of many open-source authors, researchers, and gaming communities. We deeply appreciate every contributor whose work made `MachBox` possible:
+MachBox stands on the shoulders of many open-source authors, researchers, and gaming communities. Module-level license isolation is documented in [LICENSE-THIRD-PARTY.md](LICENSE-THIRD-PARTY.md) and [LICENSE-MACHBOX-EXCEPTIONS.md](LICENSE-MACHBOX-EXCEPTIONS.md), and full third-party license texts ship inside `Payload/MacContainer.app/LICENSES/`.
 
-- **Upstream Foundation**
-  - **Ross Fisher ([`zorrobyte/macos-on-ios-public`](https://github.com/zorrobyte/macos-on-ios-public))** — **Upstream Author & Core Foundation**. Designed and proved the original Mach-O iOS retagging pipeline, `gap.py` stub generation, reservation adapter, and UIKit-backed macOS shim architecture under the MIT License. All upstream attribution and commit history are preserved.
-- **Graphics, HDR, Upscaling & Debanding**
-  - **AMD GPUOpen & Timothy Lottes (`FidelityFX FSR 1.0 RCAS`)** — Our sharpening shader (`enh_rcas_sharpen`) ports FidelityFX RCAS contrast-adaptive weights and `FSR_RCAS_DENOISE` spike suppression (with an added low-contrast noise gate for compressed/dithered textures).
-  - **Filippo Tarpini / Pumbo (`PumboAutoHDR` / `RenoDX`)** — Inspiration for the balanced **Pumbo** Auto HDR curve (smooth highlight shoulder expansion, black-floor protection, and saturation compensation).
-  - **Lilium / EndlesslyFlowering (`lilium-reshade`) & ITU-R BT.2446 Method A** — Reference for the **BT.2446A** perceptual log-expansion inverse tone-mapping curve and low-headroom tone preservation.
-  - **mpv (`deband`) & ReShade (`Deband.fx`)** — Inspiration for the zero-VRAM symmetric edge-aware 4-tap debanding & OLED-safe IGN micro-dither fused inline ahead of Auto HDR.
-  - **RTX HDR / NHDR Community** — Curve characterization and reference measurements inspiring the neutral **NHDR** OLED/XDR expansion mode.
-- **Adaptive 7.1 & Spatial Audio Pipeline**
-  - **ITU-R BS.775-3** — Standard multichannel downmix & rear-surround folding coefficients (`7.1 → 5.1` / `2.0`).
-  - **Apple `AudioToolbox` (`AUSpatialMixer` `AmbienceBed`) & `AVAudioSession`** — Native Personalized Spatial Audio (HRTF), iOS 18+ Head Tracking, lossless HDMI/USB-C LPCM passthrough, and `LSSupportsGameMode` wireless latency reduction.
-- **Core Haptics & Virtual Gamepad**
-  - **Apple `CoreHaptics` (`CHHapticEngine`) & `GameController` (`GCDeviceHaptics`)** — Dual-layer Taptic Engine synthesis (low-sharpness continuous left-motor bed + high-sharpness right-motor transient texture), while keeping physical controllers untouched.
-  - **Moonlight iOS, Delta (Riley Testut), RetroArch (libretro), and SDL2** — Mobile multi-touch virtual controller ergonomics (`L1/L2/R1/R2`, `L3/R3`, dual-stick deadzones, Xbox/PlayStation/Switch glyph conventions) and standard dual-motor haptic semantics.
-- **UX, Cloud Saves, Free-Account Onboarding & Store Ecosystem**
-  - **S2Arm** — Inspiration for the TV Console Dock UX, handheld graphics tuning ergonomics, security-scoped folder/iCloud Drive save sync workflow, and the interactive **Free Apple ID (`VPN & Device Management`)** visual onboarding guide.
-  - **Sideloadly, SideStore, AltStore (Riley Testut), GetMoreRam, `libimobiledevice`, and `pymobiledevice3`** — Pioneering free 7-day sideloading workflows, USB pairing tools, and increased-memory-limit entitlement workflows that informed our 7-day USB/LAN Auto-Resign companion.
-  - **SteamRE (`DepotDownloader`), Valve (`SteamCMD`), derrod (`Legendary`), and Heroic Games Launcher** — Cross-platform storefront metadata conventions and user-authenticated macOS depot fetching support.
-  - **Tauri (`tauri-apps/tauri`) & Apple Inc.** — Cross-platform native desktop shell alongside `Metal`, `MetalFX`, `GameController`, `CoreHaptics`, `AudioToolbox`, `AVFoundation`, `UIKit`, and `Xcode`.
+> **Isolation Note / 隔离说明**: Projects listed under `BOOT_MODE_BB` are **not bundled** inside `MachBox.ipa`; they describe the external runner ABI (`Documents/Runners/Bloodborne/`) integrated on user-owned devices, preserving strict compile-time and binary license isolation (`otool -L` = 0 engine/shim hard-links).
+
+### 1. macOS-on-iOS Container Foundation / 容器基座与早期探索
+
+| Project / 项目 | Authors / Orgs | Source | Role in MachBox | License |
+| :--- | :--- | :--- | :--- | :--- |
+| **macos-on-ios-public** | Ross Fisher | [`zorrobyte/macos-on-ios-public`](https://github.com/zorrobyte/macos-on-ios-public) | Original Mach-O iOS platform retagging pipeline, `gap.py` stub generation, VA reservation adapter, and UIKit-backed macOS shim foundation | MIT |
+
+### 2. Windows x86_64 & Graphics Pipeline (Madeira Ecosystem) / Windows 转译与图形管线
+
+| Project / 项目 | Authors / Orgs | Source | Role in MachBox | License |
+| :--- | :--- | :--- | :--- | :--- |
+| **Madeira** | Will Faust & contributors (incl. `thebcd69/bcd-games`, Jfishin, `125hz`) | [`willfaust/Madeira`](https://github.com/willfaust/Madeira) | `BOOT_MODE_X86` engine (`upstream/madeira` submodule, Wine + FEX + DXMT + DXVK + vkd3d-proton + Mesa + FFmpeg + GnuTLS + RPPairing bridge) | GPL-3.0-or-later + Madeira Converter Exception v1 |
+| **Wine** | Wine Project (Alexandre Julliard et al.) | [winehq.org](https://www.winehq.org/) | Windows API & `ntdll` / `wineserver` / `win32u` layer adapted by Madeira for iOS ARM64EC | LGPL-2.1-or-later (GPL-3.0-or-later fork) |
+| **FEX-Emu** | FEX-Emu Contributors (Ryan Houdek et al.) | [`FEX-Emu/FEX`](https://github.com/FEX-Emu/FEX) | x86 / x86_64 → ARM64 JIT emulator (bundles `rpmalloc` [0BSD], `{fmt}` [MIT], `xxHash` [BSD-2-Clause], Berkeley SoftFloat 3e [BSD-3-Clause]) | MIT (fork mods GPL-3.0-or-later) |
+| **DXMT** | `3Shain` & contributors; D3D9/DXSO frontend by David Acevedo | [`3Shain/dxmt`](https://github.com/3Shain/dxmt) · [`dacevedo12/dxmt`](https://github.com/dacevedo12/dxmt) | Direct3D 11 / D3D9 → Metal translation layer (`dxmt/external/nvapi` headers [MIT]) | MIT / LGPL-2.1-or-later (D3D9/DXSO) |
+| **MoltenVK & SPIRV-Cross** | Khronos Group | [`KhronosGroup/MoltenVK`](https://github.com/KhronosGroup/MoltenVK) · [`KhronosGroup/SPIRV-Cross`](https://github.com/KhronosGroup/SPIRV-Cross) | Vulkan → Metal runtime (`v1.4.2`) & shader cross-compilation (`SPIRV-Tools`, `cereal`) | Apache-2.0 / BSD-3-Clause |
+| **DXVK & vkd3d-proton** | Philip Rebohle, Joshua Ashton, Hans-Kristian Arntzen et al. | [`doitsujin/dxvk`](https://github.com/doitsujin/dxvk) · [`HansKristian-Work/vkd3d-proton`](https://github.com/HansKristian-Work/vkd3d-proton) | Optional D3D10/D3D11/DXGI & D3D12 → Vulkan translation (`dxbc-spirv` [MIT], `dxil-spirv` [MIT], `libdisplay-info` [MIT]) | zlib (`DXVK`) / LGPL-2.1-or-later (`vkd3d-proton`) |
+| **Mesa / FFmpeg / GnuTLS / Supporting C Libs** | Mesa, FFmpeg, GNU/FSF, Igor Pavlov, Meta, Daniel Veillard, Google Noto | [mesa3d.org](https://www.mesa3d.org/) · [ffmpeg.org](https://ffmpeg.org/) · [`notofonts/noto-cjk`](https://github.com/notofonts/noto-cjk) | OSMesa/Zink OpenGL, audio/container codecs (`7.1.5`), TLS/crypto (`3.8.9`, GMP/Nettle), LuaJIT 2.1 [MIT], Zstandard [BSD-3-Clause], libxml2/libxslt [MIT], Noto Sans JP [OFL-1.1] | MIT / LGPL-2.1+ / LGPL-3.0+ / BSD / OFL-1.1 |
+
+### 3. iOS On-Device JIT & Remote Pairing / iOS 端侧 JIT 激活与配对
+
+| Project / 项目 | Authors / Orgs | Source | Role in MachBox | License |
+| :--- | :--- | :--- | :--- | :--- |
+| **StikJIT / StikDebug** | Mattias Jansson, Dan Perks & contributors | [`StikDebug/StikJIT`](https://github.com/StikDebug/StikJIT) · [`StikDebug/StikDebug`](https://github.com/StikDebug/StikDebug) | Embedded iOS 26/27 RSD JIT activation helper (`MachBoxJITHelper.appex`, `StikJIT.xcframework` v1.9.0) & external JIT compatibility | MPL-2.0 |
+| **idevice** | Jackson Coxson | [`jkcoxson/idevice`](https://github.com/jkcoxson/idevice) | Rust lockdown / RSD / remote-pairing protocol library (`0.1.68`) powering on-device JIT & pairing | MIT |
+| **isideload** | `nab138` & crate authors | `isideload` `0.4.4` (crates.io; full notices in `LICENSES-rppairing-crates.txt`) | On-device Apple ID developer session & provisioning refresh dependencies in `libMadeiraRPPairing.dylib` | MIT (deps: MIT/Apache-2.0/BSD/ISC/Zlib/LGPL-2.1+) |
+
+### 4. External `BOOT_MODE_BB` Recompilation & PS4/Metal Runtime Ecosystem / 外置静态重编译与 PS4 生态
+
+| Project / 项目 | Authors / Orgs | Source | Role in MachBox | License |
+| :--- | :--- | :--- | :--- | :--- |
+| **bloodborne-native** (`bloodborne-runtime`, `bbcpu`, `bloodborne-recomp`) | `bloodborne-native` Contributors | [`bloodborne-native/bloodborne-runtime`](https://github.com/bloodborne-native/bloodborne-runtime) · [`bloodborne-native/bbcpu`](https://github.com/bloodborne-native/bbcpu) · [`bloodborne-native/bloodborne-recomp`](https://github.com/bloodborne-native/bloodborne-recomp) | External sandboxed `BOOT_MODE_BB` PS4-to-macOS/iOS static recompiled runner (`Documents/Runners/Bloodborne/`, Stage 2C.4 ABI v4) | GPL-2.0-or-later (`runtime`) / MPL-2.0 (`bbcpu`; `zyantific/zydis` MIT) |
+| **shadPS4 & Sirit** | shadPS4 Team | [`shadps4-emu/shadPS4`](https://github.com/shadps4-emu/shadPS4) · [`shadps4-emu/sirit`](https://github.com/shadps4-emu/sirit) | PS4 GPU `video_core`, `buffer_cache`, SPIR-V assembler, and shader recompiler foundation inside `bloodborne-runtime` | GPL-2.0-or-later |
+| **bbport & macOS/ARM Port Lineage** | `deadinside28`, `Huax-1839`, `Wooloomooloo2`, `Supermedo`, `bmy`, `MaSieS4Fun`, `ducvd89`, `droogie` | [`deadinside28/bloodborne_pc`](https://github.com/deadinside28/bloodborne_pc) · [`Huax-1839/bloodborne-macos`](https://github.com/Huax-1839/bloodborne-macos) · [`Wooloomooloo2/bloodborne_mac_port`](https://github.com/Wooloomooloo2/bloodborne_mac_port) · [`bmy/bbport-mac`](https://github.com/bmy/bbport-mac) | Original PS4 loader/hooks, Metal backend & tessellation/shader conversion, Retina HUD, portable SRT walker, and online host (`droogie/bbhost` [GPL-3.0-or-later]) | GPL-2.0-or-later / GPL-3.0-or-later |
+| **FSR-Vulkan, Dear ImGui, LibAtrac9 & SDL3** | `FireBurn`, AMD FidelityFX, Omar Cornut, `Thealexbarney`, Sam Lantinga / SDL | [`FireBurn/FSR-Vulkan`](https://github.com/FireBurn/FSR-Vulkan) · [`ocornut/imgui`](https://github.com/ocornut/imgui) · [`Thealexbarney/LibAtrac9`](https://github.com/Thealexbarney/LibAtrac9) · [`libsdl-org/SDL`](https://github.com/libsdl-org/SDL) | Upscaling integration, in-engine diagnostic overlay, PS4 ATRAC9 audio decoding, and SDL3 runtime support inside external `bloodborne-runtime` | MIT / zlib (`SDL3`) |
+
+### 5. Touch Input, HDR/Sharpening/Audio, Protocol References & Ecosystem / 触控、画质、协议与生态参考
+
+| Project / 项目 | Authors / Orgs | Source | Role in MachBox | License |
+| :--- | :--- | :--- | :--- | :--- |
+| **Moonlight iOS** | Cameron Gutman & Moonlight Project | [`moonlight-stream/moonlight-ios`](https://github.com/moonlight-stream/moonlight-ios) | Relative & absolute multi-touch mouse state machines (`container/moonlight_absolute_touch_handler.*`, `moonlight_relative_touch_handler.*`) | GPL-3.0-or-later |
+| **AMD FidelityFX FSR 1.0 RCAS** | AMD GPUOpen & Timothy Lottes | [`GPUOpen-Effects/FidelityFX-FSR`](https://github.com/GPUOpen-Effects/FidelityFX-FSR) | Contrast-adaptive sharpening & spike suppression (`enh_rcas_sharpen`) | MIT |
+| **PumboAutoHDR, Lilium & NHDR / BT.2446** | Filippo Tarpini (`Filoppi`), `EndlesslyFlowering` (Lilium), ITU-R | [`Filoppi/PumboAutoHDR`](https://github.com/Filoppi/PumboAutoHDR) · `lilium-reshade` · ITU-R `BT.2446` | Auto-HDR inverse tone-mapping curves (`NHDR`, `Pumbo`, `BT.2446A`) across `shim/` and Unified HUD | MIT / Open Standards |
+| **mpv (`deband`) & ReShade (`Deband.fx`)** | mpv & ReShade Contributors | [`mpv-player/mpv`](https://github.com/mpv-player/mpv) | Zero-VRAM symmetric edge-aware 4-tap inline debanding & OLED-safe IGN micro-dither | LGPL-2.1+ / MIT |
+| **SteamKit2 & SteamDatabase/Protobufs** | SteamRE Contributors & SteamDB | [`SteamRE/SteamKit`](https://github.com/SteamRE/SteamKit) · [`SteamDatabase/Protobufs`](https://github.com/SteamDatabase/Protobufs) | Clean-room CM WebSocket framing & Unified Service protobuf schema references for pure-Rust `crates/machbox-core` | LGPL-2.1 / MIT (protocol ref) |
+| **DepotDownloader, SteamCMD, Legendary & Heroic** | SteamRE, Valve, `derrod`, Heroic | [`SteamRE/DepotDownloader`](https://github.com/SteamRE/DepotDownloader) · [`derrod/legendary`](https://github.com/derrod/legendary) · [Heroic](https://heroicgameslauncher.com/) | Desktop companion store manifest/depot discovery & macOS ARM64 fetching workflows | GPL-2.0 / GPL-3.0 |
+| **FNA, Mono & Companion Tooling** | Ethan Lee (`FNA-XNA`), Mono, Tauri, Riley Testut, `libimobiledevice`, Apple Inc. | [`FNA-XNA/FNA`](https://github.com/FNA-XNA/FNA) · [`tauri-apps/tauri`](https://github.com/tauri-apps/tauri) · [`SideStore/SideStore`](https://github.com/SideStore/SideStore) · [`libimobiledevice`](https://github.com/libimobiledevice) | L2 FNA/MonoGame runtime compatibility, Tauri 2.0 desktop shell, 7-day sideloading/IML onboarding (`SideStore`, `AltStore`, `Sideloadly`, `S2Arm`, `Delta`, `RetroArch`, `pymobiledevice3`), ITU-R `BS.775-3` surround fold, and Apple `Metal` / `MetalFX` / `CoreHaptics` / `GameController` / `AudioToolbox` frameworks | Ms-PL / MIT / Apache-2.0 / GPL |
 
 If we missed any reference, paper, or contributor, please open an issue or PR and we will gladly credit them!
 
