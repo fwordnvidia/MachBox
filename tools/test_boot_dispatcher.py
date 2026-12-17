@@ -5,6 +5,12 @@
 4. Madeira bridge plugin ABI (dlopen libMadeiraEngine.dylib, early VA reserve, CS_DEBUGGED guard).
 5. Static IPA binary audit (`otool -L` zero hard links to libMachBoxShim / 16 libShim_* / libMadeiraEngine, plus LICENSES/).
 """
+import os as _os, sys as _sys
+if _os.path.dirname(_os.path.abspath(__file__)) not in _sys.path:
+    _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+from _host_clang import sanitize_host_clang_env as _sanitize_host_clang_env
+_sanitize_host_clang_env()
+
 import os
 import shutil
 import subprocess

@@ -6,6 +6,12 @@
 5. HUD Clean Exit flushes 06_CLEAN_EXIT into .crash_blackbox.json preventing false crash diagnosis.
 6. IPA lightweight size (< 20 MB) & otool -L zero hard-link isolation check.
 """
+import os as _os, sys as _sys
+if _os.path.dirname(_os.path.abspath(__file__)) not in _sys.path:
+    _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+from _host_clang import sanitize_host_clang_env as _sanitize_host_clang_env
+_sanitize_host_clang_env()
+
 import os
 import shutil
 import subprocess

@@ -365,6 +365,7 @@ fn stage_l2_fna_managed_vs_native_fmod_plugin() {
     assert_eq!(fmod_res.files_to_sign.len(), 1);
     assert!(fmod_res.files_to_sign[0]
         .final_target_path
+        .replace('\\', "/")
         .ends_with("Frameworks/libfmod.dylib"));
 }
 
@@ -623,7 +624,10 @@ fn stage_l2_fna_picks_up_sandbox_runners_fmod_arm64_for_new_inode_signing() {
     assert!(res.missing_optional_natives.is_empty());
     assert_eq!(res.files_to_sign.len(), 1);
     assert!(res.files_to_sign[0].tmp_unsigned_path.contains(".signing_tmp_"));
-    assert!(res.files_to_sign[0].final_target_path.ends_with("Mac/Contents/Frameworks/libfmod.dylib"));
+    assert!(res.files_to_sign[0]
+        .final_target_path
+        .replace('\\', "/")
+        .ends_with("Mac/Contents/Frameworks/libfmod.dylib"));
 }
 
 #[test]
@@ -814,7 +818,11 @@ fn stage_l0_patches_love_framework_jit_warmup_loops() {
     let love_fw_item = res
         .files_to_sign
         .iter()
-        .find(|f| f.final_target_path.ends_with("love.framework/love"))
+        .find(|f| {
+            f.final_target_path
+                .replace('\\', "/")
+                .ends_with("love.framework/love")
+        })
         .unwrap();
     let patched = fs::read(&love_fw_item.tmp_unsigned_path).unwrap();
     assert!(!patched.windows(b"for i=1, 100 do end".len()).any(|w| w == b"for i=1, 100 do end"));

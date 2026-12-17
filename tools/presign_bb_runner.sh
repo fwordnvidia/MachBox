@@ -16,7 +16,8 @@ if [[ $# -lt 1 ]]; then
 fi
 
 if [[ ! -x "$SIGN_BIN" || "$ROOT/container/selfsign.c" -nt "$SIGN_BIN" || "$ROOT/tools/mc_sign_mac.c" -nt "$SIGN_BIN" ]]; then
-    clang -O2 -I"$ROOT/container" "$ROOT/container/selfsign.c" "$ROOT/tools/mc_sign_mac.c" \
+    env -u IPHONEOS_DEPLOYMENT_TARGET -u TVOS_DEPLOYMENT_TARGET -u WATCHOS_DEPLOYMENT_TARGET -u XROS_DEPLOYMENT_TARGET -u SDKROOT \
+        xcrun --sdk macosx clang -O2 -I"$ROOT/container" "$ROOT/container/selfsign.c" "$ROOT/tools/mc_sign_mac.c" \
         -framework Security -framework CoreFoundation -o "$SIGN_BIN"
 fi
 

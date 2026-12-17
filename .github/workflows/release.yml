@@ -5,6 +5,12 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
+    inputs:
+      desktop_only:
+        description: "Skip iOS IPA packaging and build Desktop companion installers"
+        required: false
+        type: boolean
+        default: false
 
 permissions:
   contents: write
@@ -12,8 +18,6 @@ permissions:
 jobs:
   release-artifacts:
     runs-on: macos-15
-    env:
-      IPHONEOS_DEPLOYMENT_TARGET: "17.0"
     outputs:
       version: ${{ steps.meta.outputs.version }}
       channel: ${{ steps.meta.outputs.channel }}
@@ -42,16 +46,21 @@ jobs:
               out.write(f"make_latest={'false' if is_beta else 'true'}\n")
 
       - name: Check Python syntax & tests
+        if: ${{ !inputs.desktop_only }}
         run: |
           python3 -m py_compile companion/maccontainer_companion.py tools/*.py
           python3 -m unittest discover -s tools -p 'test_*.py' -v
 
       - name: Install iOS Rust target & build libmachbox_core.a
+        if: ${{ !inputs.desktop_only }}
         run: |
           rustup target add aarch64-apple-ios
           IPHONEOS_DEPLOYMENT_TARGET=17.0 cargo build -p machbox-core --target aarch64-apple-ios --release
 
       - name: Build unsigned iPad & iPhone IPAs
+        if: ${{ !inputs.desktop_only }}
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: "17.0"
         run: |
           mkdir -p build/release/assets
           python3 tools/build_container.py build/release/iPad/MacContainer.app com.macosgametoios.maccontainer --unsigned --channel "${{ steps.meta.outputs.channel }}" --version "${{ steps.meta.outputs.version }}" --ipa build/release/assets/MachBox-iPad.ipa
@@ -60,15 +69,17 @@ jobs:
 
       - name: Package Universal Base Shims, Cross-Platform Companion & Release Manifest
         run: |
-          mkdir -p build/release/shims_pkg
-          cp -R build/release/iPad/MacContainer.app/Frameworks build/release/shims_pkg/
-          cp -R build/release/iPad/MacContainer.app/LICENSES build/release/shims_pkg/
-          cp build/release/iPad/MacContainer.app/base_shims.json build/release/shims_pkg/
-          (cd build/release/shims_pkg && zip -r -y ../assets/MachBox-Universal-Shims.zip Frameworks LICENSES base_shims.json)
-
           mkdir -p tools/runners build/release/companion_pkg/companion build/release/companion_pkg/tools/runners build/release/companion_pkg/desktop/ui build/release/companion_pkg/assets
           xcrun -sdk macosx clang -arch arm64 -target arm64-apple-macos11.0 -fobjc-arc -O2 -framework Cocoa -framework WebKit tools/rpgmaker_host.m -o tools/runners/RpgMakerHost
           codesign -f -s - tools/runners/RpgMakerHost
+          if [ -d "build/release/iPad/MacContainer.app/Frameworks" ]; then
+            mkdir -p build/release/shims_pkg build/release/assets
+            cp -R build/release/iPad/MacContainer.app/Frameworks build/release/shims_pkg/
+            cp -R build/release/iPad/MacContainer.app/LICENSES build/release/shims_pkg/
+            cp build/release/iPad/MacContainer.app/base_shims.json build/release/shims_pkg/
+            (cd build/release/shims_pkg && zip -r -y ../assets/MachBox-Universal-Shims.zip Frameworks LICENSES base_shims.json)
+            cp build/release/iPad/MacContainer.app/base_shims.json build/release/companion_pkg/tools/base_shims.json
+          fi
           cp tools/runners/RpgMakerHost build/release/companion_pkg/tools/runners/RpgMakerHost
           cp companion/maccontainer_companion.py companion/launch_mac.command companion/launch_windows.bat build/release/companion_pkg/companion/
           for f in pack_game.py macho.py stub_emitter.py gap.py scan_reservations.py store_discovery.py store_fetcher.py save_vault.py auto_resign.py updater.py engine_inspector.py engine_repack.py rpgmaker_host.m compat_index.json.xz ios_sdk_index.txt.xz; do
@@ -77,8 +88,8 @@ jobs:
           cp -R desktop/ui/* build/release/companion_pkg/desktop/ui/
           if [ -f assets/icon.png ]; then cp assets/icon.png build/release/companion_pkg/assets/icon.png; fi
           cp VERSION build/release/companion_pkg/VERSION
-          cp build/release/iPad/MacContainer.app/base_shims.json build/release/companion_pkg/tools/base_shims.json
           cp LICENSE README.md README_CN.md build/release/companion_pkg/
+          mkdir -p build/release/assets
           (cd build/release/companion_pkg && zip -r ../assets/MachBox-Companion.zip .)
 
           python3 - << 'PY'
@@ -98,6 +109,7 @@ jobs:
           PY
 
       - name: Write channel release notes
+        if: ${{ !inputs.desktop_only }}
         run: |
           if [ "${{ steps.meta.outputs.channel }}" = "beta" ]; then
             cat > build/release/notes.md << 'EOF'

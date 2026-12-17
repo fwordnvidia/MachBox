@@ -1,6 +1,12 @@
 #!/usr/bin/env python3
 """Host-compiled C/ObjC & contract verification for unified GCController + NS2 + DirectInput + HUD + Shim sync."""
 from __future__ import annotations
+import os as _os, sys as _sys
+if _os.path.dirname(_os.path.abspath(__file__)) not in _sys.path:
+    _sys.path.insert(0, _os.path.dirname(_os.path.abspath(__file__)))
+from _host_clang import sanitize_host_clang_env as _sanitize_host_clang_env
+_sanitize_host_clang_env()
+
 
 import os
 import subprocess
