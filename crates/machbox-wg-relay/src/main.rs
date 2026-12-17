@@ -84,7 +84,10 @@ async fn main() {
                 cfg.endpoint = ep.clone();
             }
 
-            let server = Arc::new(RelayServer::new(&cfg, max_peers).expect("init relay server"));
+            let server = Arc::new(
+                RelayServer::with_config_path(&cfg, max_peers, config_path.clone())
+                    .expect("init relay server"),
+            );
             let udp = Arc::new(UdpSocket::bind(&listen).await.expect("bind UDP listen socket"));
             println!(
                 "machbox-wg-relay listening UDP {} (endpoint {}, server pubkey {})",

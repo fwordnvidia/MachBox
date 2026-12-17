@@ -1,8 +1,10 @@
 use std::collections::{HashMap, VecDeque};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+use base64::{engine::general_purpose::STANDARD as B64, Engine as _};
 use boringtun::noise::{Tunn, TunnResult};
 use boringtun::x25519::{PublicKey, StaticSecret};
 use serde::Serialize;
@@ -163,14 +165,32 @@ impl PeerTable {
     }
 
     pub fn list_peers(&self) -> Vec<PeerConfig> {
-        self.slots
+        let mut peers: Vec<(u32, PeerConfig)> = self
+            .slots
             .values()
-            .map(|s| PeerConfig {
-                name: format!("peer-{}", s.index),
-                public_key: s.public_key_b64.clone(),
-                assigned_ip: s.assigned_ip.to_string(),
+            .map(|s| {
+                (
+                    s.index,
+                    PeerConfig {
+                        name: format!("peer-{}", s.index),
+                        public_key: s.public_key_b64.clone(),
+                        assigned_ip: s.assigned_ip.to_string(),
+                    },
+                )
             })
-            .collect()
+            .collect();
+        peers.sort_by_key(|(idx, _)| *idx);
+        peers.into_iter().map(|(_, p)| p).collect()
+    }
+
+    pub fn to_relay_config(&self) -> RelayConfig {
+        RelayConfig {
+            server_private_key: B64.encode(self.server_private_key.to_bytes()),
+            server_public_key: self.server_public_key_b64.clone(),
+            endpoint: self.endpoint.clone(),
+            loopback_ip: self.target_ip.to_string(),
+            peers: self.list_peers(),
+        }
     }
 
     fn process_slot_datagram(
@@ -296,12 +316,37 @@ pub struct ProvisionResponse {
 
 pub struct RelayServer {
     pub table: Arc<Mutex<PeerTable>>,
+    config_path: Option<PathBuf>,
+}
+
+fn persist_relay_config(path: &Path, cfg: &RelayConfig) -> Result<(), String> {
+    if let Some(parent) = path.parent() {
+        if !parent.as_os_str().is_empty() {
+            std::fs::create_dir_all(parent).map_err(|e| format!("create config dir failed: {e}"))?;
+        }
+    }
+    let json = serde_json::to_string_pretty(cfg).map_err(|e| format!("serialize relay config failed: {e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    if std::fs::write(&tmp, &json).is_ok() && std::fs::rename(&tmp, path).is_ok() {
+        return Ok(());
+    }
+    let _ = std::fs::remove_file(&tmp);
+    std::fs::write(path, json).map_err(|e| format!("write relay config failed: {e}"))
 }
 
 impl RelayServer {
     pub fn new(cfg: &RelayConfig, max_peers: usize) -> Result<Self, String> {
+        Self::with_config_path(cfg, max_peers, None)
+    }
+
+    pub fn with_config_path(
+        cfg: &RelayConfig,
+        max_peers: usize,
+        config_path: Option<PathBuf>,
+    ) -> Result<Self, String> {
         Ok(Self {
             table: Arc::new(Mutex::new(PeerTable::from_config(cfg, max_peers)?)),
+            config_path,
         })
     }
 
@@ -354,6 +399,7 @@ impl RelayServer {
                     let (mut stream, _) = accepted?;
                     let table = Arc::clone(&self.table);
                     let ep_override = endpoint_override.clone();
+                    let cfg_path = self.config_path.clone();
                     tokio::spawn(async move {
                         let mut req_buf = [0u8; 2048];
                         let n = match tokio::time::timeout(Duration::from_secs(3), stream.read(&mut req_buf)).await {
@@ -367,8 +413,18 @@ impl RelayServer {
                             let peers = table.lock().unwrap().peer_count();
                             ("200 OK", format!(r#"{{"ok":true,"peers":{peers},"loopback":"10.7.0.1"}}"#))
                         } else if path.starts_with("/api/v1/provision") {
-                            let mut guard = table.lock().unwrap();
-                            match guard.provision_new_peer(ep_override.as_deref()) {
+                            let (prov_res, snapshot) = {
+                                let mut guard = table.lock().unwrap();
+                                let res = guard.provision_new_peer(ep_override.as_deref());
+                                let snap = if res.is_ok() { Some(guard.to_relay_config()) } else { None };
+                                (res, snap)
+                            };
+                            if let (Some(p), Some(cfg_snap)) = (cfg_path.as_deref(), snapshot.as_ref()) {
+                                if let Err(err) = persist_relay_config(p, cfg_snap) {
+                                    eprintln!("machbox-wg-relay failed to persist {}: {err}", p.display());
+                                }
+                            }
+                            match prov_res {
                                 Ok(resp) => ("200 OK", serde_json::to_string(&resp).unwrap_or_default()),
                                 Err(e) => ("500 Internal Server Error", format!(r#"{{"ok":false,"error":{}}}"#, serde_json::to_string(&e).unwrap_or_default())),
                             }
@@ -385,5 +441,54 @@ impl RelayServer {
             }
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn provision_persists_peers_to_config_for_restart() {
+        let dir = std::env::temp_dir().join(format!("machbox_wg_persist_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let cfg_path = dir.join("relay.json");
+
+        let initial = RelayConfig::init_new("192.168.50.150:51820");
+        persist_relay_config(&cfg_path, &initial).unwrap();
+
+        let srv = Arc::new(
+            RelayServer::with_config_path(&initial, 64, Some(cfg_path.clone())).unwrap(),
+        );
+        let tcp = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let port = tcp.local_addr().unwrap().port();
+        let (tx, rx) = watch::channel(false);
+        let srv_bg = Arc::clone(&srv);
+        let h = tokio::spawn(async move {
+            let _ = srv_bg.run_http_provisioner(tcp, None, rx).await;
+        });
+
+        let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+        sock.write_all(b"GET /api/v1/provision HTTP/1.1\r\nHost: localhost\r\n\r\n")
+            .await
+            .unwrap();
+        let mut resp_bytes = Vec::new();
+        sock.read_to_end(&mut resp_bytes).await.unwrap();
+        let resp_str = String::from_utf8_lossy(&resp_bytes);
+        assert!(resp_str.contains("\"client_public_key\""));
+
+        let _ = tx.send(true);
+        let _ = h.await;
+
+        let reloaded: RelayConfig =
+            serde_json::from_str(&std::fs::read_to_string(&cfg_path).unwrap()).unwrap();
+        assert_eq!(reloaded.peers.len(), 1);
+        assert_eq!(reloaded.server_public_key, initial.server_public_key);
+
+        let srv_reloaded = RelayServer::with_config_path(&reloaded, 64, Some(cfg_path.clone())).unwrap();
+        assert_eq!(srv_reloaded.table.lock().unwrap().peer_count(), 1);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

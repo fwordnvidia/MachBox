@@ -1775,7 +1775,7 @@ static NSString * _Nullable mc_ifname_for_ipv4(in_addr_t ip) {
                     pfd.fd = tfd;
                     pfd.events = POLLOUT;
                     pfd.revents = 0;
-                    int ready = poll(&pfd, 1, 400);
+                    int ready = poll(&pfd, 1, 1200);
                     if (ready > 0) {
                         int soerr = 0;
                         socklen_t slen = sizeof(soerr);
@@ -1791,8 +1791,8 @@ static NSString * _Nullable mc_ifname_for_ipv4(in_addr_t ip) {
                                  ifname ?: @"utun", localIP ?: @"10.7.0.x"];
                 } else {
                     outStatus = MCLoopbackStatusUnreachable;
-                    outDetail = MCLoc(@"隧道未响应（蜂窝数据下不可用，请连 Wi-Fi 后重试）",
-                                      @"Tunnel unreachable (connect Wi-Fi if on cellular)");
+                    outDetail = MCLoc(@"隧道未响应（请确认 WireGuard 中继服务已运行且手机已连 Wi-Fi）",
+                                      @"Tunnel unreachable (verify WireGuard relay is running and Wi-Fi is ON)");
                 }
             }
         }

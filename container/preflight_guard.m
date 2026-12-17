@@ -534,8 +534,10 @@ static NSString *const kMCLastWgConfKey = @"mc_last_wg_conf_text";
             vpnStr = MCLoc(@"⚠️ 其它VPN", @"⚠️ Other VPN");
             break;
         case MCLoopbackStatusNotConnected:
-        case MCLoopbackStatusUnreachable:
             vpnStr = MCLoc(@"🟡 VPN未连", @"🟡 VPN Off");
+            break;
+        case MCLoopbackStatusUnreachable:
+            vpnStr = MCLoc(@"⚠️ 隧道未通", @"⚠️ Tunnel Unreachable");
             break;
         case MCLoopbackStatusUnknown:
         default:
@@ -552,6 +554,8 @@ static NSString *const kMCLastWgConfKey = @"mc_last_wg_conf_text";
             [self.vpnBtn setTitle:MCLoc(@"🟢 VPN 已连通", @"🟢 VPN Ready") forState:UIControlStateNormal];
         } else if (self.loopbackStatus == MCLoopbackStatusOtherVPN) {
             [self.vpnBtn setTitle:MCLoc(@"⚠️ 切回环 VPN", @"⚠️ Switch VPN") forState:UIControlStateNormal];
+        } else if (self.loopbackStatus == MCLoopbackStatusUnreachable) {
+            [self.vpnBtn setTitle:MCLoc(@"⚠️ 隧道未通", @"⚠️ Tunnel Down") forState:UIControlStateNormal];
         } else {
             [self.vpnBtn setTitle:MCLoc(@"🛡️ WireGuard 回环", @"🛡️ WireGuard VPN") forState:UIControlStateNormal];
         }
