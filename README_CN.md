@@ -10,7 +10,20 @@
 >
 > 非官方开源技术研究项目，与 Apple、Valve、Supergiant Games、CD PROJEKT、AMD、NVIDIA、Sony、Microsoft 或 Nintendo 均无任何关联或背书关系。使用前请阅读[法律与安全声明](#法律与安全声明)。
 
-无需修改游戏源码或重新编译，将**原生 Apple Silicon (`arm64`) macOS 游戏与应用**直接运行在 **iPad 和 iPhone** 上，并配套跨平台 **MachBox Desktop** 桌面伴侣（Windows / macOS）。核心原理是在不破坏系统签名机制的前提下，对 Mach-O 平台标记、动态库路径与加载目录进行重定位，并通过自研 `UIKit`、`Metal`、`MetalFX` 与 `GameController` 垫片（Shim）桥接缺失的 macOS 系统框架（`AppKit`、`CoreGraphics`、`IOKit`、`AudioUnit`、`Carbon` 等）。
+无需越狱，在 **iPad 与 iPhone** 上以四栖按需 `dlopen` 容器架构运行**原生 Apple Silicon (`arm64`) macOS 游戏、跨平台 Windows x86_64 独立游戏及外置静态重编译运行器**，并由纯 Rust 核心库 `crates/machbox-core` 与跨平台 **MachBox Desktop**（macOS / Windows）桌面伴侣协同驱动：
+
+- **四栖按需 `dlopen` 容器架构（模块零硬链隔离）**：
+  - **`BOOT_MODE_LAUNCHER`（统一大厅与早期 VA 协调）**：启动时预占低地址早期 VA 窗口 `[0x140000000, 0x188000000)`，供同 `PID` 启动 Madeira x86 零窗口移交或在切换原生 ARM 前释放。
+  - **`BOOT_MODE_ARM`（免 JIT 原生优先 `L0`–`L2`）**：按需 `dlopen` 加载 `libMachBoxShim.dylib`（`UIKit` / `Metal` / `MetalFX` / `GameController` 垫片），支持原生 `arm64` macOS（`L0`）、`LÖVE`/`Godot`/`RPG Maker`/`Ren'Py`（`L1`）与 `FNA`/`MonoGame`/`.NET IL`（`L2`，含 `libfmod` `dllmap`、空闲充电 Mono AOT 与 15s 迟滞 LTPO 温控）。
+  - **`BOOT_MODE_X86`（Madeira x86_64 转译 `L4`）**：冷启动集成 [`willfaust/Madeira`](https://github.com/willfaust/Madeira)（`FEX-Emu + Wine + DXMT / DXVK / MoltenVK`），配备 `os_proc_available_memory()` IML 门控、启动前死回环代理端口（`127.0.0.1:<port>`）自动清理，以及 6 阶段崩溃黑匣子。
+  - **`BOOT_MODE_BB`（外置沙盒 Bloodborne Stage 2C.4 运行器）**：永不打入主 IPA，运行时从沙盒 `Documents/Runners/Bloodborne/` 按需加载（主二进制 `otool -L` 保持 0 条引擎/Shim 硬链）；支持 16 MiB TXM 混合 Auto-JIT（3500ms 软超时静默静态回退）与 `< 5760 MiB` 低工作集 `PoolPiece` 自适应分配。
+- **纯 Rust 端侧国际服 Steam 直装与 `< 8 MiB` 流式自签**：
+  - **免 PC Steam 客户端（`crates/machbox-core`）**：支持 CM WebSocket 匿名二维码登录、`ContentServerDirectory.GetServersForSteamPipe#1` 目录直连与 CDN 节点短超时快速轮换故障转移、免费游戏自动 `ClientRequestFreeLicense` 领证、`<= 64` 有界 FD 池流式下载与 ZIP64 解包。
+  - **端侧流式重签（`container/selfsign.c`）**：按 16 KiB（`0x4000`, `CS_PAGE_SHIFT=14`）arm64 页流式计算 CodeDirectory SHA-256 并同步扩展 `__LINKEDIT.vmsize` 页对齐，大体积游戏包与 `librecomp` 重签峰值堆内存 `< 8 MiB`，写临时文件后原子 `rename` 换新 Inode。
+- **1:1 控制中心统一 HUD 与跨平台桌面端**：
+  - **统一 HUD（`container/unified_hud.m`）**：覆盖全模式控制中心，`NHDR / Pumbo / BT.2446a` 三档 Auto-HDR、`Auto / Native / Audio / Off` 四档 `MCHapticsMode`、`GCController` / NS2BLE / XInput / DInput 统一手柄输入总线及浮动键盘胶囊避让。
+  - **MachBox Desktop（`desktop/`，MIT）**：提供无线 7 天自动续签、ARM + x86 Wine Prefix 双向冷备份（6 层防覆盖保护）与局域网直传。
+- **双轨模块化开源许可隔离**：`crates/machbox-core` 与 `shim/` 采用 `MIT OR GPL-3.0-or-later` 双许可；`desktop/` 保持纯 `MIT`；`container/`（`MachBox.ipa`）采用 `GPL-3.0-or-later` 并附带 [MachBox 链接与运行时例外条款](LICENSE-MACHBOX-EXCEPTIONS.md)，模块边界详见 [LICENSE-THIRD-PARTY.md](LICENSE-THIRD-PARTY.md)。
 
 ## 双通道发布与自动更新检测
 
@@ -18,8 +31,8 @@ MachBox 在 GitHub Releases 提供**稳定版 / 抢先版**双通道，并在 iO
 
 | 发布通道 | 版本号形式 | 适用人群 | 默认开关策略 |
 | :--- | :--- | :--- | :--- |
-| **稳定版 (`Stable` / `Latest`)** | `v0.2.x` | 日常主力游玩 | 仅默认启用经真机完整实测的核心能力（MetalFX/RCAS、Auto HDR、光流插帧、虚拟手柄、Zero-Xcode 导包、7 天续签）；自适应 7.1 空间音频、Core Haptics 震动、去色带默认关闭（可随时在控制中心手动开启）。 |
-| **抢先体验版 (`Beta` / `Pre-release`)** | `v0.3.x-beta.x` | 尝鲜与硬件反馈测试 | 默认开启自适应 7.1 空间音频、Core Haptics 双层马达震动与去色带等新特性，方便提前实机验证。 |
+| **稳定版 (`Stable` / `Latest`)** | `v0.4.x` | 日常主力游玩 | 整合四栖按需 `dlopen` 容器、纯 Rust 端侧 Steam 直装、`< 8 MiB` 16 KiB 页流式自签、1:1 统一 HUD（MetalFX/RCAS、3 档 Auto HDR、4 档触感震动、虚拟/物理手柄总线）、Madeira `BOOT_MODE_X86` 与外置 `BOOT_MODE_BB` 隔离接口；高耗或实验性音频增强可随时在控制中心按需开关。 |
+| **抢先体验版 (`Beta` / `Pre-release`)** | `v0.4.x-beta.x` | 尝鲜与硬件反馈测试 | 默认提前启用实验性图形/音频管线扩展及最新商店/引擎兼容补丁，方便社区实机验证反馈。 |
 
 ---
 
@@ -56,13 +69,13 @@ MachBox 在 GitHub Releases 提供**稳定版 / 抢先版**双通道，并在 iO
     - **Windows 跨平台识别并拉取 macOS ARM64 版本（`tools/store_fetcher.py`）**：自动检测 Steam / Epic 游戏是否提供 macOS 版本，基于玩家自有账号驱动 `DepotDownloader` / `SteamCMD` / `Legendary` 下载 macOS 包体，自动核验 `arm64` 切片后零 Xcode 打包推送。
   - **100% 纯 Python 零 Xcode 打包引擎 (`tools/macho.py`, `tools/stub_emitter.py`, `tools/pack_game.py`)**：完全不依赖 `clang`、`otool`、`lipo`、`vtool` 或 Xcode，纯 Python 即可完成 `arm64` 抽离、iOS 平台重标记、`MH_EXECUTE -> MH_DYLIB` 转换、加载命令重写、离线 iOS SDK 符号查漏（`tools/ios_sdk_index.txt.xz` + `tools/base_shims.json`）以及直接生成带 `MCStubObject` 继承与 ObjC/CFString/C 存根的 `libGameShim_*.dylib`，支持 macOS / Windows / Linux 直接打包！
   - **Steam & Epic / Heroic 一键扫描导入 (`tools/store_discovery.py`, `companion/maccontainer_companion.py`)**：自动只读扫描本机 Steam（`libraryfolders.vdf`、`appmanifest_*.acf`）、Epic Games Launcher（`.item` / `LauncherInstalled.dat`）与 Heroic / Legendary（`installed.json`）游戏库，检测 Apple Silicon (`arm64` / 通用二进制) 兼容性、自动抓取封面图并一键 ZIP64 打包无线推送至 iPad / iPhone；提供双语图形网页及双端一键启动脚本（`launch_mac.command` / `launch_windows.bat`）。
-  - **端侧自签与 ZIP64 流式解包 (`container/selfsign.c`, `MCExtractZip`)**：导入 `.p12` 证书后直接在 iOS 设备端完成全量 Mach-O 递归重签，支持 >4 GB 大体积 ZIP64 游戏包流式解压。
+  - **端侧流式自签与 ZIP64 解包 (`container/selfsign.c`, `MCExtractZip`)**：导入 `.p12` 证书后直接在 iOS 设备端按 16 KiB（`0x4000`, `CS_PAGE_SHIFT=14`）arm64 页流式计算 CodeDirectory SHA-256 并同步按 `0x4000` 对齐扩展 `__LINKEDIT.vmsize`（峰值堆内存 `< 8 MiB`，写新临时文件原子换新 Inode），支持 >4 GB 大体积 ZIP64 游戏包流式解压。
   - **GitHub Actions CI 与 Releases 预编直装包 (`.github/workflows/`)**：自动构建无签名 `MachBox-iPad.ipa`、`MachBox-iPhone.ipa`（可直接用 AltStore / SideStore / LiveContainer 侧载安装）、`MachBox-Universal-Shims.zip` 与 `MachBox-Companion.zip`。
   - **iCloud Drive / 文件夹存档同步 (`container/cloud_saves.m`)**：支持启动前自动拉取、退后台自动上传存档。
 
 ### 已实机验证环境
 
-- **iPad Pro / iPhone Air / iPhone Pro（ARM64，iOS/iPadOS 17+）**：实机验证 *Hades II*（原生 MetalFX + 去噪 RCAS + 三模式 Auto HDR + PS/Xbox/Switch 虚拟手柄与 DualSense 物理手柄）、*Cyberpunk 2077*（上游验证），以及 `probe/` 基础测试探针。
+- **iPad Pro / iPhone Air / iPhone Pro（ARM64，iOS/iPadOS 17+ / 26+）**：实机验证免 JIT 原生 `BOOT_MODE_ARM`（*Hades II* 等，MetalFX + 去噪 RCAS + 三档 Auto HDR + 统一手柄总线）、Madeira `BOOT_MODE_X86`（纯 Rust Steam 端侧下载与 Wine/FEX 启动）、外置沙盒 `BOOT_MODE_BB`（Stage 2C.4 双机稳态验证），以及 `probe/` 基础测试探针。
 
 ---
 
@@ -71,13 +84,13 @@ MachBox 在 GitHub Releases 提供**稳定版 / 抢先版**双通道，并在 iO
 ### 普通玩家（直接侧载预编译 IPA + 免 Xcode 一键导游戏）
 - 从 GitHub Releases / Actions 下载预编译的 `MachBox-iPad.ipa` 或 `MachBox-iPhone.ipa`，使用 AltStore / SideStore / LiveContainer 直接侧载安装。
 - 下载 `MachBox-Companion.zip`，**无需安装 Xcode**，仅需系统自带 Python 3 即可扫描本地 Steam / Epic 游戏库并一键打包无线推送至设备（Mac 双击 `companion/launch_mac.command`，Windows 双击 `companion/launch_windows.bat`）。
-- 你自己合法拥有的原生 **`arm64` 或通用架构 (`x86_64 + arm64`)** macOS 游戏或应用。
+- 具备 **Apple Silicon (`arm64`)** 或 **通用架构 (`x86_64 + arm64`)** 的自有 macOS 游戏/应用，自有 **Windows x86_64** 游戏（可通过内置 Steam 客户端或 `BOOT_MODE_X86` Madeira 管线运行），或自行放置于沙盒 `Documents/Runners/Bloodborne/` 的合法自有外置运行器资产。
 
 ### 从源码编译容器（开发者）
 - 配备 Apple Silicon 的 Mac，已安装 Xcode 并登录 Apple 开发者账号（`brew install xcodegen`）。
 - 开启开发者模式并已与 Mac 配对的 iPad 或 iPhone（`xcrun devicectl list devices` 可见）。
 
-> 无需越狱、无需 JIT、无需运行时调试器。注意：Mono/JIT 运行时游戏（如 Unity Mono）无法在无 JIT 环境下运行，IL2CPP 与原生 C/C++/Swift/Metal 游戏不受此限。
+> 原生 ARM64 游戏（`BOOT_MODE_ARM` `L0`–`L2`）无需越狱与 JIT 即可运行；`BOOT_MODE_X86`（Madeira Windows x86_64 转译）与外置 `BOOT_MODE_BB` 需要通过内置 StikJIT / StikDebug（配合 LocalDevVPN）激活 JIT（未启用 JIT 时 `BOOT_MODE_BB` 支持 3500ms 软超时静默回退静态路径）。
 
 ---
 
@@ -135,29 +148,58 @@ python3 -m unittest discover -s tools -p 'test_*.py' -v
 
 ---
 
-## 致谢与开源借鉴（社区礼仪声明）
+## 致谢与开源引用 / Acknowledgments & Upstream Projects
 
-本项目的诞生与演进深深受益于众多开源项目、原作者、行业标准与玩家研究社区的无私分享。我们在此对每一项借鉴与灵感来源致以诚挚感谢：
+MachBox 站在众多开源项目作者、逆向工程研究者与开源游戏社区的肩膀上成长。仓库采用严格的模块化许可证隔离，边界说明见 [LICENSE-THIRD-PARTY.md](LICENSE-THIRD-PARTY.md) 与 [LICENSE-MACHBOX-EXCEPTIONS.md](LICENSE-MACHBOX-EXCEPTIONS.md)，完整第三方许可文本随构建产物内置于 `Payload/MacContainer.app/LICENSES/`。
 
-- **核心基石与上游项目**
-  - **Ross Fisher ([`zorrobyte/macos-on-ios-public`](https://github.com/zorrobyte/macos-on-ios-public))** —— **上游原作者与核心基石**。开创性地设计并验证了 Mach-O 平台重标记、`gap.py` 缺失符号自动垫片、地址空间预留适配与 UIKit 桥接架构（MIT 协议）。本仓库完整保留其 Git 提交历史与版权声明。
-- **图形增强、HDR、锐化与去色带**
-  - **AMD GPUOpen 与 Timothy Lottes (`FidelityFX FSR 1.0 RCAS`)** —— `enh_rcas_sharpen` 锐化着色器借鉴并移植了 FSR 1.0 RCAS 对比自适应权重与 `FSR_RCAS_DENOISE` 孤立噪点抑制思想，并补充了低对比度门控。
-  - **Filippo Tarpini / Pumbo (`PumboAutoHDR` / `RenoDX`)** —— 为 **Pumbo** 自动 HDR 模式提供了平滑高光肩部扩展、黑位保护与色彩饱和度补偿思路。
-  - **Lilium / EndlesslyFlowering (`lilium-reshade`) 与 ITU-R BT.2446 Method A** —— 为 **BT.2446A** 对数扩张逆色调映射及低净空高动态保护曲线提供了关键参考。
-  - **mpv (`deband`) 与 ReShade (`Deband.fx`)** —— 为融合在 Auto HDR 之前的零显存对称边缘保护 4 点采样去色带与防纯黑抬升 IGN 抖动提供了核心算法参考。
-  - **RTX HDR / NHDR 研究社区** —— 为 **NHDR** 有理扩张曲线在 OLED / XDR 屏幕上的中灰保真映射提供了重要参考。
-- **自适应 7.1 与空间音频管线**
-  - **ITU-R BS.775-3 标准** —— 参考了标准的 `7.1 → 5.1 / 2.0` 多声道折叠与下混系数及限幅思路。
-  - **Apple `AudioToolbox` (`AUSpatialMixer` `AmbienceBed`) 与 `AVAudioSession`** —— 依托苹果原生 `AmbienceBed` 实现 iOS 18+ 个性化空间音频（Personalized HRTF）与头部追踪、HDMI/USB-C 多声道 LPCM 零延迟透传以及 `LSSupportsGameMode` 蓝牙降延迟能力。
-- **Core Haptics 震动与虚拟手柄**
-  - **Apple `CoreHaptics` (`CHHapticEngine`) 与 `GameController` (`GCDeviceHaptics`)** —— 参考苹果官方触觉模型，构建面向 iPhone Taptic Engine 的「低锐度连续底波 + 高锐度瞬态纹理」双层合成器（物理手柄与 iPad 完全原路透传）。
-  - **Moonlight iOS、Delta (Riley Testut)、RetroArch (libretro) 与 SDL2 社区** —— 借鉴移动端多点触控虚拟手柄人体工学排布（肩键/线性扳机、`L3/R3` 布局及 Xbox / PlayStation / Switch 按键符号规范）与双马达震动映射语义。
-- **交互体验、云存档、免费账号引导与跨平台生态**
-  - **S2Arm** —— 在外接电视独占输出（TV Dock）、移动端图形调优交互、基于系统文件夹选择器（`Security-Scoped Bookmark`）的 iCloud 存档同步思路，以及面向免费账号的 **「设置 → VPN 与设备管理」可视化新手引导** 上给予了重要启发。
-  - **Sideloadly、SideStore、AltStore (Riley Testut)、GetMoreRam、`libimobiledevice` 与 `pymobiledevice3`** —— 借鉴了社区成熟的 7 天免费账号侧载、USB 配对管理与 `increased-memory-limit` 权限适配理念，启发了本项目插线/局域网自动续签与 Sideloadly 协同流程。
-  - **SteamRE (`DepotDownloader`)、Valve (`SteamCMD`)、derrod (`Legendary`) 与 Heroic Games Launcher** —— 借鉴并对接其商店清单格式及玩家自主授权的跨平台 macOS 版本拉取能力。
-  - **Tauri (`tauri-apps/tauri`) 与 Apple Inc.** —— 提供跨平台桌面应用外壳与 `Metal`、`MetalFX`、`GameController`、`CoreHaptics`、`AudioToolbox`、`AVFoundation`、`UIKit` 及 `Xcode` 底层框架支持。
+> **隔离说明 / Isolation Note**：第 4 节中涉及 `BOOT_MODE_BB` 的项目**均未打包**进 `MachBox.ipa`；该部分仅用于说明玩家在自有设备沙盒 `Documents/Runners/Bloodborne/` 外置集成时遵循的运行时 ABI 与其上游致谢，主容器在编译期与二进制层严格保持 0 条引擎/Shim 硬链隔离（`otool -L` 零禁用依赖）。
+
+### 1. macOS-on-iOS 容器基座与早期探索
+
+| 项目 | 作者 / 组织 | 仓库 / 来源 | 在 MachBox 中的作用 | 开源协议 |
+| :--- | :--- | :--- | :--- | :--- |
+| **macos-on-ios-public** | Ross Fisher | [`zorrobyte/macos-on-ios-public`](https://github.com/zorrobyte/macos-on-ios-public) | 原始 Mach-O iOS 平台重标记管线、`gap.py` 缺失符号自动垫片、早期 VA 预留适配器与 UIKit 桥接基座（完整保留 Git 提交历史与版权声明） | MIT |
+
+### 2. Windows x86_64 转译与图形管线（Madeira 生态）
+
+| 项目 | 作者 / 组织 | 仓库 / 来源 | 在 MachBox 中的作用 | 开源协议 |
+| :--- | :--- | :--- | :--- | :--- |
+| **Madeira** | Will Faust 及贡献者（含 `thebcd69/bcd-games`、Jfishin、`125hz`） | [`willfaust/Madeira`](https://github.com/willfaust/Madeira) | `BOOT_MODE_X86` 核心引擎（`upstream/madeira` 子模块，集成 Wine + FEX + DXMT + DXVK + vkd3d-proton + Mesa + FFmpeg + GnuTLS + RPPairing 桥接） | GPL-3.0-or-later + Madeira Converter Exception v1 |
+| **Wine** | Wine Project（Alexandre Julliard 等） | [winehq.org](https://www.winehq.org/) | 由 Madeira 适配至 iOS ARM64EC 的 Windows API 与 `ntdll` / `wineserver` / `win32u` 核心层 | LGPL-2.1-or-later（分支为 GPL-3.0-or-later） |
+| **FEX-Emu** | FEX-Emu 贡献者（Ryan Houdek 等） | [`FEX-Emu/FEX`](https://github.com/FEX-Emu/FEX) | x86 / x86_64 → ARM64 JIT 转译引擎（含 `rpmalloc` [0BSD]、`{fmt}` [MIT]、`xxHash` [BSD-2-Clause]、Berkeley SoftFloat 3e [BSD-3-Clause]） | MIT（分支修改为 GPL-3.0-or-later） |
+| **DXMT** | `3Shain` 及贡献者；D3D9/DXSO 前端由 David Acevedo 开发 | [`3Shain/dxmt`](https://github.com/3Shain/dxmt) · [`dacevedo12/dxmt`](https://github.com/dacevedo12/dxmt) | Direct3D 11 / D3D9 → Metal 图形转译层（含 `dxmt/external/nvapi` 头文件 [MIT]） | MIT / LGPL-2.1-or-later（D3D9/DXSO） |
+| **MoltenVK 与 SPIRV-Cross** | Khronos Group | [`KhronosGroup/MoltenVK`](https://github.com/KhronosGroup/MoltenVK) · [`KhronosGroup/SPIRV-Cross`](https://github.com/KhronosGroup/SPIRV-Cross) | Vulkan → Metal 运行时（`v1.4.2`）与着色器交叉编译（含 `SPIRV-Tools`、`cereal`） | Apache-2.0 / BSD-3-Clause |
+| **DXVK 与 vkd3d-proton** | Philip Rebohle、Joshua Ashton、Hans-Kristian Arntzen 等 | [`doitsujin/dxvk`](https://github.com/doitsujin/dxvk) · [`HansKristian-Work/vkd3d-proton`](https://github.com/HansKristian-Work/vkd3d-proton) | 可选 D3D10/D3D11/DXGI 与 D3D12 → Vulkan 转译层（`dxbc-spirv` [MIT]、`dxil-spirv` [MIT]、`libdisplay-info` [MIT]） | zlib（`DXVK`）/ LGPL-2.1-or-later（`vkd3d-proton`） |
+| **Mesa / FFmpeg / GnuTLS 及基础 C 库** | Mesa、FFmpeg、GNU/FSF、Igor Pavlov、Meta、Daniel Veillard、Google Noto | [mesa3d.org](https://www.mesa3d.org/) · [ffmpeg.org](https://ffmpeg.org/) · [`notofonts/noto-cjk`](https://github.com/notofonts/noto-cjk) | OSMesa/Zink OpenGL、音视频编解码（`7.1.5`）、TLS/密码学库（`3.8.9`、GMP/Nettle）、LuaJIT 2.1 [MIT]、Zstandard [BSD-3-Clause]、libxml2/libxslt [MIT]、Noto Sans JP [OFL-1.1] | MIT / LGPL-2.1+ / LGPL-3.0+ / BSD / OFL-1.1 |
+
+### 3. iOS 端侧 JIT 激活与远程配对通信
+
+| 项目 | 作者 / 组织 | 仓库 / 来源 | 在 MachBox 中的作用 | 开源协议 |
+| :--- | :--- | :--- | :--- | :--- |
+| **StikJIT / StikDebug** | Mattias Jansson、Dan Perks 及贡献者 | [`StikDebug/StikJIT`](https://github.com/StikDebug/StikJIT) · [`StikDebug/StikDebug`](https://github.com/StikDebug/StikDebug) | 内嵌式 iOS 26/27 RSD JIT 激活扩展（`MachBoxJITHelper.appex`、`StikJIT.xcframework` v1.9.0）与外置调试器兼容 | MPL-2.0 |
+| **idevice** | Jackson Coxson | [`jkcoxson/idevice`](https://github.com/jkcoxson/idevice) | 驱动端侧 JIT 与配对通道的纯 Rust lockdown / RSD / remote-pairing 协议库（`0.1.68`） | MIT |
+| **isideload** | `nab138` 及相关 crate 作者 | `isideload` `0.4.4`（crates.io；完整声明见 `LICENSES-rppairing-crates.txt`） | `libMadeiraRPPairing.dylib` 中的端侧 Apple ID 开发者会话与描述文件刷新依赖 | MIT（依赖含 MIT/Apache-2.0/BSD/ISC/Zlib/LGPL-2.1+） |
+
+### 4. 外置 `BOOT_MODE_BB` 静态重编译与 PS4/Metal 运行时生态（不打入主 IPA）
+
+| 项目 | 作者 / 组织 | 仓库 / 来源 | 在 MachBox 中的作用 | 开源协议 |
+| :--- | :--- | :--- | :--- | :--- |
+| **bloodborne-native**（`bloodborne-runtime`、`bbcpu`、`bloodborne-recomp`） | `bloodborne-native` 贡献者 | [`bloodborne-native/bloodborne-runtime`](https://github.com/bloodborne-native/bloodborne-runtime) · [`bloodborne-native/bbcpu`](https://github.com/bloodborne-native/bbcpu) · [`bloodborne-native/bloodborne-recomp`](https://github.com/bloodborne-native/bloodborne-recomp) | 外置沙盒 `BOOT_MODE_BB` PS4→macOS/iOS 静态重编译运行器（位于 `Documents/Runners/Bloodborne/`，Stage 2C.4 ABI v4） | GPL-2.0-or-later（`runtime`）/ MPL-2.0（`bbcpu`；`zyantific/zydis` MIT） |
+| **shadPS4 与 Sirit** | shadPS4 团队 | [`shadps4-emu/shadPS4`](https://github.com/shadps4-emu/shadPS4) · [`shadps4-emu/sirit`](https://github.com/shadps4-emu/sirit) | 外置 `bloodborne-runtime` 内部的 PS4 GPU `video_core`、`buffer_cache`、SPIR-V 汇编器与着色器重编译基础 | GPL-2.0-or-later |
+| **bbport 与 macOS/ARM 移植谱系** | `deadinside28`、`Huax-1839`、`Wooloomooloo2`、`Supermedo`、`bmy`、`MaSieS4Fun`、`ducvd89`、`droogie` | [`deadinside28/bloodborne_pc`](https://github.com/deadinside28/bloodborne_pc) · [`Huax-1839/bloodborne-macos`](https://github.com/Huax-1839/bloodborne-macos) · [`Wooloomooloo2/bloodborne_mac_port`](https://github.com/Wooloomooloo2/bloodborne_mac_port) · [`bmy/bbport-mac`](https://github.com/bmy/bbport-mac) | 早期 PS4 加载器与钩子、Metal 后端与曲面细分/着色器转换、Retina HUD、可移植 SRT 遍历器及联机主机（`droogie/bbhost` [GPL-3.0-or-later]） | GPL-2.0-or-later / GPL-3.0-or-later |
+| **FSR-Vulkan、Dear ImGui、LibAtrac9 与 SDL3** | `FireBurn`、AMD FidelityFX、Omar Cornut、`Thealexbarney`、Sam Lantinga / SDL | [`FireBurn/FSR-Vulkan`](https://github.com/FireBurn/FSR-Vulkan) · [`ocornut/imgui`](https://github.com/ocornut/imgui) · [`Thealexbarney/LibAtrac9`](https://github.com/Thealexbarney/LibAtrac9) · [`libsdl-org/SDL`](https://github.com/libsdl-org/SDL) | 外置 `bloodborne-runtime` 中的超分集成、引擎内诊断浮窗、PS4 ATRAC9 音频解码及 SDL3 运行时支持 | MIT / zlib（`SDL3`） |
+
+### 5. 触控交互、画质/音频算法、Steam 协议参考与桌面生态
+
+| 项目 | 作者 / 组织 | 仓库 / 来源 | 在 MachBox 中的作用 | 开源协议 |
+| :--- | :--- | :--- | :--- | :--- |
+| **Moonlight iOS** | Cameron Gutman 与 Moonlight 项目组 | [`moonlight-stream/moonlight-ios`](https://github.com/moonlight-stream/moonlight-ios) | 相对与绝对多点触控鼠标状态机设计参考（`container/moonlight_absolute_touch_handler.*`、`moonlight_relative_touch_handler.*`） | GPL-3.0-or-later |
+| **AMD FidelityFX FSR 1.0 RCAS** | AMD GPUOpen 与 Timothy Lottes | [`GPUOpen-Effects/FidelityFX-FSR`](https://github.com/GPUOpen-Effects/FidelityFX-FSR) | 对比度自适应锐化与孤立噪点抑制（`enh_rcas_sharpen`） | MIT |
+| **PumboAutoHDR、Lilium 与 NHDR / BT.2446** | Filippo Tarpini (`Filoppi`)、`EndlesslyFlowering` (Lilium)、ITU-R | [`Filoppi/PumboAutoHDR`](https://github.com/Filoppi/PumboAutoHDR) · `lilium-reshade` · ITU-R `BT.2446` | 贯穿 `shim/` 与统一 HUD 的 Auto-HDR 逆色调映射曲线（`NHDR`、`Pumbo`、`BT.2446A`） | MIT / 开放标准 |
+| **mpv (`deband`) 与 ReShade (`Deband.fx`)** | mpv 与 ReShade 贡献者 | [`mpv-player/mpv`](https://github.com/mpv-player/mpv) | 零显存对称 4 点边缘保护内联去色带与 OLED 防纯黑抬升 IGN 微抖动 | LGPL-2.1+ / MIT |
+| **SteamKit2 与 SteamDatabase/Protobufs** | SteamRE 贡献者与 SteamDB | [`SteamRE/SteamKit`](https://github.com/SteamRE/SteamKit) · [`SteamDatabase/Protobufs`](https://github.com/SteamDatabase/Protobufs) | 供纯 Rust `crates/machbox-core` 净室实现 CM WebSocket 帧封装与 Unified Service Protobuf 协议的公开参考 | LGPL-2.1 / MIT（协议参考） |
+| **DepotDownloader、SteamCMD、Legendary 与 Heroic** | SteamRE、Valve、`derrod`、Heroic | [`SteamRE/DepotDownloader`](https://github.com/SteamRE/DepotDownloader) · [`derrod/legendary`](https://github.com/derrod/legendary) · [Heroic](https://heroicgameslauncher.com/) | 桌面伴侣商店清单/Depot 扫描与用户授权 macOS ARM64 资产拉取工作流 | GPL-2.0 / GPL-3.0 |
+| **FNA、Mono 与伴侣生态工具** | Ethan Lee (`FNA-XNA`)、Mono、Tauri、Riley Testut、`libimobiledevice`、Apple Inc. | [`FNA-XNA/FNA`](https://github.com/FNA-XNA/FNA) · [`tauri-apps/tauri`](https://github.com/tauri-apps/tauri) · [`SideStore/SideStore`](https://github.com/SideStore/SideStore) · [`libimobiledevice`](https://github.com/libimobiledevice) | L2 FNA/MonoGame 运行时兼容、Tauri 2.0 桌面外壳、7 天自动续签与 IML 引导生态（`SideStore`、`AltStore`、`Sideloadly`、`S2Arm`、`Delta`、`RetroArch`、`pymobiledevice3`）、ITU-R `BS.775-3` 环绕下混及 Apple `Metal` / `MetalFX` / `CoreHaptics` / `GameController` / `AudioToolbox` 系统框架 | Ms-PL / MIT / Apache-2.0 / GPL |
 
 如在参考借鉴中有所遗漏，欢迎随时提交 Issue 或 PR 指正，我们会第一时间补充致谢。
 
@@ -165,10 +207,11 @@ python3 -m unittest discover -s tools -p 'test_*.py' -v
 
 ## 已知限制
 
-- 仅支持原生 **Apple Silicon (`arm64`)** macOS 应用/游戏；不支持 Intel x86_64 构建或 Windows `.exe`（非 Wine/转译器方案）。
-- **无 JIT**：iOS 非越狱环境下禁止动态 JIT，依赖 Mono/JIT 的游戏无法启动；原生编译的 IL2CPP 与 C/C++/Swift/Metal 游戏可运行。
-- 预留超大虚拟地址空间的游戏引擎需要开启 `--bounded-reservations`。
-- DRM、反篡改与商店客户端验证不在本项目支持范围内。
+- **JIT 依赖边界**：原生 `arm64` macOS 游戏（`BOOT_MODE_ARM` `L0`–`L2`）在无越狱、无 JIT 环境下即可运行；Windows x86_64 转译（`BOOT_MODE_X86` Madeira）与外置 `BOOT_MODE_BB` 需通过内置 StikJIT / StikDebug 与 LocalDevVPN 激活 JIT（其中 `BOOT_MODE_BB` 在未启用或超时时可按 3500ms 软超时静默回退静态路径）。
+- **免 `steam.exe` 启动限制**：内置纯 Rust Steam 客户端负责账号登录、清单解析、流式下载与端侧部署，但 `BOOT_MODE_X86` 运行游戏时不拉起后台真实 `steam.exe` 进程，因此依赖实时 Steamworks IPC 在线校验票据（`GetAuthSessionTicket`）的联机/掉宝游戏可能提示连接业务服务器失败。
+- **外置 `BOOT_MODE_BB` 资产要求**：`MachBox.ipa` 不含任何外置 PS4/Bloodborne 运行器或游戏数据；需由用户在自有设备上自行准备合法获得的资产并放入沙盒 `Documents/Runners/Bloodborne/`。
+- **内存与地址空间限制**：部分需预留超大连续虚拟地址空间的引擎需搭配 `com.apple.developer.kernel.extended-virtual-addressing`、`increased-memory-limit` 或 `--bounded-reservations`；`< 5760 MiB` 可用工作集设备在 `BOOT_MODE_BB` 下会自动切入低内存 `PoolPiece` 策略。
+- **DRM 与反篡改边界**：商店客户端加密、反作弊与强 DRM 保护不在本项目支持范围内。
 
 ---
 
@@ -181,4 +224,4 @@ python3 -m unittest discover -s tools -p 'test_*.py' -v
 - **平台合规**：本项目完全依赖苹果官方开发签名与合法授权权限工作，不涉及越狱或绕过系统签名校验。请自行遵守游戏发行商的最终用户许可协议（EULA）及平台条款。
 - **禁止破解用途**：严禁且不接受任何用于绕过 DRM、防篡改或正版校验的代码提交。
 - **商标声明**：Apple、macOS、iOS、iPadOS、iPad、iPhone、Metal、MetalFX、Xcode 为 Apple Inc. 注册商标；Hades II 为 Supergiant Games 商标；Cyberpunk 2077 为 CD PROJEKT S.A. 商标；PlayStation/DualSense 为 Sony Interactive Entertainment 商标；Xbox 为 Microsoft 商标；Nintendo Switch 为 Nintendo 商标。文中提及仅用于说明兼容性与手柄按键布局。
-- **开源许可**：[LICENSE](LICENSE) 中的 MIT 协议仅适用于本仓库源码本身，不涵盖任何游戏资源文件或 Apple 系统软件。
+- **开源许可与模块边界**：本仓库按模块实施严格的许可隔离——根仓库工具与文档适用 MIT 协议（[LICENSE](LICENSE)）；`crates/machbox-core/` 与 `shim/` 采用 `MIT OR GPL-3.0-or-later` 双许可；`desktop/` 保持纯 `MIT`；`container/` 与打包后的 `MachBox.ipa` 适用 `GPL-3.0-or-later`（[LICENSE-GPL-3.0.txt](LICENSE-GPL-3.0.txt)）并附带 [MachBox 链接与运行时例外条款](LICENSE-MACHBOX-EXCEPTIONS.md)；`upstream/madeira/` 子模块适用 `GPL-3.0-or-later` 及 `Madeira Converter Exception (version 1)`。详见 [LICENSE-THIRD-PARTY.md](LICENSE-THIRD-PARTY.md)；开源协议均不涵盖任何第三方游戏资源或 Apple 系统软件。
