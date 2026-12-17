@@ -28,6 +28,7 @@
 #include "include/madeira_bridge.h"
 #include "include/bb_machbox_bridge.h"
 #include "include/bb_bridge_env_policy.h"
+#include "madeira_va_policy.h"
 #include "bb_fingerprint.h"
 #import "bb_haptics.h"
 #import "controller_haptics.h"
@@ -199,14 +200,29 @@ static vm_size_t gHostEarlyPoolSize = 0;
 
 static void MCReserveHostEarlyVA(void) {
     if (gHostEarlyWinBase != 0 || gHostEarlyPoolBase != 0) return;
-    const vm_address_t win = 0x140000000ULL;
-    const vm_size_t winsz = 0x8000000ULL; // 128 MB Windows exe window
+    const vm_address_t win = MADEIRA_VA_EXE_BASE;
+    // Fixed-base Windows x64 images may need more than the old 128 MB window (P5R.exe has a
+    // 0x18133000 image). The env override and the PE-header path below choose a larger window;
+    // fall back in 16 MB steps if the low executable band has already been fragmented.
+    vm_size_t wanted = (vm_size_t)madeira_window_bytes_from_mb(getenv("MADEIRA_EXE_WINDOW_MB"));
+    if (wanted == 0) wanted = (vm_size_t)MADEIRA_VA_MIN_WINDOW_BYTES;
+    vm_size_t winsz = wanted;
     vm_address_t a = win;
-    if (vm_allocate(mach_task_self(), &a, winsz, VM_FLAGS_FIXED) == KERN_SUCCESS && a == win) {
-        vm_protect(mach_task_self(), a, winsz, 0, VM_PROT_NONE);
-        gHostEarlyWinBase = a;
-        gHostEarlyWinSize = winsz;
+    bool held = false;
+    for (vm_size_t sz = wanted; sz >= (vm_size_t)MADEIRA_VA_MIN_WINDOW_BYTES;
+         sz -= (vm_size_t)MADEIRA_VA_WINDOW_ALIGN) {
+        a = win;
+        if (vm_allocate(mach_task_self(), &a, sz, VM_FLAGS_FIXED) == KERN_SUCCESS && a == win) {
+            vm_protect(mach_task_self(), a, sz, 0, VM_PROT_NONE);
+            gHostEarlyWinBase = a;
+            gHostEarlyWinSize = sz;
+            winsz = sz;
+            held = true;
+            break;
+        }
+        if (sz <= (vm_size_t)MADEIRA_VA_MIN_WINDOW_BYTES) break;
     }
+    if (!held) winsz = wanted;
     for (vm_size_t sz = (1024ULL << 20); sz >= (256ULL << 20); sz -= (16ULL << 20)) {
         a = win + winsz;
         if (vm_allocate(mach_task_self(), &a, sz, VM_FLAGS_FIXED) == KERN_SUCCESS && a == (win + winsz)) {
@@ -218,8 +234,9 @@ static void MCReserveHostEarlyVA(void) {
     }
     machbox_diag_log((gHostEarlyWinBase != 0 && gHostEarlyPoolBase != 0) ? MB_DIAG_INFO : MB_DIAG_WARN,
                      "BOOT",
-                     "host early VA reserved win=0x%llx pool=%lluMB",
+                     "host early VA reserved win=0x%llx size=%lluMB pool=%lluMB",
                      (unsigned long long)gHostEarlyWinBase,
+                     (unsigned long long)(gHostEarlyWinSize >> 20),
                      (unsigned long long)(gHostEarlyPoolSize >> 20));
 }
 
@@ -6499,6 +6516,25 @@ int main(int argc, char *argv[]) {
     if (gBootMode == BOOT_MODE_X86) {
         // Branch C: Madeira x86_madeira cold boot — reserve early VA BEFORE Objective-C / UIKit allocations.
         // NEVER loads libMachBoxShim.dylib (strict isolation).
+        // Read the fixed-base PE image before dlopen() so the early window reservation is sized
+        // for the actual game instead of always ending at 0x148000000.
+        if (gBootTicket.entry_path[0] && !getenv("MADEIRA_EXE_WINDOW_MB")) {
+            char exeAbs[PATH_MAX];
+            if (gBootTicket.entry_path[0] == '/') {
+                snprintf(exeAbs, sizeof(exeAbs), "%s", gBootTicket.entry_path);
+            } else {
+                snprintf(exeAbs, sizeof(exeAbs), "%s/%s", home, gBootTicket.entry_path);
+            }
+            const uint64_t need = madeira_pe_required_window_bytes(exeAbs);
+            if (need > MADEIRA_VA_MIN_WINDOW_BYTES) {
+                char mb[32];
+                snprintf(mb, sizeof(mb), "%llu", (unsigned long long)(need >> 20));
+                setenv("MADEIRA_EXE_WINDOW_MB", mb, 1);
+                machbox_diag_log(MB_DIAG_INFO, "BOOT",
+                                 "fixed-base PE window requested=%lluMB exe=%s",
+                                 (unsigned long long)(need >> 20), gBootTicket.entry_path);
+            }
+        }
         char madeiraPath[2048];
         if (MCResolveMadeiraEnginePathC(home, madeiraPath, sizeof(madeiraPath))) {
             gMadeiraHandle = dlopen(madeiraPath, RTLD_NOW | RTLD_GLOBAL);

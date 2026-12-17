@@ -29,6 +29,7 @@ extern "C" {
 #import "WineServerBridge.h"
 #import "Winios/Winios.h"
 #import "madeira_text_input.h"
+#include "madeira_va_policy.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -353,6 +354,7 @@ void wine_ui_log(const char *message) {
 #endif
 
 static bool g_early_pool_released = false;
+static vm_address_t g_madeira_exe_window_size = MADEIRA_VA_MIN_WINDOW_BYTES;
 static bool g_jit_pool_ready = false;
 static void *g_pool_rx = NULL;
 static void *g_pool_rw = NULL;
@@ -633,12 +635,14 @@ static bool is_pe64_executable(const char *path) {
 }
 
 static bool overlaps_exe_window(vm_address_t base, vm_address_t len) {
-    const vm_address_t winBase = 0x140000000ULL;
-    const vm_address_t winSize = 0x8000000ULL;
-    return base < (winBase + winSize) && (base + len) > winBase;
+    const vm_address_t winBase = MADEIRA_VA_EXE_BASE;
+    const vm_address_t winSize = g_madeira_exe_window_size > 0
+                                     ? g_madeira_exe_window_size
+                                     : (vm_address_t)MADEIRA_VA_MIN_WINDOW_BYTES;
+    return madeira_va_overlaps(base, len, winBase, winSize);
 }
 
-static bool ensure_jit_pool(bool low_mem, char *err_buf, size_t err_buf_len) {
+static bool ensure_jit_pool(bool low_mem, const char *exe_path, char *err_buf, size_t err_buf_len) {
     if (g_jit_pool_ready && g_pool_rx && g_pool_rw && g_pool_size > 0) {
         return true;
     }
@@ -651,28 +655,71 @@ static bool ensure_jit_pool(bool low_mem, char *err_buf, size_t err_buf_len) {
 
     jit_arm_trap_fallback();
 
-    const vm_address_t exeWinBase = 0x140000000ULL;
-    const vm_address_t exeWinSize = 0x8000000ULL;
-    bool windowHeld = (madeira_early_window_base == exeWinBase && madeira_early_window_size == exeWinSize);
-    if (!windowHeld) {
-        vm_address_t winAddr = exeWinBase;
-        if (vm_allocate(mach_task_self(), &winAddr, (vm_size_t)exeWinSize, 0 /* VM_FLAGS_FIXED */) == KERN_SUCCESS &&
-            winAddr == exeWinBase) {
-            vm_protect(mach_task_self(), winAddr, (vm_size_t)exeWinSize, 0, VM_PROT_NONE);
-            windowHeld = true;
-        }
+    const vm_address_t exeWinBase = MADEIRA_VA_EXE_BASE;
+    vm_size_t exeWinSize = (vm_size_t)madeira_window_bytes_from_mb(getenv("MADEIRA_EXE_WINDOW_MB"));
+    if (exeWinSize == 0) {
+        exeWinSize = (vm_size_t)MADEIRA_VA_MIN_WINDOW_BYTES;
     }
-    if (windowHeld) {
-        char winStr[64];
-        snprintf(winStr, sizeof(winStr), "%lx:%lx", (unsigned long)exeWinBase, (unsigned long)exeWinSize);
-        setenv("WINE_IOS_EXE_WINDOW", winStr, 1);
+    const uint64_t pe_need = madeira_pe_required_window_bytes(exe_path);
+    if (pe_need > exeWinSize) {
+        exeWinSize = (vm_size_t)pe_need;
+    }
+    if (exeWinSize < (vm_size_t)MADEIRA_VA_MIN_WINDOW_BYTES) {
+        exeWinSize = (vm_size_t)MADEIRA_VA_MIN_WINDOW_BYTES;
+    }
+    if (exeWinSize > (vm_size_t)MADEIRA_VA_MAX_WINDOW_BYTES) {
+        exeWinSize = (vm_size_t)MADEIRA_VA_MAX_WINDOW_BYTES;
     }
 
+    // Release the early pool placeholder first: the window may need to grow across the old
+    // 128 MB boundary. The scan below will find the remaining hole after the larger window.
     vm_address_t earlyPoolBase = (vm_address_t)madeira_early_pool_base;
     vm_size_t earlyPoolSize = (vm_size_t)madeira_early_pool_size;
     if (earlyPoolBase != 0 && !g_early_pool_released) {
         vm_deallocate(mach_task_self(), earlyPoolBase, earlyPoolSize);
         g_early_pool_released = true;
+    }
+
+    bool windowHeld = (madeira_early_window_base == exeWinBase &&
+                       madeira_early_window_size == exeWinSize);
+    if (!windowHeld) {
+        if (madeira_early_window_base == exeWinBase && madeira_early_window_size > 0) {
+            vm_deallocate(mach_task_self(), exeWinBase, (vm_size_t)madeira_early_window_size);
+            madeira_early_window_base = 0;
+            madeira_early_window_size = 0;
+        }
+        for (vm_size_t trySize = exeWinSize; trySize >= (vm_size_t)MADEIRA_VA_MIN_WINDOW_BYTES;
+             trySize -= (vm_size_t)MADEIRA_VA_WINDOW_ALIGN) {
+            vm_address_t winAddr = exeWinBase;
+            if (vm_allocate(mach_task_self(), &winAddr, trySize, 0 /* VM_FLAGS_FIXED */) == KERN_SUCCESS &&
+                winAddr == exeWinBase) {
+                vm_protect(mach_task_self(), winAddr, trySize, 0, VM_PROT_NONE);
+                madeira_early_window_base = exeWinBase;
+                madeira_early_window_size = trySize;
+                exeWinSize = trySize;
+                windowHeld = true;
+                break;
+            }
+            if (trySize <= (vm_size_t)MADEIRA_VA_MIN_WINDOW_BYTES) {
+                break;
+            }
+        }
+    }
+    g_madeira_exe_window_size = windowHeld ? (vm_address_t)exeWinSize
+                                           : (vm_address_t)MADEIRA_VA_MIN_WINDOW_BYTES;
+    if (windowHeld) {
+        char winStr[64];
+        snprintf(winStr, sizeof(winStr), "%lx:%lx", (unsigned long)exeWinBase,
+                 (unsigned long)exeWinSize);
+        setenv("WINE_IOS_EXE_WINDOW", winStr, 1);
+        if (pe_need > exeWinSize) {
+            NSLog(@"[Madeira] fixed-base image needs %lluMB window, largest contiguous free window is %lluMB; freeing the JIT pool for the image",
+                  (unsigned long long)(pe_need >> 20), (unsigned long long)(exeWinSize >> 20));
+        }
+    } else {
+        unsetenv("WINE_IOS_EXE_WINDOW");
+        NSLog(@"[Madeira] executable window reservation failed (requested %lluMB)",
+              (unsigned long long)(exeWinSize >> 20));
     }
 
     const vm_address_t goodLow = 0x119000000ULL;
@@ -914,20 +961,22 @@ int32_t machbox_madeira_adopt_early_va(uint64_t win_base,
                                        uint64_t *reserved_bytes_out,
                                        char *err_buf,
                                        size_t err_buf_len) {
-    const uint64_t expectedWinBase = 0x140000000ULL;
-    const uint64_t expectedWinSize = 0x8000000ULL;
-    const uint64_t expectedPoolBase = expectedWinBase + expectedWinSize;
+    const uint64_t expectedWinBase = MADEIRA_VA_EXE_BASE;
+    const uint64_t expectedPoolBase = win_base + win_size;
 
     if (madeira_early_window_base == 0 &&
         win_base == expectedWinBase &&
-        win_size == expectedWinSize &&
+        win_size >= MADEIRA_VA_MIN_WINDOW_BYTES &&
+        win_size <= MADEIRA_VA_MAX_WINDOW_BYTES &&
+        (win_size % MADEIRA_VA_WINDOW_ALIGN) == 0 &&
         mc_verify_prot_none_range((vm_address_t)win_base, (vm_size_t)win_size)) {
         madeira_early_window_base = (unsigned long)win_base;
         madeira_early_window_size = (unsigned long)win_size;
+        g_madeira_exe_window_size = (vm_address_t)win_size;
     }
     if (madeira_early_pool_base == 0 &&
         pool_base == expectedPoolBase &&
-        pool_size >= (256ULL << 20) &&
+        pool_size >= (64ULL << 20) &&
         mc_verify_prot_none_range((vm_address_t)pool_base, (vm_size_t)pool_size)) {
         madeira_early_pool_base = (unsigned long)pool_base;
         madeira_early_pool_size = (unsigned long)pool_size;
@@ -947,6 +996,7 @@ int32_t machbox_madeira_reserve_early_va(uint64_t *reserved_bytes_out,
         snprintf(winStr, sizeof(winStr), "%lx:%lx",
                  madeira_early_window_base, madeira_early_window_size);
         setenv("WINE_IOS_EXE_WINDOW", winStr, 1);
+        g_madeira_exe_window_size = (vm_address_t)madeira_early_window_size;
     }
 
     uint64_t total = (uint64_t)madeira_early_window_size + (uint64_t)madeira_early_pool_size;
@@ -1233,7 +1283,7 @@ int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
         madeira_seed_prefix_if_needed(prefixDir.fileSystemRepresentation);
 
         // Allocate TXM dual-mapped JIT pool & detach debugger early.
-        if (!ensure_jit_pool(cfg->low_memory_mode, err_buf, err_buf_len)) {
+        if (!ensure_jit_pool(cfg->low_memory_mode, cfg->exe_path, err_buf, err_buf_len)) {
             return MACHBOX_MADEIRA_ERR_JIT_MISSING;
         }
 
