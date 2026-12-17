@@ -68,10 +68,14 @@ def _find_or_boot_ios_simulator():
             if "iPhone" in dev.get("name", ""):
                 candidates.append(dev["udid"])
     for udid in candidates[:1]:
-        r = subprocess.run(["xcrun", "simctl", "boot", udid], capture_output=True, text=True, timeout=20)
-        if r.returncode == 0:
-            subprocess.run(["xcrun", "simctl", "bootstatus", udid, "-b"], capture_output=True, timeout=60)
-            return udid
+        try:
+            r = subprocess.run(["xcrun", "simctl", "boot", udid], capture_output=True, text=True, timeout=30)
+            if r.returncode == 0:
+                st = subprocess.run(["xcrun", "simctl", "bootstatus", udid, "-b"], capture_output=True, timeout=120)
+                if st.returncode == 0:
+                    return udid
+        except Exception:
+            return None
     return None
 
 

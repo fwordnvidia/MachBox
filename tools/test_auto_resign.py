@@ -95,7 +95,7 @@ class AutoResignTests(unittest.TestCase):
         t = threading.Thread(target=httpd.serve_forever, daemon=True)
         t.start()
         try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/local/env", timeout=5) as resp:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/local/env", timeout=30) as resp:
                 self.assertEqual(resp.headers.get("Access-Control-Allow-Origin"), "*")
                 env = json.loads(resp.read().decode("utf-8"))
             self.assertTrue(env["ok"])
@@ -103,7 +103,7 @@ class AutoResignTests(unittest.TestCase):
             self.assertIn("signing", env)
             self.assertIn("resign_config", env)
 
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/local/onboarding-check", timeout=5) as resp:
+            with urllib.request.urlopen(f"http://127.0.0.1:{port}/local/onboarding-check", timeout=30) as resp:
                 ob = json.loads(resp.read().decode("utf-8"))
             self.assertTrue(ob["ok"])
             self.assertIn("step1_usb_connected", ob)

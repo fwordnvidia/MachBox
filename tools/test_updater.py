@@ -188,6 +188,42 @@ class UpdaterTests(unittest.TestCase):
             finally:
                 companion.updater._default_config_path = orig_fn
 
+    def test_universal_ipa_fallback_asset_mapping(self):
+        universal_release = [
+            {
+                "tag_name": "v0.4.0",
+                "name": "MachBox v0.4.0 (Stable)",
+                "prerelease": False,
+                "draft": False,
+                "html_url": "https://github.com/fwordnvidia/MachBox/releases/tag/v0.4.0",
+                "body": "v0.4.0 release",
+                "assets": [
+                    {
+                        "name": "MachBox-v0.4.0-universal-unsigned.ipa",
+                        "size": 198521056,
+                        "browser_download_url": "https://example.invalid/MachBox-v0.4.0-universal-unsigned.ipa",
+                    },
+                    {
+                        "name": "MachBox.Desktop_0.4.0_aarch64.dmg",
+                        "size": 123456,
+                        "browser_download_url": "https://example.invalid/MachBox.dmg",
+                    },
+                ],
+            }
+        ]
+        with tempfile.TemporaryDirectory() as td:
+            res = updater.check_for_updates(
+                channel="stable",
+                current_version="0.3.0",
+                releases_override=universal_release,
+                config_path=os.path.join(td, "update_config.json"),
+            )
+        self.assertTrue(res["ok"])
+        self.assertTrue(res["update_available"])
+        self.assertEqual(res["assets"]["universal_ipa"]["name"], "MachBox-v0.4.0-universal-unsigned.ipa")
+        self.assertEqual(res["assets"]["ipad_ipa"]["name"], "MachBox-v0.4.0-universal-unsigned.ipa")
+        self.assertEqual(res["assets"]["iphone_ipa"]["name"], "MachBox-v0.4.0-universal-unsigned.ipa")
+
 
 if __name__ == "__main__":
     unittest.main()

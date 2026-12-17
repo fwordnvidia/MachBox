@@ -243,7 +243,7 @@ static NSDictionary *mc_make_check(NSString *cid, NSString *title, NSString *sta
     NSDictionary<NSString *, id> *report = @{
         @"schema_version": @(1),
         @"generated_at_unix": @((long long)time(NULL)),
-        @"app_version": NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"] ?: @"0.4.1",
+        @"app_version": NSBundle.mainBundle.infoDictionary[@"CFBundleShortVersionString"] ?: @"0.4.0",
         @"bundle_id": NSBundle.mainBundle.bundleIdentifier ?: @"",
         @"summary": @{
             @"ok": @(okCnt),

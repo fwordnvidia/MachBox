@@ -139,6 +139,58 @@ fn is_prerelease(rel: &Value) -> bool {
     tag.contains("-alpha") || tag.contains("-beta") || tag.contains("-rc") || tag.contains("-preview")
 }
 
+fn extract_release_assets(
+    rel: &Value,
+) -> (Option<Value>, Option<Value>, Option<Value>, Option<Value>, Option<Value>) {
+    let mut ipad_ipa: Option<Value> = None;
+    let mut iphone_ipa: Option<Value> = None;
+    let mut universal_ipa: Option<Value> = None;
+    let mut macos_dmg: Option<Value> = None;
+    let mut win_inst: Option<Value> = None;
+
+    if let Some(assets) = rel.get("assets").and_then(|v| v.as_array()) {
+        for a in assets {
+            let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
+            let dl_url = a.get("browser_download_url").and_then(|v| v.as_str()).unwrap_or("");
+            let size = a.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
+            if name.is_empty() || dl_url.is_empty() {
+                continue;
+            }
+            let item = serde_json::json!({ "name": name, "url": dl_url, "size": size });
+            let low = name.to_lowercase();
+            if low.ends_with(".ipa") {
+                if low.contains("ipad") && ipad_ipa.is_none() {
+                    ipad_ipa = Some(item);
+                } else if low.contains("iphone") && iphone_ipa.is_none() {
+                    iphone_ipa = Some(item);
+                } else if !low.contains("ipad") && !low.contains("iphone") {
+                    let cur_is_universal = universal_ipa
+                        .as_ref()
+                        .and_then(|v| v.get("name").and_then(|n| n.as_str()))
+                        .map(|n| n.to_lowercase().contains("universal"))
+                        .unwrap_or(false);
+                    if universal_ipa.is_none() || (low.contains("universal") && !cur_is_universal) {
+                        universal_ipa = Some(item);
+                    }
+                }
+            } else if low.ends_with(".dmg") && macos_dmg.is_none() {
+                macos_dmg = Some(item);
+            } else if (low.ends_with(".exe") || low.ends_with(".msi")) && win_inst.is_none() {
+                win_inst = Some(item);
+            }
+        }
+    }
+
+    if ipad_ipa.is_none() {
+        ipad_ipa = universal_ipa.clone();
+    }
+    if iphone_ipa.is_none() {
+        iphone_ipa = universal_ipa.clone();
+    }
+
+    (ipad_ipa, iphone_ipa, universal_ipa, macos_dmg, win_inst)
+}
+
 pub fn check_updates(channel_override: Option<&str>, locator: &ResourceLocator) -> Value {
     let cur_ver = locator.read_version();
     let mut cfg = load_update_config(&cur_ver);
@@ -150,7 +202,7 @@ pub fn check_updates(channel_override: Option<&str>, locator: &ResourceLocator) 
 
     let client = match reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(15))
-        .user_agent("MachBox-Desktop/0.3")
+        .user_agent(format!("MachBox-Desktop/{}", env!("CARGO_PKG_VERSION")))
         .build()
     {
         Ok(c) => c,
@@ -191,32 +243,7 @@ pub fn check_updates(channel_override: Option<&str>, locator: &ResourceLocator) 
     let _ = fs::write(config_path(), serde_json::to_string_pretty(&cfg).unwrap_or_default());
 
     let latest_tag = rel.get("tag_name").and_then(|v| v.as_str()).unwrap_or("").to_string();
-    let mut ipad_ipa: Option<Value> = None;
-    let mut iphone_ipa: Option<Value> = None;
-    let mut macos_dmg: Option<Value> = None;
-    let mut win_inst: Option<Value> = None;
-
-    if let Some(assets) = rel.get("assets").and_then(|v| v.as_array()) {
-        for a in assets {
-            let name = a.get("name").and_then(|v| v.as_str()).unwrap_or("");
-            let dl_url = a.get("browser_download_url").and_then(|v| v.as_str()).unwrap_or("");
-            let size = a.get("size").and_then(|v| v.as_u64()).unwrap_or(0);
-            if name.is_empty() || dl_url.is_empty() {
-                continue;
-            }
-            let item = serde_json::json!({ "name": name, "url": dl_url, "size": size });
-            let low = name.to_lowercase();
-            if low.ends_with(".ipa") && low.contains("ipad") && ipad_ipa.is_none() {
-                ipad_ipa = Some(item);
-            } else if low.ends_with(".ipa") && low.contains("iphone") && iphone_ipa.is_none() {
-                iphone_ipa = Some(item);
-            } else if low.ends_with(".dmg") && macos_dmg.is_none() {
-                macos_dmg = Some(item);
-            } else if (low.ends_with(".exe") || low.ends_with(".msi")) && win_inst.is_none() {
-                win_inst = Some(item);
-            }
-        }
-    }
+    let (ipad_ipa, iphone_ipa, universal_ipa, macos_dmg, win_inst) = extract_release_assets(&rel);
 
     let rec_desktop = if cfg!(windows) {
         win_inst.clone()
@@ -239,6 +266,7 @@ pub fn check_updates(channel_override: Option<&str>, locator: &ResourceLocator) 
         "ios_assets": {
             "ipad_ipa": ipad_ipa,
             "iphone_ipa": iphone_ipa,
+            "universal_ipa": universal_ipa,
         }
     })
 }
@@ -255,7 +283,7 @@ pub fn download_asset(url: &str, filename: &str, progress_cb: &dyn Fn(&str, &str
     let dst = machbox_updates_dir().join(&clean_name);
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(600))
-        .user_agent("MachBox-Desktop/0.3")
+        .user_agent(format!("MachBox-Desktop/{}", env!("CARGO_PKG_VERSION")))
         .build()
         .map_err(|e| e.to_string())?;
     let mut resp = client.get(url).send().map_err(|e| format!("下载失败: {e}"))?;
@@ -313,5 +341,52 @@ mod tests {
         assert!(is_newer("v0.3.0", "v0.3.0-beta.3"));
         assert!(is_newer("v0.3.0-beta.4", "v0.3.0-beta.3"));
         assert!(!is_newer("v0.3.0-beta.3", "0.3.0"));
+    }
+
+    #[test]
+    fn extract_release_assets_supports_universal_ipa_and_distinct_per_device_ipas() {
+        let universal_rel = serde_json::json!({
+            "assets": [
+                {
+                    "name": "MachBox-v0.4.0-universal-unsigned.ipa",
+                    "browser_download_url": "https://example.invalid/MachBox-v0.4.0-universal-unsigned.ipa",
+                    "size": 198521056
+                },
+                {
+                    "name": "MachBox.Desktop_0.4.0_aarch64.dmg",
+                    "browser_download_url": "https://example.invalid/MachBox.dmg",
+                    "size": 123456
+                }
+            ]
+        });
+        let (ipad, iphone, universal, dmg, win) = extract_release_assets(&universal_rel);
+        assert_eq!(
+            universal.as_ref().and_then(|v| v["name"].as_str()),
+            Some("MachBox-v0.4.0-universal-unsigned.ipa")
+        );
+        assert_eq!(
+            ipad.as_ref().and_then(|v| v["name"].as_str()),
+            Some("MachBox-v0.4.0-universal-unsigned.ipa")
+        );
+        assert_eq!(
+            iphone.as_ref().and_then(|v| v["name"].as_str()),
+            Some("MachBox-v0.4.0-universal-unsigned.ipa")
+        );
+        assert_eq!(
+            dmg.as_ref().and_then(|v| v["name"].as_str()),
+            Some("MachBox.Desktop_0.4.0_aarch64.dmg")
+        );
+        assert!(win.is_none());
+
+        let split_rel = serde_json::json!({
+            "assets": [
+                { "name": "MachBox-iPad.ipa", "browser_download_url": "https://example.invalid/ipad.ipa", "size": 100 },
+                { "name": "MachBox-iPhone.ipa", "browser_download_url": "https://example.invalid/iphone.ipa", "size": 90 }
+            ]
+        });
+        let (s_ipad, s_iphone, s_univ, _, _) = extract_release_assets(&split_rel);
+        assert_eq!(s_ipad.as_ref().and_then(|v| v["name"].as_str()), Some("MachBox-iPad.ipa"));
+        assert_eq!(s_iphone.as_ref().and_then(|v| v["name"].as_str()), Some("MachBox-iPhone.ipa"));
+        assert!(s_univ.is_none());
     }
 }

@@ -29,7 +29,7 @@ def _default_download_dir():
 
 
 def get_current_version(version_file=None):
-    """Read the active MachBox version string from VERSION (fallback 0.2.2)."""
+    """Read the active MachBox version string from VERSION (fallback 0.4.0)."""
     cands = []
     if version_file:
         cands.append(version_file)
@@ -46,7 +46,7 @@ def get_current_version(version_file=None):
                     return val.lstrip("vV")
             except OSError:
                 pass
-    return "0.2.2"
+    return "0.4.0"
 
 
 def parse_version(raw):
@@ -150,6 +150,7 @@ def extract_release_assets(rel):
     out = {
         "ipad_ipa": None,
         "iphone_ipa": None,
+        "universal_ipa": None,
         "macos_dmg": None,
         "windows_installer": None,
         "companion_zip": None,
@@ -168,10 +169,15 @@ def extract_release_assets(rel):
         item = {"name": name, "url": url, "size": size}
         out["all"].append(item)
         low = name.lower()
-        if low.endswith(".ipa") and "ipad" in low and not out["ipad_ipa"]:
-            out["ipad_ipa"] = item
-        elif low.endswith(".ipa") and "iphone" in low and not out["iphone_ipa"]:
-            out["iphone_ipa"] = item
+        if low.endswith(".ipa"):
+            if "ipad" in low and not out["ipad_ipa"]:
+                out["ipad_ipa"] = item
+            elif "iphone" in low and not out["iphone_ipa"]:
+                out["iphone_ipa"] = item
+            elif "ipad" not in low and "iphone" not in low:
+                cur_univ = (out["universal_ipa"] or {}).get("name", "").lower()
+                if not out["universal_ipa"] or ("universal" in low and "universal" not in cur_univ):
+                    out["universal_ipa"] = item
         elif low.endswith(".dmg") and not out["macos_dmg"]:
             out["macos_dmg"] = item
         elif (low.endswith(".exe") or low.endswith(".msi")) and not out["windows_installer"]:
@@ -182,6 +188,10 @@ def extract_release_assets(rel):
             out["shims_zip"] = item
         elif low == "release_manifest.json":
             out["manifest_json"] = item
+    if not out["ipad_ipa"]:
+        out["ipad_ipa"] = out["universal_ipa"]
+    if not out["iphone_ipa"]:
+        out["iphone_ipa"] = out["universal_ipa"]
     return out
 
 
