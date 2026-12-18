@@ -3,7 +3,10 @@
 
 Outputs into <out_dir> (default build/steam_bridge):
   steamclient64.dll        offline Steamworks client (CreateInterface + vtables)
-  machbox_steam_boot.exe   surviving-parent launcher (registry + real game process)
+  steam_api64.dll          same-process identity proxy (forwards every stock export
+                           to steam_api64_orig.dll and writes the live PID registry)
+  machbox_steam_boot.exe   surviving-parent launcher (optional/diagnostic only;
+                           iOS Madeira now uses same-process injection)
   test_steamapi_harness.exe Win64 load/ABI/RemoteStorage self-test
   manifest.json            SHA-256 + export inventory
 
@@ -16,6 +19,7 @@ from __future__ import annotations
 import argparse
 import hashlib
 import json
+import re
 import shutil
 import struct
 import subprocess
@@ -24,6 +28,16 @@ from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "tools" / "steam_bridge"
+
+PROXY_SMOKE_EXPORTS = {
+    "SteamAPI_Init",
+    "SteamAPI_RunCallbacks",
+    "SteamAPI_Shutdown",
+    "SteamAPI_GetHSteamPipe",
+    "SteamAPI_ISteamUser_GetSteamID",
+    "SteamAPI_ISteamApps_GetCurrentGameLanguage",
+    "SteamAPI_ISteamRemoteStorage_FileWrite",
+}
 
 EXPECTED_DLL_EXPORTS = {
     "CreateInterface",
@@ -98,9 +112,9 @@ def list_exports(objdump: str | None, path: Path) -> list[str]:
         if in_table:
             if not line.strip():
                 break
-            parts = line.split()
-            if len(parts) >= 3 and parts[0].isdigit():
-                names.append(parts[-1])
+            m = re.match(r"^\s*\d+\s+(?:0x[0-9a-fA-F]+\s+)?(\S+)", line)
+            if m:
+                names.append(m.group(1))
     return names
 
 
@@ -140,11 +154,15 @@ def main() -> int:
     out_dir = Path(args.out_dir).resolve()
     out_dir.mkdir(parents=True, exist_ok=True)
     dll = out_dir / "steamclient64.dll"
+    proxy = out_dir / "steam_api64.dll"
     boot = out_dir / "machbox_steam_boot.exe"
     harness = out_dir / "test_steamapi_harness.exe"
 
     run([gcc, "-shared", "-O2", "-Wall", "-Wextra", "-Wno-unused-parameter",
          "-o", str(dll), str(SRC / "steamclient64.c"), "-ladvapi32"])
+    run([gcc, "-shared", "-O2", "-Wall", "-Wextra", "-Wno-unused-parameter",
+         "-o", str(proxy), str(SRC / "steam_api64_proxy.c"),
+         str(SRC / "steam_api64_proxy.def"), "-ladvapi32"])
     run([gcc, "-O2", "-Wall", "-Wextra", "-Wno-unused-parameter", "-Wno-format",
          "-municode", "-mwindows", "-o", str(boot), str(SRC / "machbox_steam_boot.c"),
          "-ladvapi32", "-lshell32"])
@@ -152,7 +170,7 @@ def main() -> int:
          "-Wno-cast-function-type", "-static-libgcc", "-static-libstdc++",
          "-o", str(harness), str(SRC / "test_steamapi_harness.cpp")])
 
-    for p in (dll, boot, harness):
+    for p in (dll, proxy, boot, harness):
         info = pe_info(p)
         if info["machine"] != "0x8664" or not info["pe32_plus"]:
             raise SystemExit(f"{p.name}: not a PE32+ x86-64 image ({info})")
@@ -162,7 +180,22 @@ def main() -> int:
         missing = sorted(EXPECTED_DLL_EXPORTS - set(exports))
         if missing:
             raise SystemExit(f"steamclient64.dll missing exports: {missing}")
+    proxy_exports = sorted(list_exports(objdump, proxy)) if objdump else []
+    if proxy_exports:
+        missing = sorted(PROXY_SMOKE_EXPORTS - set(proxy_exports))
+        if missing:
+            raise SystemExit(f"steam_api64.dll proxy missing exports: {missing}")
     boot_exports = sorted(list_exports(objdump, boot)) if objdump else []
+
+    proxy_def = (SRC / "steam_api64_proxy.def").read_text(encoding="utf-8")
+    def_names = {ln.split("=", 1)[0].strip() for ln in proxy_def.splitlines()
+                 if "=" in ln and not ln.lstrip().startswith(";")}
+    if proxy_exports:
+        missing = sorted(def_names - set(proxy_exports))
+        if missing:
+            raise SystemExit(f"steam_api64.dll proxy lost forwarded exports: {missing[:8]}")
+    if b"MACHBOX_STEAM_API_PROXY" not in proxy.read_bytes():
+        raise SystemExit("steam_api64.dll proxy missing MACHBOX_STEAM_API_PROXY marker")
 
     strings = dll.read_bytes()
     for needle in (b"schinese", b"schinese,tchinese,english,japanese"):
@@ -174,20 +207,25 @@ def main() -> int:
         "toolchain": gcc_ver,
         "source": {
             "steamclient64.c": sha256_of(SRC / "steamclient64.c"),
+            "steam_api64_proxy.c": sha256_of(SRC / "steam_api64_proxy.c"),
+            "steam_api64_proxy.def": sha256_of(SRC / "steam_api64_proxy.def"),
             "machbox_steam_boot.c": sha256_of(SRC / "machbox_steam_boot.c"),
             "steam_vtables.h": sha256_of(SRC / "steam_vtables.h"),
             "test_steamapi_harness.cpp": sha256_of(SRC / "test_steamapi_harness.cpp"),
         },
         "artifacts": {
             dll.name: {"sha256": sha256_of(dll), "bytes": dll.stat().st_size},
+            proxy.name: {"sha256": sha256_of(proxy), "bytes": proxy.stat().st_size},
             boot.name: {"sha256": sha256_of(boot), "bytes": boot.stat().st_size},
             harness.name: {"sha256": sha256_of(harness), "bytes": harness.stat().st_size},
         },
         "dll_exports": exports,
+        "proxy_export_count": len(proxy_exports),
         "boot_exports": boot_exports,
     }
     (out_dir / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
     print(f"built {dll} ({dll.stat().st_size} B)")
+    print(f"built {proxy} ({proxy.stat().st_size} B, {len(proxy_exports)} forwarded exports)")
     print(f"built {boot} ({boot.stat().st_size} B)")
     print(f"built {harness} ({harness.stat().st_size} B)")
     print(f"dll exports: {len(exports)}")

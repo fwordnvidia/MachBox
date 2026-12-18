@@ -1888,6 +1888,20 @@ static NSString * _Nullable mc_ifname_for_ipv4(in_addr_t ip) {
     return found;
 }
 
+static BOOL mc_is_tun_like_name(const char *name) {
+    if (!name) return NO;
+    return strncmp(name, "utun", 4) == 0 ||
+           strncmp(name, "ipsec", 5) == 0 ||
+           strncmp(name, "ppp", 3) == 0;
+}
+
+static BOOL mc_is_private_v4(uint32_t h) {
+    return (h & 0xFF000000u) == 0x0A000000u ||      /* 10.0.0.0/8 */
+           (h & 0xFFFF0000u) == 0xAC100000u ||      /* 172.16.0.0/12 */
+           (h & 0xFFFF0000u) == 0xC0A80000u ||      /* 192.168.0.0/16 */
+           (h & 0xFFFF0000u) == 0xA9FE0000u;        /* 169.254.0.0/16 */
+}
+
 static NSString * _Nullable mc_find_active_utun_with_ipv4(const char *ipStr) {
     struct in_addr target;
     BOOL haveExact = (ipStr && ipStr[0] && inet_pton(AF_INET, ipStr, &target) == 1);
@@ -1895,23 +1909,59 @@ static NSString * _Nullable mc_find_active_utun_with_ipv4(const char *ipStr) {
     if (getifaddrs(&list) != 0 || !list) return nil;
     NSString *exactMatch = nil;
     NSString *subnetMatch = nil;
+    NSString *privateMatch = nil;
+    NSString *pointToPointMatch = nil;
+    NSString *runningMatch = nil;
+    NSString *upMatch = nil;
     for (struct ifaddrs *cur = list; cur != NULL; cur = cur->ifa_next) {
-        if (!cur->ifa_addr || cur->ifa_addr->sa_family != AF_INET || !cur->ifa_name) continue;
+        if (!cur->ifa_name) continue;
+        if (!mc_is_tun_like_name(cur->ifa_name)) continue;
         unsigned int flags = cur->ifa_flags;
-        if ((flags & (IFF_UP | IFF_RUNNING)) != (IFF_UP | IFF_RUNNING)) continue;
-        if (strncmp(cur->ifa_name, "utun", 4) != 0) continue;
-        const struct sockaddr_in *sin = (const struct sockaddr_in *)cur->ifa_addr;
-        if (haveExact && sin->sin_addr.s_addr == target.s_addr) {
-            exactMatch = [NSString stringWithUTF8String:cur->ifa_name];
-            break;
+        if ((flags & IFF_UP) == 0) continue;
+        BOOL running = (flags & IFF_RUNNING) != 0;
+        BOOL pointToPoint = (flags & IFF_POINTOPOINT) != 0;
+
+        if (cur->ifa_addr && cur->ifa_addr->sa_family == AF_INET) {
+            const struct sockaddr_in *sin = (const struct sockaddr_in *)cur->ifa_addr;
+            if (haveExact && sin->sin_addr.s_addr == target.s_addr && !exactMatch) {
+                exactMatch = [NSString stringWithUTF8String:cur->ifa_name];
+            }
+            uint32_t h = ntohl(sin->sin_addr.s_addr);
+            if (!subnetMatch && ((h & 0xFFFF0000u) == 0x0A070000u || (h & 0xFFFF0000u) == 0xAC120000u)) {
+                subnetMatch = [NSString stringWithUTF8String:cur->ifa_name];
+            }
+            if (!privateMatch && mc_is_private_v4(h)) {
+                privateMatch = [NSString stringWithUTF8String:cur->ifa_name];
+            }
         }
-        uint32_t h = ntohl(sin->sin_addr.s_addr);
-        if (!subnetMatch && ((h & 0xFFFF0000u) == 0x0A070000u || (h & 0xFFFF0000u) == 0xAC120000u)) {
-            subnetMatch = [NSString stringWithUTF8String:cur->ifa_name];
+        /* A local loopback VPN can be IPv4, IPv6-only, or briefly address-less while
+         * WireGuard / LocalDevVPN / StikDebug brings the tunnel up. These fallbacks
+         * accept any UP point-to-point tunnel for the subsequent handshake attempt;
+         * the handshake itself is still the gate that enables JIT. */
+        if (pointToPoint && !pointToPointMatch) {
+            pointToPointMatch = [NSString stringWithUTF8String:cur->ifa_name];
+        }
+        if (running && !runningMatch) {
+            runningMatch = [NSString stringWithUTF8String:cur->ifa_name];
+        }
+        if (!upMatch) {
+            upMatch = [NSString stringWithUTF8String:cur->ifa_name];
         }
     }
     freeifaddrs(list);
-    return exactMatch ?: subnetMatch;
+    NSString *found = exactMatch ?: subnetMatch ?: privateMatch ?: pointToPointMatch ?: runningMatch ?: upMatch;
+    if (found.length) {
+        fprintf(stderr, "[JITDIAG] utun candidate: exact=%s subnet=%s private=%s p2p=%s running=%s up=%s -> picked=%s\n",
+                exactMatch ? exactMatch.UTF8String : "-",
+                subnetMatch ? subnetMatch.UTF8String : "-",
+                privateMatch ? privateMatch.UTF8String : "-",
+                pointToPointMatch ? pointToPointMatch.UTF8String : "-",
+                runningMatch ? runningMatch.UTF8String : "-",
+                upMatch ? upMatch.UTF8String : "-",
+                found.UTF8String);
+        fflush(stderr);
+    }
+    return found;
 }
 
 BOOL MCBuiltinJITHasActiveLoopbackUtun(NSString * _Nullable * _Nullable outIfName) {

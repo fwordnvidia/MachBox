@@ -7,9 +7,15 @@
 #import <AVFoundation/AVFoundation.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <dlfcn.h>
+#import <arpa/inet.h>
+#import <errno.h>
+#import <ifaddrs.h>
+#import <net/if.h>
+#import <netinet/in.h>
 #import <mach/mach.h>
 #import <mach-o/dyld.h>
 #import <mach-o/loader.h>
+#include <dirent.h>
 #include <limits.h>
 #include <sys/resource.h>
 #include <sys/stat.h>
@@ -188,7 +194,7 @@ static char gBBGameDirBuf[1024] = "";
 static char gBBUserDirBuf[1024] = "";
 static char gBBPatchesXmlBuf[1024] = "";
 static char gBBRecompPathBuf[1024] = "";
-static char gBBEarlyBootErr[512] = "";
+static char gBBEarlyBootErr[1536] = "";
 static bool gBBLaunchReady = false;
 static int gHostArgc = 0;
 static char **gHostArgv = NULL;
@@ -1850,25 +1856,34 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     [super viewDidAppear:animated];
     [self becomeFirstResponder];
 
+    const char *suppressBootEnv = getenv("MC_SUPPRESS_BOOT_ALERTS");
+    BOOL suppressBootAlerts = (suppressBootEnv && suppressBootEnv[0] == '1');
+
     static BOOL bootGuardsShown;
     if (!bootGuardsShown) {
         bootGuardsShown = YES;
         BOOL expired = gBootTicketExpired;
         gBootTicketExpired = false;
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-            if (expired) {
-                MCPresentExpiredTicketAlertIfNeededOnVC(self, YES);
-            } else if (gBootMode == BOOT_MODE_LAUNCHER) {
-                MCPresentBlackboxDiagnosisIfNeededOnVC(self, MCBootHome().fileSystemRepresentation);
-            }
-        });
+        if (suppressBootAlerts) {
+            machbox_blackbox_clear(MCBootHome().fileSystemRepresentation);
+        } else {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if (expired) {
+                    MCPresentExpiredTicketAlertIfNeededOnVC(self, YES);
+                } else if (gBootMode == BOOT_MODE_LAUNCHER) {
+                    MCPresentBlackboxDiagnosisIfNeededOnVC(self, MCBootHome().fileSystemRepresentation);
+                }
+            });
+        }
     }
 
     NSString *errFile = MCLastErrorPath();
     if ([NSFileManager.defaultManager fileExistsAtPath:errFile]) {
         NSString *msg = [NSString stringWithContentsOfFile:errFile encoding:NSUTF8StringEncoding error:nil];
         [NSFileManager.defaultManager removeItemAtPath:errFile error:nil];
-        if (msg.length) [self showAlert:MCLoc(@"上次冷启动失败", @"Previous Cold-Boot Failed") message:msg];
+        if (msg.length && !suppressBootAlerts) {
+            [self showAlert:MCLoc(@"上次冷启动失败", @"Previous Cold-Boot Failed") message:msg];
+        }
     }
 
     static BOOL autoLanStarted;
@@ -1889,6 +1904,16 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
         if (tabIdx < 0 || tabIdx > 3) tabIdx = 0;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [self openGraphicsSettingsAtTab:tabIdx];
+        });
+    }
+
+    static BOOL autoSteamInstallOpened;
+    const char *autoSteamInstallEnv = getenv("MC_STEAM_AUTO_INSTALL_APPID");
+    if (autoSteamInstallEnv && autoSteamInstallEnv[0] && !autoSteamInstallOpened) {
+        autoSteamInstallOpened = YES;
+        UIApplication.sharedApplication.idleTimerDisabled = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self openSteamStore];
         });
     }
 
@@ -1975,6 +2000,20 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
             [ud setObject:map forKey:@"MCPerGameFrameCaps"];
             [ud synchronize];
             NSLog(@"MC per-game cap updated game=%@ cap=%@", gid, capVal);
+        }
+    }
+
+    const char *autoSteamEnv = getenv("MC_AUTO_OPEN_STEAM");
+    if (autoSteamEnv && autoSteamEnv[0] == '1') {
+        static BOOL autoSteamRan;
+        if (!autoSteamRan) {
+            autoSteamRan = YES;
+            __weak MCLibraryViewController *weakSteamSelf = self;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)),
+                           dispatch_get_main_queue(), ^{
+                MCLibraryViewController *strong = weakSteamSelf;
+                if (strong) [strong openSteamStore];
+            });
         }
     }
 
@@ -6246,20 +6285,20 @@ static void MCSimDiagLatchStatic(void) {
             UIWindowScene *ws = [scene isKindOfClass:UIWindowScene.class] ? (UIWindowScene *)scene : nil;
             dispatch_async(dispatch_get_main_queue(), ^{
                 const char *envCpuJit = getenv("BB_CPU_JIT");
-                BOOL forceStatic = (envCpuJit && envCpuJit[0] == '0') ||
-                                   (gBBActiveProfile.cpu_mode == BBProfileCpuModePureStatic &&
-                                    !(envCpuJit && envCpuJit[0] == '1'));
-                if (forceStatic) {
-                    setenv("BB_JIT_FALLBACK_REASON", "manual", 1);
-                    if (gBBLatchStaticCpuFn) gBBLatchStaticCpuFn();
-                    gBBLaunchConfig.cpu_jit_mode = 0;
-                    fprintf(stderr, "[BOOT_MODE_BB] CPU mode=STATIC (forced/profile)\n");
-                    fflush(stderr);
-                    [self launchResolvedBBGameOnScene:ws];
-                    return;
-                }
+                const BOOL envForceStatic = (envCpuJit && envCpuJit[0] == '0');
+                const BOOL envForceJit = (envCpuJit && envCpuJit[0] == '1');
+                const BOOL csDebugged = machbox_is_jit_enabled();
+                const BOOL profilePureStatic = (gBBActiveProfile.cpu_mode == BBProfileCpuModePureStatic);
 
-                if (machbox_is_jit_enabled()) {
+                /* Highest priority: a manually/externally enabled JIT (CS_DEBUGGED)
+                 * always enters HYBRID JIT, even when the saved next-boot preset is
+                 * Pure Static. (BB_CPU_JIT=0 remains an explicit developer override.) */
+                if (csDebugged && !envForceStatic) {
+                    if (profilePureStatic) {
+                        fprintf(stderr,
+                                "[BOOT_MODE_BB] CS_DEBUGGED=1 overrides saved pure_static preset -> HYBRID JIT\n");
+                        fflush(stderr);
+                    }
                     uint64_t rx = 0, rw = 0, psz = 0;
                     int prc = gBBPrepareJitPoolFn ? gBBPrepareJitPoolFn(16u, &rx, &rw, &psz) : -1;
                     gBBLaunchConfig.cpu_jit_mode = (prc == 0) ? 1u : 0u;
@@ -6271,6 +6310,19 @@ static void MCSimDiagLatchStatic(void) {
                             "[BOOT_MODE_BB] CS_DEBUGGED=1 jit_pool rc=%d rx=0x%llx rw=0x%llx size=%lluMiB cpu_jit_mode=%u\n",
                             prc, (unsigned long long)rx, (unsigned long long)rw,
                             (unsigned long long)(psz >> 20), (unsigned)gBBLaunchConfig.cpu_jit_mode);
+                    fflush(stderr);
+                    [self launchResolvedBBGameOnScene:ws];
+                    return;
+                }
+
+                const BOOL forceStatic = envForceStatic || (profilePureStatic && !envForceJit);
+                if (forceStatic) {
+                    setenv("BB_JIT_FALLBACK_REASON", "manual", 1);
+                    if (gBBLatchStaticCpuFn) gBBLatchStaticCpuFn();
+                    gBBLaunchConfig.cpu_jit_mode = 0;
+                    fprintf(stderr, "[BOOT_MODE_BB] CPU mode=STATIC (forced/profile CS_DEBUGGED=%d env=%s)\n",
+                            csDebugged ? 1 : 0,
+                            envForceStatic ? "BB_CPU_JIT=0" : (profilePureStatic ? "pure_static" : "profile"));
                     fflush(stderr);
                     [self launchResolvedBBGameOnScene:ws];
                     return;
@@ -6487,6 +6539,150 @@ static void MCRaiseNofileLimit(void) {
     }
 }
 
+
+/* Atomically install staged Bloodborne runner updates (lib*.dylib.machbox-new).
+ * Updating a signed dylib by overwriting it in place keeps the old XNU vnode
+ * cs_blob and makes dlopen(RTLD_NOW) fail; staging under a new name and rename()
+ * creates a new inode with a valid signature. Called once before the BB dlopen. */
+static void MCMainAtomicInstallRunners(const char *home) {
+    if (!home || !home[0]) return;
+    char dir[PATH_MAX];
+    snprintf(dir, sizeof(dir), "%s/Documents/Runners/Bloodborne", home);
+    DIR *d = opendir(dir);
+    if (!d) return;
+    char logPath[PATH_MAX];
+    snprintf(logPath, sizeof(logPath), "%s/Documents/runner_install.log", home);
+    static const char suffix[] = ".machbox-new";
+    const size_t suffixLen = sizeof(suffix) - 1;
+    struct dirent *ent;
+    while ((ent = readdir(d)) != NULL) {
+        size_t len = strlen(ent->d_name);
+        if (len <= suffixLen || strcmp(ent->d_name + len - suffixLen, suffix) != 0) continue;
+        char target[256];
+        size_t baseLen = len - suffixLen;
+        if (baseLen == 0 || baseLen >= sizeof(target)) continue;
+        memcpy(target, ent->d_name, baseLen);
+        target[baseLen] = '\0';
+        char src[PATH_MAX], dst[PATH_MAX];
+        if (snprintf(src, sizeof(src), "%s/%s", dir, ent->d_name) >= (int)sizeof(src) ||
+            snprintf(dst, sizeof(dst), "%s/%s", dir, target) >= (int)sizeof(dst)) {
+            continue;
+        }
+        chmod(src, 0755);
+        struct stat st;
+        long long bytes = (stat(src, &st) == 0) ? (long long)st.st_size : -1LL;
+        if (rename(src, dst) == 0) {
+            fprintf(stderr, "[BOOT] atomic runner install %s (%lld B)\n", target, bytes);
+            fflush(stderr);
+            machbox_diag_log(MB_DIAG_INFO, "BOOT", "atomic runner install %s (%lld B)", target, bytes);
+            FILE *lf = fopen(logPath, "a");
+            if (lf) {
+                fprintf(lf, "%ld atomic_runner_install %s %lld\n", (long)time(NULL), target, bytes);
+                fclose(lf);
+            }
+        } else {
+            int e = errno;
+            fprintf(stderr, "[BOOT] atomic runner install FAILED %s errno=%d\n", target, e);
+            fflush(stderr);
+            machbox_diag_log(MB_DIAG_ERR, "BOOT", "atomic runner install FAILED %s errno=%d", target, e);
+        }
+    }
+    closedir(d);
+}
+
+/* Redact the per-install container prefix that made the dlopen error dialog hide
+ * the real dyld reason after the repeated long path. */
+static NSString *MCRedactDyldPaths(NSString *s) {
+    if (!s.length) return s ?: @"";
+    static NSRegularExpression *containerRE;
+    static NSRegularExpression *sharedRE;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        containerRE = [NSRegularExpression regularExpressionWithPattern:
+            @"/(?:private/)?var/(?:mobile/)?Containers/(?:Data|Bundle)/Application/[0-9A-Fa-f-]{36}/"
+            options:0 error:nil];
+        sharedRE = [NSRegularExpression regularExpressionWithPattern:
+            @"/(?:private/)?var/containers/Shared/SystemGroup/[0-9A-Fa-f-]{36}/"
+            options:0 error:nil];
+    });
+    NSRange whole = NSMakeRange(0, s.length);
+    NSString *out = containerRE ? [containerRE stringByReplacingMatchesInString:s options:0 range:whole withTemplate:@"<Sandbox>/"] : s;
+    whole = NSMakeRange(0, out.length);
+    if (sharedRE) out = [sharedRE stringByReplacingMatchesInString:out options:0 range:whole withTemplate:@"<Shared>/"];
+    return out;
+}
+
+/* One-shot launch diagnostics: csops flags (CS_DEBUGGED) plus all utun/lo0
+ * interfaces as seen by getifaddrs(). Written to stderr and Documents/jit_diag.log. */
+static void MCJitNetworkDiag(const char *home) {
+    if (!home || !home[0]) return;
+    char logPath[PATH_MAX];
+    snprintf(logPath, sizeof(logPath), "%s/Documents/jit_diag.log", home);
+    struct stat st;
+    if (stat(logPath, &st) == 0 && st.st_size > 512 * 1024) {
+        char prev[PATH_MAX];
+        snprintf(prev, sizeof(prev), "%s.prev", logPath);
+        rename(logPath, prev);
+        unlink(logPath);
+    }
+    FILE *lf = fopen(logPath, "a");
+    int rc = 0, e = 0;
+    uint32_t flags = machbox_csops_flags_diag(&rc, &e);
+    BOOL enabled = machbox_is_jit_enabled();
+    if (lf) {
+        fprintf(lf, "\n=== jit_diag %ld pid=%d ===\n", (long)time(NULL), (int)getpid());
+        fprintf(lf, "csops rc=%d errno=%d flags=0x%08x CS_DEBUGGED=0x%08x present=%d machbox_is_jit_enabled=%d\n",
+                rc, e, flags, (unsigned)(flags & MACHBOX_CS_DEBUGGED),
+                (flags & MACHBOX_CS_DEBUGGED) ? 1 : 0, enabled ? 1 : 0);
+    }
+    fprintf(stderr, "[JITDIAG] pid=%d csops_rc=%d errno=%d flags=0x%08x CS_DEBUGGED=%d jit_enabled=%d\n",
+            (int)getpid(), rc, e, flags, (flags & MACHBOX_CS_DEBUGGED) ? 1 : 0, enabled ? 1 : 0);
+    fflush(stderr);
+    machbox_diag_log(MB_DIAG_INFO, "JITDIAG",
+                     "pid=%d csops_rc=%d errno=%d flags=0x%08x CS_DEBUGGED=%d jit_enabled=%d",
+                     (int)getpid(), rc, e, flags,
+                     (flags & MACHBOX_CS_DEBUGGED) ? 1 : 0, enabled ? 1 : 0);
+    struct ifaddrs *list = NULL;
+    if (getifaddrs(&list) != 0) {
+        if (lf) fprintf(lf, "getifaddrs failed errno=%d\n", errno);
+        fprintf(stderr, "[JITDIAG] getifaddrs failed errno=%d\n", errno);
+    } else {
+        for (struct ifaddrs *cur = list; cur != NULL; cur = cur->ifa_next) {
+            if (!cur->ifa_name) continue;
+            const char *n = cur->ifa_name;
+            BOOL interesting = (strncmp(n, "utun", 4) == 0 || strcmp(n, "lo0") == 0 ||
+                                strncmp(n, "ipsec", 5) == 0 || strncmp(n, "ppp", 3) == 0);
+            if (!interesting) continue;
+            char addr[INET6_ADDRSTRLEN] = "-";
+            int family = cur->ifa_addr ? cur->ifa_addr->sa_family : -1;
+            if (cur->ifa_addr && family == AF_INET) {
+                inet_ntop(AF_INET, &((struct sockaddr_in *)cur->ifa_addr)->sin_addr, addr, sizeof(addr));
+            } else if (cur->ifa_addr && family == AF_INET6) {
+                inet_ntop(AF_INET6, &((struct sockaddr_in6 *)cur->ifa_addr)->sin6_addr, addr, sizeof(addr));
+            }
+            if (lf) {
+                fprintf(lf, "if name=%s flags=0x%08x family=%d addr=%s\n",
+                        n, (unsigned)cur->ifa_flags, family, addr);
+            }
+            fprintf(stderr, "[JITDIAG] if name=%s flags=0x%08x family=%d addr=%s\n",
+                    n, (unsigned)cur->ifa_flags, family, addr);
+        }
+        freeifaddrs(list);
+    }
+    @autoreleasepool {
+        NSString *utunIf = nil;
+        BOOL hasUtun = MCBuiltinJITHasActiveLoopbackUtun(&utunIf);
+        if (lf) {
+            fprintf(lf, "utun_active=%d picked=%s\n", hasUtun ? 1 : 0,
+                    utunIf.length ? utunIf.UTF8String : "(none)");
+        }
+        fprintf(stderr, "[JITDIAG] utun_active=%d picked=%s\n",
+                hasUtun ? 1 : 0, utunIf.length ? utunIf.UTF8String : "(none)");
+        fflush(stderr);
+    }
+    if (lf) fclose(lf);
+}
+
 int main(int argc, char *argv[]) {
     // LINE 1 PURE POSIX BOOT DISPATCHER (Zero Foundation / ObjC / heap allocation before ticket unlink)
     gHostArgc = argc;
@@ -6561,6 +6757,8 @@ int main(int argc, char *argv[]) {
         }
     }
 
+    MCMainAtomicInstallRunners(home);
+
     if (gBootMode == BOOT_MODE_BB) {
         // Apply working-set / PoolPiece env policy strictly on single-threaded main() ONLY for BOOT_MODE_BB
         // before creating BB_GPU_USER_DIR, @autoreleasepool, or dlopen(libBloodborneEngine.dylib).
@@ -6596,11 +6794,26 @@ int main(int argc, char *argv[]) {
             gBBEngineHandle = dlopen(enginePath, RTLD_NOW | RTLD_LOCAL);
             if (!gBBEngineHandle) {
                 const char *de = dlerror();
-                snprintf(gBBEarlyBootErr, sizeof(gBBEarlyBootErr),
-                         "dlopen libBloodborneEngine.dylib failed: %s", de ? de : "unknown");
-                fprintf(stderr, "[BOOT_MODE_BB] ERROR: %s\n", gBBEarlyBootErr);
-                fflush(stderr);
-                machbox_diag_log(MB_DIAG_ERR, "BB", "%s", gBBEarlyBootErr);
+                @autoreleasepool {
+                    NSString *rawErr = de ? [NSString stringWithUTF8String:de] : nil;
+                    if (!rawErr) {
+                        rawErr = de ? [[NSString alloc] initWithBytes:de
+                                                               length:strlen(de)
+                                                             encoding:NSISOLatin1StringEncoding]
+                                    : @"unknown";
+                    }
+                    NSString *cleanErr = MCRedactDyldPaths(rawErr);
+                    snprintf(gBBEarlyBootErr, sizeof(gBBEarlyBootErr),
+                             "dlopen libBloodborneEngine.dylib failed: %s", cleanErr.UTF8String);
+                    fprintf(stderr, "[BOOT_MODE_BB] full dlerror: %s\n", de ? de : "(null)");
+                    fprintf(stderr, "[BOOT_MODE_BB] ERROR: %s\n", gBBEarlyBootErr);
+                    fflush(stderr);
+                    machbox_diag_log(MB_DIAG_ERR, "BB", "%s", gBBEarlyBootErr);
+                    NSString *dlErrFile = [NSString stringWithFormat:@"%s/Library/Caches/bb_dlopen_error.txt", home];
+                    NSString *dlErrReport = [NSString stringWithFormat:
+                        @"raw_dlerror:\n%@\n\nreadable_dlerror:\n%@\n", rawErr, cleanErr];
+                    [dlErrReport writeToFile:dlErrFile atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                }
                 MCRecordBlackboxWithTicket(home, MB_STAGE_01_TICKET_CONSUMED, &gBootTicket, 0, 0, false, gBBEarlyBootErr);
                 gBootMode = BOOT_MODE_LAUNCHER;
             } else {
@@ -6688,6 +6901,8 @@ int main(int argc, char *argv[]) {
             }
         }
     }
+
+    MCJitNetworkDiag(home);
 
     @autoreleasepool {
         NSLog(@"MC machbox-core v%s boot_mode=%d", machbox_core_version(), (int)gBootMode);

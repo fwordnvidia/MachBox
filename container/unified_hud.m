@@ -2303,14 +2303,16 @@ static UIButton *MCBBHudActionButton(NSString *title, UIColor *bg) {
     float temp = (rc5 == 0) ? t5.die_temp_c : tel.die_temp_c;
     uint32_t hdrActive = (rc5 == 0) ? t5.hdr_mode_active : tel.hdr_mode_active;
     NSString *tempStr = (temp > 0.1f) ? [NSString stringWithFormat:@"%.0f°C", temp] : @"Nominal";
+    /* Report the runtime CPU/JIT mode, not the saved next-boot preset. A manual
+     * CS_DEBUGGED launch can enter HYBRID JIT even when the preset says Pure Static. */
+    NSString *cpuModeStr = jitActive
+        ? [NSString stringWithFormat:MCLoc(@"⚡ HYBRID JIT (%u 块)", @"⚡ HYBRID JIT (%u blocks)"), jitBlocks]
+        : MCLoc(@"🛡 PURE STATIC", @"🛡 PURE STATIC");
     NSString *status = [NSString stringWithFormat:
-        MCLoc(@"FPS %.1f · JIT %@ · 温度 %@ · HDR %@ · 本局 %@",
-              @"FPS %.1f · JIT %@ · Temp %@ · HDR %@ · Session %@"),
-        fps,
-        jitActive ? [NSString stringWithFormat:@"ACTIVE (%u 块)", jitBlocks] : @"STATIC",
-        tempStr,
-        (hdrActive > 0u) ? @"ON" : @"SDR",
-        BBMachBoxCpuModeShortTitle(self.bbActiveProfile.cpu_mode)];
+        MCLoc(@"FPS %.1f · %@ · 温度 %@ · HDR %@",
+              @"FPS %.1f · %@ · Temp %@ · HDR %@"),
+        fps, cpuModeStr, tempStr,
+        (hdrActive > 0u) ? @"ON" : @"SDR"];
     if (![self.bbStatusLabel.text isEqualToString:status]) self.bbStatusLabel.text = status;
 }
 
@@ -4115,6 +4117,7 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
 @property (nonatomic, strong, nullable) MCBloodborneHUDContext *pendingBBContext;
 - (void)scheduleSelfTestForVC:(MCUnifiedHUDViewController *)vc;
 - (void)scheduleUITestForVC:(MCUnifiedHUDViewController *)vc;
+- (void)scheduleAutoConfirmForVC:(MCUnifiedHUDViewController *)vc;
 @end
 
 @implementation MCUnifiedHUDController
@@ -4403,6 +4406,59 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
     });
 }
 
+/* Test-only unattended confirmation: drives the real host -> gamepad-bus -> engine
+ * external-pad path at MC_AUTO_CONFIRM_DELAYS seconds after HUD attach. The gamepad
+ * bus is the same path the physical / on-screen virtual pad uses. */
+- (void)scheduleAutoConfirmForVC:(MCUnifiedHUDViewController *)vc {
+    const char *env = getenv("MC_AUTO_CONFIRM_PAD");
+    if (!env || env[0] != '1') return;
+    NSMutableArray<NSNumber *> *delays = [NSMutableArray array];
+    const char *d = getenv("MC_AUTO_CONFIRM_DELAYS");
+    if (d && d[0]) {
+        for (NSString *item in [[NSString stringWithUTF8String:d] componentsSeparatedByString:@","]) {
+            double v = item.doubleValue;
+            if (v >= 0.0 && v < 3600.0) [delays addObject:@(v)];
+        }
+    }
+    if (!delays.count) {
+        [delays addObject:@(35.0)];
+        [delays addObject:@(40.0)];
+    }
+    uint32_t buttons = 0x1000u; /* XInput A / PS4 Cross */
+    const char *be = getenv("MC_AUTO_CONFIRM_BUTTONS");
+    if (be && be[0]) buttons = (uint32_t)strtoul(be, NULL, 0);
+    double holdMs = 180.0;
+    const char *he = getenv("MC_AUTO_CONFIRM_HOLD_MS");
+    if (he && he[0]) {
+        double v = atof(he);
+        if (v > 0.0 && v < 2000.0) holdMs = v;
+    }
+    __weak typeof(vc) weakVC = vc;
+    for (NSNumber *num in delays) {
+        double delay = num.doubleValue;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            MCUnifiedHUDViewController *strongVC = weakVC;
+            if (!strongVC) return;
+            MachBoxGamepadState st;
+            memset(&st, 0, sizeof(st));
+            st.buttons = (uint16_t)buttons;
+            st.connected = 1;
+            [[MCGamepadBus shared] setVirtualPadState:st connected:YES];
+            fprintf(stderr, "[MC_AUTO_CONFIRM] press buttons=0x%x at=%.2fs hud_expanded=%d\n",
+                    buttons, delay, strongVC.expanded ? 1 : 0);
+            fflush(stderr);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(holdMs * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                MachBoxGamepadState neutral;
+                memset(&neutral, 0, sizeof(neutral));
+                neutral.connected = 1;
+                [[MCGamepadBus shared] setVirtualPadState:neutral connected:YES];
+                fprintf(stderr, "[MC_AUTO_CONFIRM] release at=%.2fs\n", delay);
+                fflush(stderr);
+            });
+        });
+    }
+}
+
 - (void)attachToWindowScene:(UIWindowScene *)scene
                  engineKind:(MachBoxEngineKind)engineKind
                      gameId:(NSString *)gameId
@@ -4473,6 +4529,7 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
         [self startComboMonitor];
         [self scheduleSelfTestForVC:vc];
         [self scheduleUITestForVC:vc];
+        [self scheduleAutoConfirmForVC:vc];
     };
     if ([NSThread isMainThread]) {
         attachBlock();

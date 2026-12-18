@@ -17,6 +17,9 @@ extern "C" {
 /// Queries XNU code-signing status flags (`csops(getpid(), CS_OPS_STATUS, ...)`) via `dlsym`.
 uint32_t machbox_csops_flags(void);
 
+/// Same query retaining the raw csops return code and errno for launch diagnostics.
+uint32_t machbox_csops_flags_diag(int *out_rc, int *out_errno);
+
 /// Returns `true` iff `CS_DEBUGGED` (`0x10000000`) is set on the current process.
 bool machbox_is_jit_enabled(void);
 

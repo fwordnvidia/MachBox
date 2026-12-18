@@ -2,13 +2,16 @@
 """CP3 tests: offline Win64 steamclient bridge + surviving-parent boot exe.
 
 Builds the PE artifacts with mingw-w64 and verifies:
-  * both artifacts are PE32+ x86-64,
+  * all artifacts are PE32+ x86-64,
   * steamclient64.dll exports the flat Steam_* / CreateInterface entry points and
     the implemented interface helpers,
   * GetSteamID writes through the Win64 hidden return pointer (RDX) and returns it,
   * RemoteStorage is mapped to the prefix save directory via real Win32 file I/O,
-  * machbox_steam_boot.exe impersonates the Steam registry + launcher contract,
-  * the host Materializes the bridge into MacContainer.app and the prefix.
+  * steam_api64.dll is a same-process identity proxy forwarding every stock export
+    to steam_api64_orig.dll and writing the live current PID to HKCU ActiveProcess,
+  * machbox_steam_boot.exe remains a buildable diagnostic fallback (not the iOS path),
+  * the host installs the proxy atomically in the game folder and materializes the
+    bridge into MacContainer.app.
 
 The Win64 C++ self-test harness runs under Wine only when
 MACHBOX_RUN_WINE_TEST=1 (it was built but could not execute on this host).
@@ -59,6 +62,7 @@ class SteamClientOfflineBridgeTests(unittest.TestCase):
         )
         cls.dll = cls.out / "steamclient64.dll"
         cls.boot = cls.out / "machbox_steam_boot.exe"
+        cls.proxy = cls.out / "steam_api64.dll"
         cls.harness = cls.out / "test_steamapi_harness.exe"
 
     @classmethod
@@ -67,7 +71,7 @@ class SteamClientOfflineBridgeTests(unittest.TestCase):
 
     def test_build_outputs_pe32_plus_x86_64(self) -> None:
         self.assertEqual(self.build.returncode, 0, self.build.stderr[-2000:])
-        for p in (self.dll, self.boot, self.harness):
+        for p in (self.dll, self.proxy, self.boot, self.harness):
             self.assertTrue(p.is_file(), p)
             machine, magic = _pe(p)
             self.assertEqual(machine, 0x8664, p)  # IMAGE_FILE_MACHINE_AMD64
@@ -146,20 +150,77 @@ class SteamClientOfflineBridgeTests(unittest.TestCase):
         self.assertIn("append_playerlog_tail", text)
         self.assertIn("GetExitCodeProcess", text)
 
-    def test_host_materializes_bridge_and_boots_it(self) -> None:
+    def test_proxy_forwards_full_stock_export_table(self) -> None:
+        objdump = OBJDUMP if Path(OBJDUMP).exists() else shutil.which("llvm-objdump")
+        self.assertTrue(objdump)
+        out = subprocess.run([objdump, "-p", str(self.proxy)], capture_output=True, text=True).stdout
+        self.assertIn("Export Table:", out)
+        for name in ("SteamAPI_Init", "SteamAPI_RunCallbacks", "SteamAPI_GetHSteamPipe",
+                     "SteamAPI_ISteamUser_GetSteamID",
+                     "SteamAPI_ISteamApps_GetCurrentGameLanguage",
+                     "SteamAPI_ISteamRemoteStorage_FileWrite"):
+            self.assertIn(name, out)
+        self.assertIn("forwarded to steam_api64_orig.", out)
+        self.assertIn(b"MACHBOX_STEAM_API_PROXY", self.proxy.read_bytes())
+
+    def test_proxy_same_process_identity_contract(self) -> None:
+        text = (SRC / "steam_api64_proxy.c").read_text()
+        self.assertIn("GetCurrentProcessId()", text)
+        self.assertIn("Software\\\\Valve\\\\Steam\\\\ActiveProcess", text)
+        self.assertIn('"pid"', text)
+        self.assertIn('"SteamClientDll64"', text)
+        self.assertIn('"ActiveUser"', text)
+        self.assertIn('"RunningAppID"', text)
+        self.assertIn('"SteamPath"', text)
+        self.assertIn('"Installed"', text)
+        self.assertIn('"Running"', text)
+        self.assertIn('SetEnvironmentVariableA("SteamAppId", g_appid)', text)
+        self.assertIn("steam_api64_orig.dll", text)
+        self.assertIn("steamclient64.dll", text)
+        self.assertIn("MachBoxSteamSaves", text)
+
+    def test_proxy_override_restart_and_original_search_dir(self) -> None:
+        text = (SRC / "steam_api64_proxy.c").read_text()
+        self.assertIn("unsigned char SteamAPI_RestartAppIfNecessary(unsigned int appid)", text)
+        self.assertIn("SetDllDirectoryW", text)
+        self.assertIn("wcsrchr", text)
+        self.assertIn("steam_api64_orig.dll", text)
+        def_text = (SRC / "steam_api64_proxy.def").read_text()
+        self.assertIn("    SteamAPI_RestartAppIfNecessary\n", def_text)
+        self.assertNotIn("SteamAPI_RestartAppIfNecessary=", def_text)
+        objdump = OBJDUMP if Path(OBJDUMP).exists() else shutil.which("llvm-objdump")
+        self.assertTrue(objdump)
+        out = subprocess.run([objdump, "-p", str(self.proxy)], capture_output=True, text=True).stdout
+        restart_lines = [ln for ln in out.splitlines() if "SteamAPI_RestartAppIfNecessary" in ln]
+        self.assertTrue(restart_lines)
+        self.assertNotIn("forwarded to", restart_lines[0])
+
+    def test_host_plugin_c_format_has_no_objc_percent_at(self) -> None:
+        plugin = (ROOT / "container" / "madeira_full_plugin.mm").read_text()
+        self.assertIn('fprintf(stderr, "[steam-bridge] same-process proxy appid=%s client=%d proxies=%lu game=%s\\n"', plugin)
+        self.assertNotIn('fprintf(stderr, "[steam-bridge] same-process proxy appid=%@', plugin)
+
+    def test_host_materializes_same_process_proxy_not_boot_exe(self) -> None:
         plugin = (ROOT / "container" / "madeira_full_plugin.mm").read_text()
         self.assertIn('NSString *bridgeSrcDir = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"steam_bridge"];', plugin)
-        self.assertIn('setenv("MADEIRA_EXE", "C:\\\\Program Files (x86)\\\\Steam\\\\machbox_steam_boot.exe", 1);', plugin)
-        self.assertIn('setenv("MACHBOX_STEAM_GAME_EXE", winExePath.UTF8String, 1);', plugin)
+        self.assertIn('NSString *bridgeProxySrc = [bridgeSrcDir stringByAppendingPathComponent:@"steam_api64.dll"];', plugin)
+        self.assertIn("MCMadeiraAtomicReplaceFile", plugin)
+        self.assertIn("MCMadeiraFileContainsMarker", plugin)
+        self.assertIn("MCMadeiraCollectSteamApiDlls", plugin)
+        self.assertIn("MACHBOX_STEAM_API_PROXY", plugin)
         self.assertIn('setenv("MACHBOX_STEAM_APPID", resolvedAppId.UTF8String, 1);', plugin)
+        self.assertIn('setenv("MACHBOX_STEAM_GAME_DIR", winExeDir.UTF8String, 1);', plugin)
         self.assertIn('setenv("MACHBOX_STEAM_SAVE_ROOT", saveWin.UTF8String, 1);', plugin)
+        # The old double-EXE override must be gone: the game exe itself stays primary.
+        self.assertNotIn('MACHBOX_STEAM_GAME_EXE', plugin)
+        self.assertNotIn('machbox_steam_boot.exe\", 1);', plugin)
         self.assertIn("MACHBOX_STEAM_BRIDGE_DISABLE", plugin)
         self.assertIn("machbox_steam_bypass", plugin)
-        self.assertIn("machbox_steam_boot.log", plugin)
+        self.assertIn("steam_bridge_host.log", plugin)
         bc = (ROOT / "tools" / "build_container.py").read_text()
         self.assertIn('"steam_bridge"', bc)
         self.assertIn('"steamclient64.dll"', bc)
-        self.assertIn('"machbox_steam_boot.exe"', bc)
+        self.assertIn('"steam_api64.dll"', bc)
         self.assertIn("build_steam_bridge.py", bc)
 
     def test_wine_harness_optional(self) -> None:

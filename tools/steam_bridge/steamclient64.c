@@ -756,6 +756,12 @@ MB_GETTER(mb_client_GetISteamApps, IDX_ISteamClient_GetISteamApps, ISteamApps)
 MB_GETTER(mb_client_GetISteamNetworking, IDX_ISteamClient_GetISteamNetworking, ISteamNetworking)
 MB_GETTER(mb_client_GetISteamRemoteStorage, IDX_ISteamClient_GetISteamRemoteStorage, ISteamRemoteStorage)
 MB_GETTER(mb_client_GetISteamScreenshots, IDX_ISteamClient_GetISteamScreenshots, ISteamScreenshots)
+/* ISteamGameSearch is not in the generated 1.53a header set; CSteamAPIContext.Init()
+ * still requires a non-null pointer. Return a safe embedded interface. */
+MB_EXPORT void *mb_client_GetISteamGameSearch(void *self, uint32_t user, uint32_t pipe) {
+    (void)self; (void)user; (void)pipe;
+    return &g_iface_ISteamGameServer;
+}
 MB_GETTER(mb_client_GetISteamHTTP, IDX_ISteamClient_GetISteamHTTP, ISteamHTTP)
 MB_GETTER(mb_client_GetISteamController, IDX_ISteamClient_GetISteamController, ISteamController)
 MB_GETTER(mb_client_GetISteamUGC, IDX_ISteamClient_GetISteamUGC, ISteamUGC)
@@ -793,6 +799,7 @@ static void apply_overrides(void) {
         Vtbl_ISteamClient[IDX_ISteamClient_GetISteamNetworking] = (void *)mb_client_GetISteamNetworking;
         Vtbl_ISteamClient[IDX_ISteamClient_GetISteamRemoteStorage] = (void *)mb_client_GetISteamRemoteStorage;
         Vtbl_ISteamClient[IDX_ISteamClient_GetISteamScreenshots] = (void *)mb_client_GetISteamScreenshots;
+        Vtbl_ISteamClient[IDX_ISteamClient_GetISteamGameSearch] = (void *)mb_client_GetISteamGameSearch;
         Vtbl_ISteamClient[IDX_ISteamClient_GetISteamHTTP] = (void *)mb_client_GetISteamHTTP;
         Vtbl_ISteamClient[IDX_ISteamClient_GetISteamController] = (void *)mb_client_GetISteamController;
         Vtbl_ISteamClient[IDX_ISteamClient_GetISteamUGC] = (void *)mb_client_GetISteamUGC;

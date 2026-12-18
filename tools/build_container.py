@@ -376,10 +376,12 @@ def main():
             if fn.endswith(".dylib"):
                 shutil.copy2(os.path.join(opt_fna_dir, fn), os.path.join(fw_dir, fn))
 
-    # CP3: bundle the Win64 offline Steamworks bridge (steamclient64.dll +
-    # machbox_steam_boot.exe) so BOOT_MODE_X86 can deploy it into the prefix.
+    # CP3: bundle the Win64 offline Steamworks bridge so BOOT_MODE_X86 can
+    # atomically install the same-process steam_api64 identity proxy and its
+    # offline steamclient64.dll into the prefix (machbox_steam_boot.exe remains
+    # as a diagnostic fallback artifact only).
     bridge_root = os.path.join(ROOT, "build", "steam_bridge")
-    bridge_files = ("steamclient64.dll", "machbox_steam_boot.exe")
+    bridge_files = ("steamclient64.dll", "steam_api64.dll", "machbox_steam_boot.exe")
     bridge_missing = [f for f in bridge_files if not os.path.isfile(os.path.join(bridge_root, f))]
     if bridge_missing:
         have_mingw = (

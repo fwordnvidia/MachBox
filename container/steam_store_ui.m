@@ -79,6 +79,7 @@
 @property (nonatomic, strong) UIRefreshControl *ownedRefreshControl;
 @property (nonatomic) BOOL ownedSyncInFlight;
 @property (nonatomic) BOOL libraryDirty;
+@property (nonatomic) BOOL autoInstallPlanRequested;
 
 // Plan & Progress card
 @property (nonatomic, strong) MCGlassSurfaceView *planCard;
@@ -98,6 +99,7 @@
                      downloaded:(uint64_t)downloaded
                           total:(uint64_t)total
                       speedMBps:(double)speedMBps;
+- (void)autoInstallWaitForSession:(NSInteger)attempts;
 
 @end
 
@@ -407,6 +409,9 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
 
     [self buildUI];
     [self tryAutoRestoreSession];
+    if (getenv("MC_STEAM_AUTO_INSTALL_APPID")) {
+        [self autoInstallWaitForSession:0];
+    }
 
     NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
     [nc addObserver:self selector:@selector(onAppDidEnterBackgroundForQr:) name:UIApplicationDidEnterBackgroundNotification object:nil];
@@ -1936,8 +1941,35 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
                       @"AppID: %u · Engine: %@ · Target OS: %@\nDownload: %.1f MB · Disk: %.1f MB · Free: %.1f GB%@%@"),
                 appId, engine, selOS, dlMB, diskMB, freeGB, spaceWarn, extraReason];
             ss.actionInstallBtn.enabled = allowDownload;
+            const char *autoEnv = getenv("MC_STEAM_AUTO_INSTALL_APPID");
+            if (autoEnv && autoEnv[0] && (uint32_t)strtoul(autoEnv, NULL, 10) == appId && allowDownload) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    if (ss.viewDismissed || ss.isDownloading) return;
+                    if (ss.pendingPlan && [ss.pendingPlan[@"app_id"] unsignedIntegerValue] == appId) {
+                        [ss startDownloadTapped];
+                    }
+                });
+            }
         });
     });
+}
+
+- (void)autoInstallWaitForSession:(NSInteger)attempts {
+    const char *env = getenv("MC_STEAM_AUTO_INSTALL_APPID");
+    if (!env || !env[0] || self.viewDismissed) return;
+    uint32_t appId = (uint32_t)strtoul(env, NULL, 10);
+    if (!appId) return;
+    if (!self.activeSession) {
+        if (attempts < 45) {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [self autoInstallWaitForSession:attempts + 1];
+            });
+        }
+        return;
+    }
+    if (self.autoInstallPlanRequested) return;
+    self.autoInstallPlanRequested = YES;
+    [self runPreFlightPlanForAppId:appId fallbackTitle:MCLoc(@"恢复游戏库", @"Restore Library")];
 }
 
 #pragma mark - Background Keepalive (Layer 1 BG Task + Layer 2 Silent Audio)
