@@ -199,6 +199,25 @@ class BloodborneUIWorkstream2Tests(unittest.TestCase):
         self.assertIn("constraintLessThanOrEqualToAnchor:backdrop.heightAnchor multiplier:0.94", panel)
         self.assertIn("UILayoutPriorityDefaultHigh", panel)
 
+    def test_hud_menu_releases_virtual_pad_touches(self) -> None:
+        # Opening the HUD must release the engine's on-screen pad, otherwise a touch cancelled
+        # by the overlay window can leave a virtual right stick held in the game.
+        opening = slice_between(self.hud, "- (void)openPanel {", "- (void)closePanel {")
+        closing = slice_between(self.hud, "- (void)closePanel {", "- (void)selectPreset:")
+        self.assertIn("[self sendEngineActionAsync:2]", opening)
+        self.assertIn("sendEngineActionAsync:(self.editedProfile.touch_controls ? 3 : 2)", closing)
+        self.assertIn("- (void)sendEngineActionAsync:(int)action", self.hud)
+        self.assertIn("dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0)", self.hud)
+        self.assertIn("BB_MACHBOX_ACTION_TOUCH_HIDE", self.bridge_h)
+
+    def test_controller_axis_has_ps4_neutral_deadzone(self) -> None:
+        fn = slice_between(self.main, "static uint8_t MCBBAxisToOrbis(", "static void MCBBForwardGamepadToEngine(")
+        self.assertIn("const double dead = 0.08;", fn)
+        self.assertIn("if (fabs(norm) < dead)", fn)
+        self.assertIn("128.0 + norm * 127.0", fn)
+        self.assertIn("ext.left_x = 128u;", self.main)
+        self.assertIn("ext.right_x = 128u;", self.main)
+
     def test_control_center_refreshes_existing_shared_controls(self) -> None:
         # Existing shared tabs/controls must stay in place.
         self.assertIn("MCLoc(@\"画质帧率\"", self.ui)

@@ -19,6 +19,12 @@ static inline float mc_haptics_clamp01(float v) {
     return (v >= 1.0f) ? 1.0f : v;
 }
 
+static inline bool mc_haptics_should_use_device_fallback(bool externalHapticActive,
+                                                        bool hasExternalController,
+                                                        bool deviceSupportsHaptics) {
+    return !externalHapticActive && hasExternalController && deviceSupportsHaptics;
+}
+
 static inline int mc_haptics_quantize_tier(float intensity) {
     float c = mc_haptics_clamp01(intensity);
     if (c <= 0.365f) return 0;

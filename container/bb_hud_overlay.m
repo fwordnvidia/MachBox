@@ -1451,6 +1451,10 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
 }
 
 - (void)openPanel {
+    /* Opening the MachBox HUD takes touches away from the engine's on-screen pad for the duration
+       of the menu. Releasing its fingers here prevents a virtual right stick from staying held
+       after a touch sequence is cancelled by the overlay window. */
+    [self sendEngineActionAsync:2]; /* BB_MACHBOX_ACTION_TOUCH_HIDE */
     /* Opening the menu always brings the capsule back; it can never strand the user with no HUD. */
     if (self.capsuleView.hidden) [self restoreCapsule];
     self.panelBackdrop.hidden = NO;
@@ -1465,6 +1469,20 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
 - (void)closePanel {
     self.panelBackdrop.hidden = YES;
     self.overlayWindow.panelExpanded = NO;
+    /* Restore the user's on-screen pad choice. AUTO would also work, but SHOW/HIDE keeps the
+       runtime override in sync with the profile even when BB_TOUCH_CONTROLS was inherited. */
+    [self sendEngineActionAsync:(self.editedProfile.touch_controls ? 3 : 2)];
+}
+
+/* Engine touch actions take the same locks as the game's SDL event thread.  Fire them off the
+   UIKit main thread so opening the MachBox HUD can never stall the menu animation or the
+   telemetry timers while the engine releases held virtual-pad fingers. */
+- (void)sendEngineActionAsync:(int)action {
+    bb_machbox_send_action_fn fn = self.sendActionFn;
+    if (!fn) return;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        fn(action);
+    });
 }
 
 - (void)selectPreset:(UIButton *)sender {

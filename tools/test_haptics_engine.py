@@ -21,6 +21,7 @@ C_HARNESS = r"""
 #include <math.h>
 #include <stdint.h>
 #include "HapticsCore.h"
+#include "controller_haptics_core.h"
 
 int test_dual_motor_layering_and_expiry(void) {
     ShimDualMotorState s;
@@ -94,6 +95,14 @@ int test_fingerprint_rules_and_cooldown(void) {
     return 0;
 }
 
+int test_device_taptic_fallback_decision(void) {
+    if (!mc_haptics_should_use_device_fallback(false, true, true)) return -40;
+    if (mc_haptics_should_use_device_fallback(true, true, true)) return -41;
+    if (mc_haptics_should_use_device_fallback(false, false, true)) return -42;
+    if (mc_haptics_should_use_device_fallback(false, true, false)) return -43;
+    return 0;
+}
+
 int test_audio_transient_snr_gate(void) {
     float l[480], r[480];
     ShimAudioTransientGate g;
@@ -160,13 +169,14 @@ class HapticsEngineTests(unittest.TestCase):
         with open(c_path, "w", encoding="utf-8") as f:
             f.write(C_HARNESS)
         subprocess.run(
-            ["clang", "-std=c99", "-O2", "-Wall", "-Werror", "-shared", "-I", SHIM_OVERRIDES, c_path, "-o", so_path],
+            ["clang", "-std=c99", "-O2", "-Wall", "-Werror", "-shared", "-I", SHIM_OVERRIDES, "-I", os.path.join(ROOT, "container"), c_path, "-o", so_path],
             check=True,
         )
         cls.lib = ctypes.CDLL(so_path)
         cls.lib.test_dual_motor_layering_and_expiry.restype = ctypes.c_int
         cls.lib.test_fingerprint_rules_and_cooldown.restype = ctypes.c_int
         cls.lib.test_audio_transient_snr_gate.restype = ctypes.c_int
+        cls.lib.test_device_taptic_fallback_decision.restype = ctypes.c_int
 
     @classmethod
     def tearDownClass(cls):
@@ -183,6 +193,15 @@ class HapticsEngineTests(unittest.TestCase):
     def test_audio_transient_snr_gate(self):
         rc = self.lib.test_audio_transient_snr_gate()
         self.assertEqual(rc, 0, f"audio transient gate failed rc={rc}")
+
+
+    def test_device_taptic_fallback_decision(self):
+        rc = self.lib.test_device_taptic_fallback_decision()
+        self.assertEqual(rc, 0, f"device Taptic fallback decision failed rc={rc}")
+        src = open(os.path.join(ROOT, "container", "controller_haptics.m"), encoding="utf-8").read()
+        self.assertIn("mc_haptics_should_use_device_fallback", src)
+        self.assertIn("回退机身 Taptic Engine", src)
+        self.assertIn("externalEngineMissing", src)
 
 
 if __name__ == "__main__":

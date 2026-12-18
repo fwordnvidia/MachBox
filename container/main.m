@@ -95,6 +95,14 @@ static bb_machbox_submit_text_prompt_fn gBBSubmitTextPromptFn = NULL;
 static uint8_t MCBBAxisToOrbis(int16_t v, BOOL invertY) {
     double norm = (double)v / 32768.0;
     if (invertY) norm = -norm;
+    /* Console-grade radial deadzone: a resting or slightly drifting stick must stay at the
+       PS4 neutral value 128. Rescale the remaining travel so full deflection still reaches 255/0. */
+    const double dead = 0.08;
+    if (fabs(norm) < dead) {
+        norm = 0.0;
+    } else {
+        norm = copysign((fabs(norm) - dead) / (1.0 - dead), norm);
+    }
     long r = lround(128.0 + norm * 127.0);
     if (r < 0) r = 0;
     if (r > 255) r = 255;

@@ -742,6 +742,24 @@ static void mc_gamepad_bus_madeira_rumble_cb(int32_t slot, uint16_t left, uint16
         if (pads.count > 0) {
             [self sampleGCController:pads[0] into:&p0];
             if (p0.connected) anyPhys = YES;
+            static CFAbsoluteTime lastRawLog = 0;
+            CFAbsoluteTime rawNow = CFAbsoluteTimeGetCurrent();
+            const char *rawDebug = getenv("MC_GAMEPAD_DEBUG");
+            if (rawDebug && rawDebug[0] == '1' && rawNow - lastRawLog >= 1.0) {
+                lastRawLog = rawNow;
+                GCController *dbc = pads[0];
+                GCExtendedGamepad *dbg = dbc.extendedGamepad;
+                fprintf(stderr, "[MC_GAMEPAD_RAW] vendor='%s' category='%s' ext=%d lx=%.3f ly=%.3f rx=%.3f ry=%.3f state_l=(%d,%d) state_r=(%d,%d)\n",
+                        (dbc.vendorName ?: @"").UTF8String,
+                        (dbc.productCategory ?: @"").UTF8String,
+                        dbg ? 1 : 0,
+                        dbg ? dbg.leftThumbstick.xAxis.value : 0.0f,
+                        dbg ? dbg.leftThumbstick.yAxis.value : 0.0f,
+                        dbg ? dbg.rightThumbstick.xAxis.value : 0.0f,
+                        dbg ? dbg.rightThumbstick.yAxis.value : 0.0f,
+                        (int)p0.lx, (int)p0.ly, (int)p0.rx, (int)p0.ry);
+                fflush(stderr);
+            }
         }
         if (self.ns2Poll && [self ns2Enabled]) {
             MachBoxGamepadState ns2St;

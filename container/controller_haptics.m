@@ -457,6 +457,7 @@ static void mc_haptics_wake_worker(void) {
 
 - (void)refreshTopologyLocked {
     NSArray<GCController *> *controllers = [GCController controllers];
+    GCController *nonHapticController = nil;
 
     // Log discovered controllers and supported localities cleanly
     for (GCController *c in controllers) {
@@ -470,6 +471,9 @@ static void mc_haptics_wake_worker(void) {
                     c.haptics != nil ? 1 : 0,
                     locDesc.UTF8String);
             fflush(stderr);
+        }
+        if (!c.haptics && !nonHapticController && (c.extendedGamepad || c.microGamepad)) {
+            nonHapticController = c;
         }
     }
 
@@ -599,9 +603,39 @@ static void mc_haptics_wake_worker(void) {
         if (ns2Conn && ns2Conn()) {
             nextKind = MCHapticsTopologyNS2BLE;
             nextSummary = MCLoc(@"Switch 2 NS2BLE · 原生双侧 HD 线性", @"Switch 2 NS2BLE · Dual HD Linear");
+        } else if (mc_haptics_should_use_device_fallback(false, controllers.count > 0,
+                                                         CHHapticEngine.capabilitiesForHardware.supportsHaptics)) {
+            nextKind = MCHapticsTopologyTapticOnly;
+            NSString *name = nonHapticController
+                ? (nonHapticController.vendorName.length ? nonHapticController.vendorName
+                                                         : (nonHapticController.productCategory ?: @"外接手柄"))
+                : @"外接手柄";
+            nextSummary = [NSString stringWithFormat:MCLoc(@"%@ · 回退机身 Taptic Engine", @"%@ · Fallback to device Taptic Engine"), name];
         } else if (CHHapticEngine.capabilitiesForHardware.supportsHaptics) {
             nextKind = MCHapticsTopologyTapticOnly;
             nextSummary = MCLoc(@"iPhone Taptic Engine (机身线性马达)", @"iPhone Taptic Engine");
+        } else {
+            nextKind = MCHapticsTopologyNone;
+            nextSummary = MCLoc(@"无可用震动马达（可连接双子星/外接手柄）", @"No Haptic Actuator (Connect Controller)");
+        }
+    }
+
+    // A controller can advertise haptics yet fail to create an engine (or only produce nil engines).
+    // Never leave the selected external topology silent when the device itself has a Taptic Engine.
+    const BOOL externalEngineMissing =
+        (nextKind == MCHapticsTopologyJoyConDual ||
+         nextKind == MCHapticsTopologyDualHandles ||
+         nextKind == MCHapticsTopologyExternalSingle) &&
+        self.leftEngine == nil && self.rightEngine == nil;
+    if (externalEngineMissing) {
+        GCController *failed = self.leftController ?: nonHapticController;
+        NSString *name = failed
+            ? (failed.vendorName.length ? failed.vendorName : (failed.productCategory ?: @"外接手柄"))
+            : @"外接手柄";
+        [self teardownExternalEnginesLocked];
+        if (CHHapticEngine.capabilitiesForHardware.supportsHaptics) {
+            nextKind = MCHapticsTopologyTapticOnly;
+            nextSummary = [NSString stringWithFormat:MCLoc(@"%@ · 回退机身 Taptic Engine", @"%@ · Fallback to device Taptic Engine"), name];
         } else {
             nextKind = MCHapticsTopologyNone;
             nextSummary = MCLoc(@"无可用震动马达（可连接双子星/外接手柄）", @"No Haptic Actuator (Connect Controller)");
