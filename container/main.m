@@ -6185,6 +6185,9 @@ static void MCSimDiagLatchStatic(void) {
 }
 
 - (void)sceneDidBecomeActive:(UIScene *)scene {
+    if ([scene isKindOfClass:UIWindowScene.class]) {
+        MCPinMainSceneToFullLandscape((UIWindowScene *)scene);
+    }
     if (getenv("MC_BB_HUD_DEMO") && [scene isKindOfClass:UIWindowScene.class]) {
         static BOOL demoAttached = NO;
         if (!demoAttached) {
@@ -6377,6 +6380,7 @@ static void MCSimDiagLatchStatic(void) {
 didUpdateCoordinateSpace:(id<UICoordinateSpace>)previousCoordinateSpace
 interfaceOrientation:(UIInterfaceOrientation)previousInterfaceOrientation
     traitCollection:(UITraitCollection *)previousTraitCollection {
+    MCPinMainSceneToFullLandscape(windowScene);
     if (gBootMode == BOOT_MODE_BB) return;
     (void)windowScene; (void)previousCoordinateSpace;
     (void)previousInterfaceOrientation; (void)previousTraitCollection;
