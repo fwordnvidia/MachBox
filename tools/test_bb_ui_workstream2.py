@@ -190,6 +190,15 @@ class BloodborneUIWorkstream2Tests(unittest.TestCase):
         self.assertIn("[BB_HUD_UI_TEST] auto-open native Bloodborne menu", self.hud)
         self.assertIn("[weakSelf openMenu];", self.hud)
 
+    def test_control_panel_has_an_explicit_preferred_height(self) -> None:
+        # A UIScrollView has no intrinsic height: the menu card needs a preferred height,
+        # otherwise Auto Layout collapses it to 0 pt and the opened menu is invisible.
+        panel = slice_between(self.hud, "- (void)buildControlPanel {", "- (void)syncPanelUI")
+        self.assertIn("preferredCardHeight", panel)
+        self.assertIn("constraintEqualToConstant:560.0", panel)
+        self.assertIn("constraintLessThanOrEqualToAnchor:backdrop.heightAnchor multiplier:0.94", panel)
+        self.assertIn("UILayoutPriorityDefaultHigh", panel)
+
     def test_control_center_refreshes_existing_shared_controls(self) -> None:
         # Existing shared tabs/controls must stay in place.
         self.assertIn("MCLoc(@\"画质帧率\"", self.ui)

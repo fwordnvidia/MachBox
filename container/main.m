@@ -6154,6 +6154,53 @@ static void MCSimDiagLatchStatic(void) {
 }
 
 - (void)sceneDidBecomeActive:(UIScene *)scene {
+    if (getenv("MC_BB_HUD_DEMO") && [scene isKindOfClass:UIWindowScene.class]) {
+        static BOOL demoAttached = NO;
+        if (!demoAttached) {
+            demoAttached = YES;
+            UIWindowScene *demoWS = (UIWindowScene *)scene;
+            NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+            NSString *dir = [docs stringByAppendingPathComponent:@"Games/Bloodborne"];
+            [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+            BBMachBoxProfile demoProf;
+            memset(&demoProf, 0, sizeof(demoProf));
+            demoProf.preset = BBProfilePresetBal1080;
+            demoProf.cpu_mode = BBProfileCpuModeAutoJIT;
+            demoProf.aspect_mode = BB_MACHBOX_ASPECT_16_9;
+            demoProf.render_width = 960; demoProf.render_height = 540;
+            demoProf.output_width = 1920; demoProf.output_height = 1080;
+            demoProf.effects_mask = 0x7FFu;
+            demoProf.touch_controls = 1;
+            demoProf.hdr_mode = BB_MACHBOX_HDR_OFF;
+            demoProf.audio_mode = BB_MACHBOX_AUDIO_SPATIAL_7_1;
+            demoProf.haptics_enabled = 1;
+            demoProf.metalfx_fi = 1;
+            demoProf.fps_limit = 30;
+            demoProf.show_fps_bar = 1;
+            BBMachBoxSaveProfile(dir, &demoProf);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [[BBMachBoxHUDController shared] attachToWindowScene:demoWS
+                                                             dataDir:dir
+                                                 highMemoryAvailable:YES
+                                                       activeProfile:&demoProf
+                                                         telemetryFn:NULL
+                                                        setEffectsFn:NULL
+                                                        sendActionFn:NULL
+                                                            setHdrFn:NULL
+                                                      setAudioModeFn:NULL
+                                                         setSwapOxFn:NULL
+                                               audioRouteMaxChannels:2
+                                             audioModeChangedHandler:nil
+                                               hapticsToggledHandler:nil
+                                                      restartHandler:^{}
+                                                         exitHandler:^{}];
+                [[BBMachBoxHUDController shared] configureV5WithTelemetryV5Fn:NULL
+                                                               setMetalFxFiFn:NULL
+                                                                setEffectsV5Fn:NULL
+                                                            submitTextPromptFn:NULL];
+            });
+        }
+    }
     if (gBootMode == BOOT_MODE_BB) {
         static bool sBBGameLaunched = false;
         if (!sBBGameLaunched && gBBLaunchReady && gBBStartGameFn != NULL) {

@@ -1068,12 +1068,20 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
     [backdrop addSubview:card];
     self.panelCard = card;
 
+    /* A scroll view has no intrinsic height. Without a preferred card height Auto Layout
+       collapses the card to 0 pt and the menu becomes invisible even though the backdrop is
+       shown. Let the solver pick min(560 pt, 94% of the window): comfortable on iPad and a
+       full-height scrollable sheet in iPhone landscape. */
+    NSLayoutConstraint *preferredCardHeight =
+        [card.heightAnchor constraintEqualToConstant:560.0];
+    preferredCardHeight.priority = UILayoutPriorityDefaultHigh;
     [NSLayoutConstraint activateConstraints:@[
         [card.centerXAnchor constraintEqualToAnchor:backdrop.centerXAnchor],
         [card.centerYAnchor constraintEqualToAnchor:backdrop.centerYAnchor],
         [card.widthAnchor constraintEqualToConstant:500.0],
         [card.widthAnchor constraintLessThanOrEqualToAnchor:backdrop.widthAnchor constant:-24.0],
         [card.heightAnchor constraintLessThanOrEqualToAnchor:backdrop.heightAnchor multiplier:0.94],
+        preferredCardHeight,
     ]];
 
     UIScrollView *scroll = [[UIScrollView alloc] init];
@@ -1136,7 +1144,7 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
     homeRow.axis = UILayoutConstraintAxisHorizontal;
     homeRow.alignment = UIStackViewAlignmentCenter;
     homeRow.spacing = 8.0;
-    UIButton *homeBtn = [self bbActionButton:MCLoc(@"🏠 返回游戏库", @"🏠 Back to Library") symbol:@"house.fill" destructive:YES action:@selector(onBackToLibrary)];
+    UIButton *homeBtn = [self bbActionButton:MCLoc(@"返回游戏库", @"Back to Library") symbol:@"house.fill" destructive:YES action:@selector(onBackToLibrary)];
     homeBtn.accessibilityIdentifier = @"bb_hud_back_to_library";
     self.backToLibraryBtn = homeBtn;
     UILabel *homeNote = [[UILabel alloc] init];
@@ -1309,7 +1317,7 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
     infoLbl.text = BBMachBoxGameInfoLine(self.dataDir);
     [stack addArrangedSubview:infoLbl];
     self.gameInfoLabel = infoLbl;
-    UIButton *backupBtn = [self bbActionButton:MCLoc(@"💾 备份并分享血源存档", @"💾 Backup & Share Bloodborne Saves") symbol:@"square.and.arrow.up" destructive:NO action:@selector(onBackupSaves)];
+    UIButton *backupBtn = [self bbActionButton:MCLoc(@"备份并分享血源存档", @"Backup & Share Bloodborne Saves") symbol:@"square.and.arrow.up" destructive:NO action:@selector(onBackupSaves)];
     backupBtn.accessibilityIdentifier = @"bb_hud_backup_saves";
     self.backupSavesBtn = backupBtn;
     [stack addArrangedSubview:backupBtn];
