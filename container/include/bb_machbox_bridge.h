@@ -45,6 +45,13 @@ extern "C" {
 #define BB_MACHBOX_JIT_REASON_NO_UTUN    5u
 
 #define BB_MACHBOX_ACTION_TOGGLE_ENGINE_MENU 1
+/* Host-only side bits carried inside bb_machbox_external_pad_t.buttons.  The engine
+ * consumes these before passing the Orbis button mask to the game.  They let the
+ * hosted UIKit gamepad express the two halves of the PS4 touchpad without
+ * changing the C ABI v5 struct or adding an export. */
+#define BB_MACHBOX_PAD_TOUCHPAD_LEFT  (1u << 30)
+#define BB_MACHBOX_PAD_TOUCHPAD_RIGHT (1u << 29)
+
 #define BB_MACHBOX_ACTION_TOUCH_HIDE         2
 #define BB_MACHBOX_ACTION_TOUCH_SHOW         3
 #define BB_MACHBOX_ACTION_TOUCH_AUTO         4

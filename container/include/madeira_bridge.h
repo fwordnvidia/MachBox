@@ -24,14 +24,19 @@ extern "C" {
 #define MACHBOX_MOUSE_EV_RIGHT_UP   5u
 #define MACHBOX_MOUSE_EV_WHEEL      6u
 
+/* host_buttons extension bits; kept out of the uint16_t buttons ABI. */
+#define MACHBOX_HOST_PAD_TOUCHPAD_LEFT  (1u << 0)
+#define MACHBOX_HOST_PAD_TOUCHPAD_RIGHT (1u << 1)
+
 typedef struct {
-    uint16_t buttons;      /* XINPUT_GAMEPAD_* bitmask */
+    uint16_t buttons;      /* XINPUT_GAMEPAD_* low 16 bits (ABI v0) */
     uint8_t left_trigger;  /* 0..255 */
     uint8_t right_trigger; /* 0..255 */
     int16_t lx, ly;        /* -32768..32767, +y is up */
     int16_t rx, ry;        /* -32768..32767, +y is up */
     uint8_t connected;     /* 1 = connected, 0 = disconnected */
-    uint8_t reserved[3];
+    uint8_t host_buttons;  /* host-only extension: BB touchpad side clicks */
+    uint8_t reserved[2];
 } MachBoxGamepadState;
 
 typedef struct {

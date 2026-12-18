@@ -430,7 +430,7 @@ class TouchMouseTests(unittest.TestCase):
         for tok in (
             "MCHudPassthroughWindow",
             "- (BOOL)canBecomeKeyWindow",
-            "return NO;",
+            "return self.allowsKeyForTextInput;",
             "initWithWindowScene:",
             "hitTest:(CGPoint)point withEvent:(UIEvent *)event",
             "machbox_hud_passthrough_should_intercept",

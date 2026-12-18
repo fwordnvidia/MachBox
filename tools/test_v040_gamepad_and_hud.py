@@ -43,7 +43,8 @@ typedef struct {
     int16_t lx, ly;
     int16_t rx, ry;
     uint8_t connected;
-    uint8_t reserved[3];
+    uint8_t host_buttons;
+    uint8_t reserved[2];
 } MachBoxGamepadState;
 
 typedef struct {

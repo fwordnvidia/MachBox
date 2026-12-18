@@ -168,8 +168,9 @@ class V050HapticsAndJitTests(unittest.TestCase):
         self.assertIn("machbox_madeira_set_rumble_callback", madeira_stub)
         self.assertIn("machbox_haptics_submit_native_f32", shim_hap)
         self.assertIn("machbox_haptics_submit_audio_impulse", shim_hap)
-        self.assertIn("playLeftMotorTestPulse", bb_hud)
-        self.assertIn("playDualVisceralTestPulse", bb_hud)
+        # The BB overlay was folded into MCUnifiedHUD; haptics test hooks live there now.
+        self.assertIn("playLeftMotorTestPulse", uni_hud)
+        self.assertIn("playDualVisceralTestPulse", uni_hud)
         self.assertIn("playLeftMotorTestPulse", _read("container/ui_components.m"))
         self.assertIn("openHapticsSettingsTab", _read("container/main.m"))
         self.assertIn("playStereoTestSequence", uni_hud)

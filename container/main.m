@@ -121,7 +121,7 @@ static void MCBBForwardGamepadToEngine(const MachBoxGamepadState *st, BOOL suppr
     ext.suppress_sdl_pad = suppressSdlPad ? 1u : 0u;
     if (st && st->connected) {
         uint32_t btn = 0;
-        const uint16_t x = st->buttons;
+        const uint32_t x = st->buttons;
         if (x & 0x0001u) btn |= 0x00000010u; /* DPAD UP */
         if (x & 0x0008u) btn |= 0x00000020u; /* DPAD RIGHT */
         if (x & 0x0002u) btn |= 0x00000040u; /* DPAD DOWN */
@@ -138,6 +138,8 @@ static void MCBBForwardGamepadToEngine(const MachBoxGamepadState *st, BOOL suppr
         if (x & 0x8000u) btn |= 0x00001000u; /* Y -> TRIANGLE */
         if (st->left_trigger > 30u) btn |= 0x00000100u;  /* L2 */
         if (st->right_trigger > 30u) btn |= 0x00000200u; /* R2 */
+        if (st->host_buttons & MACHBOX_HOST_PAD_TOUCHPAD_LEFT) btn |= BB_MACHBOX_PAD_TOUCHPAD_LEFT;
+        if (st->host_buttons & MACHBOX_HOST_PAD_TOUCHPAD_RIGHT) btn |= BB_MACHBOX_PAD_TOUCHPAD_RIGHT;
         ext.buttons = btn;
         ext.left_x = MCBBAxisToOrbis(st->lx, NO);
         ext.left_y = MCBBAxisToOrbis(st->ly, YES);
@@ -154,7 +156,7 @@ static void MCBBTextPromptBridgeCallback(int active, const char *prompt, const c
     (void)userdata;
     NSString *pStr = (prompt && prompt[0]) ? @(prompt) : @"";
     NSString *tStr = (initialText && initialText[0]) ? @(initialText) : @"";
-    [[BBMachBoxHUDController shared] presentNativeTextPromptWithActive:(active != 0)
+    [[MCUnifiedHUDController shared] presentNativeTextPromptWithActive:(active != 0)
                                                                 prompt:pStr
                                                            initialText:tStr];
 }
@@ -1959,22 +1961,38 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
         }
     }
 
+    [self maybeAutoLaunchForTest];
+}
+
+/* Host-only smoke-test hook: wait until the asynchronous library scan has populated
+   self.games before resolving MC_AUTO_LAUNCH. viewDidAppear can run before the scan ends. */
+- (void)maybeAutoLaunchForTest {
     static BOOL autoRan;
     const char *autoId = getenv("MC_AUTO_LAUNCH");
-    if (autoId && autoId[0] && !autoRan) {
-        autoRan = YES;
-        NSString *want = @(autoId);
-        const char *delayEnv = getenv("MC_AUTO_LAUNCH_DELAY");
-        double delaySec = delayEnv && delayEnv[0] ? fmax(0.5, atof(delayEnv)) : 0.5;
-        for (MCGameEntry *g in self.games) {
-            if ([g.gameId isEqualToString:want]) {
-                NSLog(@"MC auto-launching %@ in %.1fs", want, delaySec);
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySec * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    [self launchGame:g coldBoot:NO];
-                });
-                break;
-            }
+    if (!autoId || !autoId[0] || autoRan) return;
+    NSString *want = @(autoId);
+    const char *delayEnv = getenv("MC_AUTO_LAUNCH_DELAY");
+    double delaySec = delayEnv && delayEnv[0] ? fmax(0.5, atof(delayEnv)) : 0.5;
+    BOOL matched = NO;
+    for (MCGameEntry *g in self.games) {
+        NSString *manifestName = [g.manifest[@"name"] isKindOfClass:NSString.class] ? g.manifest[@"name"] : nil;
+        NSString *dirName = g.dirPath.lastPathComponent;
+        if ([g.gameId isEqualToString:want]
+            || (manifestName && [manifestName isEqualToString:want])
+            || (dirName && [dirName isEqualToString:want])) {
+            autoRan = YES;
+            matched = YES;
+            NSLog(@"MC auto-launching %@ id=%@ in %.1fs", want, g.gameId, delaySec);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySec * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [self launchGame:g coldBoot:NO];
+            });
+            break;
         }
+    }
+    if (!matched) {
+        NSMutableArray *ids = [NSMutableArray array];
+        for (MCGameEntry *g in self.games) [ids addObject:g.gameId ?: @"?"];
+        NSLog(@"MC auto-launch did not match %@; available ids=%@", want, [ids componentsJoinedByString:@","]);
     }
 }
 
@@ -2642,6 +2660,7 @@ static dispatch_queue_t mc_library_scan_queue(void) {
             [ss.collectionView layoutIfNeeded];
             [ss refreshAllFocusRingsAnimated:NO];
             NSLog(@"MC library loaded %lu games (icons=%lu)", (unsigned long)ss.games.count, (unsigned long)decodedIconCount);
+            [ss maybeAutoLaunchForTest];
         });
     });
 }
@@ -5197,34 +5216,6 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
     [mv.metalLayer addObserver:self forKeyPath:@"drawableSize" options:NSKeyValueObservingOptionNew context:nil];
     self.observingDrawableSize = YES;
 
-    UIView *pill = [UIView new];
-    pill.translatesAutoresizingMaskIntoConstraints = NO;
-    pill.backgroundColor = [UIColor colorWithRed:0.06 green:0.08 blue:0.12 alpha:0.86];
-    pill.layer.cornerRadius = 16;
-    pill.layer.borderWidth = 1.0;
-    pill.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.16].CGColor;
-    [self.view addSubview:pill];
-    self.statusPill = pill;
-
-    UILabel *lbl = [UILabel new];
-    lbl.translatesAutoresizingMaskIntoConstraints = NO;
-    lbl.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
-    lbl.textColor = UIColor.whiteColor;
-    lbl.text = [NSString stringWithFormat:MCLoc(@"正在初始化 Madeira x86 (FEX + Wine + DXMT)：%s...",
-                                                @"Initializing Madeira x86 (FEX + Wine + DXMT): %s..."),
-                gBootTicket.game_title];
-    [pill addSubview:lbl];
-    self.statusLabel = lbl;
-
-    [NSLayoutConstraint activateConstraints:@[
-        [pill.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
-        [pill.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:16],
-        [lbl.topAnchor constraintEqualToAnchor:pill.topAnchor constant:10],
-        [lbl.bottomAnchor constraintEqualToAnchor:pill.bottomAnchor constant:-10],
-        [lbl.leadingAnchor constraintEqualToAnchor:pill.leadingAnchor constant:16],
-        [lbl.trailingAnchor constraintEqualToAnchor:pill.trailingAnchor constant:-16],
-    ]];
-
     MCGameKeyboardField *kf = [[MCGameKeyboardField alloc] initWithFrame:CGRectMake(2, 2, 4, 4)];
     kf.alpha = 0.02;
     kf.userInteractionEnabled = YES;
@@ -5704,16 +5695,7 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
             __strong typeof(weakSelf) s = weakSelf;
             if (!s) return;
             if (rc == MACHBOX_MADEIRA_OK) {
-                s.statusLabel.text = MCLoc(@"Madeira x86 运行中（双指下滑或按 L3+R3 打开 HUD）",
-                                           @"Madeira x86 running (2-finger swipe down or L3+R3 for HUD)");
                 [s startExitMonitor];
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(3.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    [UIView animateWithDuration:0.35 animations:^{
-                        s.statusPill.alpha = 0.0;
-                    } completion:^(__unused BOOL finished) {
-                        s.statusPill.hidden = YES;
-                    }];
-                });
             } else {
                 [[MCUnifiedHUDController shared] detachHUD];
                 s.statusPill.hidden = YES;
@@ -5897,21 +5879,21 @@ static void MCSimDiagLatchStatic(void) {
         sSimProf.hdr_mode = BB_MACHBOX_HDR_BT2446A;
         sSimProf.cpu_mode = BBProfileCpuModeAutoJIT;
 
-        [[BBMachBoxHUDController shared] attachToWindowScene:ws
-                                                     dataDir:NSTemporaryDirectory()
-                                         highMemoryAvailable:NO
-                                               activeProfile:&sSimProf
-                                                 telemetryFn:MCSimStage2cTelemetry
-                                                setEffectsFn:NULL
-                                                sendActionFn:NULL
-                                                    setHdrFn:NULL
-                                              setAudioModeFn:NULL
-                                                 setSwapOxFn:NULL
-                                       audioRouteMaxChannels:2u
-                                     audioModeChangedHandler:nil
-                                       hapticsToggledHandler:nil
-                                              restartHandler:^{}
-                                                 exitHandler:^{}];
+        MCBloodborneHUDContext *simHud = [MCBloodborneHUDContext new];
+        simHud.dataDir = NSTemporaryDirectory();
+        simHud.highMemoryAvailable = NO;
+        simHud.profile = sSimProf;
+        simHud.audioRouteMaxChannels = 2u;
+        simHud.telemetryFn = MCSimStage2cTelemetry;
+        simHud.restartHandler = ^{};
+        simHud.exitHandler = ^{};
+        [[MCUnifiedHUDController shared] configureBloodborneContext:simHud];
+        [[MCUnifiedHUDController shared] attachToWindowScene:ws
+                                                  engineKind:MB_ENGINE_BB
+                                                      gameId:@"CUSA03173"
+                                                   gameTitle:@"Bloodborne"
+                                                  workingDir:NSTemporaryDirectory()
+                                                     modeStr:@"bb_sim_diag"];
 
         [[BBHapticsManager shared] setEnabled:YES];
         [[BBHapticsManager shared] applyMotorLarge:200 small:128];
@@ -6104,7 +6086,7 @@ static void MCSimDiagLatchStatic(void) {
             if (gBBSetAudioModeFn) {
                 gBBSetAudioModeFn(gBBActiveProfile.audio_mode, gBBAudioRouteMaxCh);
             }
-            [[BBMachBoxHUDController shared] updateAudioRouteMaxChannels:gBBAudioRouteMaxCh];
+            [[MCUnifiedHUDController shared] updateBloodborneAudioRouteMaxChannels:gBBAudioRouteMaxCh];
         }];
     }
     int rc = gBBStartGameFn(&gBBLaunchConfig);
@@ -6123,41 +6105,50 @@ static void MCSimDiagLatchStatic(void) {
     }
     if (!ws) return;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-        [[BBMachBoxHUDController shared] attachToWindowScene:ws
-                                                     dataDir:@(gBBDataDirBuf)
-                                         highMemoryAvailable:gBBHighMemAvailable
-                                               activeProfile:&gBBActiveProfile
-                                                 telemetryFn:gBBTelemetryFn
-                                                setEffectsFn:gBBSetEffectsFn
-                                                sendActionFn:gBBSendActionFn
-                                                    setHdrFn:gBBSetHdrFn
-                                              setAudioModeFn:gBBSetAudioModeFn
-                                                 setSwapOxFn:gBBSetSwapOxFn
-                                       audioRouteMaxChannels:gBBAudioRouteMaxCh
-                                     audioModeChangedHandler:^(uint32_t audioMode) {
+        MCBloodborneHUDContext *bbHud = [MCBloodborneHUDContext new];
+        bbHud.dataDir = @(gBBDataDirBuf);
+        bbHud.highMemoryAvailable = gBBHighMemAvailable;
+        bbHud.profile = gBBActiveProfile;
+        bbHud.audioRouteMaxChannels = gBBAudioRouteMaxCh;
+        bbHud.telemetryV5Fn = gBBTelemetryV5Fn;
+        bbHud.telemetryFn = gBBTelemetryFn;
+        bbHud.setEffectsV5Fn = gBBSetEffectsV5Fn;
+        bbHud.setEffectsFn = gBBSetEffectsFn;
+        bbHud.setMetalFxFiFn = gBBSetMetalFxFiFn;
+        bbHud.sendActionFn = gBBSendActionFn;
+        bbHud.setHdrFn = gBBSetHdrFn;
+        bbHud.setAudioModeFn = gBBSetAudioModeFn;
+        bbHud.setSwapOxFn = gBBSetSwapOxFn;
+        bbHud.submitTextPromptFn = gBBSubmitTextPromptFn;
+        bbHud.audioModeChangedHandler = ^(uint32_t audioMode) {
             gBBActiveProfile.audio_mode = audioMode;
             gBBAudioRouteMaxCh = MCConfigureBBAudioSession(audioMode);
-            [[BBMachBoxHUDController shared] updateAudioRouteMaxChannels:gBBAudioRouteMaxCh];
-        }
-                                       hapticsToggledHandler:^(BOOL enabled) {
+            [[MCUnifiedHUDController shared] updateBloodborneAudioRouteMaxChannels:gBBAudioRouteMaxCh];
+        };
+        bbHud.hapticsToggledHandler = ^(BOOL enabled) {
             gBBActiveProfile.haptics_enabled = enabled ? 1 : 0;
-        }
-                                              restartHandler:^{
+        };
+        bbHud.restartHandler = ^{
             [[MCGamepadBus shared] stopSession];
             MCBBLifecycleCallback(BB_MACHBOX_EVENT_RESTART, 0, NULL);
             fflush(NULL);
             _exit(0);
-        }
-                                                 exitHandler:^{
+        };
+        bbHud.exitHandler = ^{
             [[MCGamepadBus shared] stopSession];
             MCBBLifecycleCallback(BB_MACHBOX_EVENT_EXIT, 0, NULL);
             fflush(NULL);
             _exit(0);
-        }];
-        [[BBMachBoxHUDController shared] configureV5WithTelemetryV5Fn:gBBTelemetryV5Fn
-                                                       setMetalFxFiFn:gBBSetMetalFxFiFn
-                                                        setEffectsV5Fn:gBBSetEffectsV5Fn
-                                                    submitTextPromptFn:gBBSubmitTextPromptFn];
+        };
+        [[MCUnifiedHUDController shared] configureBloodborneContext:bbHud];
+        NSString *bbGameId = @(gBootTicket.game_id);
+        if (!bbGameId.length) bbGameId = @"CUSA03173";
+        [[MCUnifiedHUDController shared] attachToWindowScene:ws
+                                                  engineKind:MB_ENGINE_BB
+                                                      gameId:bbGameId
+                                                   gameTitle:@"Bloodborne"
+                                                  workingDir:@(gBBDataDirBuf)
+                                                     modeStr:@"bb"];
     });
 }
 
@@ -6187,25 +6178,20 @@ static void MCSimDiagLatchStatic(void) {
             demoProf.show_fps_bar = 1;
             BBMachBoxSaveProfile(dir, &demoProf);
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                [[BBMachBoxHUDController shared] attachToWindowScene:demoWS
-                                                             dataDir:dir
-                                                 highMemoryAvailable:YES
-                                                       activeProfile:&demoProf
-                                                         telemetryFn:NULL
-                                                        setEffectsFn:NULL
-                                                        sendActionFn:NULL
-                                                            setHdrFn:NULL
-                                                      setAudioModeFn:NULL
-                                                         setSwapOxFn:NULL
-                                               audioRouteMaxChannels:2
-                                             audioModeChangedHandler:nil
-                                               hapticsToggledHandler:nil
-                                                      restartHandler:^{}
-                                                         exitHandler:^{}];
-                [[BBMachBoxHUDController shared] configureV5WithTelemetryV5Fn:NULL
-                                                               setMetalFxFiFn:NULL
-                                                                setEffectsV5Fn:NULL
-                                                            submitTextPromptFn:NULL];
+                MCBloodborneHUDContext *bbHud = [MCBloodborneHUDContext new];
+                bbHud.dataDir = dir;
+                bbHud.highMemoryAvailable = YES;
+                bbHud.profile = demoProf;
+                bbHud.audioRouteMaxChannels = 2;
+                bbHud.restartHandler = ^{};
+                bbHud.exitHandler = ^{};
+                [[MCUnifiedHUDController shared] configureBloodborneContext:bbHud];
+                [[MCUnifiedHUDController shared] attachToWindowScene:demoWS
+                                                          engineKind:MB_ENGINE_BB
+                                                              gameId:@"CUSA03173"
+                                                           gameTitle:@"Bloodborne"
+                                                          workingDir:dir
+                                                             modeStr:@"bb_demo"];
             });
         }
     }

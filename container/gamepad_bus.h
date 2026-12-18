@@ -69,7 +69,7 @@ void machbox_gamepad_kbm_tick(MCGamepadKbmTracker *tracker,
 
 @property (nonatomic, getter=isControlEnabled) BOOL controlEnabled;
 /// Latest raw button mask and physical-pad presence (read-only snapshot for HUD hotkeys).
-@property (atomic, readonly) uint16_t lastButtons;
+@property (atomic, readonly) uint32_t lastButtons;
 @property (atomic, readonly) BOOL lastPadConnected;
 @property (nonatomic) MCGamepadWorkMode workMode;
 

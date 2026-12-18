@@ -2,6 +2,7 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 #import "include/runtime_control.h"
+#import "bb_hud_overlay.h"
 
 NS_ASSUME_NONNULL_BEGIN
 
@@ -13,6 +14,31 @@ extern NSString *const MCGameKeyboardSetVisibleNotification;
 /// `BOOT_MODE_ARM` and `BOOT_MODE_X86`. Mounts on an independent pass-through
 /// `UIWindow` (`UIWindowLevelStatusBar + 50`) and communicates with `shim/`
 /// strictly via `shim_loader.m` (`dlsym`) with zero hard links.
+
+/// Pure Bloodborne engine adapter supplied by main.m. The unified HUD owns all
+/// Bloodborne UI and persistence; this object only carries profile/path data and
+/// the engine's existing C callback pointers.
+@interface MCBloodborneHUDContext : NSObject
+@property (nonatomic, copy) NSString *dataDir;
+@property (nonatomic) BOOL highMemoryAvailable;
+@property (nonatomic) BBMachBoxProfile profile;
+@property (nonatomic) uint32_t audioRouteMaxChannels;
+@property (nonatomic, assign) bb_machbox_get_telemetry_v5_fn _Nullable telemetryV5Fn;
+@property (nonatomic, assign) bb_machbox_get_telemetry_fn _Nullable telemetryFn;
+@property (nonatomic, assign) bb_machbox_set_live_effects_v5_fn _Nullable setEffectsV5Fn;
+@property (nonatomic, assign) bb_machbox_set_live_effects_fn _Nullable setEffectsFn;
+@property (nonatomic, assign) bb_machbox_set_metalfx_fi_fn _Nullable setMetalFxFiFn;
+@property (nonatomic, assign) bb_machbox_send_action_fn _Nullable sendActionFn;
+@property (nonatomic, assign) bb_machbox_set_hdr_config_fn _Nullable setHdrFn;
+@property (nonatomic, assign) bb_machbox_set_audio_mode_fn _Nullable setAudioModeFn;
+@property (nonatomic, assign) bb_machbox_set_swap_ox_fn _Nullable setSwapOxFn;
+@property (nonatomic, assign) bb_machbox_submit_text_prompt_fn _Nullable submitTextPromptFn;
+@property (nonatomic, copy, nullable) void (^audioModeChangedHandler)(uint32_t audioMode);
+@property (nonatomic, copy, nullable) void (^hapticsToggledHandler)(BOOL enabled);
+@property (nonatomic, copy, nullable) dispatch_block_t restartHandler;
+@property (nonatomic, copy, nullable) dispatch_block_t exitHandler;
+@end
+
 @interface MCUnifiedHUDController : NSObject
 
 + (instancetype)shared;
@@ -30,6 +56,14 @@ extern NSString *const MCGameKeyboardSetVisibleNotification;
                   gameTitle:(NSString *)gameTitle
                  workingDir:(NSString *)workingDir
                     modeStr:(NSString *)modeStr;
+
+/// Supplies the Bloodborne profile/callbacks. Safe before or after attach; the
+/// HUD consumes it only when engineKind == MB_ENGINE_BB.
+- (void)configureBloodborneContext:(MCBloodborneHUDContext *)context;
+- (void)updateBloodborneAudioRouteMaxChannels:(uint32_t)routeMaxCh;
+- (void)presentNativeTextPromptWithActive:(BOOL)active
+                                   prompt:(nullable NSString *)prompt
+                              initialText:(nullable NSString *)initialText;
 
 - (void)showHUD;
 - (void)hideHUD;

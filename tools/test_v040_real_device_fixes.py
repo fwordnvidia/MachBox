@@ -490,8 +490,9 @@ class RealDeviceFixesV040Test(unittest.TestCase):
         self.assertGreaterEqual(steam_ui.count("[self.view endEditing:YES]"), 7)
         self.assertIn("MCAttachKeyboardDismissAccessory(tf);", main_m)
 
-        # Verify MCGameKeyboardField is hosted on keyable window (not MCHudPassthroughWindow)
-        self.assertIn("- (BOOL)canBecomeKeyWindow {\n    return NO;", hud_m)
+        # The pass-through HUD stays non-key until a native text prompt asks for the keyboard.
+        self.assertIn("- (BOOL)canBecomeKeyWindow {\n    return self.allowsKeyForTextInput;", hud_m)
+        self.assertIn("allowsKeyForTextInput = YES;", hud_m)
         self.assertNotIn("MCGameKeyboardField", hud_m)
         self.assertIn("MCGameKeyboardField *kf", main_m)
 

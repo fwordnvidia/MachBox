@@ -65,47 +65,8 @@ void BBMachBoxComputeDimensions(BBProfilePreset preset,
 /* Query current & potential EDR headroom from active scene screen (defaults 1.0 if SDR). */
 void BBMachBoxQueryScreenEDR(UIWindowScene * _Nullable scene, float * _Nullable outCurrent, float * _Nullable outPotential);
 
-/* Attach unified floating capsule + Bloodborne Retina control center overlay onto windowScene. */
-@interface BBMachBoxHUDController : NSObject
-
-+ (instancetype)shared;
-
-- (void)attachToWindowScene:(UIWindowScene *)scene
-                    dataDir:(NSString *)dataDir
-        highMemoryAvailable:(BOOL)highMem
-              activeProfile:(const BBMachBoxProfile *)profile
-                telemetryFn:(nullable bb_machbox_get_telemetry_fn)telemetryFn
-               setEffectsFn:(nullable bb_machbox_set_live_effects_fn)setEffectsFn
-               sendActionFn:(nullable bb_machbox_send_action_fn)sendActionFn
-                   setHdrFn:(nullable bb_machbox_set_hdr_config_fn)setHdrFn
-             setAudioModeFn:(nullable bb_machbox_set_audio_mode_fn)setAudioModeFn
-                setSwapOxFn:(nullable bb_machbox_set_swap_ox_fn)setSwapOxFn
-      audioRouteMaxChannels:(uint32_t)routeMaxCh
-    audioModeChangedHandler:(nullable void (^)(uint32_t audioMode))audioHandler
-      hapticsToggledHandler:(nullable void (^)(BOOL enabled))hapticsHandler
-             restartHandler:(dispatch_block_t)restartHandler
-                exitHandler:(dispatch_block_t)exitHandler;
-
-- (void)updateAudioRouteMaxChannels:(uint32_t)routeMaxCh;
-- (void)configureV5WithTelemetryV5Fn:(nullable bb_machbox_get_telemetry_v5_fn)telemetryV5Fn
-                      setMetalFxFiFn:(nullable bb_machbox_set_metalfx_fi_fn)setMetalFxFiFn
-                       setEffectsV5Fn:(nullable bb_machbox_set_live_effects_v5_fn)setEffectsV5Fn
-                   submitTextPromptFn:(nullable bb_machbox_submit_text_prompt_fn)submitTextPromptFn;
-- (void)presentNativeTextPromptWithActive:(BOOL)active
-                                   prompt:(nullable NSString *)prompt
-                              initialText:(nullable NSString *)initialText;
-- (void)detach;
-
-@end
-
 /* Localized short label helper for preset/CPU mode. */
 NSString *BBMachBoxPresetDisplayTitle(BBProfilePreset preset, BOOL highMemoryAvailable);
 NSString *BBMachBoxCpuModeShortTitle(BBProfileCpuMode mode);
-
-/* Pre-launch Bloodborne Control Center modal sheet from game library menu / inspector. */
-void BBMachBoxPresentProfileSheet(UIViewController *presenter,
-                                  NSString *dataDir,
-                                  BOOL highMemoryAvailable,
-                                  dispatch_block_t _Nullable onSaved);
 
 NS_ASSUME_NONNULL_END

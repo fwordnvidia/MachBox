@@ -118,6 +118,7 @@ void machbox_gamepad_merge_states(const MachBoxGamepadState *a,
         memset(out_merged, 0, sizeof(*out_merged));
         return;
     }
+    const uint8_t mergedHostButtons = (uint8_t)((a ? a->host_buttons : 0u) | (b ? b->host_buttons : 0u));
     if (ca && !cb) {
         *out_merged = *a;
         return;
@@ -133,6 +134,7 @@ void machbox_gamepad_merge_states(const MachBoxGamepadState *a,
     out_merged->ly = mc_merge_axis_i16(a->ly, b->ly);
     out_merged->rx = mc_merge_axis_i16(a->rx, b->rx);
     out_merged->ry = mc_merge_axis_i16(a->ry, b->ry);
+    out_merged->host_buttons = mergedHostButtons;
     out_merged->connected = 1;
     memset(out_merged->reserved, 0, sizeof(out_merged->reserved));
 }
@@ -293,7 +295,7 @@ static void mc_emit_kbm_mouse(uint32_t kind, int32_t x, int32_t y, void *ctx) {
 @property (nonatomic, assign, nullable) mc_madeira_mouse_fn_t fnMouse;
 @property (nonatomic, copy, nullable) void (^bbPadHandler)(const MachBoxGamepadState * _Nullable state, BOOL suppressSdlPad);
 @property (nonatomic, assign) BOOL bbBridgeActive;
-@property (atomic, assign) uint16_t lastButtons;
+@property (atomic, assign) uint32_t lastButtons;
 @property (atomic, assign) BOOL lastPadConnected;
 
 @property (nonatomic, assign, nullable) void *ns2Handle;
@@ -629,7 +631,7 @@ static void mc_gamepad_bus_madeira_rumble_cb(int32_t slot, uint16_t left, uint16
     dispatch_resume(timer);
 }
 
-- (void)publishButtons:(uint16_t)buttons connected:(BOOL)connected {
+- (void)publishButtons:(uint32_t)buttons connected:(BOOL)connected {
     if (self.lastButtons == buttons && self.lastPadConnected == connected) return;
     self.lastButtons = buttons;
     self.lastPadConnected = connected;

@@ -120,7 +120,7 @@ extern "C" void machbox_madeira_set_gamepad_state(int32_t slot, const MachBoxGam
     }
     struct winios_gamepad gp;
     memset(&gp, 0, sizeof(gp));
-    gp.buttons = state->buttons;
+    gp.buttons = (uint16_t)(state->buttons & 0xFFFFu);
     gp.left_trigger = state->left_trigger;
     gp.right_trigger = state->right_trigger;
     gp.lx = state->lx;

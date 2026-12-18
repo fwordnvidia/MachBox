@@ -22,7 +22,8 @@ typedef enum {
 typedef enum {
     MB_ENGINE_LAUNCHER = 0,
     MB_ENGINE_ARM = 1,
-    MB_ENGINE_X86_MADEIRA = 2
+    MB_ENGINE_X86_MADEIRA = 2,
+    MB_ENGINE_BB = 3
 } MachBoxEngineKind;
 
 typedef enum {
