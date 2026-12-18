@@ -376,6 +376,29 @@ def main():
             if fn.endswith(".dylib"):
                 shutil.copy2(os.path.join(opt_fna_dir, fn), os.path.join(fw_dir, fn))
 
+    # CP3: bundle the Win64 offline Steamworks bridge (steamclient64.dll +
+    # machbox_steam_boot.exe) so BOOT_MODE_X86 can deploy it into the prefix.
+    bridge_root = os.path.join(ROOT, "build", "steam_bridge")
+    bridge_files = ("steamclient64.dll", "machbox_steam_boot.exe")
+    bridge_missing = [f for f in bridge_files if not os.path.isfile(os.path.join(bridge_root, f))]
+    if bridge_missing:
+        have_mingw = (
+            shutil.which("x86_64-w64-mingw32-gcc")
+            or os.path.isfile("/opt/homebrew/bin/x86_64-w64-mingw32-gcc")
+            or os.environ.get("MINGW_GCC")
+        )
+        if have_mingw:
+            run(sys.executable, os.path.join(HERE, "build_steam_bridge.py"), "--out-dir", bridge_root)
+            bridge_missing = [f for f in bridge_files if not os.path.isfile(os.path.join(bridge_root, f))]
+        if bridge_missing:
+            print(f"WARN: Win64 Steam bridge not bundled (missing {bridge_missing}; brew install mingw-w64)")
+    if not bridge_missing:
+        bridge_dst = os.path.join(out, "steam_bridge")
+        os.makedirs(bridge_dst, exist_ok=True)
+        for f in bridge_files:
+            shutil.copy2(os.path.join(bridge_root, f), os.path.join(bridge_dst, f))
+        print(f"bundled Win64 Steam bridge -> {bridge_dst}")
+
     licenses_dir = os.path.join(out, "LICENSES")
     os.makedirs(licenses_dir, exist_ok=True)
     for lic_src in (

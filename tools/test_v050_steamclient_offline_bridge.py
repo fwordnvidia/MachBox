@@ -1,0 +1,187 @@
+#!/usr/bin/env python3
+"""CP3 tests: offline Win64 steamclient bridge + surviving-parent boot exe.
+
+Builds the PE artifacts with mingw-w64 and verifies:
+  * both artifacts are PE32+ x86-64,
+  * steamclient64.dll exports the flat Steam_* / CreateInterface entry points and
+    the implemented interface helpers,
+  * GetSteamID writes through the Win64 hidden return pointer (RDX) and returns it,
+  * RemoteStorage is mapped to the prefix save directory via real Win32 file I/O,
+  * machbox_steam_boot.exe impersonates the Steam registry + launcher contract,
+  * the host Materializes the bridge into MacContainer.app and the prefix.
+
+If wine64 is installed, the Win64 C++ self-test harness is also executed.
+"""
+from __future__ import annotations
+
+import os
+import shutil
+import struct
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+
+ROOT = Path(__file__).resolve().parent.parent
+SRC = ROOT / "tools" / "steam_bridge"
+OBJDUMP = "/opt/homebrew/opt/llvm/bin/llvm-objdump"
+REQUIRED_EXPORTS = {
+    "CreateInterface", "SteamInternal_CreateInterface", "Steam_BConnected",
+    "Steam_GetHSteamPipe", "Steam_ConnectToGlobalUser", "Steam_BGetCallback",
+    "Steam_FreeLastCallback", "Steam_GetAPICallResult", "Steam_ReleaseThreadLocalMemory",
+    "mb_user_GetSteamID", "mb_user_GetHSteamUser", "mb_user_BLoggedOn",
+    "mb_user_GetAuthSessionTicket", "mb_user_GetAuthTicketForWebApi",
+    "mb_apps_GetCurrentGameLanguage", "mb_apps_GetAvailableGameLanguages",
+    "mb_rs_FileWrite", "mb_rs_FileRead", "mb_rs_FileExists", "mb_rs_GetFileSize",
+    "mb_rs_FileDelete", "mb_utils_GetAppID",
+}
+
+
+def _pe(path: Path) -> tuple[int, int]:
+    data = path.read_bytes()
+    assert data[:2] == b"MZ"
+    pe = struct.unpack_from("<I", data, 0x3C)[0]
+    assert data[pe:pe + 4] == b"PE\0\0"
+    machine = struct.unpack_from("<H", data, pe + 4)[0]
+    magic = struct.unpack_from("<H", data, pe + 24)[0]
+    return machine, magic
+
+
+class SteamClientOfflineBridgeTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls) -> None:
+        cls.tmp = tempfile.mkdtemp(prefix="v050_steam_bridge_")
+        cls.out = Path(cls.tmp) / "out"
+        cls.build = subprocess.run(
+            ["python3", str(ROOT / "tools" / "build_steam_bridge.py"), "--out-dir", str(cls.out)],
+            capture_output=True, text=True,
+        )
+        cls.dll = cls.out / "steamclient64.dll"
+        cls.boot = cls.out / "machbox_steam_boot.exe"
+        cls.harness = cls.out / "test_steamapi_harness.exe"
+
+    @classmethod
+    def tearDownClass(cls) -> None:
+        shutil.rmtree(cls.tmp, ignore_errors=True)
+
+    def test_build_outputs_pe32_plus_x86_64(self) -> None:
+        self.assertEqual(self.build.returncode, 0, self.build.stderr[-2000:])
+        for p in (self.dll, self.boot, self.harness):
+            self.assertTrue(p.is_file(), p)
+            machine, magic = _pe(p)
+            self.assertEqual(machine, 0x8664, p)  # IMAGE_FILE_MACHINE_AMD64
+            self.assertEqual(magic, 0x20B, p)     # PE32+
+
+    def test_required_exports(self) -> None:
+        objdump = OBJDUMP if Path(OBJDUMP).exists() else shutil.which("llvm-objdump")
+        self.assertTrue(objdump, "llvm-objdump missing")
+        out = subprocess.run([objdump, "-p", str(self.dll)], capture_output=True, text=True).stdout
+        self.assertIn("Export Table:", out)
+        missing = [name for name in sorted(REQUIRED_EXPORTS) if name not in out]
+        self.assertEqual(missing, [], f"missing DLL exports: {missing}")
+
+    def test_getsteamid_hidden_return_pointer_abi(self) -> None:
+        objdump = OBJDUMP if Path(OBJDUMP).exists() else shutil.which("llvm-objdump")
+        self.assertTrue(objdump)
+        out = subprocess.run([objdump, "-d", str(self.dll)], capture_output=True, text=True).stdout
+        start = out.find("<mb_user_GetSteamID>:")
+        self.assertGreaterEqual(start, 0)
+        end = out.find("\n\n", start)
+        body = out[start:end if end != -1 else len(out)]
+        # MS x64: hidden return buffer arrives in RDX, is written, and returned in RAX.
+        self.assertIn("%rdx, %rbx", body)
+        self.assertIn("movabsq\t$0x110000100000001, %rax", body)
+        self.assertIn("movq\t%rax, (%rbx)", body)
+        self.assertIn("movq\t%rbx, %rax", body)
+        self.assertIn("retq", body)
+        self.assertIn("0x0110000100000001ULL", (SRC / "steamclient64.c").read_text())
+
+    def test_language_and_interface_contract(self) -> None:
+        text = (SRC / "steamclient64.c").read_text()
+        self.assertIn('g_language[48] = "schinese"', text)
+        self.assertIn('"schinese,tchinese,english,japanese"', text)
+        self.assertIn('str_eq(name, "SteamUser023")', text)
+        self.assertIn("Vtbl_ISteamUserNew[14] = (void *)mb_user_GetAuthTicketForWebApi;", text)
+        # RemoteStorage implemented with real Win32 file APIs rooted in the prefix.
+        self.assertIn("CreateFileA(path, GENERIC_WRITE", text)
+        self.assertIn("CreateFileA(path, GENERIC_READ", text)
+        self.assertIn("WriteFile(h, data", text)
+        self.assertIn("ReadFile(h, data", text)
+        self.assertIn("MachBoxSteamSaves", text)
+        self.assertIn("BLoggedOn", text)
+        # Non-null vtables for the interfaces Steamworks.NET dereferences.
+        for iface in ("ISteamUser", "ISteamApps", "ISteamRemoteStorage", "ISteamUserStats",
+                      "ISteamUtils", "ISteamFriends", "ISteamInput", "ISteamController",
+                      "ISteamScreenshots", "ISteamNetworking", "ISteamHTTP", "ISteamUGC"):
+            self.assertIn(f"MB_IFACE({iface});", text)
+        needles = self.dll.read_bytes()
+        self.assertIn(b"schinese", needles)
+        self.assertIn(b"schinese,tchinese,english,japanese", needles)
+
+    def test_remote_storage_code_paths(self) -> None:
+        text = (SRC / "steamclient64.c").read_text()
+        self.assertIn("mb_rs_FileWrite", text)
+        self.assertIn("mb_rs_FileRead", text)
+        self.assertIn("mb_rs_GetFileNameAndSize", text)
+        self.assertIn("mb_rs_GetQuota", text)
+        self.assertIn('strstr(name, "..")', text)
+        self.assertIn("ensure_dirs_a(g_save_root)", text)
+        # Vtable positions wired to the hand-written handlers.
+        self.assertIn("Vtbl_ISteamRemoteStorage[IDX_ISteamRemoteStorage_FileWrite] = (void *)mb_rs_FileWrite;", text)
+        self.assertIn("Vtbl_ISteamRemoteStorage[IDX_ISteamRemoteStorage_FileRead] = (void *)mb_rs_FileRead;", text)
+
+    def test_boot_exe_parent_registry_and_process_contract(self) -> None:
+        text = (SRC / "machbox_steam_boot.c").read_text()
+        for value in ("pid", "SteamClientDll64", "ActiveUser", "Universe", "RunningAppID",
+                      "SteamPath", "Language", "Installed", "Running"):
+            self.assertIn(f'L"{value}"', text)
+        self.assertIn("GetCurrentProcessId()", text)
+        self.assertIn("steam_appid.txt", text)
+        self.assertIn("SteamAppId", text)
+        self.assertIn("SteamGameId", text)
+        self.assertIn("CreateProcessW(game_exe, cmdline, NULL, NULL, TRUE, 0, NULL, game_dir", text)
+        self.assertIn("WaitForSingleObject(pi.hProcess, INFINITE)", text)
+        self.assertIn("Player.log", text)
+        self.assertIn("append_playerlog_tail", text)
+        self.assertIn("GetExitCodeProcess", text)
+
+    def test_host_materializes_bridge_and_boots_it(self) -> None:
+        plugin = (ROOT / "container" / "madeira_full_plugin.mm").read_text()
+        self.assertIn('NSString *bridgeSrcDir = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"steam_bridge"];', plugin)
+        self.assertIn('setenv("MADEIRA_EXE", "C:\\\\Program Files (x86)\\\\Steam\\\\machbox_steam_boot.exe", 1);', plugin)
+        self.assertIn('setenv("MACHBOX_STEAM_GAME_EXE", winExePath.UTF8String, 1);', plugin)
+        self.assertIn('setenv("MACHBOX_STEAM_APPID", resolvedAppId.UTF8String, 1);', plugin)
+        self.assertIn('setenv("MACHBOX_STEAM_SAVE_ROOT", saveWin.UTF8String, 1);', plugin)
+        self.assertIn("MACHBOX_STEAM_BRIDGE_DISABLE", plugin)
+        self.assertIn("machbox_steam_bypass", plugin)
+        self.assertIn("machbox_steam_boot.log", plugin)
+        bc = (ROOT / "tools" / "build_container.py").read_text()
+        self.assertIn('"steam_bridge"', bc)
+        self.assertIn('"steamclient64.dll"', bc)
+        self.assertIn('"machbox_steam_boot.exe"', bc)
+        self.assertIn("build_steam_bridge.py", bc)
+
+    def test_wine_harness_optional(self) -> None:
+        wine = shutil.which("wine64") or shutil.which("wine")
+        if not wine:
+            self.skipTest("wine64 not installed; Win64 harness was built but not executed")
+        # Run the real Win64 harness (hidden return pointer, language, 4096-byte
+        # RemoteStorage round trip) inside a throwaway Wine prefix.
+        prefix = Path(self.tmp) / "wineprefix"
+        work = Path(self.tmp) / "run"
+        work.mkdir(exist_ok=True)
+        shutil.copy2(self.dll, work / "steamclient64.dll")
+        shutil.copy2(self.harness, work / "test_steamapi_harness.exe")
+        env = os.environ.copy()
+        env["WINEPREFIX"] = str(prefix)
+        env["WINEDEBUG"] = "-all"
+        r = subprocess.run([wine, str(work / "test_steamapi_harness.exe")],
+                           capture_output=True, text=True, env=env, timeout=300)
+        self.assertEqual(r.returncode, 0, r.stdout + r.stderr)
+        self.assertIn("SELFTEST_RESULT: ALL PASS", r.stdout)
+        self.assertIn("GetSteamID hidden-pointer ABI", r.stdout)
+        self.assertIn("RemoteStorage 4096 bytes round-trip identical", r.stdout)
+
+
+if __name__ == "__main__":
+    unittest.main()

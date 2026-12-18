@@ -1210,6 +1210,7 @@ int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
             ? [[NSString stringWithUTF8String:cfg->working_dir] stringByStandardizingPath]
             : [exePath stringByDeletingLastPathComponent];
         NSString *prefixDir = [[NSString stringWithUTF8String:cfg->wine_prefix_dir] stringByStandardizingPath];
+        BOOL steamBridgeActive = NO;
 
         NSError *dirErr = nil;
         if (![fm createDirectoryAtPath:prefixDir withIntermediateDirectories:YES attributes:nil error:&dirErr]) {
@@ -1317,6 +1318,59 @@ int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
             setenv("MADEIRA_NO_STEAM_IDENTITY", "1", 1);
         }
 
+        /* CP3: offline Steamworks bridge for games whose steam_api64.dll aborts
+         * without a running Steam client (e.g. PARANORMASIGHT). Deploy the Win64
+         * bridge into the prefix and run machbox_steam_boot.exe instead of the
+         * game exe; it keeps the ActiveProcess pid alive and starts the real exe
+         * with its own directory as the working directory. Avoided for online
+         * games via MACHBOX_STEAM_BRIDGE_DISABLE=1 or the prefix marker file. */
+        if (resolvedAppId.length) {
+            BOOL bypassBridge = NO;
+            const char *disableEnv = getenv("MACHBOX_STEAM_BRIDGE_DISABLE");
+            if (disableEnv && disableEnv[0] && strcmp(disableEnv, "0") != 0) bypassBridge = YES;
+            if ([fm fileExistsAtPath:[prefixDir stringByAppendingPathComponent:@"machbox_steam_bypass"]]) bypassBridge = YES;
+            NSString *bridgeSrcDir = [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"steam_bridge"];
+            NSString *bridgeDllSrc = [bridgeSrcDir stringByAppendingPathComponent:@"steamclient64.dll"];
+            NSString *bridgeBootSrc = [bridgeSrcDir stringByAppendingPathComponent:@"machbox_steam_boot.exe"];
+            if (!bypassBridge && [fm fileExistsAtPath:bridgeDllSrc] && [fm fileExistsAtPath:bridgeBootSrc]) {
+                NSString *steamHostDir = [prefixDir stringByAppendingPathComponent:@"drive_c/Program Files (x86)/Steam"];
+                [fm createDirectoryAtPath:steamHostDir withIntermediateDirectories:YES attributes:nil error:nil];
+                NSString *dstDll = [steamHostDir stringByAppendingPathComponent:@"steamclient64.dll"];
+                NSString *dstBoot = [steamHostDir stringByAppendingPathComponent:@"machbox_steam_boot.exe"];
+                [fm removeItemAtPath:dstDll error:nil];
+                [fm removeItemAtPath:dstBoot error:nil];
+                BOOL copied = [fm copyItemAtPath:bridgeDllSrc toPath:dstDll error:nil] &&
+                              [fm copyItemAtPath:bridgeBootSrc toPath:dstBoot error:nil];
+                if (copied) {
+                    NSString *saveWin = [NSString stringWithFormat:
+                        @"C:\\users\\steamuser\\AppData\\Roaming\\MachBoxSteamSaves\\%@\\remote\\", resolvedAppId];
+                    NSString *saveHost = [prefixDir stringByAppendingPathComponent:
+                        [NSString stringWithFormat:@"drive_c/users/steamuser/AppData/Roaming/MachBoxSteamSaves/%@/remote", resolvedAppId]];
+                    [fm createDirectoryAtPath:saveHost withIntermediateDirectories:YES attributes:nil error:nil];
+                    setenv("MADEIRA_EXE", "C:\\Program Files (x86)\\Steam\\machbox_steam_boot.exe", 1);
+                    setenv("MACHBOX_STEAM_GAME_EXE", winExePath.UTF8String, 1);
+                    setenv("MACHBOX_STEAM_APPID", resolvedAppId.UTF8String, 1);
+                    setenv("MACHBOX_STEAM_GAME_DIR", winExeDir.UTF8String, 1);
+                    setenv("MACHBOX_STEAM_SAVE_ROOT", saveWin.UTF8String, 1);
+                    if (!getenv("MACHBOX_STEAM_LANG")) setenv("MACHBOX_STEAM_LANG", "schinese", 1);
+                    steamBridgeActive = YES;
+                    fprintf(stderr, "[steam-bridge] offline steamclient deployed for %@ (%s)\n",
+                            resolvedAppId, winExePath.UTF8String);
+                    fflush(stderr);
+                } else {
+                    fprintf(stderr, "[steam-bridge] deploy failed, launching original exe\n");
+                    fflush(stderr);
+                }
+            } else if (bypassBridge) {
+                fprintf(stderr, "[steam-bridge] bypass requested; launching original exe\n");
+                fflush(stderr);
+            } else {
+                fprintf(stderr, "[steam-bridge] bundle missing at %s; launching original exe\n",
+                        bridgeSrcDir.UTF8String);
+                fflush(stderr);
+            }
+        }
+
         NSString *logPath = [prefixDir stringByAppendingPathComponent:@"madeira_wine.log"];
         wine_log_set_file(logPath.fileSystemRepresentation);
 
@@ -1379,6 +1433,21 @@ int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
         if (wine_process_start(prefixDir.fileSystemRepresentation) != 0) {
             write_err(err_buf, err_buf_len, "wine_process_start failed");
             return MACHBOX_MADEIRA_ERR_LAUNCH_FAILED;
+        }
+        if (steamBridgeActive) {
+            NSString *bootLog = [prefixDir stringByAppendingPathComponent:
+                @"drive_c/Program Files (x86)/Steam/machbox_steam_boot.log"];
+            NSData *bl = [NSData dataWithContentsOfFile:bootLog];
+            if (bl.length) {
+                NSUInteger start = bl.length > 8192 ? bl.length - 8192 : 0;
+                NSData *tail = [bl subdataWithRange:NSMakeRange(start, bl.length - start)];
+                NSString *txt = [[NSString alloc] initWithData:tail encoding:NSUTF8StringEncoding];
+                if (!txt) txt = [[NSString alloc] initWithData:tail encoding:NSISOLatin1StringEncoding];
+                if (txt.length) {
+                    fprintf(stderr, "[steam-bridge] machbox_steam_boot.log tail:\n%s\n", txt.UTF8String);
+                    fflush(stderr);
+                }
+            }
         }
     }
 
