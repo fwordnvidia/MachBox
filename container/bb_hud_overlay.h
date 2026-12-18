@@ -25,7 +25,7 @@ typedef struct {
     uint32_t render_height;
     uint32_t output_width;
     uint32_t output_height;
-    uint32_t effects_mask;         /* BB_MACHBOX_FX_* bitmask (bits 0..9) */
+    uint32_t effects_mask;         /* BB_MACHBOX_FX_* bitmask (bits 0..10) */
     int32_t touch_controls;        /* 0 or 1 */
     uint32_t hdr_mode;             /* BB_MACHBOX_HDR_* */
     uint32_t audio_mode;           /* BB_MACHBOX_AUDIO_* */
@@ -36,6 +36,7 @@ typedef struct {
     int32_t fps_limit;             /* 30 (default), 60, or 1000 (unlimited -> 0) */
     uint32_t haptics_mode;         /* BBHapticsMode: 0=Auto, 1=Native, 2=Audio, 3=Off */
     int32_t show_debug_imgui_btn;  /* 0 default (hidden), 1 shown */
+    int32_t show_fps_bar;          /* 0 hidden, 1 MachBox top FPS/status bar (default) */
 } BBMachBoxProfile;
 
 /* Resolve active profile from <dataDir>/machbox_bb_profile.json (enforcing <4.5 GiB safe lock). */
@@ -43,6 +44,15 @@ void BBMachBoxLoadProfile(NSString *dataDir, BOOL highMemoryAvailable, BBMachBox
 
 /* Persist active profile atomically to <dataDir>/machbox_bb_profile.json. */
 BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile);
+
+/* Single canonical profile path shared by launcher, Control Center and in-game HUD. */
+NSString * _Nullable BBMachBoxProfilePath(NSString * _Nullable dataDir);
+
+/* Game title / CUSA / APP_VER line, e.g. "CUSA03173 · v01.09". */
+NSString *BBMachBoxGameInfoLine(NSString *dataDir);
+
+/* Builds a ZIP of <dataDir>/user/savedata and presents UIActivityViewController. */
+BOOL BBMachBoxShareSaves(UIViewController *presenter, NSString *dataDir, UIView * _Nullable anchor, NSError * _Nullable * _Nullable outError);
 
 /* Compute exact render/output dimensions for a preset + aspect mode. */
 void BBMachBoxComputeDimensions(BBProfilePreset preset,

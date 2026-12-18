@@ -1859,7 +1859,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     if (settingsEnv && settingsEnv[0] && !autoSettingsOpened) {
         autoSettingsOpened = YES;
         NSInteger tabIdx = (NSInteger)atoi(settingsEnv);
-        if (tabIdx < 0 || tabIdx > 2) tabIdx = 0;
+        if (tabIdx < 0 || tabIdx > 3) tabIdx = 0;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.35 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [self openGraphicsSettingsAtTab:tabIdx];
         });
@@ -2867,7 +2867,13 @@ static dispatch_queue_t mc_library_scan_queue(void) {
 
 - (void)openSelectedGameMenu {
     if (self.selectedIndex >= (NSInteger)self.games.count || !self.games.count) return;
-    [self presentGameMenuForEntry:self.games[(NSUInteger)self.selectedIndex]];
+    MCGameEntry *selected = self.games[(NSUInteger)self.selectedIndex];
+    if ([[selected.manifest[@"execution_mode"] description] isEqualToString:@"bb_native"]) {
+        /* The Bloodborne card's More button opens the dedicated native tab directly. */
+        [self openSelectedGameControlCenter];
+        return;
+    }
+    [self presentGameMenuForEntry:selected];
 }
 
 - (void)presentMenuWithTitle:(NSString *)title subtitle:(NSString *)subtitle items:(NSArray<MCActionMenuItem *> *)items {
@@ -3106,12 +3112,8 @@ static dispatch_queue_t mc_library_scan_queue(void) {
     if (self.selectedIndex >= 0 && self.selectedIndex < (NSInteger)self.games.count) {
         MCGameEntry *g = self.games[(NSUInteger)self.selectedIndex];
         if ([[g.manifest[@"execution_mode"] description] isEqualToString:@"bb_native"]) {
-            MCPreflightMemoryStatus memSt = MCPreflightCheckMemoryForMode(@"bb_native", NO);
-            BOOL highMem = (memSt.availableMB >= 4608ULL);
-            __weak typeof(self) weakSelf = self;
-            BBMachBoxPresentProfileSheet(self, g.dirPath, highMem, ^{
-                [weakSelf syncBBEngineSummaryCardIfSelected];
-            });
+            /* Bloodborne launcher features now live inside the native Control Center tab 3. */
+            [self openGraphicsSettingsAtTab:3 focusItemId:nil];
             return;
         }
     }
@@ -3119,6 +3121,13 @@ static dispatch_queue_t mc_library_scan_queue(void) {
 }
 
 - (void)openGraphicsSettings {
+    if (self.selectedIndex >= 0 && self.selectedIndex < (NSInteger)self.games.count) {
+        MCGameEntry *g = self.games[(NSUInteger)self.selectedIndex];
+        if ([[g.manifest[@"execution_mode"] description] isEqualToString:@"bb_native"]) {
+            [self openSelectedGameControlCenter];
+            return;
+        }
+    }
     [self openGraphicsSettingsAtTab:0 focusItemId:nil];
 }
 
@@ -3132,11 +3141,26 @@ static dispatch_queue_t mc_library_scan_queue(void) {
 }
 
 - (void)openGraphicsSettingsAtTab:(NSInteger)tabIdx focusItemId:(nullable NSString *)focusId {
+    [self openGraphicsSettingsAtTab:tabIdx focusItemId:focusId entry:nil];
+}
+
+- (void)openGraphicsSettingsAtTab:(NSInteger)tabIdx
+                      focusItemId:(nullable NSString *)focusId
+                            entry:(nullable MCGameEntry *)explicitEntry {
     MCGraphicsSettingsViewController *vc = [MCGraphicsSettingsViewController new];
     vc.initialTabIndex = tabIdx;
     vc.initialFocusItemId = focusId;
-    if (self.selectedIndex < (NSInteger)self.games.count) {
-        vc.accentColor = self.games[(NSUInteger)self.selectedIndex].artwork.accentColor;
+    MCGameEntry *game = explicitEntry;
+    if (!game && self.selectedIndex >= 0 && self.selectedIndex < (NSInteger)self.games.count) {
+        game = self.games[(NSUInteger)self.selectedIndex];
+    }
+    if (game) {
+        vc.accentColor = game.artwork.accentColor;
+        if ([[game.manifest[@"execution_mode"] description] isEqualToString:@"bb_native"]) {
+            vc.bbDataDir = game.dirPath;
+            MCPreflightMemoryStatus memSt = MCPreflightCheckMemoryForMode(@"bb_native", NO);
+            vc.bbHighMemoryAvailable = (memSt.availableMB >= 4608ULL);
+        }
     }
     __weak typeof(self) weakSelf = self;
     vc.onSettingsChanged = ^{
@@ -3218,18 +3242,12 @@ static dispatch_queue_t mc_library_scan_queue(void) {
                                 handler:^{ [weakSelf resignGame:g force:YES completion:nil]; }],
     ]];
     if ([[g.manifest[@"execution_mode"] description] isEqualToString:@"bb_native"]) {
-        [items insertObject:[MCActionMenuItem itemWithTitle:MCLoc(@"《血源》视网膜画质与比例预设", @"Bloodborne Retina & Aspect Preset")
-                                                   subtitle:MCLoc(@"配置 1080p / 1260p MetalFX 超分、16:9 或全屏超宽比例", @"Configure 1080p / 1260p MetalFX scaling and aspect ratio")
+        [items insertObject:[MCActionMenuItem itemWithTitle:MCLoc(@"《血源》引擎与补丁（控制中心）", @"Bloodborne Engine & Patches (Control Center)")
+                                                   subtitle:MCLoc(@"CPU/JIT、MetalFX、特效、触感与存档备份（原生第 4 分页）", @"CPU/JIT, MetalFX, effects, haptics and save backup (native tab 4)")
                                                  symbolName:@"sparkles.tv"
                                                 destructive:NO
                                                     handler:^{
-            BOOL highMem = NO;
-#if defined(__APPLE__) && TARGET_OS_IPHONE && __has_include(<os/proc.h>)
-            highMem = (os_proc_available_memory() >= (4608ULL << 20));
-#endif
-            BBMachBoxPresentProfileSheet(weakSelf, g.dirPath, highMem, ^{
-                [weakSelf reloadLibrary];
-            });
+            [weakSelf openGraphicsSettingsAtTab:3 focusItemId:nil entry:g];
         }] atIndex:1];
     }
     if (MCCloudIsConfigured()) {

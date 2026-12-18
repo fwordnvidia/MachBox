@@ -35,6 +35,7 @@ extern "C" {
 #define BB_MACHBOX_FX_SSR                (1u << 7)
 #define BB_MACHBOX_FX_BLOOM              (1u << 8)
 #define BB_MACHBOX_FX_SKIP_INTRO         (1u << 9)
+#define BB_MACHBOX_FX_FILM_GRAIN         (1u << 10)
 
 #define BB_MACHBOX_JIT_REASON_ACTIVE     0u
 #define BB_MACHBOX_JIT_REASON_MANUAL     1u
@@ -46,6 +47,8 @@ extern "C" {
 #define BB_MACHBOX_ACTION_TOUCH_HIDE         2
 #define BB_MACHBOX_ACTION_TOUCH_SHOW         3
 #define BB_MACHBOX_ACTION_TOUCH_AUTO         4
+#define BB_MACHBOX_ACTION_FILM_GRAIN_OFF     5
+#define BB_MACHBOX_ACTION_FILM_GRAIN_ON      6
 
 #define BB_MACHBOX_HDR_OFF               0u
 #define BB_MACHBOX_HDR_NHDR              1u

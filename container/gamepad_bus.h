@@ -8,6 +8,10 @@ NS_ASSUME_NONNULL_BEGIN
 FOUNDATION_EXPORT NSString *const MCGamepadControlEnabledKey;
 FOUNDATION_EXPORT NSString *const MCGamepadWorkModeKey;
 FOUNDATION_EXPORT NSString *const MCGamepadBusDidChangeNotification;
+/// Low-latency raw XInput-style buttons for in-game overlays (L3=0x40, R3=0x80, Start=0x10, Back/Select=0x20).
+FOUNDATION_EXPORT NSString *const MCGamepadBusButtonsDidChangeNotification;
+FOUNDATION_EXPORT NSString *const MCGamepadBusButtonsKey;
+FOUNDATION_EXPORT NSString *const MCGamepadBusConnectedKey;
 
 typedef NS_ENUM(NSInteger, MCGamepadWorkMode) {
     MCGamepadWorkModeNative = 0, // XInput + DirectInput simultaneous exposure
@@ -64,6 +68,9 @@ void machbox_gamepad_kbm_tick(MCGamepadKbmTracker *tracker,
 + (instancetype)shared;
 
 @property (nonatomic, getter=isControlEnabled) BOOL controlEnabled;
+/// Latest raw button mask and physical-pad presence (read-only snapshot for HUD hotkeys).
+@property (atomic, readonly) uint16_t lastButtons;
+@property (atomic, readonly) BOOL lastPadConnected;
 @property (nonatomic) MCGamepadWorkMode workMode;
 
 /// Starts scanning `GCController.controllers` and publishing to Madeira x86 (if `madeiraHandle != NULL`).

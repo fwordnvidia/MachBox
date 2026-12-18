@@ -15,6 +15,9 @@
 NSString *const MCGamepadControlEnabledKey = @"MCGamepadControlEnabled";
 NSString *const MCGamepadWorkModeKey = @"MCGamepadWorkMode";
 NSString *const MCGamepadBusDidChangeNotification = @"MCGamepadBusDidChangeNotification";
+NSString *const MCGamepadBusButtonsDidChangeNotification = @"MCGamepadBusButtonsDidChangeNotification";
+NSString *const MCGamepadBusButtonsKey = @"buttons";
+NSString *const MCGamepadBusConnectedKey = @"connected";
 
 static NSString *const kNS2EnabledDefaultsKey = @"MCNS2BLEEnabled";
 static NSString *const kNS2MouseDefaultsKey = @"MCNS2OpticalMouseEnabled";
@@ -290,6 +293,8 @@ static void mc_emit_kbm_mouse(uint32_t kind, int32_t x, int32_t y, void *ctx) {
 @property (nonatomic, assign, nullable) mc_madeira_mouse_fn_t fnMouse;
 @property (nonatomic, copy, nullable) void (^bbPadHandler)(const MachBoxGamepadState * _Nullable state, BOOL suppressSdlPad);
 @property (nonatomic, assign) BOOL bbBridgeActive;
+@property (atomic, assign) uint16_t lastButtons;
+@property (atomic, assign) BOOL lastPadConnected;
 
 @property (nonatomic, assign, nullable) void *ns2Handle;
 @property (nonatomic, assign, nullable) mc_ns2_start_fn_t ns2Start;
@@ -614,6 +619,16 @@ static void mc_gamepad_bus_madeira_rumble_cb(int32_t slot, uint16_t left, uint16
     dispatch_resume(timer);
 }
 
+- (void)publishButtons:(uint16_t)buttons connected:(BOOL)connected {
+    if (self.lastButtons == buttons && self.lastPadConnected == connected) return;
+    self.lastButtons = buttons;
+    self.lastPadConnected = connected;
+    [NSNotificationCenter.defaultCenter postNotificationName:MCGamepadBusButtonsDidChangeNotification
+                                                      object:self
+                                                    userInfo:@{MCGamepadBusButtonsKey: @(buttons),
+                                                               MCGamepadBusConnectedKey: @(connected)}];
+}
+
 - (void)startForBloodborneWithStateHandler:(void (^)(const MachBoxGamepadState * _Nullable state, BOOL suppressSdlPad))handler {
     [self refreshSlots];
     self.madeiraHandle = NULL;
@@ -648,6 +663,7 @@ static void mc_gamepad_bus_madeira_rumble_cb(int32_t slot, uint16_t left, uint16
 }
 
 - (void)stopSession {
+    [self publishButtons:0 connected:NO];
     if (self.pollTimer) {
         dispatch_source_cancel(self.pollTimer);
         self.pollTimer = nil;
@@ -657,6 +673,7 @@ static void mc_gamepad_bus_madeira_rumble_cb(int32_t slot, uint16_t left, uint16
     }
     self.bbPadHandler = nil;
     self.bbBridgeActive = NO;
+    [self publishButtons:0 connected:NO];
     MCKbmEmitCtx ectx = { self.fnKey, self.fnMouse };
     pthread_mutex_lock(&_lock);
     machbox_gamepad_kbm_tick(&_kbmTracker, NULL, mc_emit_kbm_key, mc_emit_kbm_mouse, &ectx);
@@ -709,6 +726,7 @@ static void mc_gamepad_bus_madeira_rumble_cb(int32_t slot, uint16_t left, uint16
     if (self.bbBridgeActive && self.bbPadHandler) {
         bool ctrlOn = [self isControlEnabled] ? true : false;
         if (!ctrlOn || atomic_load(&_hudModalOpen)) {
+            [self publishButtons:0 connected:NO];
             self.bbPadHandler(NULL, ctrlOn ? YES : NO);
             return;
         }
@@ -744,8 +762,10 @@ static void mc_gamepad_bus_madeira_rumble_cb(int32_t slot, uint16_t left, uint16
             p0 = merged;
         }
         if (anyPhys || vConn) {
+            [self publishButtons:p0.buttons connected:YES];
             self.bbPadHandler(&p0, anyPhys);
         } else {
+            [self publishButtons:0 connected:NO];
             self.bbPadHandler(NULL, NO);
         }
         return;

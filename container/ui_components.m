@@ -1,9 +1,14 @@
 #import "ui_components.h"
+#import "bb_fingerprint.h"
+#import "bb_haptics.h"
+#import "bb_hud_overlay.h"
+#import "builtin_jit.h"
 #import "cloud_saves.h"
 #import "controller_haptics.h"
 #import "gamepad_bus.h"
 #import "lan_import.h"
 #import "mc_i18n.h"
+#import "preflight_guard.h"
 #import "shim_loader.h"
 #import <QuartzCore/QuartzCore.h>
 #import <objc/runtime.h>
@@ -1584,6 +1589,27 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
 @property (nonatomic, strong) MCGlassButton *updateCheckBtn;
 @property (nonatomic, strong) MCGlassButton *updateOpenBtn;
 @property (nonatomic, copy) NSString *cachedUpdateURL;
+@property (nonatomic, strong) NSMutableArray<MCFocusRow *> *bbFocusRows;
+@property (nonatomic) BBMachBoxProfile bbProfile;
+@property (nonatomic, strong) UILabel *bbSummaryLabel;
+@property (nonatomic, strong) UILabel *bbWgLabel;
+@property (nonatomic, strong) UILabel *bbVersionLabel;
+@property (nonatomic, strong) UILabel *bbHapHwLabel;
+@property (nonatomic, strong) UILabel *bbNs2Label;
+@property (nonatomic, strong) UILabel *bbBackupStatusLabel;
+@property (nonatomic, strong) UISegmentedControl *bbCpuSeg;
+@property (nonatomic, strong) UISegmentedControl *bbPresetSeg;
+@property (nonatomic, strong) UISegmentedControl *bbHdrSeg;
+@property (nonatomic, strong) UISegmentedControl *bbFpsSeg;
+@property (nonatomic, strong) UISegmentedControl *bbAudioSeg;
+@property (nonatomic, strong) UISegmentedControl *bbAspectSeg;
+@property (nonatomic, strong) UISegmentedControl *bbHapSeg;
+@property (nonatomic, strong) UISegmentedControl *bbHapStrengthSeg;
+@property (nonatomic, strong) UISegmentedControl *bbLodSeg;
+@property (nonatomic, strong) UISwitch *bbFiSwitch;
+@property (nonatomic, strong) UISwitch *bbTouchSwitch;
+@property (nonatomic, strong) UISwitch *bbSwapOxSwitch;
+@property (nonatomic, strong) NSMutableArray<UISwitch *> *bbFxSwitches;
 @property (nonatomic, strong) NSArray<UIView *> *tabPages;
 @property (nonatomic, strong) NSArray<NSArray<MCFocusRow *> *> *tabFocusItems;
 @property (nonatomic) NSInteger activeTab;
@@ -1719,6 +1745,7 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
         MCLoc(@"画质帧率", @"Graphics"),
         MCLoc(@"显示音频", @"Display"),
         MCLoc(@"震动系统", @"System"),
+        MCLoc(@"🩸 血源引擎与补丁", @"🩸 Bloodborne"),
     ]];
     tSeg.translatesAutoresizingMaskIntoConstraints = NO;
     tSeg.selectedSegmentTintColor = [self effectiveAccent];
@@ -1800,10 +1827,21 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
     page2.axis = UILayoutConstraintAxisVertical;
     page2.spacing = 12;
     page2.hidden = YES;
+    UIStackView *page3 = [UIStackView new];
+    page3.axis = UILayoutConstraintAxisVertical;
+    page3.spacing = 12;
+    page3.hidden = YES;
+    page3.accessibilityIdentifier = @"mc_bloodborne_settings_page";
     [stack addArrangedSubview:page0];
     [stack addArrangedSubview:page1];
     [stack addArrangedSubview:page2];
-    self.tabPages = @[page0, page1, page2];
+    [stack addArrangedSubview:page3];
+    self.tabPages = @[page0, page1, page2, page3];
+
+    self.bbFxSwitches = [NSMutableArray array];
+    self.bbFocusRows = [NSMutableArray array];
+    BBMachBoxLoadProfile(self.bbDataDir ?: @"", self.bbHighMemoryAvailable, &_bbProfile);
+    [self buildBloodbornePageIntoStack:page3];
 
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
     NSDictionary *initHT = ShimGetAutoHDRTelemetry() ?: @{};
@@ -2590,8 +2628,9 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
             [MCFocusRow segmentRowWithId:@"update_channel" card:updRow segment:upSeg firstInCard:YES],
             [MCFocusRow buttonsRowWithId:@"update_actions" card:updRow buttons:@[chkBtn, dlBtn] firstInCard:NO defaultSub:nil],
         ],
+        self.bbFocusRows ?: @[],
     ];
-    NSInteger initTab = MAX(0, MIN(2, self.initialTabIndex));
+    NSInteger initTab = MAX(0, MIN((NSInteger)self.tabPages.count - 1, self.initialTabIndex));
     self.activeTab = initTab;
     self.focusedRow = 0;
     self.focusedSubIndex = 0;
@@ -3421,6 +3460,448 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
 - (void)onTapTestDualHaptics {
     [[MCControllerHaptics shared] playDualVisceralTestPulse];
 }
+
+- (UILabel *)bbSectionLabel:(NSString *)text {
+    UILabel *l = [UILabel new];
+    l.text = text;
+    l.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightBold];
+    l.textColor = UIColor.whiteColor;
+    l.numberOfLines = 0;
+    return l;
+}
+
+- (UISegmentedControl *)bbSegmented:(NSArray<NSString *> *)items action:(SEL)action {
+    UISegmentedControl *seg = [[UISegmentedControl alloc] initWithItems:items];
+    seg.selectedSegmentTintColor = [self effectiveAccent];
+    [seg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:0.86 alpha:1.0]}
+                       forState:UIControlStateNormal];
+    [seg setTitleTextAttributes:@{NSForegroundColorAttributeName: UIColor.blackColor}
+                       forState:UIControlStateSelected];
+    [seg addTarget:self action:action forControlEvents:UIControlEventValueChanged];
+    return seg;
+}
+
+- (UIView *)bbSwitchRow:(NSString *)title toggle:(UISwitch *)sw {
+    UIStackView *r = [UIStackView new];
+    r.axis = UILayoutConstraintAxisHorizontal;
+    r.alignment = UIStackViewAlignmentCenter;
+    r.spacing = 8.0;
+    UILabel *l = [UILabel new];
+    l.text = title;
+    l.font = [UIFont systemFontOfSize:13.0];
+    l.textColor = [UIColor colorWithWhite:0.92 alpha:1.0];
+    l.numberOfLines = 0;
+    [l setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    [r addArrangedSubview:l];
+    [r addArrangedSubview:sw];
+    return r;
+}
+
+- (UIButton *)bbActionButton:(NSString *)title symbol:(NSString *)symbol action:(SEL)action destructive:(BOOL)destructive {
+    UIButton *b = [UIButton buttonWithType:UIButtonTypeSystem];
+    UIButtonConfiguration *cfg = [UIButtonConfiguration plainButtonConfiguration];
+    cfg.title = title;
+    if (symbol.length) {
+        cfg.image = [UIImage systemImageNamed:symbol];
+        cfg.imagePadding = 6.0;
+    }
+    cfg.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *inAttr) {
+        NSMutableDictionary *m = [inAttr mutableCopy];
+        m[NSFontAttributeName] = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold];
+        return m;
+    };
+    cfg.baseForegroundColor = UIColor.whiteColor;
+    cfg.contentInsets = NSDirectionalEdgeInsetsMake(8, 9, 8, 9);
+    cfg.background.backgroundColor = destructive
+        ? [UIColor colorWithRed:0.64 green:0.16 blue:0.16 alpha:0.74]
+        : [UIColor colorWithWhite:1.0 alpha:0.12];
+    cfg.background.cornerRadius = 9.0;
+    b.configuration = cfg;
+    [b addTarget:self action:action forControlEvents:UIControlEventTouchUpInside];
+    return b;
+}
+
+- (void)buildBloodbornePageIntoStack:(UIStackView *)page {
+    page.accessibilityIdentifier = @"mc_bloodborne_settings_page";
+    UILabel *intro = [UILabel new];
+    intro.text = MCLoc(@"《血源诅咒》引擎与补丁。所有控件即时读写同一份 machbox_bb_profile.json，并保留其他游戏共用的控制中心分页。",
+                       @"Bloodborne engine & patches. Every control reads and writes the same machbox_bb_profile.json, while the other shared Control Center tabs stay intact.");
+    intro.font = [UIFont systemFontOfSize:12.0];
+    intro.textColor = [UIColor colorWithWhite:0.72 alpha:1.0];
+    intro.numberOfLines = 0;
+    [page addArrangedSubview:intro];
+
+    if (!self.bbDataDir.length) {
+        UILabel *empty = [UILabel new];
+        empty.text = MCLoc(@"请先在游戏库选中《血源诅咒》（bb_native），再从“控制中心”进入此分页。",
+                           @"Select Bloodborne (bb_native) in the library, then open this tab from the Control Center.");
+        empty.font = [UIFont systemFontOfSize:13.0 weight:UIFontWeightSemibold];
+        empty.textColor = [UIColor colorWithWhite:0.82 alpha:1.0];
+        empty.numberOfLines = 0;
+        UIView *emptyCard = [self wrapGlassRow:empty];
+        [page addArrangedSubview:emptyCard];
+        return;
+    }
+
+    /* ---------------- G1: performance, resolution, JIT, HDR ---------------- */
+    UIStackView *g1 = [UIStackView new];
+    g1.axis = UILayoutConstraintAxisVertical;
+    g1.spacing = 8.0;
+    [g1 addArrangedSubview:[self bbSectionLabel:MCLoc(@"G1 · 性能与 JIT", @"G1 · Performance & JIT")]];
+
+    UILabel *summary = [UILabel new];
+    summary.font = [UIFont monospacedDigitSystemFontOfSize:11.5 weight:UIFontWeightSemibold];
+    summary.textColor = [self effectiveAccent];
+    summary.numberOfLines = 0;
+    [g1 addArrangedSubview:summary];
+    self.bbSummaryLabel = summary;
+
+    self.bbCpuSeg = [self bbSegmented:@[MCLoc(@"⚡ 自动混合 JIT", @"⚡ Auto JIT"), MCLoc(@"🔥 强制混合 JIT", @"🔥 Force JIT"), MCLoc(@"🛡 纯静态", @"🛡 Pure Static")]
+                               action:@selector(bbControlChanged:)];
+    self.bbCpuSeg.accessibilityIdentifier = @"bb_settings_cpu_mode";
+    [g1 addArrangedSubview:self.bbCpuSeg];
+
+    UILabel *wg = [UILabel new];
+    wg.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
+    wg.numberOfLines = 0;
+    [g1 addArrangedSubview:wg];
+    self.bbWgLabel = wg;
+    UIButton *wiz = [self bbActionButton:MCLoc(@"⚡ 打开 JIT 向导 / 本机 WireGuard", @"⚡ Open JIT Wizard / Local WireGuard") symbol:@"bolt.fill" action:@selector(bbOpenJitWizard) destructive:NO];
+    wiz.accessibilityIdentifier = @"bb_settings_jit_wizard";
+    [g1 addArrangedSubview:wiz];
+
+    UILabel *presetTitle = [UILabel new];
+    presetTitle.text = MCLoc(@"MetalFX 超分档", @"MetalFX Upscale Preset");
+    presetTitle.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold];
+    presetTitle.textColor = [UIColor colorWithWhite:0.86 alpha:1.0];
+    [g1 addArrangedSubview:presetTitle];
+    self.bbPresetSeg = [self bbSegmented:@[MCLoc(@"Compat 540p", @"Compat 540p"), MCLoc(@"Low 1080p", @"Low 1080p"), MCLoc(@"Balanced 1080p", @"Balanced 1080p"), MCLoc(@"Retina 1260p", @"Retina 1260p")]
+                                 action:@selector(bbControlChanged:)];
+    if (!self.bbHighMemoryAvailable) {
+        [self.bbPresetSeg setEnabled:NO forSegmentAtIndex:0];
+        [self.bbPresetSeg setEnabled:NO forSegmentAtIndex:1];
+        [self.bbPresetSeg setEnabled:NO forSegmentAtIndex:3];
+    }
+    self.bbPresetSeg.accessibilityIdentifier = @"bb_settings_preset";
+    [g1 addArrangedSubview:self.bbPresetSeg];
+
+    self.bbFiSwitch = [UISwitch new];
+    [self.bbFiSwitch addTarget:self action:@selector(bbControlChanged:) forControlEvents:UIControlEventValueChanged];
+    self.bbFiSwitch.accessibilityIdentifier = @"bb_settings_metalfx_fi";
+    [g1 addArrangedSubview:[self bbSwitchRow:MCLoc(@"MetalFX 60 帧生成 (30→60)", @"MetalFX 60 FPS Frame Generation (30→60)") toggle:self.bbFiSwitch]];
+
+    UILabel *fpsTitle = [UILabel new];
+    fpsTitle.text = MCLoc(@"帧率上限", @"Frame Rate Limit");
+    fpsTitle.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold];
+    fpsTitle.textColor = [UIColor colorWithWhite:0.86 alpha:1.0];
+    [g1 addArrangedSubview:fpsTitle];
+    self.bbFpsSeg = [self bbSegmented:@[MCLoc(@"30", @"30"), MCLoc(@"60", @"60"), MCLoc(@"无限制", @"Unlimited")] action:@selector(bbControlChanged:)];
+    self.bbFpsSeg.accessibilityIdentifier = @"bb_settings_fps_limit";
+    [g1 addArrangedSubview:self.bbFpsSeg];
+
+    UILabel *hdrTitle = [UILabel new];
+    hdrTitle.text = MCLoc(@"色彩模式", @"Color Mode");
+    hdrTitle.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold];
+    hdrTitle.textColor = [UIColor colorWithWhite:0.86 alpha:1.0];
+    [g1 addArrangedSubview:hdrTitle];
+    self.bbHdrSeg = [self bbSegmented:@[MCLoc(@"SDR（推荐）", @"SDR (Recommended)"), @"NHDR 64-bit", @"Pumbo 64-bit", @"BT.2446A 64-bit"]
+                               action:@selector(bbControlChanged:)];
+    self.bbHdrSeg.accessibilityIdentifier = @"bb_settings_hdr_mode";
+    [g1 addArrangedSubview:self.bbHdrSeg];
+    UILabel *hdrWarn = [UILabel new];
+    hdrWarn.text = MCLoc(@"Auto-HDR 使用 64-bit RGBA16Float 输出（约 2× 像素带宽），高发热；推荐 SDR，高温时自动回退。",
+                         @"Auto-HDR uses 64-bit RGBA16Float output (~2x pixel bandwidth) and runs hot; SDR recommended, with thermal fallback.");
+    hdrWarn.font = [UIFont systemFontOfSize:10.5];
+    hdrWarn.textColor = [UIColor colorWithRed:1.0 green:0.72 blue:0.30 alpha:1.0];
+    hdrWarn.numberOfLines = 0;
+    [g1 addArrangedSubview:hdrWarn];
+
+    self.bbAudioSeg = [self bbSegmented:@[MCLoc(@"立体声 2.0", @"Stereo 2.0"), MCLoc(@"原生 7.1 空间音频", @"Native 7.1 Spatial")] action:@selector(bbControlChanged:)];
+    self.bbAudioSeg.accessibilityIdentifier = @"bb_settings_audio_mode";
+    [g1 addArrangedSubview:self.bbAudioSeg];
+    self.bbAspectSeg = [self bbSegmented:@[MCLoc(@"16:9 标准", @"16:9 Standard"), MCLoc(@"全屏超宽 Auto", @"Full Ultrawide Auto")] action:@selector(bbControlChanged:)];
+    self.bbAspectSeg.accessibilityIdentifier = @"bb_settings_aspect";
+    [g1 addArrangedSubview:self.bbAspectSeg];
+    self.bbSwapOxSwitch = [UISwitch new];
+    [self.bbSwapOxSwitch addTarget:self action:@selector(bbControlChanged:) forControlEvents:UIControlEventValueChanged];
+    [g1 addArrangedSubview:[self bbSwitchRow:MCLoc(@"O / X 确认键互换", @"Swap O / X Confirm") toggle:self.bbSwapOxSwitch]];
+    UIView *g1Card = [self wrapGlassRow:g1];
+    [page addArrangedSubview:g1Card];
+
+    /* ---------------- G2: original launcher effects & patches ---------------- */
+    UIStackView *g2 = [UIStackView new];
+    g2.axis = UILayoutConstraintAxisVertical;
+    g2.spacing = 8.0;
+    [g2 addArrangedSubview:[self bbSectionLabel:MCLoc(@"G2 · 原启动器特效与补丁", @"G2 · Launcher Effects & Patches")]];
+    NSArray<NSDictionary *> *fxList = @[
+        @{@"bit": @(BB_MACHBOX_FX_SKIP_INTRO), @"title": MCLoc(@"跳过开场动画", @"Skip Opening Cinematics")},
+        @{@"bit": @(BB_MACHBOX_FX_MOTION_BLUR), @"title": MCLoc(@"动态模糊 (Motion Blur)", @"Motion Blur")},
+        @{@"bit": @(BB_MACHBOX_FX_CA), @"title": MCLoc(@"色差 (Chromatic Aberration)", @"Chromatic Aberration")},
+        @{@"bit": @(BB_MACHBOX_FX_DOF), @"title": MCLoc(@"景深 (Depth of Field)", @"Depth of Field")},
+        @{@"bit": @(BB_MACHBOX_FX_SSAO), @"title": MCLoc(@"环境光遮蔽 (SSAO)", @"SSAO")},
+        @{@"bit": @(BB_MACHBOX_FX_SSR), @"title": MCLoc(@"屏幕空间反射 (SSR)", @"Screen-Space Reflections")},
+        @{@"bit": @(BB_MACHBOX_FX_BLOOM), @"title": MCLoc(@"泛光辉光 (Bloom)", @"Bloom")},
+        @{@"bit": @(BB_MACHBOX_FX_GAME_AA), @"title": MCLoc(@"游戏内抗锯齿 (Game AA)", @"Game Anti-Aliasing")},
+        @{@"bit": @(BB_MACHBOX_FX_FILM_GRAIN), @"title": MCLoc(@"胶片颗粒 (Film Grain)", @"Film Grain")},
+        @{@"bit": @(BB_MACHBOX_FX_DYNAMIC_SHADOWS), @"title": MCLoc(@"动态阴影 (Dynamic Shadows)", @"Dynamic Shadows")},
+        @{@"bit": @(BB_MACHBOX_FX_SHARPEN), @"title": MCLoc(@"MetalFX 锐化 (Sharpen)", @"MetalFX Sharpen")},
+    ];
+    for (NSDictionary *fx in fxList) {
+        UISwitch *sw = [UISwitch new];
+        sw.tag = [fx[@"bit"] integerValue];
+        sw.accessibilityIdentifier = [NSString stringWithFormat:@"bb_settings_fx_%ld", (long)sw.tag];
+        [sw addTarget:self action:@selector(bbControlChanged:) forControlEvents:UIControlEventValueChanged];
+        [self.bbFxSwitches addObject:sw];
+        [g2 addArrangedSubview:[self bbSwitchRow:fx[@"title"] toggle:sw]];
+    }
+    UILabel *lodTitle = [UILabel new];
+    lodTitle.text = MCLoc(@"Model LOD（4 档）", @"Model LOD (4 levels)");
+    lodTitle.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold];
+    lodTitle.textColor = [UIColor colorWithWhite:0.86 alpha:1.0];
+    [g2 addArrangedSubview:lodTitle];
+    self.bbLodSeg = [self bbSegmented:@[MCLoc(@"极高 -2", @"Ultra -2"), MCLoc(@"默认 0", @"Default 0"), MCLoc(@"中 +1", @"Med +1"), MCLoc(@"低 +2", @"Low +2")]
+                               action:@selector(bbControlChanged:)];
+    self.bbLodSeg.accessibilityIdentifier = @"bb_settings_model_lod";
+    [g2 addArrangedSubview:self.bbLodSeg];
+    UILabel *skipNote = [UILabel new];
+    skipNote.text = MCLoc(@"“跳过开场动画”在启动时由引擎应用（下次启动生效），这里会立即保存到同一 profile。",
+                          @"Skip Opening Cinematics is applied by the engine at launch (next start); it is saved immediately to the shared profile.");
+    skipNote.font = [UIFont systemFontOfSize:10.5];
+    skipNote.textColor = [UIColor colorWithWhite:0.68 alpha:1.0];
+    skipNote.numberOfLines = 0;
+    [g2 addArrangedSubview:skipNote];
+    UIView *g2Card = [self wrapGlassRow:g2];
+    [page addArrangedSubview:g2Card];
+
+    /* ---------------- G3: controls, haptics, version & saves ---------------- */
+    UIStackView *g3 = [UIStackView new];
+    g3.axis = UILayoutConstraintAxisVertical;
+    g3.spacing = 8.0;
+    [g3 addArrangedSubview:[self bbSectionLabel:MCLoc(@"G3 · 操控 / 震动 / 存档与信息", @"G3 · Controls / Haptics / Saves & Info")]];
+    self.bbTouchSwitch = [UISwitch new];
+    [self.bbTouchSwitch addTarget:self action:@selector(bbControlChanged:) forControlEvents:UIControlEventValueChanged];
+    self.bbTouchSwitch.accessibilityIdentifier = @"bb_settings_touch_controls";
+    [g3 addArrangedSubview:[self bbSwitchRow:MCLoc(@"屏幕虚拟触控手柄默认显示", @"Show On-Screen Virtual Gamepad") toggle:self.bbTouchSwitch]];
+
+    UILabel *padLbl = [UILabel new];
+    padLbl.font = [UIFont systemFontOfSize:12.5];
+    padLbl.textColor = [UIColor colorWithWhite:0.88 alpha:1.0];
+    padLbl.numberOfLines = 0;
+    padLbl.text = [NSString stringWithFormat:MCLoc(@"已连接手柄: %@", @"Connected controller: %@"), [[MCGamepadBus shared] connectedControllersSummary]];
+    [g3 addArrangedSubview:padLbl];
+
+    UILabel *hapHw = [UILabel new];
+    hapHw.font = [UIFont monospacedSystemFontOfSize:11.5 weight:UIFontWeightSemibold];
+    hapHw.textColor = [self effectiveAccent];
+    hapHw.numberOfLines = 0;
+    [g3 addArrangedSubview:hapHw];
+    self.bbHapHwLabel = hapHw;
+    self.bbHapSeg = [self bbSegmented:@[MCLoc(@"触感自动", @"Auto"), MCLoc(@"仅原生", @"Native"), MCLoc(@"音频加强", @"Audio"), MCLoc(@"关闭", @"Off")]
+                               action:@selector(bbControlChanged:)];
+    self.bbHapSeg.accessibilityIdentifier = @"bb_settings_haptics_mode";
+    [g3 addArrangedSubview:self.bbHapSeg];
+    self.bbHapStrengthSeg = [self bbSegmented:@[MCLoc(@"弱 55%", @"Low 55%"), MCLoc(@"中 85%", @"Med 85%"), MCLoc(@"强 100%", @"High 100%")]
+                                       action:@selector(bbControlChanged:)];
+    [g3 addArrangedSubview:self.bbHapStrengthSeg];
+
+    UIStackView *testRow = [UIStackView new];
+    testRow.axis = UILayoutConstraintAxisHorizontal;
+    testRow.distribution = UIStackViewDistributionFillEqually;
+    testRow.spacing = 6.0;
+    [testRow addArrangedSubview:[self bbActionButton:MCLoc(@"测试左马达", @"Test Left") symbol:nil action:@selector(bbTestHapticsLeft) destructive:NO]];
+    [testRow addArrangedSubview:[self bbActionButton:MCLoc(@"测试右马达", @"Test Right") symbol:nil action:@selector(bbTestHapticsRight) destructive:NO]];
+    [testRow addArrangedSubview:[self bbActionButton:MCLoc(@"测试双震", @"Test Dual") symbol:nil action:@selector(bbTestHapticsDual) destructive:NO]];
+    [g3 addArrangedSubview:testRow];
+
+    UIStackView *ns2Row = [UIStackView new];
+    ns2Row.axis = UILayoutConstraintAxisHorizontal;
+    ns2Row.alignment = UIStackViewAlignmentCenter;
+    ns2Row.spacing = 8.0;
+    UILabel *ns2 = [UILabel new];
+    ns2.font = [UIFont systemFontOfSize:11.5];
+    ns2.textColor = [UIColor colorWithWhite:0.86 alpha:1.0];
+    ns2.numberOfLines = 0;
+    [ns2Row addArrangedSubview:ns2];
+    self.bbNs2Label = ns2;
+    [ns2Row addArrangedSubview:[self bbActionButton:MCLoc(@"扫描 Switch 2", @"Scan NS2BLE") symbol:nil action:@selector(bbScanNs2) destructive:NO]];
+    [g3 addArrangedSubview:ns2Row];
+
+    UILabel *ver = [UILabel new];
+    ver.font = [UIFont monospacedSystemFontOfSize:12.0 weight:UIFontWeightSemibold];
+    ver.textColor = [UIColor colorWithWhite:0.90 alpha:1.0];
+    ver.numberOfLines = 0;
+    ver.text = BBMachBoxGameInfoLine(self.bbDataDir);
+    [g3 addArrangedSubview:ver];
+    self.bbVersionLabel = ver;
+
+    UIButton *backup = [self bbActionButton:MCLoc(@"💾 备份 / 导出并分享血源存档", @"💾 Backup / Export & Share Bloodborne Saves") symbol:@"square.and.arrow.up" action:@selector(bbShareSavesTapped) destructive:NO];
+    backup.accessibilityIdentifier = @"bb_settings_backup_saves";
+    [g3 addArrangedSubview:backup];
+    UILabel *status = [UILabel new];
+    status.font = [UIFont systemFontOfSize:10.5];
+    status.textColor = [UIColor colorWithWhite:0.68 alpha:1.0];
+    status.numberOfLines = 0;
+    status.text = MCLoc(@"打包 user/savedata 为 ZIP 并调起系统分享；目录不存在或为空时会提示。", @"Zips user/savedata into a ZIP and opens the share sheet; reports missing or empty saves.");
+    [g3 addArrangedSubview:status];
+    self.bbBackupStatusLabel = status;
+    UIView *g3Card = [self wrapGlassRow:g3];
+    [page addArrangedSubview:g3Card];
+
+    /* Gamepad focus rows for the new tab. */
+    [self.bbFocusRows addObjectsFromArray:@[
+        [MCFocusRow segmentRowWithId:@"bb_cpu_mode" card:g1Card segment:self.bbCpuSeg firstInCard:YES],
+        [MCFocusRow segmentRowWithId:@"bb_preset" card:g1Card segment:self.bbPresetSeg firstInCard:YES],
+        [MCFocusRow switchRowWithId:@"bb_metalfx_fi" card:g1Card toggle:self.bbFiSwitch firstInCard:YES],
+        [MCFocusRow segmentRowWithId:@"bb_fps_limit" card:g1Card segment:self.bbFpsSeg firstInCard:YES],
+        [MCFocusRow segmentRowWithId:@"bb_hdr_mode" card:g1Card segment:self.bbHdrSeg firstInCard:YES],
+        [MCFocusRow segmentRowWithId:@"bb_audio_mode" card:g1Card segment:self.bbAudioSeg firstInCard:YES],
+        [MCFocusRow segmentRowWithId:@"bb_aspect" card:g1Card segment:self.bbAspectSeg firstInCard:YES],
+        [MCFocusRow switchRowWithId:@"bb_swap_ox" card:g1Card toggle:self.bbSwapOxSwitch firstInCard:YES],
+        [MCFocusRow segmentRowWithId:@"bb_haptics_mode" card:g3Card segment:self.bbHapSeg firstInCard:YES],
+        [MCFocusRow segmentRowWithId:@"bb_haptics_strength" card:g3Card segment:self.bbHapStrengthSeg firstInCard:YES],
+        [MCFocusRow segmentRowWithId:@"bb_model_lod" card:g2Card segment:self.bbLodSeg firstInCard:YES],
+    ]];
+    for (UISwitch *sw in self.bbFxSwitches) {
+        [self.bbFocusRows addObject:[MCFocusRow switchRowWithId:[NSString stringWithFormat:@"bb_fx_%ld", (long)sw.tag]
+                                                          card:g2Card toggle:sw firstInCard:NO]];
+    }
+    [self bbRefreshBloodborneUI];
+}
+
+- (void)bbRefreshBloodborneUI {
+    if (!self.bbSummaryLabel || !self.bbDataDir.length) return;
+    BBMachBoxProfile p = self.bbProfile;
+    uint32_t rw = 0, rh = 0, ow = 0, oh = 0;
+    BBMachBoxComputeDimensions(p.preset, p.aspect_mode, &rw, &rh, &ow, &oh);
+    self.bbSummaryLabel.text = [NSString stringWithFormat:@"%ux%u → MetalFX %ux%u · %@ · FI %@",
+                                rw, rh, ow, oh,
+                                BBMachBoxCpuModeShortTitle(p.cpu_mode),
+                                (p.metalfx_fi ? @"ON" : @"Off")];
+    NSString *utun = nil;
+    BOOL hasUtun = MCBuiltinJITHasActiveLoopbackUtun(&utun);
+    if (hasUtun) {
+        self.bbWgLabel.text = [NSString stringWithFormat:MCLoc(@"🟢 WireGuard 回环就绪 (%@ · 10.7.0.2)", @"🟢 WireGuard loopback ready (%@ · 10.7.0.2)"), utun ?: @"utun"];
+        self.bbWgLabel.textColor = [UIColor colorWithRed:0.35 green:0.92 blue:0.55 alpha:1.0];
+    } else {
+        self.bbWgLabel.text = MCLoc(@"⚪ 未检测到 10.7.0.2 WireGuard 回环（自动模式会静默降级纯静态）",
+                                    @"⚪ 10.7.0.2 WireGuard loopback inactive (Auto silently falls back to Pure Static)");
+        self.bbWgLabel.textColor = [UIColor colorWithRed:0.98 green:0.78 blue:0.32 alpha:1.0];
+    }
+    self.bbCpuSeg.selectedSegmentIndex = (p.cpu_mode == BBProfileCpuModeForceJIT) ? 1
+        : ((p.cpu_mode == BBProfileCpuModePureStatic) ? 2 : 0);
+    self.bbPresetSeg.selectedSegmentIndex = (NSInteger)p.preset;
+    self.bbFiSwitch.on = (p.metalfx_fi != 0);
+    self.bbFpsSeg.selectedSegmentIndex = (p.fps_limit >= 1000) ? 2 : ((p.fps_limit >= 50) ? 1 : 0);
+    self.bbHdrSeg.selectedSegmentIndex = (p.hdr_mode <= BB_MACHBOX_HDR_BT2446A) ? (NSInteger)p.hdr_mode : 0;
+    self.bbAudioSeg.selectedSegmentIndex = (p.audio_mode == BB_MACHBOX_AUDIO_STEREO) ? 0 : 1;
+    self.bbAspectSeg.selectedSegmentIndex = (p.aspect_mode == BB_MACHBOX_ASPECT_AUTO) ? 1 : 0;
+    self.bbSwapOxSwitch.on = (p.swap_ox != 0);
+    for (UISwitch *sw in self.bbFxSwitches) {
+        sw.on = ((p.effects_mask & (uint32_t)sw.tag) != 0);
+    }
+    static const int kLodVals[] = {-2, 0, 1, 2};
+    NSInteger lodIdx = 1;
+    for (NSInteger i = 0; i < 4; i++) {
+        if (kLodVals[i] == p.model_lod) { lodIdx = i; break; }
+    }
+    self.bbLodSeg.selectedSegmentIndex = lodIdx;
+    self.bbTouchSwitch.on = (p.touch_controls != 0);
+    self.bbHapSeg.selectedSegmentIndex = (p.haptics_mode <= BBHapticsModeOff) ? (NSInteger)p.haptics_mode : 0;
+    NSString *sRaw = ([NSUserDefaults.standardUserDefaults stringForKey:@"MCHapticsStrength"] ?: @"medium").lowercaseString;
+    self.bbHapStrengthSeg.selectedSegmentIndex =
+        ([sRaw isEqualToString:@"low"] || [sRaw isEqualToString:@"weak"] || [sRaw isEqualToString:@"light"]) ? 0 :
+        (([sRaw isEqualToString:@"high"] || [sRaw isEqualToString:@"strong"]) ? 2 : 1);
+    if (self.bbHapHwLabel) {
+        self.bbHapHwLabel.text = [NSString stringWithFormat:@"%@: %@",
+                                  MCLoc(@"震动通道", @"Actuator"),
+                                  [[MCControllerHaptics shared] activeHardwareSummary]];
+    }
+    self.bbNs2Label.text = [NSString stringWithFormat:@"Switch 2 NS2BLE: %@", [[MCGamepadBus shared] ns2StatusSummary]];
+    self.bbVersionLabel.text = BBMachBoxGameInfoLine(self.bbDataDir);
+}
+
+- (void)bbControlChanged:(id)sender {
+    (void)sender;
+    if (!self.bbDataDir.length || !self.bbCpuSeg) return;
+    BBMachBoxProfile p = self.bbProfile;
+    p.cpu_mode = (self.bbCpuSeg.selectedSegmentIndex == 1) ? BBProfileCpuModeForceJIT
+        : ((self.bbCpuSeg.selectedSegmentIndex == 2) ? BBProfileCpuModePureStatic : BBProfileCpuModeAutoJIT);
+    p.preset = (BBProfilePreset)MAX(0, MIN(3, self.bbPresetSeg.selectedSegmentIndex));
+    p.metalfx_fi = self.bbFiSwitch.isOn ? 1 : 0;
+    p.fps_limit = (self.bbFpsSeg.selectedSegmentIndex == 2) ? 1000 : ((self.bbFpsSeg.selectedSegmentIndex == 1) ? 60 : 30);
+    p.hdr_mode = (uint32_t)MAX(0, MIN(3, self.bbHdrSeg.selectedSegmentIndex));
+    p.audio_mode = (self.bbAudioSeg.selectedSegmentIndex == 0) ? BB_MACHBOX_AUDIO_STEREO : BB_MACHBOX_AUDIO_SPATIAL_7_1;
+    p.aspect_mode = (self.bbAspectSeg.selectedSegmentIndex == 1) ? BB_MACHBOX_ASPECT_AUTO : BB_MACHBOX_ASPECT_16_9;
+    p.swap_ox = self.bbSwapOxSwitch.isOn ? 1 : 0;
+    uint32_t mask = 0;
+    for (UISwitch *sw in self.bbFxSwitches) {
+        if (sw.isOn) mask |= (uint32_t)sw.tag;
+    }
+    p.effects_mask = mask & 0x7FFU;
+    static const int kLodVals[] = {-2, 0, 1, 2};
+    p.model_lod = kLodVals[MAX(0, MIN(3, self.bbLodSeg.selectedSegmentIndex))];
+    p.touch_controls = self.bbTouchSwitch.isOn ? 1 : 0;
+    p.haptics_mode = (uint32_t)MAX(0, MIN(3, self.bbHapSeg.selectedSegmentIndex));
+    p.haptics_enabled = (p.haptics_mode != BBHapticsModeOff) ? 1 : 0;
+    BBMachBoxComputeDimensions(p.preset, p.aspect_mode, &p.render_width, &p.render_height, &p.output_width, &p.output_height);
+    self.bbProfile = p;
+    static NSString *const strengths[] = {@"low", @"medium", @"high"};
+    [NSUserDefaults.standardUserDefaults setObject:strengths[(NSUInteger)MAX(0, MIN(2, self.bbHapStrengthSeg.selectedSegmentIndex))]
+                                            forKey:@"MCHapticsStrength"];
+    [NSUserDefaults.standardUserDefaults synchronize];
+    [[MCControllerHaptics shared] reloadPreferences];
+    [[BBHapticsManager shared] setHapticsMode:(BBHapticsMode)p.haptics_mode];
+    BOOL saved = BBMachBoxSaveProfile(self.bbDataDir, &p);
+    if (self.bbBackupStatusLabel) {
+        self.bbBackupStatusLabel.text = saved
+            ? MCLoc(@"已保存并同步 machbox_bb_profile.json", @"Saved and synced to machbox_bb_profile.json")
+            : MCLoc(@"写入 machbox_bb_profile.json 失败，请检查游戏目录权限", @"Failed writing machbox_bb_profile.json; check game directory permissions");
+    }
+    [self bbRefreshBloodborneUI];
+    if (self.onSettingsChanged) self.onSettingsChanged();
+}
+
+- (void)bbOpenJitWizard {
+    MCJitWizardViewController *wiz = [MCJitWizardViewController new];
+    wiz.gameTitle = @"Bloodborne";
+    wiz.accentColor = [self effectiveAccent];
+    wiz.modalPresentationStyle = UIModalPresentationOverFullScreen;
+    __weak typeof(self) weakSelf = self;
+    wiz.onJitReady = ^{ [weakSelf bbRefreshBloodborneUI]; };
+    wiz.onCancel = ^{ [weakSelf bbRefreshBloodborneUI]; };
+    [self presentViewController:wiz animated:YES completion:nil];
+}
+
+- (void)bbShareSavesTapped {
+    if (!self.bbDataDir.length) return;
+    NSError *err = nil;
+    UIButton *anchor = nil;
+    for (UIView *v in self.view.subviews) {
+        if ([v isKindOfClass:UIButton.class] && v.accessibilityIdentifier.length) {
+            anchor = (UIButton *)v;
+            break;
+        }
+    }
+    BOOL ok = BBMachBoxShareSaves(self, self.bbDataDir, anchor, &err);
+    if (!ok) {
+        UIAlertController *al = [UIAlertController alertControllerWithTitle:MCLoc(@"无法导出血源存档", @"Bloodborne Save Export Failed")
+                                                                    message:err.localizedDescription ?: MCLoc(@"未找到 user/savedata。", @"user/savedata was not found.")
+                                                             preferredStyle:UIAlertControllerStyleAlert];
+        [al addAction:[UIAlertAction actionWithTitle:MCLoc(@"好", @"OK") style:UIAlertActionStyleCancel handler:nil]];
+        [self presentViewController:al animated:YES completion:nil];
+    } else if (self.bbBackupStatusLabel) {
+        self.bbBackupStatusLabel.text = MCLoc(@"已生成存档 ZIP，系统分享面板已打开。", @"Save ZIP generated; the share sheet is open.");
+    }
+}
+
+- (void)bbScanNs2 {
+    [[MCGamepadBus shared] ns2ScanNow];
+    [self bbRefreshBloodborneUI];
+}
+
+- (void)bbTestHapticsLeft { [[MCControllerHaptics shared] playLeftMotorTestPulse]; }
+- (void)bbTestHapticsRight { [[MCControllerHaptics shared] playRightMotorTestPulse]; }
+- (void)bbTestHapticsDual { [[MCControllerHaptics shared] playDualVisceralTestPulse]; }
 
 - (void)settingsChanged {
     NSArray<NSString *> *uKeys = [self.class upscaleKeys];
