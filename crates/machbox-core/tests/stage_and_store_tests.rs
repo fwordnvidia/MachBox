@@ -559,7 +559,7 @@ fn ffi_steam_search_and_owned_apps_invalid_inputs_safe() {
         assert!(s2.contains("\"ok\":false"));
 
         let bad_sess = CString::new("{invalid").unwrap();
-        let p3 = machbox_steam_list_owned_apps_json(bad_sess.as_ptr());
+        let p3 = machbox_steam_list_owned_apps_json(bad_sess.as_ptr(), 0);
         let s3 = CStr::from_ptr(p3).to_str().unwrap().to_string();
         machbox_free_string(p3);
         assert!(s3.contains("\"ok\":false"));

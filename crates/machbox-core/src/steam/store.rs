@@ -18,6 +18,12 @@ pub struct StoreAppSummary {
     pub icon_url: String,
     pub price_text: Option<String>,
     pub platforms: Vec<String>,
+    /// PICS `common.type` lowercased (`game`, `application`, `dlc`, `music`, ...); empty when unknown.
+    #[serde(default)]
+    pub app_type: String,
+    /// True for VR titles; the display name carries the `[VR] ` prefix.
+    #[serde(default)]
+    pub is_vr: bool,
 }
 
 /// Pluggable HTTPS JSON GET transport for offline deterministic tests.
@@ -169,6 +175,8 @@ pub fn parse_store_search_json(val: &serde_json::Value, limit: usize) -> Vec<Sto
             icon_url,
             price_text,
             platforms,
+            app_type: String::new(),
+            is_vr: false,
         });
     }
     out
@@ -206,6 +214,8 @@ pub fn parse_owned_games_json(val: &serde_json::Value) -> Vec<StoreAppSummary> {
             icon_url,
             price_text: None,
             platforms: Vec::new(),
+            app_type: String::new(),
+            is_vr: false,
         });
     }
     out.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
@@ -232,21 +242,80 @@ pub async fn search_steam_store(
     Ok(parse_store_search_json(&val, limit.clamp(1, 50)))
 }
 
+fn owned_capsule_icon_url(app_id: u32) -> String {
+    format!("https://shared.fastly.steamstatic.com/store_item_assets/steam/apps/{app_id}/capsule_231x87.jpg")
+}
+
+/// Owned-library filter policy (matches the iOS `全部 / 游戏 / 工具与VR` capsules):
+/// keep `Game`, `Application`, VR titles and unknown types; drop `228980`, pure
+/// runtime/redistributable packages (Proton / Steam Linux Runtime / Steamworks redist)
+/// and pure `DLC` / `Music`.
+pub fn should_skip_owned_app(app_id: u32, raw_name: &str, app_type: &str) -> bool {
+    if app_id == 228980 {
+        return true;
+    }
+    let t = app_type.trim().to_ascii_lowercase();
+    if t == "dlc" || t == "music" {
+        return true;
+    }
+    let low = raw_name.trim().to_ascii_lowercase();
+    low.starts_with("proton")
+        || low.contains("steam linux runtime")
+        || low.contains("steamworks common redistributables")
+        || low.starts_with("steam runtime")
+}
+
+/// Adds the `[VR] ` display tag to a VR title's name.
+pub fn tag_vr_name(raw_name: &str, is_vr: bool) -> String {
+    if is_vr && !raw_name.starts_with("[VR] ") {
+        format!("[VR] {raw_name}")
+    } else {
+        raw_name.to_string()
+    }
+}
+
+/// Whether an owned entry belongs to the UI `工具与VR` capsule.
+pub fn is_tool_or_vr(entry: &StoreAppSummary) -> bool {
+    entry.is_vr || (!entry.app_type.is_empty() && entry.app_type != "game")
+}
+
+/// Complete owned library plus diagnostics for the iOS stale-while-revalidate UI.
+pub struct OwnedLibrary {
+    pub items: Vec<StoreAppSummary>,
+    pub license_synced: bool,
+    pub warnings: Vec<String>,
+    pub updated_session: Option<SteamSession>,
+}
+
 /// Lists Steam games owned by the authenticated session (uses `access_token`, redacted on errors).
 pub async fn list_owned_steam_apps(
     transport: &dyn StoreHttpTransport,
     session: &SteamSession,
+) -> Result<Vec<StoreAppSummary>, SteamError> {
+    fetch_owned_games_webapi(transport, session, false).await
+}
+
+async fn fetch_owned_games_webapi(
+    transport: &dyn StoreHttpTransport,
+    session: &SteamSession,
+    force_refresh: bool,
 ) -> Result<Vec<StoreAppSummary>, SteamError> {
     if session.steam_id == 0 || session.access_token.trim().is_empty() {
         return Err(SteamError::AuthRequired(
             "valid SteamSession with access_token is required".to_string(),
         ));
     }
-    let url = format!(
-        "https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/?access_token={}&steamid={}&include_appinfo=1&include_played_free_games=1&format=json",
+    // `skip_unvetted_apps=0` is essential: Steam's default (true) hides brand-new /
+    // unreviewed releases from GetOwnedGames, which is exactly how a new purchase
+    // disappears from the library. `include_free_sub` adds free-to-keep licenses.
+    let mut url = format!(
+        "https://api.steampowered.com/IPlayerService/GetOwnedGames/v1/?access_token={}&steamid={}&include_appinfo=1&include_played_free_games=1&include_free_sub=1&skip_unvetted_apps=0&format=json",
         percent_encode_query(&session.access_token),
         session.steam_id
     );
+    if force_refresh {
+        url.push_str("&_mb_force=1");
+    }
     match transport.get_json(&url).await {
         Ok(val) => Ok(parse_owned_games_json(&val)),
         Err(e) => Err(SteamError::Network(super::sanitize_error_msg(
@@ -254,4 +323,102 @@ pub async fn list_owned_steam_apps(
             &[&session.access_token, &session.refresh_token],
         ))),
     }
+}
+
+/// Stale-while-revalidate backend: the WebAPI list is authoritative for names/icons, and the
+/// live CM `ClientLicenseList` -> PICS package -> AppID union fills in anything GetOwnedGames
+/// omits (new/unvetted purchases, free subscriptions, VR/tools). PICS `common.type` and VR
+/// flags then drive the keep filter and the `[VR] ` tag.
+pub async fn list_owned_steam_apps_complete(
+    transport: &dyn StoreHttpTransport,
+    session: &SteamSession,
+    force_refresh: bool,
+) -> Result<OwnedLibrary, SteamError> {
+    let web = fetch_owned_games_webapi(transport, session, force_refresh).await?;
+    let web_ids: Vec<u32> = web.iter().map(|a| a.app_id).collect();
+
+    let mut warnings = Vec::new();
+    let mut license_ids: Vec<u32> = Vec::new();
+    let mut meta: std::collections::HashMap<u32, super::manifest::PicsAppInfo> =
+        std::collections::HashMap::new();
+    let mut updated_session = None;
+    let mut license_synced = false;
+
+    match super::cm::fetch_license_union(session, &web_ids).await {
+        Ok(union) => {
+            license_ids = union.app_ids;
+            meta = union.meta;
+            updated_session = union.updated_session;
+            license_synced = true;
+        }
+        Err(e) => {
+            warnings.push(format!(
+                "license union unavailable: {}",
+                super::sanitize_error_msg(
+                    &e.to_string(),
+                    &[&session.access_token, &session.refresh_token],
+                )
+            ));
+        }
+    }
+
+    let items = merge_owned_library(web, &license_ids, &meta);
+    Ok(OwnedLibrary {
+        items,
+        license_synced,
+        warnings,
+        updated_session,
+    })
+}
+
+/// Pure union of the WebAPI list and the CM license-derived AppIDs, enriched with PICS
+/// metadata: dedupes by AppID, filters redistributables/DLC/Music, keeps Game/Application/VR,
+/// tags VR titles and sorts case-insensitively by name.
+pub fn merge_owned_library(
+    web: Vec<StoreAppSummary>,
+    license_ids: &[u32],
+    meta: &std::collections::HashMap<u32, super::manifest::PicsAppInfo>,
+) -> Vec<StoreAppSummary> {
+    let mut merged: std::collections::BTreeMap<u32, StoreAppSummary> =
+        std::collections::BTreeMap::new();
+    for mut item in web {
+        let raw_name = item.name.clone();
+        if let Some(m) = meta.get(&item.app_id) {
+            item.app_type = m.app_type.trim().to_ascii_lowercase();
+            item.is_vr = m.is_vr;
+        }
+        if should_skip_owned_app(item.app_id, &raw_name, &item.app_type) {
+            continue;
+        }
+        item.name = tag_vr_name(&raw_name, item.is_vr);
+        merged.insert(item.app_id, item);
+    }
+    for id in license_ids {
+        if merged.contains_key(id) {
+            continue;
+        }
+        let (raw_name, app_type, is_vr) = match meta.get(id) {
+            Some(m) => (
+                m.name.clone(),
+                m.app_type.trim().to_ascii_lowercase(),
+                m.is_vr,
+            ),
+            None => (format!("App {id}"), String::new(), false),
+        };
+        if should_skip_owned_app(*id, &raw_name, &app_type) {
+            continue;
+        }
+        merged.entry(*id).or_insert(StoreAppSummary {
+            app_id: *id,
+            name: tag_vr_name(&raw_name, is_vr),
+            icon_url: owned_capsule_icon_url(*id),
+            price_text: None,
+            platforms: Vec::new(),
+            app_type,
+            is_vr,
+        });
+    }
+    let mut items: Vec<StoreAppSummary> = merged.into_values().collect();
+    items.sort_by(|a, b| a.name.to_lowercase().cmp(&b.name.to_lowercase()));
+    items
 }

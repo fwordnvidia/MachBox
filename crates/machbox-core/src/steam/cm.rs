@@ -18,23 +18,29 @@ use tokio_rustls::TlsConnector;
 use tokio_tungstenite::tungstenite::Message;
 
 use super::auth::{parse_jwt_claims, resolve_session_steam_id, AuthApiTransport, SteamSession};
-use super::manifest::{parse_depot_manifest, parse_pics_appinfo_vdf, DepotManifest, PicsAppInfo};
+use super::manifest::{
+    parse_depot_manifest, parse_pics_appinfo_vdf, parse_pics_package_appids_vdf, DepotManifest,
+    PicsAppInfo,
+};
 use super::proto::{
-    decode_client_logon_resp, decode_client_logon_resp_with_cell,
+    decode_client_license_list_resp, decode_client_logon_resp, decode_client_logon_resp_with_cell,
     decode_get_cdn_auth_token_resp, decode_get_depot_key_resp,
     decode_get_manifest_request_code_resp, decode_get_servers_for_steampipe_resp,
-    decode_pics_access_token_resp, decode_pics_product_info_vdf, decode_request_free_license_resp,
-    encode_client_logon, encode_client_logon_with_options, encode_get_cdn_auth_token_req,
-    encode_get_depot_key_req, encode_get_manifest_request_code_req,
-    encode_get_servers_for_steampipe_req, encode_pics_access_token_req,
+    decode_pics_access_token_resp, decode_pics_app_info_vdf, decode_pics_package_info_vdf,
+    decode_pics_product_info_vdf, decode_request_free_license_resp,
+    encode_client_license_list_req, encode_client_logon, encode_client_logon_with_options,
+    encode_get_cdn_auth_token_req, encode_get_depot_key_req,
+    encode_get_manifest_request_code_req, encode_get_servers_for_steampipe_req,
+    encode_pics_access_token_req, encode_pics_apps_req, encode_pics_packages_req,
     encode_pics_product_info_req, encode_request_free_license_req, is_steam_china_cdn_host,
     is_steam_china_endpoint, unpack_cmsg_multi, BeginAuthViaQrResponse, ClientLogonOptions,
     CMsgProtoBufHeader, ProtoPacket, ANON_STEAM_ID, EMSG_CLIENT_GET_DEPOT_KEY,
-    EMSG_CLIENT_GET_DEPOT_KEY_RESP, EMSG_CLIENT_LOGON, EMSG_CLIENT_LOGON_RESPONSE,
-    EMSG_CLIENT_PICS_ACCESS_TOKEN_REQ, EMSG_CLIENT_PICS_ACCESS_TOKEN_RESP,
-    EMSG_CLIENT_PICS_PRODUCT_INFO_REQ, EMSG_CLIENT_PICS_PRODUCT_INFO_RESP,
-    EMSG_CLIENT_REQUEST_FREE_LICENSE, EMSG_CLIENT_REQUEST_FREE_LICENSE_RESP, EMSG_MULTI,
-    EMSG_SERVICE_METHOD_CALL_FROM_CLIENT, EMSG_SERVICE_METHOD_RESPONSE,
+    EMSG_CLIENT_GET_DEPOT_KEY_RESP, EMSG_CLIENT_LICENSE_LIST, EMSG_CLIENT_LOGON,
+    EMSG_CLIENT_LOGON_RESPONSE, EMSG_CLIENT_PICS_ACCESS_TOKEN_REQ,
+    EMSG_CLIENT_PICS_ACCESS_TOKEN_RESP, EMSG_CLIENT_PICS_PRODUCT_INFO_REQ,
+    EMSG_CLIENT_PICS_PRODUCT_INFO_RESP, EMSG_CLIENT_REQUEST_FREE_LICENSE,
+    EMSG_CLIENT_REQUEST_FREE_LICENSE_RESP, EMSG_MULTI, EMSG_SERVICE_METHOD_CALL_FROM_CLIENT,
+    EMSG_SERVICE_METHOD_RESPONSE,
 };
 use super::SteamError;
 
@@ -1261,6 +1267,112 @@ impl LiveSteamCmBackend {
         )
         .await
     }
+}
+
+/// Result of resolving the live CM `ClientLicenseList` -> PICS packages -> AppIDs union,
+/// enriched with PICS `common.type` / VR metadata for every known AppID.
+pub struct LicenseUnion {
+    pub app_ids: Vec<u32>,
+    pub meta: HashMap<u32, PicsAppInfo>,
+    pub updated_session: Option<SteamSession>,
+}
+
+impl LiveSteamCmBackend {
+    /// Fetches the account's current owned package ids (always fresh; never cached across
+    /// refreshes, so a newly purchased package shows up on the next sync).
+    pub async fn fetch_owned_package_ids(&self) -> Result<Vec<u32>, SteamError> {
+        let pkt = self
+            .rpc_packet(
+                EMSG_CLIENT_LICENSE_LIST,
+                EMSG_CLIENT_LICENSE_LIST,
+                encode_client_license_list_req(),
+            )
+            .await?;
+        let (eresult, packages) = decode_client_license_list_resp(&pkt.body)?;
+        if eresult != 1 {
+            return Err(SteamError::Protocol(format!(
+                "ClientLicenseList eresult={eresult}"
+            )));
+        }
+        Ok(packages)
+    }
+
+    /// Resolves owner packages to AppIDs via PICS package VDF (`package.appids`).
+    pub async fn fetch_package_appids(&self, package_ids: &[u32]) -> Result<Vec<u32>, SteamError> {
+        let mut app_ids = Vec::new();
+        for chunk in package_ids.chunks(64) {
+            let pkt = self
+                .rpc_packet(
+                    EMSG_CLIENT_PICS_PRODUCT_INFO_REQ,
+                    EMSG_CLIENT_PICS_PRODUCT_INFO_RESP,
+                    encode_pics_packages_req(chunk),
+                )
+                .await?;
+            for (_package_id, vdf) in decode_pics_package_info_vdf(&pkt.body)? {
+                app_ids.extend(parse_pics_package_appids_vdf(&vdf));
+            }
+        }
+        app_ids.sort_unstable();
+        app_ids.dedup();
+        Ok(app_ids)
+    }
+
+    /// Fetches PICS appinfo (name / `common.type` / VR flags) for a set of AppIDs.
+    pub async fn fetch_app_meta_batch(
+        &self,
+        app_ids: &[u32],
+    ) -> Result<HashMap<u32, PicsAppInfo>, SteamError> {
+        let mut out = HashMap::new();
+        for chunk in app_ids.chunks(48) {
+            let pkt = self
+                .rpc_packet(
+                    EMSG_CLIENT_PICS_PRODUCT_INFO_REQ,
+                    EMSG_CLIENT_PICS_PRODUCT_INFO_RESP,
+                    encode_pics_apps_req(chunk),
+                )
+                .await?;
+            for (app_id, vdf) in decode_pics_app_info_vdf(&pkt.body)? {
+                out.insert(app_id, parse_pics_appinfo_vdf(app_id, &vdf));
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// Resolves the live owned-license union (ClientLicenseList -> PICS package -> AppID) and
+/// fetches metadata for those AppIDs plus `extra_app_ids` (the WebAPI list) in one pass.
+pub async fn fetch_license_union(
+    session: &SteamSession,
+    extra_app_ids: &[u32],
+) -> Result<LicenseUnion, SteamError> {
+    let backend = acquire_shared_cm_backend(session.clone())?;
+    let packages = backend.fetch_owned_package_ids().await?;
+    let license_ids = backend.fetch_package_appids(&packages).await?;
+
+    let mut wanted: Vec<u32> = license_ids.clone();
+    wanted.extend_from_slice(extra_app_ids);
+    wanted.sort_unstable();
+    wanted.dedup();
+    let mut meta = backend.fetch_app_meta_batch(&wanted).await?;
+
+    // License-only apps that the token-less batch did not return (private/unvetted) are
+    // resolved with the regular access-token path so their real name still appears.
+    let mut fallbacks = 0usize;
+    for app_id in &license_ids {
+        if meta.contains_key(app_id) || extra_app_ids.contains(app_id) || fallbacks >= 32 {
+            continue;
+        }
+        fallbacks += 1;
+        if let Ok(info) = backend.fetch_pics_appinfo(*app_id).await {
+            meta.insert(*app_id, info);
+        }
+    }
+    let updated_session = backend.take_refreshed_session();
+    Ok(LicenseUnion {
+        app_ids: license_ids,
+        meta,
+        updated_session,
+    })
 }
 
 impl SteamBackend for LiveSteamCmBackend {

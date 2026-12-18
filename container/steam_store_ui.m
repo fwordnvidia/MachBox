@@ -72,6 +72,13 @@
 @property (nonatomic, strong) UITextField *searchField;
 @property (nonatomic, strong) UITableView *resultsTable;
 @property (nonatomic, strong) UILabel *listCountLabel;
+@property (nonatomic, strong) UISegmentedControl *ownedFilterSeg;
+@property (nonatomic, strong) UIButton *syncStatusButton;
+@property (nonatomic, strong) NSLayoutConstraint *syncStatusHeightConstraint;
+@property (nonatomic, strong) MCGlassButton *refreshButton;
+@property (nonatomic, strong) UIRefreshControl *ownedRefreshControl;
+@property (nonatomic) BOOL ownedSyncInFlight;
+@property (nonatomic) BOOL libraryDirty;
 
 // Plan & Progress card
 @property (nonatomic, strong) MCGlassSurfaceView *planCard;
@@ -416,6 +423,10 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
 - (void)viewWillDisappear:(BOOL)animated {
     [super viewWillDisappear:animated];
     self.viewDismissed = YES;
+    if (self.libraryDirty) {
+        self.libraryDirty = NO;
+        if (self.onLibraryUpdated) self.onLibraryUpdated();
+    }
     [[MCGamepadNavigator shared] popTarget:self];
     [self.qrPollTimer invalidate];
     self.qrPollTimer = nil;
@@ -834,6 +845,58 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     tv.delegate = self;
     self.resultsTable = tv;
 
+    UIRefreshControl *ownedRefresh = [UIRefreshControl new];
+    [ownedRefresh addTarget:self action:@selector(ownedRefreshPulled:) forControlEvents:UIControlEventValueChanged];
+    tv.refreshControl = ownedRefresh;
+    self.ownedRefreshControl = ownedRefresh;
+
+    // Owned-library filter capsules: 全部 / 游戏 / 工具与VR.
+    UISegmentedControl *ownedFilter = [[UISegmentedControl alloc] initWithItems:@[
+        MCLoc(@"全部", @"All"),
+        MCLoc(@"游戏", @"Games"),
+        MCLoc(@"工具与VR", @"Tools & VR"),
+    ]];
+    ownedFilter.translatesAutoresizingMaskIntoConstraints = NO;
+    ownedFilter.selectedSegmentIndex = 0;
+    ownedFilter.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.08];
+    ownedFilter.selectedSegmentTintColor = accent;
+    [ownedFilter setTitleTextAttributes:@{
+        NSForegroundColorAttributeName: [UIColor colorWithWhite:0.88 alpha:1.0],
+        NSFontAttributeName: [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold],
+    } forState:UIControlStateNormal];
+    [ownedFilter setTitleTextAttributes:@{
+        NSForegroundColorAttributeName: UIColor.blackColor,
+        NSFontAttributeName: [UIFont systemFontOfSize:12 weight:UIFontWeightBold],
+    } forState:UIControlStateSelected];
+    [ownedFilter addTarget:self action:@selector(ownedFilterChanged:) forControlEvents:UIControlEventValueChanged];
+    self.ownedFilterSeg = ownedFilter;
+
+    // Top sync status bar: amber warning (tap = force refresh) when a remote refresh fails.
+    UIButton *syncBar = [UIButton buttonWithType:UIButtonTypeSystem];
+    syncBar.translatesAutoresizingMaskIntoConstraints = NO;
+    syncBar.hidden = YES;
+    syncBar.clipsToBounds = YES;
+    syncBar.layer.cornerRadius = 8;
+    syncBar.backgroundColor = [UIColor colorWithRed:0.42 green:0.28 blue:0.05 alpha:0.95];
+    syncBar.titleLabel.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
+    syncBar.titleLabel.numberOfLines = 0;
+    if (@available(iOS 15.0, *)) {
+        UIButtonConfiguration *scfg = [UIButtonConfiguration plainButtonConfiguration];
+        scfg.contentInsets = NSDirectionalEdgeInsetsMake(4, 8, 4, 8);
+        scfg.baseForegroundColor = [UIColor colorWithRed:1.0 green:0.82 blue:0.38 alpha:1.0];
+        scfg.titleLineBreakMode = NSLineBreakByWordWrapping;
+        scfg.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *incoming) {
+            NSMutableDictionary<NSAttributedStringKey, id> *out = [incoming mutableCopy];
+            out[NSFontAttributeName] = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
+            return out;
+        };
+        syncBar.configuration = scfg;
+    }
+    [syncBar setTitleColor:[UIColor colorWithRed:1.0 green:0.82 blue:0.38 alpha:1.0] forState:UIControlStateNormal];
+    [syncBar addTarget:self action:@selector(retryOwnedSyncTapped) forControlEvents:UIControlEventTouchUpInside];
+    self.syncStatusButton = syncBar;
+    self.syncStatusHeightConstraint = [syncBar.heightAnchor constraintEqualToConstant:0];
+
     UIView *pagerBar = [UIView new];
     pagerBar.translatesAutoresizingMaskIntoConstraints = NO;
 
@@ -860,13 +923,25 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     [dnBtn setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     [dnBtn addTarget:self action:@selector(scrollListPageDown) forControlEvents:UIControlEventTouchUpInside];
 
+    MCGlassButton *refreshBtn = [MCGlassButton buttonWithTitle:MCLoc(@"🔄 刷新", @"🔄 Refresh")
+                                                  symbolName:nil
+                                                       style:MCGlassButtonStyleGlass];
+    refreshBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    [refreshBtn setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [refreshBtn setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [refreshBtn addTarget:self action:@selector(refreshOwnedTapped) forControlEvents:UIControlEventTouchUpInside];
+    self.refreshButton = refreshBtn;
+
     [pagerBar addSubview:cntLbl];
+    [pagerBar addSubview:refreshBtn];
     [pagerBar addSubview:upBtn];
     [pagerBar addSubview:dnBtn];
 
     [leftCol addSubview:seg];
     [leftCol addSubview:self.searchField];
     [leftCol addSubview:goBtn];
+    [leftCol addSubview:self.syncStatusButton];
+    [leftCol addSubview:self.ownedFilterSeg];
     [leftCol addSubview:tv];
     [leftCol addSubview:pagerBar];
 
@@ -881,7 +956,15 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
         [goBtn.trailingAnchor constraintEqualToAnchor:leftCol.trailingAnchor],
         [goBtn.heightAnchor constraintEqualToConstant:32],
         [goBtn.widthAnchor constraintGreaterThanOrEqualToConstant:76],
-        [tv.topAnchor constraintEqualToAnchor:self.searchField.bottomAnchor constant:8],
+        [self.syncStatusButton.topAnchor constraintEqualToAnchor:self.searchField.bottomAnchor constant:6],
+        [self.syncStatusButton.leadingAnchor constraintEqualToAnchor:leftCol.leadingAnchor],
+        [self.syncStatusButton.trailingAnchor constraintEqualToAnchor:leftCol.trailingAnchor],
+        self.syncStatusHeightConstraint,
+        [self.ownedFilterSeg.topAnchor constraintEqualToAnchor:self.syncStatusButton.bottomAnchor constant:6],
+        [self.ownedFilterSeg.leadingAnchor constraintEqualToAnchor:leftCol.leadingAnchor],
+        [self.ownedFilterSeg.trailingAnchor constraintEqualToAnchor:leftCol.trailingAnchor],
+        [self.ownedFilterSeg.heightAnchor constraintEqualToConstant:30],
+        [tv.topAnchor constraintEqualToAnchor:self.ownedFilterSeg.bottomAnchor constant:8],
         [tv.leadingAnchor constraintEqualToAnchor:leftCol.leadingAnchor],
         [tv.trailingAnchor constraintEqualToAnchor:leftCol.trailingAnchor],
         [pagerBar.topAnchor constraintEqualToAnchor:tv.bottomAnchor constant:6],
@@ -897,7 +980,10 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
         [upBtn.trailingAnchor constraintEqualToAnchor:dnBtn.leadingAnchor constant:-6],
         [upBtn.centerYAnchor constraintEqualToAnchor:pagerBar.centerYAnchor],
         [upBtn.heightAnchor constraintEqualToConstant:26],
-        [cntLbl.trailingAnchor constraintLessThanOrEqualToAnchor:upBtn.leadingAnchor constant:-8],
+        [refreshBtn.trailingAnchor constraintEqualToAnchor:upBtn.leadingAnchor constant:-6],
+        [refreshBtn.centerYAnchor constraintEqualToAnchor:pagerBar.centerYAnchor],
+        [refreshBtn.heightAnchor constraintEqualToConstant:26],
+        [cntLbl.trailingAnchor constraintLessThanOrEqualToAnchor:refreshBtn.leadingAnchor constant:-8],
     ]];
 
     // Right column: Pre-flight Plan + Progress Card
@@ -1386,26 +1472,57 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
 
 #pragma mark - Store / Owned Search & Pre-Flight Plan
 
+- (BOOL)ownedItemIsToolOrVR:(NSDictionary *)item {
+    if (![item isKindOfClass:NSDictionary.class]) return NO;
+    id vr = item[@"is_vr"];
+    if ([vr respondsToSelector:@selector(boolValue)] && [vr boolValue]) return YES;
+    NSString *t = [[item[@"app_type"] description] ?: @"" lowercaseString];
+    return t.length > 0 && ![t isEqualToString:@"game"];
+}
+
+- (NSUInteger)ownedToolOrVRCountIn:(NSArray<NSDictionary *> *)items {
+    NSUInteger n = 0;
+    for (NSDictionary *item in items) {
+        if ([self ownedItemIsToolOrVR:item]) n++;
+    }
+    return n;
+}
+
 - (void)updateListCountLabel {
     self.tableFocusRow = 0;
     if (self.listCountLabel) {
-        self.listCountLabel.text = [NSString stringWithFormat:MCLoc(@"共 %lu 款", @"%lu games"), (unsigned long)self.appResults.count];
+        NSUInteger total = self.appResults.count;
+        NSUInteger toolVr = [self ownedToolOrVRCountIn:self.appResults];
+        self.listCountLabel.text = [NSString stringWithFormat:
+            MCLoc(@"共 %lu 款（含 %lu 款工具/VR）", @"%lu games (%lu tools/VR)"),
+            (unsigned long)total, (unsigned long)toolVr];
     }
 }
 
 - (NSArray<NSDictionary *> *)filteredOwnedAppsForQuery:(NSString *)q {
     NSString *trimmed = [q stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if (!trimmed.length) return self.allOwnedApps ?: @[];
     NSString *lowQ = trimmed.lowercaseString;
+    NSInteger filter = self.ownedFilterSeg ? self.ownedFilterSeg.selectedSegmentIndex : 0;
     NSMutableArray<NSDictionary *> *out = [NSMutableArray new];
     for (NSDictionary *item in self.allOwnedApps) {
-        NSString *name = [[item[@"name"] description] ?: @"" lowercaseString];
-        NSString *aid = [item[@"app_id"] description] ?: @"";
-        if ([name containsString:lowQ] || [aid hasPrefix:trimmed]) {
-            [out addObject:item];
+        BOOL toolVr = [self ownedItemIsToolOrVR:item];
+        if (filter == 1 && toolVr) continue;   // 游戏
+        if (filter == 2 && !toolVr) continue;  // 工具与VR
+        if (lowQ.length) {
+            NSString *name = [[item[@"name"] description] ?: @"" lowercaseString];
+            NSString *aid = [item[@"app_id"] description] ?: @"";
+            if (![name containsString:lowQ] && ![aid hasPrefix:trimmed]) continue;
         }
+        [out addObject:item];
     }
     return out;
+}
+
+- (void)ownedFilterChanged:(UISegmentedControl *)seg {
+    (void)seg;
+    self.appResults = [self filteredOwnedAppsForQuery:self.searchField.text ?: @""];
+    [self.resultsTable reloadData];
+    [self updateListCountLabel];
 }
 
 - (void)scrollListPageByFraction:(CGFloat)frac {
@@ -1479,15 +1596,70 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     }
 }
 
-- (void)fetchOwnedApps {
-    if (!self.activeSession) return;
+- (void)setOwnedSyncStatusMessage:(nullable NSString *)message {
+    if (!self.syncStatusButton || !self.syncStatusHeightConstraint) return;
+    if (message.length) {
+        self.syncStatusButton.hidden = NO;
+        self.syncStatusHeightConstraint.constant = 32.0;
+        if (@available(iOS 15.0, *)) {
+            UIButtonConfiguration *cfg = self.syncStatusButton.configuration;
+            cfg.title = message;
+            self.syncStatusButton.configuration = cfg;
+        } else {
+            [self.syncStatusButton setTitle:message forState:UIControlStateNormal];
+        }
+    } else {
+        self.syncStatusButton.hidden = YES;
+        self.syncStatusHeightConstraint.constant = 0.0;
+        if (@available(iOS 15.0, *)) {
+            UIButtonConfiguration *cfg = self.syncStatusButton.configuration;
+            cfg.title = nil;
+            self.syncStatusButton.configuration = cfg;
+        } else {
+            [self.syncStatusButton setTitle:nil forState:UIControlStateNormal];
+        }
+    }
+    [self.view layoutIfNeeded];
+}
+
+- (void)retryOwnedSyncTapped { [self fetchOwnedAppsForce:YES]; }
+- (void)refreshOwnedTapped { [self fetchOwnedAppsForce:YES]; }
+- (void)ownedRefreshPulled:(UIRefreshControl *)rc {
+    (void)rc;
+    [self fetchOwnedAppsForce:YES];
+}
+
+- (void)fetchOwnedApps { [self fetchOwnedAppsForce:NO]; }
+
+- (void)fetchOwnedAppsForce:(BOOL)force {
+    if (!self.activeSession) {
+        [self.ownedRefreshControl endRefreshing];
+        return;
+    }
+    if (self.ownedSyncInFlight) {
+        // A refresh is already running; a later force refresh is coalesced into it.
+        [self.ownedRefreshControl endRefreshing];
+        return;
+    }
+    self.ownedSyncInFlight = YES;
     mc_sync_system_proxy_env();
-    [self loadOwnedAppsFromCacheIfEmpty];
+    // Stale-While-Revalidate: paint the local JSON cache instantly, then always hit the
+    // remote list in the background. `force` ignores the cache (in-memory rows stay visible
+    // while loading) and forces a fresh ClientLicenseList / PICS resolution.
+    if (!force) {
+        [self loadOwnedAppsFromCacheIfEmpty];
+    }
     NSData *d = [NSJSONSerialization dataWithJSONObject:self.activeSession options:0 error:nil];
     NSString *sessJSON = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+    if (!sessJSON.length) {
+        self.ownedSyncInFlight = NO;
+        [self.ownedRefreshControl endRefreshing];
+        return;
+    }
+    [self setOwnedSyncStatusMessage:nil];
     if (!self.appResults.count) {
-        self.planDetailsLabel.text = MCLoc(@"正在同步 Steam 已购游戏库，也可直接在左侧输入游戏名或 AppID 搜索...",
-                                           @"Loading owned Steam games; or search by name / AppID on the left...");
+        self.planDetailsLabel.text = MCLoc(@"正在同步 Steam 已购游戏库（含许可证并集与 VR/工具识别）...",
+                                           @"Syncing the Steam owned library (license union + VR/tool metadata)...");
     } else {
         self.planDetailsLabel.text = [NSString stringWithFormat:MCLoc(@"已显示本地缓存 %lu 款已购游戏，正在后台同步最新列表...",
                                                                       @"Showing %lu cached owned games while refreshing..."),
@@ -1495,33 +1667,84 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     }
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
-        NSDictionary *res = mc_parse_rust_json(machbox_steam_list_owned_apps_json(sessJSON.UTF8String));
+        NSDictionary *res = mc_parse_rust_json(machbox_steam_list_owned_apps_json(sessJSON.UTF8String, force ? 1u : 0u));
         dispatch_async(dispatch_get_main_queue(), ^{
             __strong typeof(weakSelf) ss = weakSelf;
-            if (!ss || ss.viewDismissed) return;
+            if (!ss) return;
+            ss.ownedSyncInFlight = NO;
+            [ss.ownedRefreshControl endRefreshing];
+            if (ss.viewDismissed) return;
             if ([res[@"ok"] boolValue] && [res[@"items"] isKindOfClass:NSArray.class]) {
-                ss.allOwnedApps = res[@"items"];
+                NSArray *newItems = res[@"items"];
+                NSMutableSet *oldIds = [NSMutableSet set];
+                for (NSDictionary *it in ss.allOwnedApps) {
+                    id aid = [it isKindOfClass:NSDictionary.class] ? it[@"app_id"] : nil;
+                    if (aid) [oldIds addObject:aid];
+                }
+                BOOL changed = (newItems.count != ss.allOwnedApps.count);
+                if (!changed) {
+                    for (NSDictionary *it in newItems) {
+                        id aid = [it isKindOfClass:NSDictionary.class] ? it[@"app_id"] : nil;
+                        if (aid && ![oldIds containsObject:aid]) { changed = YES; break; }
+                    }
+                }
+                ss.allOwnedApps = newItems;
                 [ss saveOwnedAppsToCache:ss.allOwnedApps];
                 ss.appResults = [ss filteredOwnedAppsForQuery:ss.searchField.text ?: @""];
                 [ss.resultsTable reloadData];
                 [ss updateListCountLabel];
+                [ss setOwnedSyncStatusMessage:nil];
+                if (changed) ss.libraryDirty = YES;
+
+                if ([res[@"updated_session"] isKindOfClass:NSDictionary.class]) {
+                    NSMutableDictionary *merged = [res[@"updated_session"] mutableCopy];
+                    NSString *oldAcct = [ss.activeSession[@"account_name"] isKindOfClass:NSString.class] ? ss.activeSession[@"account_name"] : @"";
+                    if (![merged[@"account_name"] isKindOfClass:NSString.class] || ![merged[@"account_name"] length]) {
+                        if (oldAcct.length) merged[@"account_name"] = oldAcct;
+                    }
+                    ss.activeSession = merged;
+                    sMCRecentSteamSession = merged;
+                    NSData *sd = [NSJSONSerialization dataWithJSONObject:merged options:0 error:nil];
+                    if (sd.length) {
+                        NSString *jsonStr = [[NSString alloc] initWithData:sd encoding:NSUTF8StringEncoding];
+                        if (jsonStr.length) MCKeychainSaveSteamSessionJSON(jsonStr);
+                    }
+                }
+
+                NSArray *warnings = [res[@"warnings"] isKindOfClass:NSArray.class] ? res[@"warnings"] : @[];
+                BOOL licenseSynced = [res[@"license_synced"] boolValue];
                 if (ss.allOwnedApps.count == 0) {
                     ss.planDetailsLabel.text = MCLoc(@"未读取到公开已购列表（Steam 个人资料可能为私密）。可直接在上方输入游戏名搜索商店。",
                                                      @"No owned games returned (profile may be private). Enter any game title above to search the Steam Store.");
+                } else if (!licenseSynced) {
+                    ss.planDetailsLabel.text = [NSString stringWithFormat:
+                        MCLoc(@"已加载 %lu 款（部分来源不可用：%@）。\n输入关键词实时筛选或点击任意游戏自动检测 ARM/x86 方案。",
+                              @"Loaded %lu games (partial source: %@).\nType to filter or tap any game to auto-plan ARM vs x86."),
+                        (unsigned long)ss.allOwnedApps.count,
+                        warnings.count ? [warnings componentsJoinedByString:@"；"] : @"CM license union"];
                 } else {
-                    ss.planDetailsLabel.text = [NSString stringWithFormat:MCLoc(@"已加载 %lu 款已购游戏，输入关键词实时筛选或点击任意游戏自动检测 ARM/x86 方案。",
-                                                                                @"Loaded %lu owned games. Type to filter or tap any game to auto-plan ARM vs x86."),
-                                                (unsigned long)ss.allOwnedApps.count];
+                    ss.planDetailsLabel.text = [NSString stringWithFormat:
+                        MCLoc(@"已加载 %lu 款已购游戏（含 %lu 款工具/VR），输入关键词实时筛选或点击任意游戏自动检测 ARM/x86 方案。",
+                              @"Loaded %lu owned games (%lu tools/VR). Type to filter or tap any game to auto-plan ARM vs x86."),
+                        (unsigned long)ss.allOwnedApps.count,
+                        (unsigned long)[ss ownedToolOrVRCountIn:ss.allOwnedApps]];
                 }
-            } else if (ss.allOwnedApps.count > 0) {
-                ss.planDetailsLabel.text = [NSString stringWithFormat:MCLoc(@"已加载缓存库 %lu 款游戏（本次在线刷新失败，可直接选中预检或重试）。",
-                                                                            @"Using %lu cached owned games (online refresh failed; tap any game to inspect)."),
-                                            (unsigned long)ss.allOwnedApps.count];
             } else {
-                NSString *err = [res[@"error"] isKindOfClass:NSString.class] ? res[@"error"] : @"";
-                ss.planDetailsLabel.text = [NSString stringWithFormat:MCLoc(@"已购库同步失败：%@\n可直接输入游戏名搜索商店。",
-                                                                            @"Failed to load owned library: %@\nType a game name above to search."),
-                                            err.length ? err : @"Network error"];
+                NSString *err = [res[@"error"] isKindOfClass:NSString.class] ? res[@"error"] : @"Network error";
+                if (ss.allOwnedApps.count > 0) {
+                    [ss setOwnedSyncStatusMessage:MCLoc(@"⚠️ 同步最新 Steam 库失败（当前显示本地缓存），点击重试",
+                                                        @"⚠️ Failed to sync the latest Steam library (showing local cache). Tap to retry")];
+                    ss.planDetailsLabel.text = [NSString stringWithFormat:
+                        MCLoc(@"已加载缓存库 %lu 款游戏（本次在线刷新失败：%@）。可直接选中预检或点击上方状态条重试。",
+                              @"Using %lu cached owned games (online refresh failed: %@). Tap a game to inspect or the status bar to retry."),
+                        (unsigned long)ss.allOwnedApps.count, err];
+                } else {
+                    [ss setOwnedSyncStatusMessage:[NSString stringWithFormat:
+                        MCLoc(@"⚠️ 同步最新 Steam 库失败，点击重试（%@）",
+                              @"⚠️ Failed to sync the latest Steam library. Tap to retry (%@)"), err]];
+                    ss.planDetailsLabel.text = [NSString stringWithFormat:MCLoc(@"已购库同步失败：%@\n可直接输入游戏名搜索商店。",
+                                                                                @"Failed to load owned library: %@\nType a game name above to search."), err];
+                }
             }
         });
     });
@@ -1935,6 +2158,7 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
                     MCRemovePathForcefully(rawDir, nil, nil);
                 });
             }
+            ss.libraryDirty = NO;
             if (ss.onLibraryUpdated) ss.onLibraryUpdated();
             [ss showAlert:MCLoc(@"安装完成", @"Installation Complete")
                   message:ss.progressLabel.text];

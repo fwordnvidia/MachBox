@@ -299,6 +299,12 @@ pub struct PicsLaunchEntry {
 pub struct PicsAppInfo {
     pub app_id: u32,
     pub name: String,
+    /// PICS `common.type` (e.g. `Game`, `Application`, `DLC`, `Music`), empty if absent.
+    #[serde(default)]
+    pub app_type: String,
+    /// True for VR titles (`openvrsupport` / `vrhmd_only` / `vrhmd` / `openxr` / `openvr`).
+    #[serde(default)]
+    pub is_vr: bool,
     pub depots: Vec<PicsDepotInfo>,
     pub launches: Vec<PicsLaunchEntry>,
 }
@@ -325,6 +331,20 @@ pub fn parse_pics_appinfo_vdf(app_id: u32, vdf_text: &str) -> PicsAppInfo {
         .and_then(|v| v.as_str())
         .map(|s| s.to_string())
         .unwrap_or_else(|| format!("App {app_id}"));
+    let common_map = find_key_ci(root, "common").and_then(|v| v.as_map());
+    let app_type = common_map
+        .and_then(|m| find_key_ci(m, "type"))
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .unwrap_or_default();
+    let is_vr = ["openvrsupport", "vrhmd_only", "vrhmd", "openxr", "openvr"]
+        .iter()
+        .any(|key| {
+            common_map
+                .and_then(|m| find_key_ci(m, key))
+                .map(vdf_flag)
+                .unwrap_or(false)
+        });
 
     let mut launches = Vec::new();
     if let Some(cfg) = find_key_ci(root, "config").and_then(|v| v.as_map()) {
@@ -454,7 +474,43 @@ pub fn parse_pics_appinfo_vdf(app_id: u32, vdf_text: &str) -> PicsAppInfo {
     PicsAppInfo {
         app_id,
         name,
+        app_type,
+        is_vr,
         depots,
         launches,
     }
+}
+
+fn vdf_flag(v: &VdfValue) -> bool {
+    match v {
+        VdfValue::Str(s) => {
+            let t = s.trim();
+            t == "1" || t.eq_ignore_ascii_case("true") || t.eq_ignore_ascii_case("yes")
+        }
+        VdfValue::Map(m) => m.values().any(vdf_flag),
+    }
+}
+
+/// Extracts the AppIDs listed in a PICS package VDF (`package.appids` -> `"0" "123"`).
+pub fn parse_pics_package_appids_vdf(vdf_text: &str) -> Vec<u32> {
+    let parsed = parse_vdf(vdf_text);
+    let root = find_key_ci(&parsed, "package")
+        .and_then(|v| v.as_map())
+        .or_else(|| find_key_ci(&parsed, "packageinfo").and_then(|v| v.as_map()))
+        .unwrap_or(&parsed);
+    let mut out = Vec::new();
+    if let Some(appids) = find_key_ci(root, "appids").and_then(|v| v.as_map()) {
+        for v in appids.values() {
+            if let Some(s) = v.as_str() {
+                if let Ok(id) = s.trim().parse::<u32>() {
+                    if id != 0 {
+                        out.push(id);
+                    }
+                }
+            }
+        }
+    }
+    out.sort_unstable();
+    out.dedup();
+    out
 }

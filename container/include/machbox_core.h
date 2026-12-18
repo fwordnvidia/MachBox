@@ -178,10 +178,13 @@ char *machbox_stage_game_for_ios_json(const char *raw_download_dir,
 char *machbox_steam_search_apps_json(const char *query, uint32_t limit);
 
 /**
- * Fetches Steam applications owned by the authenticated session (`{ ok, items }`).
+ * Fetches Steam applications owned by the authenticated session
+ * (`{ ok, items, license_synced, warnings, updated_session? }`).
+ * `force_refresh != 0` bypasses local/HTTP caches and re-resolves the live
+ * ClientLicenseList -> PICS package -> AppID union plus the WebAPI owned list.
  * Ownership: Heap-allocated C string — caller MUST free with `machbox_free_string`.
  */
-char *machbox_steam_list_owned_apps_json(const char *session_json);
+char *machbox_steam_list_owned_apps_json(const char *session_json, unsigned int force_refresh);
 
 /**
  * Scans an x86 Wine Prefix directory for pure user save files while excluding system directories

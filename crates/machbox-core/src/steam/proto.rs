@@ -272,12 +272,13 @@ pub const EMSG_CLIENT_LOGON: u32 = 5514;
 pub const EMSG_CLIENT_REQUEST_FREE_LICENSE: u32 = 5594;
 pub const EMSG_CLIENT_REQUEST_FREE_LICENSE_RESP: u32 = 5595;
 pub const EMSG_CLIENT_HELLO: u32 = 9805;
-pub const EMSG_CLIENT_PICS_ACCESS_TOKEN_REQ: u32 = 8901;
-pub const EMSG_CLIENT_PICS_ACCESS_TOKEN_RESP: u32 = 8902;
+pub const EMSG_CLIENT_PICS_ACCESS_TOKEN_REQ: u32 = 8905;
+pub const EMSG_CLIENT_PICS_ACCESS_TOKEN_RESP: u32 = 8906;
 pub const EMSG_CLIENT_PICS_PRODUCT_INFO_REQ: u32 = 8903;
 pub const EMSG_CLIENT_PICS_PRODUCT_INFO_RESP: u32 = 8904;
 pub const EMSG_CLIENT_GET_DEPOT_KEY: u32 = 5438;
 pub const EMSG_CLIENT_GET_DEPOT_KEY_RESP: u32 = 5439;
+pub const EMSG_CLIENT_LICENSE_LIST: u32 = 780;
 pub const EMSG_SERVICE_METHOD_CALL_FROM_CLIENT: u32 = 151;
 pub const EMSG_SERVICE_METHOD_CALL_FROM_CLIENT_NON_AUTHED: u32 = 9804;
 pub const EMSG_SERVICE_METHOD_RESPONSE: u32 = 147;
@@ -897,6 +898,148 @@ pub fn decode_pics_product_info_vdf(data: &[u8]) -> Result<Option<String>, Steam
         }
     }
     Ok(None)
+}
+
+/// A `CMsgClientLicenseList` request carries no body fields; the CM replies with the
+/// account's currently owned packages.
+pub fn encode_client_license_list_req() -> Vec<u8> {
+    Vec::new()
+}
+
+/// Decodes `CMsgClientLicenseList`: returns `(eresult, package_ids)`.
+pub fn decode_client_license_list_resp(data: &[u8]) -> Result<(i32, Vec<u32>), SteamError> {
+    let mut r = ProtoReader::new(data);
+    let mut eresult: i32 = 2;
+    let mut packages = Vec::new();
+    while let Some((num, val)) = r.next_field()? {
+        match num {
+            1 => {
+                if let Some(v) = val.as_u64() {
+                    eresult = v as i32;
+                }
+            }
+            2 => {
+                if let Some(sub) = val.as_bytes() {
+                    let mut sr = ProtoReader::new(sub);
+                    while let Some((sn, sv)) = sr.next_field()? {
+                        if sn == 1 {
+                            if let Some(pid) = sv.as_u64() {
+                                if pid != 0 {
+                                    packages.push(pid as u32);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    packages.sort_unstable();
+    packages.dedup();
+    Ok((eresult, packages))
+}
+
+/// Encodes `CMsgClientPICSProductInfoRequest` for package info lookups.
+pub fn encode_pics_packages_req(package_ids: &[u32]) -> Vec<u8> {
+    let mut w = ProtoWriter::new();
+    for pid in package_ids {
+        let mut p = ProtoWriter::new();
+        p.write_uint32(1, *pid);
+        if *pid == 0 {
+            continue;
+        }
+        w.write_message(1, &p.into_bytes());
+    }
+    w.write_bool(7, true); // single_response
+    w.into_bytes()
+}
+
+/// Decodes package VDF buffers (`packageid`, `buffer`) from a PICS product-info response.
+pub fn decode_pics_package_info_vdf(data: &[u8]) -> Result<Vec<(u32, String)>, SteamError> {
+    let mut r = ProtoReader::new(data);
+    let mut out = Vec::new();
+    while let Some((num, val)) = r.next_field()? {
+        if num == 3 {
+            if let Some(sub) = val.as_bytes() {
+                let mut sr = ProtoReader::new(sub);
+                let mut package_id = 0u32;
+                let mut buffer = String::new();
+                while let Some((sn, sv)) = sr.next_field()? {
+                    match sn {
+                        1 => {
+                            if let Some(v) = sv.as_u64() {
+                                package_id = v as u32;
+                            }
+                        }
+                        5 => {
+                            if let Some(buf) = sv.as_bytes() {
+                                buffer = String::from_utf8_lossy(buf)
+                                    .trim_end_matches('\0')
+                                    .to_string();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if package_id != 0 {
+                    out.push((package_id, buffer));
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Encodes `CMsgClientPICSProductInfoRequest` for app info lookups (no access tokens).
+pub fn encode_pics_apps_req(app_ids: &[u32]) -> Vec<u8> {
+    let mut w = ProtoWriter::new();
+    for app_id in app_ids {
+        if *app_id == 0 {
+            continue;
+        }
+        let mut a = ProtoWriter::new();
+        a.write_uint32(1, *app_id);
+        w.write_message(2, &a.into_bytes());
+    }
+    w.write_bool(7, true); // single_response
+    w.into_bytes()
+}
+
+/// Decodes app VDF buffers (`appid`, `buffer`) from a PICS product-info response.
+pub fn decode_pics_app_info_vdf(data: &[u8]) -> Result<Vec<(u32, String)>, SteamError> {
+    let mut r = ProtoReader::new(data);
+    let mut out = Vec::new();
+    while let Some((num, val)) = r.next_field()? {
+        if num == 1 {
+            if let Some(sub) = val.as_bytes() {
+                let mut sr = ProtoReader::new(sub);
+                let mut app_id = 0u32;
+                let mut buffer = String::new();
+                while let Some((sn, sv)) = sr.next_field()? {
+                    match sn {
+                        1 => {
+                            if let Some(v) = sv.as_u64() {
+                                app_id = v as u32;
+                            }
+                        }
+                        5 => {
+                            if let Some(buf) = sv.as_bytes() {
+                                buffer = String::from_utf8_lossy(buf)
+                                    .trim_end_matches('\0')
+                                    .to_string();
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if app_id != 0 && !buffer.is_empty() {
+                    out.push((app_id, buffer));
+                }
+            }
+        }
+    }
+    Ok(out)
 }
 
 pub fn encode_get_manifest_request_code_req(

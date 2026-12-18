@@ -682,11 +682,15 @@ pub unsafe extern "C" fn machbox_steam_search_apps_json(
     })
 }
 
-/// Fetches Steam applications owned by the authenticated session (`{ ok, items }`).
+/// Fetches Steam applications owned by the authenticated session
+/// (`{ ok, items, license_synced, warnings, updated_session? }`).
+/// `force_refresh != 0` bypasses local/HTTP caches and always re-resolves the live
+/// `ClientLicenseList` -> PICS package -> AppID union and WebAPI owned list.
 /// Ownership: Heap-allocated C string — caller MUST free with `machbox_free_string`.
 #[no_mangle]
 pub unsafe extern "C" fn machbox_steam_list_owned_apps_json(
     session_json: *const c_char,
+    force_refresh: u32,
 ) -> *mut c_char {
     ffi_guard_json(|| {
         let raw = read_required_str(session_json, "session_json").map_err(|(_, m)| m)?;
@@ -694,13 +698,28 @@ pub unsafe extern "C" fn machbox_steam_list_owned_apps_json(
             serde_json::from_str(&raw).map_err(|e| format!("invalid session_json: {e}"))?;
         let rt = steam::shared_runtime().map_err(|e| e.to_string())?;
         let transport = HttpStoreTransport::new().map_err(|e| e.to_string())?;
-        let items = rt
-            .block_on(store::list_owned_steam_apps(&transport, &session))
+        let lib = rt
+            .block_on(store::list_owned_steam_apps_complete(
+                &transport,
+                &session,
+                force_refresh != 0,
+            ))
             .map_err(|e| e.to_string())?;
-        Ok(serde_json::json!({
+        let mut val = serde_json::json!({
             "ok": true,
-            "items": items,
-        }))
+            "items": lib.items,
+            "license_synced": lib.license_synced,
+            "warnings": lib.warnings,
+        });
+        if let Some(obj) = val.as_object_mut() {
+            if let Some(updated) = lib.updated_session {
+                if let Ok(mut sv) = serde_json::to_value(updated) {
+                    attach_session_u64_strings(&mut sv);
+                    obj.insert("updated_session".to_string(), sv);
+                }
+            }
+        }
+        Ok(val)
     })
 }
 
