@@ -516,6 +516,16 @@ static void mc_gamepad_bus_madeira_rumble_cb(int32_t slot, uint16_t left, uint16
         raw.ly = gp.leftThumbstick.yAxis.value;
         raw.rx = gp.rightThumbstick.xAxis.value;
         raw.ry = gp.rightThumbstick.yAxis.value;
+        /* A single left Joy-Con (or a Switch-mode pad that Apple exposes with the same
+           profile) has no right stick. Its placeholder axis can rest at -1.0, which
+           would be a full right-stick deflection and make the 3D camera turn forever. */
+        BOOL leftOnlyJoyCon = isNintendo &&
+            ([[(gc.vendorName ?: @"") lowercaseString] containsString:@"joy-con (l)"] ||
+              [[(gc.productCategory ?: @"") lowercaseString] containsString:@"joy-con (l)"]);
+        if (leftOnlyJoyCon) {
+            raw.rx = 0.0f;
+            raw.ry = 0.0f;
+        }
         raw.swap_abxy = swapABXY ? true : false;
         machbox_gamepad_build_state(&raw, outState);
         return;

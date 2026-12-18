@@ -215,6 +215,13 @@ class BloodborneUIWorkstream2Tests(unittest.TestCase):
         self.assertIn("dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0)", self.hud)
         self.assertIn("BB_MACHBOX_ACTION_TOUCH_HIDE", self.bridge_h)
 
+    def test_single_left_joycon_right_stick_is_neutral(self) -> None:
+        src = self.bus
+        self.assertIn("leftOnlyJoyCon", src)
+        self.assertIn("@\"joy-con (l)\"", src.lower())
+        self.assertIn("raw.rx = 0.0f;", src)
+        self.assertIn("raw.ry = 0.0f;", src)
+
     def test_controller_axis_has_ps4_neutral_deadzone(self) -> None:
         fn = slice_between(self.main, "static uint8_t MCBBAxisToOrbis(", "static void MCBBForwardGamepadToEngine(")
         self.assertIn("const double dead = 0.08;", fn)
