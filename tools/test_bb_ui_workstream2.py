@@ -190,6 +190,11 @@ class BloodborneUIWorkstream2Tests(unittest.TestCase):
         self.assertIn("[BB_HUD_UI_TEST] auto-open native Bloodborne menu", self.hud)
         self.assertIn("[weakSelf openMenu];", self.hud)
 
+    def test_no_utun_jit_reason_is_explicit(self) -> None:
+        self.assertIn("#define BB_MACHBOX_JIT_REASON_NO_UTUN    5u", self.bridge_h)
+        self.assertIn("BB_MACHBOX_JIT_REASON_NO_UTUN", self.hud)
+        self.assertIn("未连接回环 VPN", self.hud)
+
     def test_control_panel_has_an_explicit_preferred_height(self) -> None:
         # A UIScrollView has no intrinsic height: the menu card needs a preferred height,
         # otherwise Auto Layout collapses it to 0 pt and the opened menu is invisible.

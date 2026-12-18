@@ -1871,6 +1871,7 @@ static NSString *BBFallbackReasonDesc(uint32_t reason) {
         case BB_MACHBOX_JIT_REASON_TIMEOUT: return MCLoc(@"WireGuard 握手超时降级", @"WG handshake timeout");
         case BB_MACHBOX_JIT_REASON_POOL_FAIL: return MCLoc(@"TXM 内存池分配失败", @"TXM pool failed");
         case BB_MACHBOX_JIT_REASON_MANUAL: return MCLoc(@"用户设为纯静态模式", @"Pure Static profile");
+        case BB_MACHBOX_JIT_REASON_NO_UTUN: return MCLoc(@"未连接回环 VPN / 未完成 JIT 配对", @"Loopback VPN / JIT pairing unavailable");
         default: return MCLoc(@"纯静态", @"Static");
     }
 }
