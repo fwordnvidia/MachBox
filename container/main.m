@@ -4482,6 +4482,18 @@ static void MCPopulateBootTicketInMemory(MCGameEntry *g,
 }
 @end
 
+@interface MCLandscapeNavigationController : UINavigationController
+@end
+@implementation MCLandscapeNavigationController
+- (UIInterfaceOrientationMask)supportedInterfaceOrientations {
+    return UIInterfaceOrientationMaskLandscape;
+}
+- (UIInterfaceOrientation)preferredInterfaceOrientationForPresentation {
+    return UIInterfaceOrientationLandscapeRight;
+}
+- (BOOL)prefersStatusBarHidden { return YES; }
+@end
+
 @interface MCExternalMirrorSceneDelegate : UIResponder <UIWindowSceneDelegate>
 @property (nonatomic, strong) UIWindow *window;
 @property (nonatomic, strong) MCExternalMirrorViewController *mirrorVC;
@@ -5052,7 +5064,7 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
         }];
     } else if (gMainIpadWindow) {
         MCLibraryViewController *lib = [MCLibraryViewController new];
-        UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:lib];
+        MCLandscapeNavigationController *nav = [[MCLandscapeNavigationController alloc] initWithRootViewController:lib];
         nav.navigationBarHidden = YES;
         gMainIpadWindow.rootViewController = nav;
         [[MCGamepadNavigator shared] start];
@@ -5823,6 +5835,22 @@ static void MCFinishMadeiraLaunchAfterJitReady(UIViewController *presenter) {
     runLaunch();
 }
 
+/* iPadOS 26 can launch a windowed scene at a quarter-screen size and rotate it independently
+ * of UIRequiresFullScreen (which the system now ignores for windowed apps). MachBox is a
+ * console-style landscape app: pin the main scene's allowable size to the full landscape
+ * display. The Bloodborne engine repeats this pin before creating its SDL window. */
+static void MCPinMainSceneToFullLandscape(UIWindowScene *ws) {
+    if (!ws) return;
+    if (UIDevice.currentDevice.userInterfaceIdiom != UIUserInterfaceIdiomPad) return;
+    UISceneSizeRestrictions *restrictions = ws.sizeRestrictions;
+    if (!restrictions) return;
+    const CGSize sb = ws.screen.bounds.size;
+    const CGSize full = CGSizeMake(MAX(sb.width, sb.height), MIN(sb.width, sb.height));
+    if (full.width <= 0 || full.height <= 0) return;
+    restrictions.minimumSize = full;
+    restrictions.maximumSize = full;
+}
+
 @interface MCSceneDelegate : UIResponder <UIWindowSceneDelegate>
 @property (nonatomic, strong) UIWindow *window;
 @end
@@ -5943,6 +5971,9 @@ static void MCSimDiagLatchStatic(void) {
         return;
     }
 #endif
+    if ([scene isKindOfClass:UIWindowScene.class]) {
+        MCPinMainSceneToFullLandscape((UIWindowScene *)scene);
+    }
     if (gBootMode == BOOT_MODE_BB) {
         (void)scene; (void)options;
         UIApplication.sharedApplication.idleTimerDisabled = YES;
@@ -5983,7 +6014,7 @@ static void MCSimDiagLatchStatic(void) {
     }
 
     MCLibraryViewController *vc = [MCLibraryViewController new];
-    UINavigationController *nav = [[UINavigationController alloc] initWithRootViewController:vc];
+    MCLandscapeNavigationController *nav = [[MCLandscapeNavigationController alloc] initWithRootViewController:vc];
     nav.navigationBarHidden = YES;
     w.rootViewController = nav;
     [w makeKeyAndVisible];
