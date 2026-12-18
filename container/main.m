@@ -6153,7 +6153,14 @@ static void MCSimDiagLatchStatic(void) {
 }
 
 - (void)sceneDidBecomeActive:(UIScene *)scene {
-    if (getenv("MC_BB_HUD_DEMO") && [scene isKindOfClass:UIWindowScene.class]) {
+    // v0.5.0 simulator/test HUD demo hooks (no engine/game window needed):
+    //   MC_HUD_DEMO_KIND=arm|x86|bb  attaches MCUnifiedHUD for that engine kind;
+    //   MC_BB_HUD_DEMO=1             legacy Bloodborne-only alias.
+    // Pair with MC_UNIFIED_HUD_UI_TEST=1 (+ delay/tab env) to auto-expand for screenshots.
+    const char *hudDemoKindEnv = getenv("MC_HUD_DEMO_KIND");
+    NSString *hudDemoKind = (hudDemoKindEnv && hudDemoKindEnv[0]) ? @(hudDemoKindEnv) : nil;
+    BOOL hudDemoIsBB = getenv("MC_BB_HUD_DEMO") != nil || [hudDemoKind isEqualToString:@"bb"];
+    if (hudDemoIsBB && [scene isKindOfClass:UIWindowScene.class]) {
         static BOOL demoAttached = NO;
         if (!demoAttached) {
             demoAttached = YES;
@@ -6192,6 +6199,26 @@ static void MCSimDiagLatchStatic(void) {
                                                            gameTitle:@"Bloodborne"
                                                           workingDir:dir
                                                              modeStr:@"bb_demo"];
+            });
+        }
+    }
+    if (hudDemoKind.length && !hudDemoIsBB && [scene isKindOfClass:UIWindowScene.class]) {
+        static BOOL genericDemoAttached = NO;
+        if (!genericDemoAttached) {
+            genericDemoAttached = YES;
+            UIWindowScene *demoWS = (UIWindowScene *)scene;
+            NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+            NSString *dir = [docs stringByAppendingPathComponent:@"Games/HUDDemo"];
+            [[NSFileManager defaultManager] createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+            BOOL isX86Demo = [hudDemoKind isEqualToString:@"x86"];
+            NSString *demoTitle = isX86Demo ? @"HUD Demo (x86)" : @"HUD Demo (ARM64)";
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [[MCUnifiedHUDController shared] attachToWindowScene:demoWS
+                                                          engineKind:isX86Demo ? MB_ENGINE_X86_MADEIRA : MB_ENGINE_ARM
+                                                              gameId:@"HUDDEMO"
+                                                           gameTitle:demoTitle
+                                                          workingDir:dir
+                                                             modeStr:hudDemoKind];
             });
         }
     }
