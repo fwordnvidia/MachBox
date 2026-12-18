@@ -190,20 +190,6 @@ class BloodborneUIWorkstream2Tests(unittest.TestCase):
         self.assertIn("[BB_HUD_UI_TEST] auto-open native Bloodborne menu", self.hud)
         self.assertIn("[weakSelf openMenu];", self.hud)
 
-    def test_ipad_is_landscape_locked_and_game_scene_is_pinned(self) -> None:
-        # iPadOS 26 windowed apps can start in a quarter-size rotating scene. The packaged
-        # Info.plist stays landscape-only, and the engine bridge pins the Bloodborne scene to
-        # the display's full landscape point size before creating the SDL/Metal window.
-        build = read(ROOT / "tools" / "build_container.py")
-        self.assertIn('plist["UISupportedInterfaceOrientations"] = landscape', build)
-        self.assertIn('plist["UISupportedInterfaceOrientations~ipad"] = landscape', build)
-        bridge = Path("/Volumes/2tb（游戏）/kurosaki/Developer/_research/bloodborne-native/"
-                      "bloodborne-runtime/ios/machbox_bridge/bb_machbox_bridge.m")
-        if bridge.is_file():
-            text = read(bridge)
-            self.assertIn("scene.sizeRestrictions.minimumSize = full_landscape", text)
-            self.assertIn("scene.sizeRestrictions.maximumSize = full_landscape", text)
-
     def test_control_panel_has_an_explicit_preferred_height(self) -> None:
         # A UIScrollView has no intrinsic height: the menu card needs a preferred height,
         # otherwise Auto Layout collapses it to 0 pt and the opened menu is invisible.

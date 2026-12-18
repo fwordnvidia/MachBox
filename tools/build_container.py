@@ -601,19 +601,15 @@ def main():
     run(*link_cmd)
 
     plist = plistlib.load(open(os.path.join(SHIM_DIR, "Info-ios.plist"), "rb"))
-    landscape = [
-        "UIInterfaceOrientationLandscapeLeft",
-        "UIInterfaceOrientationLandscapeRight",
-    ]
     if a.iphone:
         plist["UIRequiresFullScreen"] = True
+        plist["UISupportedInterfaceOrientations"] = [
+            "UIInterfaceOrientationLandscapeLeft",
+            "UIInterfaceOrientationLandscapeRight",
+        ]
+        plist.pop("UISupportedInterfaceOrientations~ipad", None)
     else:
-        # iPadOS 26 ignores UIRequiresFullScreen for windowed apps; the engine pins the
-        # Bloodborne scene with UISceneSizeRestrictions at launch. The orientation keys are
-        # still authoritative: the game is landscape-only and must not rotate the HUD.
         plist["UIRequiresFullScreen"] = False
-    plist["UISupportedInterfaceOrientations"] = landscape
-    plist["UISupportedInterfaceOrientations~ipad"] = landscape
     plist["UIApplicationSceneManifest"]["UIApplicationSupportsMultipleScenes"] = True
     plist["UIApplicationSceneManifest"]["UISceneConfigurations"]["UIWindowSceneSessionRoleApplication"][0]["UISceneDelegateClassName"] = "MCSceneDelegate"
     plist["UIApplicationSceneManifest"]["UISceneConfigurations"]["UIWindowSceneSessionRoleExternalDisplayNonInteractive"] = [{
