@@ -159,6 +159,13 @@ class PerfTuningTests(unittest.TestCase):
         self.assertIn("else if (fl >= 29) outProfile->fps_limit = 30;", bb)
         self.assertIn('if (p.fps_limit >= 1000) self.bbFpsSeg.selectedSegmentIndex = 3;', self.hud)
 
+    def test_stale_bbport_fps_limit_cannot_override_the_profile(self) -> None:
+        """A stale bbport.ini fps_limit=60 must not override the 24 FPS MachBox profile."""
+        main = read(MAIN)
+        self.assertIn("MCStripBBPortFpsLimit", main)
+        self.assertIn("MCStripBBPortFpsLimit(gBBDataDirBuf);", main)
+        self.assertIn('strncmp(line, "fps_limit=", 10)', main)
+
     def test_gpu_signal_wait_is_event_driven_not_a_5ms_poll(self) -> None:
         raster = read(RUNTIME / "gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp")
         self.assertIn("device.WaitFor(tick, 100'000'000)", raster)

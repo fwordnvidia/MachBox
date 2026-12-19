@@ -226,6 +226,36 @@ static vm_size_t gHostEarlyWinSize = 0;
 static vm_address_t gHostEarlyPoolBase = 0;
 static vm_size_t gHostEarlyPoolSize = 0;
 
+/* A stale launcher fps_limit in bbport.ini would beat the MachBox profile: the profile
+ * (24/30/60/unlimited) is the only source of truth for BOOT_MODE_BB. Remove that key
+ * before libBloodborneEngine reads the ini; BB_FPS_LIMIT is set from the profile by the bridge. */
+static void MCStripBBPortFpsLimit(const char *dataDir) {
+    if (!dataDir || !dataDir[0]) return;
+    char path[4096], tmp[4096];
+    snprintf(path, sizeof path, "%s/bbport.ini", dataDir);
+    FILE *in = fopen(path, "rb");
+    if (!in) return;
+    char line[1024];
+    BOOL found = NO;
+    while (fgets(line, sizeof line, in)) {
+        if (strncmp(line, "fps_limit=", 10) == 0) { found = YES; break; }
+    }
+    fclose(in);
+    if (!found) return;
+    in = fopen(path, "rb");
+    if (!in) return;
+    snprintf(tmp, sizeof tmp, "%s.tmp", path);
+    FILE *out = fopen(tmp, "wb");
+    if (!out) { fclose(in); return; }
+    while (fgets(line, sizeof line, in)) {
+        if (strncmp(line, "fps_limit=", 10) == 0) continue;
+        fputs(line, out);
+    }
+    fclose(in);
+    fclose(out);
+    if (rename(tmp, path) != 0) remove(tmp);
+}
+
 static void MCReserveHostEarlyVA(void) {
     if (gHostEarlyWinBase != 0 || gHostEarlyPoolBase != 0) return;
     const vm_address_t win = MADEIRA_VA_EXE_BASE;
@@ -7108,6 +7138,7 @@ int main(int argc, char *argv[]) {
             gBBLaunchConfig.output_width = gBBActiveProfile.output_width;
             gBBLaunchConfig.output_height = gBBActiveProfile.output_height;
             gBBLaunchConfig.fps_limit = (uint32_t)(gBBActiveProfile.fps_limit > 0 ? gBBActiveProfile.fps_limit : 30);
+            MCStripBBPortFpsLimit(gBBDataDirBuf);
             setenv("BB_METALFX_FI", gBBActiveProfile.metalfx_fi ? "1" : "0", 0);
             setenv("BB_PATCH_LOW_PHYSICS", gBBActiveProfile.low_physics ? "1" : "0", 0);
             {
