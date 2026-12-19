@@ -62,14 +62,26 @@ class RuntimeContract(unittest.TestCase):
         hle = read(RUNTIME / "src" / "runtime_hle.c")
         for needle in (
             "0x2067aa0", "0x2067900", "0x2067850", "0x2067ac0", "0x20697c0",
-            "0x261e1d0", "0x261e670", "0x261a1b0", "0x261af30",
-            "0x207f880", "0x207f8c0", "0x043b7e0", "0x0429b00",
+            "0x261e1d0", "0x261e670", "0x261a1b0", "0x261ac20", "0x261ada0",
+            "0x261af30", "0x261b0a0", "0x207f880", "0x207f8c0", "0x043b7e0",
+            "0x0429b00", "0x21b8710", "rc_fd4_job_run_and_wait", "BB_HLE_JOB",
             "inflateInit2_", "inflateReset", "inflateEnd",
-            "runtime_memory_note_cpu_write", "bbcpu_recomp_set_rc_hook",
+            "runtime_memory_prepare_cpu_write", "runtime_memory_note_cpu_write",
+            "bbcpu_recomp_set_rc_hook",
         ):
             self.assertIn(needle, hle)
         probe = read(RUNTIME / "src" / "probe.c")
         self.assertLess(probe.index("runtime_hle_load("), probe.index("bbcpu_recomp_load("))
+
+    def test_phase2_memory_and_clock_fast_paths(self) -> None:
+        rt_c = read(RUNTIME / "src" / "runtime.c")
+        self.assertIn('getenv("BB_MEM_STATS")', rt_c)
+        self.assertIn("note_memory_call()", rt_c)
+        kern = read(RUNTIME / "src" / "runtime_kernel.c")
+        self.assertIn("cntvct_el0", kern)
+        self.assertIn("cntfrq_el0", kern)
+        hdr = read(RUNTIME / "src" / "runtime.h")
+        self.assertIn("cntvct_el0", hdr)
 
     def test_bbcpu_fast_rc_cond_and_inline_cache(self) -> None:
         rc_h = read(RUNTIME / "bbcpu" / "src" / "recomp" / "rc.h")
