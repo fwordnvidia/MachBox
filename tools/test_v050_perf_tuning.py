@@ -23,7 +23,7 @@ MAIN = ROOT / "container" / "main.m"
 UNIFIED = ROOT / "container" / "unified_hud.m"
 RUNTIME = Path(os.environ.get(
     "BLOODBORNE_RUNTIME",
-    "/Volumes/2tb（游戏）/kurosaki/Developer/_research/bloodborne-native/bloodborne-runtime",
+    str(Path(__file__).resolve().parent.parent.parent / "bloodborne-runtime"),
 ))
 
 

@@ -24,7 +24,9 @@
 - **免越狱、免 JIT 直玩原生 Apple Silicon macOS 游戏**：支持原生 `arm64` macOS 游戏以及基于 Unity IL2CPP、LÖVE、Godot、RPG Maker、Ren'Py、FNA / MonoGame 的作品，无需挂调试器即可开玩。
 - **通过 Madeira 兼容层玩 Windows x86_64 PC 游戏（需 JIT）**：内置基于 Wine + FEX-Emu + DXMT / DXVK / MoltenVK 的 Windows 运行环境，配合内置 StikJIT 或 StikDebug 即可在手机/平板上跑通 x86_64 PC 游戏。
 - **内置纯端侧 Steam 界面，不依赖电脑即可装游戏**：手机端直接支持 Steam 扫码/账密登录、搜索并浏览已购游戏库、一键领取免费游戏、高速直连下载、自动重打包与端侧自签，全流程脱离 PC 完成。
-- **外置运行器扩展支持（《血源诅咒》，沙盒物理隔离）**：支持加载用户自行放置在设备沙盒内的 *Bloodborne* 静态重编译运行器，主容器 IPA 不包含任何相关二进制或游戏资产。
+- **外置运行器扩展支持（《血源诅咒》，沙盒物理隔离）**：支持加载用户自行放置在设备沙盒内的 *Bloodborne* 静态重编译运行器，主容器 IPA 不包含任何相关二进制或游戏资产。沙盒桥接已升级至 **C ABI v5**（`19` 个 `bb_machbox_*` 接口），启动时对暂存的 `.machbox-new` 执行原子 `rename` 换库，并自动完成 16 MiB 双映射 TXM **HYBRID JIT** 握手（超时静默回退纯静态）。
+- **全新右侧悬浮毛玻璃 HUD 抽屉**：宽 `372 pt` 的半透明抽屉从右侧滑出（收起态为可拖拽迷你胶囊），左半屏保留实时 3D 画面；固定顶栏让游戏标题、热状态胶囊、实时遥测条与按引擎动态生成的页签在滚动时常驻不裁切；Host-Owned 输入路由与 `TP-L` / `TP-R` 虚拟手柄取代引擎内 ImGui 输入。
+- **ProMotion `24 FPS` 稳帧档与黄金默认**：帧率上限提供 `24 | 30 | 60 | 无限制`（`24` = `120 Hz ÷ 5 = 41.67 ms` 整数分频）；新安装默认 **iPhone `24 FPS` / iPad `60 FPS`**，并默认 **`model_lod = 0`** 保证 `360p` 下近景主角模型完整，同时默认启用非资产 `low_physics`。
 - **掌机级画质、空间音频、细腻震动与统一控制中心**：
   - **画质与外接屏**：MetalFX 超分与原生透传、去噪 RCAS 锐化、三档 Auto HDR（NHDR / Pumbo / BT.2446A）、零显存内联去色带、光流 2× 插帧，以及电视独占控制台模式 / HDR 镜像。
   - **音频与震动**：自适应 7.1 空间音频（AirPods 个性化空间音频 / HDMI 多声道 LPCM 直通）与 iPhone Taptic Engine 双层马达震动合成（含音频瞬态兜底）。
@@ -54,15 +56,15 @@
 
 | 发布通道 | 版本号形式 | 适用人群 | 默认开关策略 |
 | :--- | :--- | :--- | :--- |
-| **稳定版 (`Stable` / `Latest`)** | `v0.4.x` | 日常主力游玩 | 整合四栖按需容器、纯端侧 Steam 直装、流式自签、1:1 统一 HUD（MetalFX/RCAS、3 档 Auto HDR、4 档触感震动、统一手柄总线）、Madeira x86_64 与外置隔离运行器接口。 |
-| **抢先体验版 (`Beta` / `Pre-release`)** | `v0.4.x-beta.x` | 尝鲜与实机测试 | 抢先启用实验性图形/音频管线扩展及最新商店与引擎兼容补丁。 |
+| **稳定版 (`Stable` / `Latest`)** | `v0.5.x` | 日常主力游玩 | 三引擎按需容器（ARM64 / Madeira x86_64 / 外置 `BOOT_MODE_BB` C ABI v5 Runner）、纯端侧 Steam 直装、流式自签、右侧毛玻璃 `MCUnifiedHUD` 抽屉、`24 FPS` ProMotion 稳帧档、MetalFX/RCAS、10-bit EDR Auto-HDR、4 档触感震动与统一手柄总线。 |
+| **抢先体验版 (`Beta` / `Pre-release`)** | `v0.5.x-beta.x` | 尝鲜与实机测试 | 抢先启用实验性图形/音频管线扩展及最新商店与引擎兼容补丁。 |
 
 ---
 
 ## 技术架构与实现细节
 
 <details>
-<summary>点击展开查看 v0.4.0 完整四栖隔离架构、端侧自签与 Steam 协议细节、伴侣命令行及源码编译说明</summary>
+<summary>点击展开查看 v0.5.0 完整三引擎隔离架构、端侧自签与 Steam 协议细节、伴侣命令行及源码编译说明</summary>
 
 ### 1. 四栖按需 `dlopen` 容器隔离架构
 
@@ -70,8 +72,8 @@
 
 - **`BOOT_MODE_LAUNCHER`（统一大厅与早期 VA 协调）**：启动即预占低地址早期 VA 窗口 `[0x140000000, 0x188000000)`，供同 `PID` 拉起 Madeira x86 时零窗口移交，或在进入原生 ARM 前通过 `MCReleaseHostEarlyVA()` 释放。
 - **`BOOT_MODE_ARM`（免 JIT `L0`–`L2`）**：按需加载 `libMachBoxShim.dylib`（`UIKit` / `Metal` / `MetalFX` / `GameController` 垫片），运行原生 `arm64` macOS 应用（`L0`）、跨平台包装工程（`L1`：LÖVE、Godot、RPG Maker、Ren'Py）以及 `FNA`/`MonoGame`/`.NET IL`（`L2`，内置 `libfmod` `dllmap`、空闲充电 Mono AOT 与 15s 迟滞 LTPO 温控守卫）。
-- **`BOOT_MODE_X86`（Madeira `L4`）**：冷启动集成 `willfaust/Madeira`（`FEX-Emu + Wine + DXMT / DXVK / MoltenVK`），配备 `os_proc_available_memory()` IML 门控、`csops` JIT 检测、启动前死回环代理端口（`127.0.0.1:<port>`）可达性校验与环境变量/`user.reg` 清理，以及 6 阶段崩溃黑匣子。
-- **`BOOT_MODE_BB`（外置沙盒运行器 Stage 2C.4）**：绝不打入 `MachBox.ipa`，仅从设备沙盒 `Documents/Runners/Bloodborne/` 通过 C ABI v4 动态加载；内置 16 MiB TXM 双映射混合 Auto-JIT 池（含 `3500ms` 软超时静默静态回退）与 `< 5760 MiB` 低工作集设备自动触发的 `PoolPiece` 分片策略（12 GB+ 机型保持整块不触发）。
+- **`BOOT_MODE_X86`（Madeira `L4`）**：冷启动集成 `willfaust/Madeira`（`FEX-Emu + Wine + DXMT / DXVK / MoltenVK`），配备 `os_proc_available_memory()` IML 门控、`csops` JIT 检测、启动前死回环代理端口（`127.0.0.1:<port>`）可达性校验与环境变量/`user.reg` 清理，以及 6 阶段崩溃黑匣子。上屏链路新增 **MetalFX Spatial** 视网膜空间超分、3 档 RCAS 锐化、32-bit 10-bit EDR Auto-HDR 与绝对时钟全局锁帧；自适应 `MADEIRA_EXE_WINDOW_MB` 低地址窗口预留与同进程离线 Steam 接口桥接提升大型 Win64 兼容性。
+- **`BOOT_MODE_BB`（外置沙盒运行器 C ABI v5）**：绝不打入 `MachBox.ipa`，仅从设备沙盒 `Documents/Runners/Bloodborne/` 通过 `bb_machbox_*` **C ABI v5** 桥接动态加载（`19` 个接口 + `5` 个宿主 `machbox_haptics_*` 符号，主二进制 `0` 引擎硬链接）。启动时对暂存的 `*.dylib.machbox-new` 原子 `rename` 换库（新 XNU Inode、新 `cs_blob`），规避覆盖重签导致的 `dlopen` 验签失败；内置 16 MiB 双映射 TXM **HYBRID JIT** 自动握手（超时静默回退纯静态执行）、`< 5760 MiB` 低工作集设备的 `PoolPiece` 分片策略，以及 `main()` 极早期低地址预留（`MCReserveHostEarlyVA`）。
 
 ### 2. 纯 Rust Steam 核心与 `< 8 MiB` 流式自签
 
@@ -80,7 +82,8 @@
 
 ### 3. 统一 HUD、图形/音频管线与输入总线
 
-- **统一控制中心 (`container/unified_hud.m`)**：跨模式统一界面，支持 3 档 Auto HDR（`NHDR / Pumbo / BT.2446a` + 零显存内联去色带）、4 档触感模式（`MCHapticsMode`：`Auto / Native / Audio / Off`）、`GCController` / NS2BLE / XInput / DInput 统一手柄输入总线（`container/gamepad_bus.m`）及浮动键盘胶囊避让。
+- **统一控制中心 (`container/unified_hud.m`)**：单一右侧半透明毛玻璃抽屉（宽 `372 pt`，收起态为可拖拽胶囊），固定顶栏 + 按引擎（ARM64 / x86 / BB）动态生成真正生效的页签；支持 3 档 Auto HDR（`NHDR / Pumbo / BT.2446a` + 零显存内联去色带）、4 档触感模式（`MCHapticsMode`：`Auto / Native / Audio / Off`）、`GCController` / NS2BLE / XInput / DInput 统一手柄输入总线（`container/gamepad_bus.m`）、Host-Owned 输入路由及浮动键盘胶囊避让。
+- **帧步进、插帧、HDR 与音频**：`24 | 30 | 60 | 无限制` 帧率上限（`24 FPS` = ProMotion `120 Hz ÷ 5`）、Fake Flip + `MTLSharedEvent` 等待、`FI=0` 零暗耗直通与游戏内热切换 MetalFX 2× 插帧（`presentDrawable:atTime:` 半周期等距排期，`present_fps` + `sim_fps` 双遥测）；Auto-HDR 升级为 `MTLPixelFormatBGR10_XR`（10-bit EDR）。外置运行器音频侧以 `~45 ms` 最大水位裁剪与绝对时钟节拍消除欠载拉长。
 - **图形与音频垫片 (`shim/overrides/`)**：包含 `AppKit_MetalEnhancer.m`（`MTLFXTemporalScaler` 透传、去噪 RCAS、光流 2× 插帧、TV-Only 独占台式模式）、`CoreAudio.m` / `AudioUnit.m`（`AUSpatialMixer` `AmbienceBed` 个性化 HRTF + `RouteChange` HDMI LPCM 直通、`LSSupportsGameMode` 防 HFP 劣化锁）与 `AppKit_HapticsEngine.m`。
 
 ### 4. 零 Xcode 伴侣、源码构建与测试命令

@@ -24,7 +24,9 @@
 - **Play Native Apple Silicon macOS Games (No Jailbreak, No JIT)**: Run native macOS games (including Unity IL2CPP, LÖVE, Godot, RPG Maker, Ren'Py, and FNA/MonoGame titles) directly on iPhone and iPad with zero debugger attachment required.
 - **Play Windows x86_64 PC Games (With JIT)**: Launch Windows games directly inside the container via the integrated Madeira compatibility layer (Wine + FEX-Emu + DXMT/DXVK/MoltenVK) using built-in StikJIT or StikDebug.
 - **Download & Install Steam Games Directly on iPhone/iPad**: Sign in via Steam QR code or credentials right inside the app, browse your library, claim free titles, download depots, and automatically repack and self-sign compatible games on-device — no PC required.
-- **External Runner Support (*Bloodborne*, Sandbox-Only)**: Supports loading an external user-provided *Bloodborne* static-recompiled runner placed in the app's sandbox folder, keeping the main app clean and strictly isolated.
+- **External Runner Support (*Bloodborne*, Sandbox-Only)**: Supports loading an external user-provided *Bloodborne* static-recompiled runner placed in the app's sandbox folder, keeping the main app clean and strictly isolated. The sandbox bridge now speaks **C ABI v5** (`19` `bb_machbox_*` entry points), installs staged `.machbox-new` runners atomically on boot, and auto-handshakes the 16 MiB dual-mapped TXM **HYBRID JIT** pool with a silent static fallback on timeout.
+- **Redesigned Right-Side Glass HUD Drawer**: A `372 pt` translucent drawer slides in from the right (collapsed to a draggable capsule), leaving the live 3D scene visible on the left. A sticky header keeps the title, thermal pill, telemetry strip and engine-specific tabs visible while scrolling; host-owned input routing and a `TP-L` / `TP-R` virtual pad replace the in-engine ImGui input.
+- **ProMotion 24 FPS Steady Bin & Golden Defaults**: The frame-rate control offers `24 | 30 | 60 | Unlimited` (`24` = `120 Hz ÷ 5 = 41.67 ms` steady bin). Fresh installs default to **24 FPS on iPhone** and **60 FPS on iPad**, with **full `model_lod = 0`** so near-camera character geometry is never clipped at `360p`, plus non-asset `low_physics`.
 - **Handheld Graphics, Audio, Haptics & Controls**:
   - **Graphics & External Display**: MetalFX spatial/temporal upscaling, denoised RCAS sharpening, 3-mode Auto HDR (NHDR / Pumbo / BT.2446A), zero-VRAM debanding, 2× optical-flow frame generation, and TV-Only external display dock / HDR mirror.
   - **Audio & Haptics**: Adaptive 7.1 Spatial Audio (Personalized HRTF on AirPods, lossless 5.1/7.1 LPCM passthrough on HDMI/USB-C) and dual-motor iPhone Taptic Engine haptics synthesis with audio fallback.
@@ -54,15 +56,15 @@
 
 | Channel | Tag Pattern | Target Audience | Default Behavior |
 | :--- | :--- | :--- | :--- |
-| **Stable (`Latest`)** | `v0.4.x` | Everyday play | Full four-mode container, on-device Rust Steam installer, streaming self-signer, 1:1 Unified HUD (MetalFX/RCAS, 3-mode Auto HDR, 4-mode haptics, unified gamepad bus), Madeira x86_64 engine, and isolated external runner ABI. |
-| **Beta (`Pre-release`)** | `v0.4.x-beta.x` | Early testers | Previews upcoming graphics/audio pipeline tuning and store/engine compatibility fixes. |
+| **Stable (`Latest`)** | `v0.5.x` | Everyday play | Three-engine container (ARM64 / Madeira x86_64 / external `BOOT_MODE_BB` runner at C ABI v5), on-device Rust Steam installer, streaming self-signer, right-side glass `MCUnifiedHUD` drawer, 24 FPS ProMotion steady bin, MetalFX/RCAS, 10-bit EDR Auto-HDR, 4-mode haptics and unified gamepad bus. |
+| **Beta (`Pre-release`)** | `v0.5.x-beta.x` | Early testers | Previews upcoming graphics/audio pipeline tuning and store/engine compatibility fixes. |
 
 ---
 
 ## Technical Architecture & Implementation Details
 
 <details>
-<summary>Expand for full v0.4.0 architecture, memory/signing specs, companion commands, and build instructions</summary>
+<summary>Expand for full v0.5.0 architecture, memory/signing specs, companion commands, and build instructions</summary>
 
 ### 1. Four-Mode On-Demand `dlopen` Container Isolation
 
@@ -70,8 +72,8 @@ MachBox isolates incompatible runtimes behind POSIX `dlopen` boundaries so the m
 
 - **`BOOT_MODE_LAUNCHER`**: Reserves the low-address early VA window (`[0x140000000, 0x188000000)`) on startup so same-PID launches can either hand it off cleanly to Madeira x86_64 or release it via `MCReleaseHostEarlyVA()` before booting ARM64.
 - **`BOOT_MODE_ARM` (Zero-JIT `L0`–`L2`)**: Loads `libMachBoxShim.dylib` on demand (`UIKit` / `Metal` / `MetalFX` / `GameController` shims), running native `arm64` macOS binaries (`L0`), cross-platform engines (`L1`: LÖVE, Godot, RPG Maker, Ren'Py), and `FNA`/`MonoGame`/`.NET IL` (`L2`, with `libfmod` `dllmap`, idle-charging Mono AOT, and 15s hysteresis LTPO thermal guard).
-- **`BOOT_MODE_X86` (Madeira `L4`)**: Cold-boots `willfaust/Madeira` (`FEX-Emu + Wine + DXMT / DXVK / MoltenVK`) with `os_proc_available_memory()` IML gating, `csops` JIT probing, pre-launch dead loopback proxy sanitization (`127.0.0.1:<port>` reachability check for `HTTP_PROXY`/`HTTPS_PROXY` and Wine `user.reg`), and a 6-stage crash blackbox.
-- **`BOOT_MODE_BB` (External Sandbox Runner, Stage 2C.4)**: Never bundled inside `MachBox.ipa`; dynamically loads user-placed assets from `Documents/Runners/Bloodborne/` via C ABI v4. Features a 16 MiB TXM dual-mapped Auto-JIT pool (with `3500ms` soft-timeout silent static fallback) and adaptive `PoolPiece` paging on `< 5760 MiB` low-working-set devices (while keeping 12 GB+ devices unfragmented).
+- **`BOOT_MODE_X86` (Madeira `L4`)**: Cold-boots `willfaust/Madeira` (`FEX-Emu + Wine + DXMT / DXVK / MoltenVK`) with `os_proc_available_memory()` IML gating, `csops` JIT probing, pre-launch dead loopback proxy sanitization (`127.0.0.1:<port>` reachability check for `HTTP_PROXY`/`HTTPS_PROXY` and Wine `user.reg`), and a 6-stage crash blackbox. Output adds **MetalFX Spatial** Retina upscaling, 3-step RCAS sharpening, 32-bit 10-bit EDR Auto-HDR and an absolute-clock frame cap; adaptive `MADEIRA_EXE_WINDOW_MB` low-address reservation and an in-process offline Steam interface bridge extend large-Win64 support.
+- **`BOOT_MODE_BB` (External Sandbox Runner, C ABI v5)**: Never bundled inside `MachBox.ipa`; dynamically loads user-placed assets from `Documents/Runners/Bloodborne/` via the `bb_machbox_*` **C ABI v5** bridge (`19` exports + `5` `machbox_haptics_*` host symbols, `0` engine hard links). Staged `*.dylib.machbox-new` files are installed with an atomic `rename` at boot (new XNU inode, fresh `cs_blob`), avoiding `dlopen` verification failures. Features a 16 MiB dual-mapped TXM **HYBRID JIT** auto-handshake with timeout fallback to pure static execution, adaptive `PoolPiece` paging on `< 5760 MiB` low-working-set devices, and early low-VA reservation (`MCReserveHostEarlyVA`).
 
 ### 2. Pure-Rust Steam Core & Streaming Self-Signing
 
@@ -80,7 +82,8 @@ MachBox isolates incompatible runtimes behind POSIX `dlopen` boundaries so the m
 
 ### 3. Unified HUD, Graphics, Audio & Input Pipeline
 
-- **Unified Control Center (`container/unified_hud.m`)**: Consistent across modes with 3-mode Auto HDR (`NHDR / Pumbo / BT.2446a` + zero-VRAM inline debanding), 4-mode haptics (`MCHapticsMode`: `Auto / Native / Audio / Off`), `GCController` / NS2BLE / XInput / DInput unified gamepad bus (`container/gamepad_bus.m`), and floating keyboard capsule avoidance.
+- **Unified Control Center (`container/unified_hud.m`)**: One right-side translucent glass drawer (`372 pt`, collapsed capsule) with a sticky header and real per-engine tabs for ARM64 / x86 / BB; 3-mode Auto HDR (`NHDR / Pumbo / BT.2446a` + zero-VRAM inline debanding), 4-mode haptics (`MCHapticsMode`: `Auto / Native / Audio / Off`), `GCController` / NS2BLE / XInput / DInput unified gamepad bus (`container/gamepad_bus.m`), host-owned input routing and floating keyboard capsule avoidance.
+- **Frame pacing, FI, HDR & Audio**: `24 | 30 | 60 | Unlimited` frame caps (`24 FPS` = ProMotion `120 Hz ÷ 5`), Fake Flip + `MTLSharedEvent` wait, zero-cost `FI=0` bypass with live hot 2× MetalFX FI (`presentDrawable:atTime:` half-cycle pacing, dual `present_fps` + `sim_fps` telemetry), and Auto-HDR on `MTLPixelFormatBGR10_XR` (10-bit EDR). The external runner's audio path avoids underrun padding via a `~45 ms` max-watermark trim and absolute-clock pacing.
 - **Graphics & Audio Shims (`shim/overrides/`)**: `AppKit_MetalEnhancer.m` (`MTLFXTemporalScaler` passthrough, denoised RCAS, 2× optical-flow frame gen, TV-Only dock), `CoreAudio.m` / `AudioUnit.m` (`AUSpatialMixer` `AmbienceBed` with iOS 18+ Personalized HRTF & `RouteChange` HDMI LPCM passthrough, `LSSupportsGameMode` anti-HFP lock), and `AppKit_HapticsEngine.m`.
 
 ### 4. Companion CLI, Build From Source & Tests

@@ -178,7 +178,11 @@ class V050HapticsAndJitTests(unittest.TestCase):
         self.assertIn('"controller_haptics.m"', build_py)
 
     def test_bb_fi_anti_flicker_and_deadlock_guards(self) -> None:
-        bb_root = "/Volumes/2tb（游戏）/kurosaki/Developer/_research/bloodborne-native/bloodborne-runtime"
+        bb_root = os.environ.get(
+            "BLOODBORNE_RUNTIME",
+            os.path.join(os.path.dirname(os.path.dirname(os.path.dirname(os.path.abspath(__file__)))),
+                         "bloodborne-runtime"),
+        )
         if not os.path.isdir(bb_root):
             self.skipTest("local bloodborne-runtime checkout not present")
 

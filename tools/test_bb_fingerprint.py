@@ -14,7 +14,7 @@ import unittest
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 CONTAINER = os.path.join(ROOT, "container")
-REAL_EBOOT = "/Volumes/2tb（游戏）/kurosaki/Developer/_research/bloodborne-native/_verify_ios/input/CUSA03173/eboot.bin"
+REAL_EBOOT = os.environ.get("BLOODBORNE_EBOOT", "")
 EXPECTED_109_SHA256 = "071df19c8880086d97182dbc057bc8cb37badaca57d9112683836b24a0444c0a"
 
 HARNESS_C = r'''

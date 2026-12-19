@@ -18,7 +18,7 @@ ROOT = Path(__file__).resolve().parent.parent
 SELFSIGN_C = ROOT / "container" / "selfsign.c"
 MC_SIGN_MAC_C = ROOT / "tools" / "mc_sign_mac.c"
 LIBRECOMP_SRC = Path(
-    "/Volumes/2tb（游戏）/kurosaki/Developer/_research/bloodborne-native/_verify_ios/out/librecomp.stripped.dylib"
+    os.environ.get("BLOODBORNE_LIBRECOMP", "")
 )
 
 

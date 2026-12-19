@@ -1,19 +1,19 @@
 #!/usr/bin/env bash
 # Stage 2C.1 Dual-Device Acceptance, 5-Gate Verification & Benchmark Script
 # Supports single or dual USB-connected devices:
-#   - iPhone Air    (00008150-000A3C960178401C)
-#   - iPad Pro M2   (00008112-0016094934DA201E)
+#   - iPhone        (set IPHONE_UDID in the environment or env.local.sh)
+#   - iPad          (set IPAD_UDID in the environment or env.local.sh)
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 source "$ROOT/env.local.sh"
 
-IPHONE_UDID="${IPHONE_UDID:-00008150-000A3C960178401C}"
-IPAD_UDID="${IPAD_UDID:-00008112-0016094934DA201E}"
+IPHONE_UDID="${IPHONE_UDID:-00000000-0000000000000001}"
+IPAD_UDID="${IPAD_UDID:-00000000-0000000000000002}"
 BUNDLE_ID="${BUNDLE_ID:-com.kurosaki.macprobe}"
 IPA_PATH="${IPA_PATH:-$ROOT/build/device_stage2c/MachBox-Stage2C.ipa}"
 APP_PATH="${APP_PATH:-$ROOT/build/device_stage2c/MacContainer.app}"
-ENGINE_DYLIB="${ENGINE_DYLIB:-/Volumes/2tb（游戏）/kurosaki/Developer/_research/bloodborne-native/_verify_ios/signed/libBloodborneEngine.dylib}"
+ENGINE_DYLIB="${ENGINE_DYLIB:-$ROOT/build/libBloodborneEngine.dylib}"
 OUT_DIR="${OUT_DIR:-/tmp/stage2c1_verify_$(date +%Y%m%d_%H%M%S)}"
 WINDOW_SECS="${WINDOW_SECS:-90}"
 M2_STREAM_SECS="${M2_STREAM_SECS:-120}"
