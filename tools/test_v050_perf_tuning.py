@@ -149,6 +149,16 @@ class PerfTuningTests(unittest.TestCase):
         bridge = read(RUNTIME / "ios/machbox_bridge/bb_machbox_bridge.m")
         self.assertIn('setenv("BB_PREP_WORKERS", "1", 0);', bridge)
 
+    def test_metal_descriptor_path_skips_empty_slice_checks_and_caches_samplers(self) -> None:
+        # Every pushed descriptor used to take maps_mutex + a hash lookup for the slice-view
+        # test and another shared lock + lookup per sampler; both are now cached/short-circuited.
+        src = read(RUNTIME / "gpu/shadps4/video_core/renderer_metal/mtl_frame.mm")
+        self.assertIn("std::atomic<u32> slice_view_count{0};", src)
+        self.assertIn("if (slice_view_count.load(std::memory_order_acquire) == 0)", src)
+        self.assertIn("std::atomic<u64> samplers_generation{0};", src)
+        self.assertIn("id<MTLSamplerState> SamplerOf(VkSampler sampler)", src)
+        self.assertIn("b.sampler = SamplerOf(write.pImageInfo[i].sampler);", src)
+
     def test_videoout_frame_limit_is_released_once_pacer_hooks_unlock(self) -> None:
         # A 24/30 boot profile must not cap the queue forever once the game's pacer hooks are
         # installed; otherwise a live 24->60 switch reports success while still presenting 24.
