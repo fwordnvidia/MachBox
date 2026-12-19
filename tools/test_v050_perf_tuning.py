@@ -130,9 +130,15 @@ class PerfTuningTests(unittest.TestCase):
     def test_shipped_golden_profile_defaults(self) -> None:
         bb = read(ROOT / "container" / "bb_hud_overlay.m")
         self.assertIn("outProfile->metalfx_fi = 0;", bb)
-        self.assertIn("outProfile->model_lod = 1;", bb)
+        self.assertIn("outProfile->model_lod = 0;", bb)
         self.assertIn("outProfile->low_physics = 1;", bb)
-        self.assertIn("outProfile->fps_limit = 60;", bb)
+        # v0.5.0 factory defaults: phone 24 FPS (ProMotion /5 steady bin), pad 60 FPS,
+        # full model geometry so the hunter's hat is not clipped at 360p.
+        self.assertIn("outProfile->fps_limit = (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad) ? 60 : 24;", bb)
+        # The one-click "high FPS" preset must keep LOD 0 as well.
+        preset = self.hud[self.hud.index("case 0: /* high FPS"):self.hud.index("case 1: /* balanced")]
+        self.assertIn("next.model_lod = 0;", preset)
+        self.assertIn('getenv("MC_BB_LOD_TEST")', self.hud)
         self.assertIn("outProfile->preset = highMemoryAvailable ? BBProfilePresetLow1080 : BBProfilePresetCompat540;", bb)
         mask = bb[bb.index("outProfile->effects_mask ="):bb.index("outProfile->touch_controls")]
         self.assertIn("BB_MACHBOX_FX_SKIP_INTRO", mask)

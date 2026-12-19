@@ -2790,10 +2790,10 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     BOOL lowPhysics = (next.effects_mask & BB_MACHBOX_FX_SKIP_INTRO) != 0; /* keep boot-only bit */
     (void)lowPhysics;
     switch (seg.selectedSegmentIndex) {
-        case 0: /* high FPS: only bloom/sharpen/skip intro, LOD 1 */
+        case 0: /* high FPS: only bloom/sharpen/skip intro; keep full LOD 0 so the hunter's hat survives */
             next.preset = BBProfilePresetLow1080;
             next.effects_mask = BB_MACHBOX_FX_BLOOM | BB_MACHBOX_FX_SHARPEN | BB_MACHBOX_FX_SKIP_INTRO;
-            next.model_lod = 1;
+            next.model_lod = 0;
             break;
         case 1: /* balanced: shadows + AA + bloom + sharpen */
             next.preset = BBProfilePresetLow1080;
@@ -4552,6 +4552,7 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
 - (void)scheduleUITestForVC:(MCUnifiedHUDViewController *)vc;
 - (void)scheduleAutoConfirmForVC:(MCUnifiedHUDViewController *)vc;
 - (void)scheduleFIToggleTestForVC:(MCUnifiedHUDViewController *)vc;
+- (void)scheduleLodTestForVC:(MCUnifiedHUDViewController *)vc;
 - (void)scheduleFpsTestForVC:(MCUnifiedHUDViewController *)vc;
 @end
 
@@ -4807,6 +4808,28 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
     });
 }
 
+/* Test-only model-LOD bin: MC_BB_LOD_TEST="12:0" drives the real HUD LOD segment callback
+ * -> pushBBLiveEffects -> saveBBProfile. Used to seed the device profile without hand taps. */
+- (void)scheduleLodTestForVC:(MCUnifiedHUDViewController *)vc {
+    const char *env = getenv("MC_BB_LOD_TEST");
+    if (!env || !env[0]) return;
+    NSArray<NSString *> *parts = [@(env) componentsSeparatedByString:@":"];
+    if (parts.count != 2) return;
+    double delay = parts[0].doubleValue;
+    int lod = parts[1].intValue;
+    if (delay < 0.0 || delay >= 3600.0 || lod < 0 || lod > 3) return;
+    __weak typeof(vc) weakVC = vc;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        MCUnifiedHUDViewController *v = weakVC;
+        if (!v || !v.bbLodSeg) return;
+        v.bbLodSeg.selectedSegmentIndex = lod;
+        [v onBBLodChanged:v.bbLodSeg];
+        fprintf(stderr, "[MC_BB_LOD_TEST] t=%.1fs lod=%d\n", delay, lod);
+        fflush(stderr);
+    });
+}
+
 - (void)scheduleSelfTestForVC:(MCUnifiedHUDViewController *)vc {
     const char *env = getenv("MC_UNIFIED_HUD_SELFTEST");
     if (!env || env[0] != '1') return;
@@ -5048,6 +5071,7 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
         [self scheduleAutoConfirmForVC:vc];
         [self scheduleFIToggleTestForVC:vc];
         [self scheduleFpsTestForVC:vc];
+        [self scheduleLodTestForVC:vc];
     };
     if ([NSThread isMainThread]) {
         attachBlock();

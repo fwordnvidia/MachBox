@@ -402,12 +402,12 @@ static uint32_t BBHapticsModeFromObject(id obj, BOOL fallbackEnabled) {
 void BBMachBoxLoadProfile(NSString *dataDir, BOOL highMemoryAvailable, BBMachBoxProfile *outProfile) {
     if (!outProfile) return;
     memset(outProfile, 0, sizeof(*outProfile));
-    /* Golden default locked by the Phase-2 device A/B (2026-12-19): "High FPS" preset
-       at 640x360 + MetalFX Spatial 1920x1080, model LOD 1, bloom/sharpen/skip-intro only,
-       and the non-asset corpse-physics reduction. Adaptive MetalFX FI measured only
-       ~25 FPS present (the thermal gate yields at <24 FPS input), so the factory default
-       keeps FI off; it remains one switch away in the drawer. Existing profiles are
-       untouched; this is only the fresh-install default. */
+    /* Golden default locked for v0.5.0 (2026-12-19): "High FPS" preset at 640x360 +
+       MetalFX Spatial 1920x1080, full model LOD 0, bloom/sharpen/skip-intro only, and
+       the non-asset corpse-physics reduction. Adaptive MetalFX FI measured only ~25 FPS
+       present (the thermal gate yields at <24 FPS input), so the factory default keeps
+       FI off; it remains one switch away in the drawer. Existing profiles are untouched;
+       this is only the fresh-install default. */
     outProfile->preset = highMemoryAvailable ? BBProfilePresetLow1080 : BBProfilePresetCompat540;
     outProfile->cpu_mode = BBProfileCpuModeAutoJIT;
     outProfile->aspect_mode = BB_MACHBOX_ASPECT_16_9;
@@ -422,8 +422,14 @@ void BBMachBoxLoadProfile(NSString *dataDir, BOOL highMemoryAvailable, BBMachBox
     outProfile->haptics_enabled = 1;
     outProfile->swap_ox = 0;
     outProfile->metalfx_fi = 0;
-    outProfile->model_lod = 1;
-    outProfile->fps_limit = 60;
+    /* Full model geometry by default: 360p + LOD 1 clipped the hunter's near-camera
+       triangle hat brim into the head wrap on device; the 24 FPS phone default leaves
+       enough headroom to keep the character model intact. The drawer's 0|1|2|3 control
+       stays live for players who want it. */
+    outProfile->model_lod = 0;
+    /* Phone: 24 FPS (120 Hz / 5 = 41.67 ms) is the ProMotion integer-division steady bin
+       that avoids the 30 FPS cliff and the 60 FPS heat jitter. Pad keeps 60 FPS. */
+    outProfile->fps_limit = (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad) ? 60 : 24;
     outProfile->show_debug_imgui_btn = 0;
     outProfile->show_fps_bar = 1;
     outProfile->low_physics = 1;
