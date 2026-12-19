@@ -1449,8 +1449,10 @@ static UIButton *MCBBHudActionButton(NSString *title, UIColor *bg) {
     [tabSeg addTarget:self action:@selector(onHudTabChanged:) forControlEvents:UIControlEventValueChanged];
     self.hudTabSeg = tabSeg;
     if (isBB) {
-        // The Bloodborne tab is the primary in-game control surface; the shared engine tabs
-        // remain available behind it for session-level controls.
+        // The Bloodborne tab is the primary in-game control surface. The generic
+        // graphics/HDR tab owns a second frame-cap + Metal optical-flow surface that
+        // must never run alongside the BB engine's own pacer and MetalFX FI.
+        [tabSeg setEnabled:NO forSegmentAtIndex:1];
         tabSeg.selectedSegmentIndex = 4;
         self.activeHudTab = 4;
     }
@@ -2830,6 +2832,7 @@ static UIButton *MCBBHudActionButton(NSString *title, UIColor *bg) {
     NSInteger count = (NSInteger)self.hudTabPages.count;
     if (count <= 0) return;
     NSInteger clamped = MAX(0, MIN(count - 1, tabIndex));
+    if ([self isBloodborneEngine] && clamped == 1 && count > 4) clamped = 4;
     self.activeHudTab = clamped;
     if (self.hudTabSeg.selectedSegmentIndex != clamped) {
         self.hudTabSeg.selectedSegmentIndex = clamped;
@@ -3701,7 +3704,7 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
 }
 
 - (void)onTapApplyDeviceRecommendation {
-    if ([self isX86Engine]) return;
+    if ([self isX86Engine] || [self isBloodborneEngine]) return;
     NSDictionary *ht = ShimGetAutoHDRTelemetry() ?: @{};
     self.armUpscaleSeg.selectedSegmentIndex = 0; // auto
     NSString *recSharp = [ht[@"rec_sharpness"] description] ?: @"off";
@@ -3728,6 +3731,9 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
 }
 
 - (void)onFpsSegChanged:(UISegmentedControl *)seg {
+    /* BB owns frame pacing inside libBloodborneEngine (BB_FPS_LIMIT + native
+       uncap/delta hooks + MetalFX FI). Never touch the host shim/thermal cap here. */
+    if ([self isBloodborneEngine]) return;
     // 0=Auto, 1=30, 2=60, 3=80, 4=120, 5=Unlimited(0)
     static const int32_t caps[] = {-1, 30, 60, 80, 120, 0};
     NSInteger idx = MAX(0, MIN(5, seg.selectedSegmentIndex));
@@ -3772,7 +3778,7 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
 }
 
 - (void)onArmUpscaleChanged:(UISegmentedControl *)seg {
-    if ([self isX86Engine]) return;
+    if ([self isX86Engine] || [self isBloodborneEngine]) return;
     static NSString *const keys[] = {@"auto", @"off", @"quality", @"balanced", @"performance"};
     NSInteger idx = MAX(0, MIN(4, seg.selectedSegmentIndex));
     unsetenv("SHIM_UPSCALE_MODE");
@@ -3784,7 +3790,7 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
 }
 
 - (void)onTemporalPassthroughChanged:(UISwitch *)sw {
-    if ([self isX86Engine]) return;
+    if ([self isX86Engine] || [self isBloodborneEngine]) return;
     [NSUserDefaults.standardUserDefaults setBool:sw.on forKey:@"MCNativeMetalFXPassthrough"];
     [NSUserDefaults.standardUserDefaults synchronize];
     ShimEnhancerReloadSettings();
@@ -3792,7 +3798,7 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
 }
 
 - (void)onHdrModeSegChanged:(UISegmentedControl *)seg {
-    if ([self isX86Engine]) return;
+    if ([self isX86Engine] || [self isBloodborneEngine]) return;
     static NSString *const keys[] = {@"off", @"nhdr", @"pumbo", @"bt2446a"};
     NSInteger idx = MAX(0, MIN(3, seg.selectedSegmentIndex));
     unsetenv("SHIM_AUTO_HDR");
@@ -3805,7 +3811,7 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
 }
 
 - (void)onDebandChanged:(UISegmentedControl *)seg {
-    if ([self isX86Engine]) return;
+    if ([self isX86Engine] || [self isBloodborneEngine]) return;
     static NSString *const keys[] = {@"off", @"low", @"medium"};
     NSInteger idx = MAX(0, MIN(2, seg.selectedSegmentIndex));
     unsetenv("SHIM_DEBAND_MODE");
@@ -3816,7 +3822,7 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
 }
 
 - (void)onRcasChanged:(UISegmentedControl *)seg {
-    if ([self isX86Engine]) return;
+    if ([self isX86Engine] || [self isBloodborneEngine]) return;
     static NSString *const keys[] = {@"off", @"medium", @"high"};
     NSInteger idx = MAX(0, MIN(2, seg.selectedSegmentIndex));
     unsetenv("SHIM_SHARPNESS_MODE");
@@ -3829,7 +3835,7 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
 }
 
 - (void)onFrameGenChanged:(UISwitch *)sw {
-    if ([self isX86Engine]) return;
+    if ([self isX86Engine] || [self isBloodborneEngine]) return;
     [NSUserDefaults.standardUserDefaults setObject:(sw.on ? @"2x" : @"off") forKey:@"MCFrameGenMode"];
     [NSUserDefaults.standardUserDefaults synchronize];
     ShimSetGraphicsControls(-1, -1, -1, sw.on ? 1 : 0);

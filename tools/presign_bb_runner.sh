@@ -28,6 +28,7 @@ cleanup_tmps() {
             [[ -n "$tf" && -e "$tf" ]] && rm -f "$tf"
         done
     fi
+    return 0
 }
 trap cleanup_tmps EXIT
 

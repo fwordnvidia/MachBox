@@ -176,16 +176,38 @@ static id gBBAudioRouteObserver = nil;
 static uint32_t MCConfigureBBAudioSession(uint32_t audioMode) {
     AVAudioSession *sess = [AVAudioSession sharedInstance];
     NSError *err = nil;
-    [sess setCategory:AVAudioSessionCategoryPlayback error:&err];
+    /* Stereo by default. The old call only changed the category and read
+       maximumOutputNumberOfChannels; iOS sometimes reported 1 during route setup, which
+       was then logged/propagated as a mono route even though the engine always folds to
+       two speakers. Request the low-latency default mode and a stereo route explicitly. */
+    [sess setCategory:AVAudioSessionCategoryPlayback
+                  mode:AVAudioSessionModeDefault
+               options:0
+                 error:&err];
     if (@available(iOS 15.0, *)) {
         NSError *mcErr = nil;
         [sess setSupportsMultichannelContent:(audioMode == BB_MACHBOX_AUDIO_SPATIAL_7_1) error:&mcErr];
     }
-    [sess setActive:YES error:&err];
+    NSError *prefErr = nil;
+    if (@available(iOS 15.0, *)) {
+        [sess setPreferredOutputNumberOfChannels:2 error:&prefErr];
+    }
+    [sess setActive:YES withOptions:0 error:&err];
     NSInteger ch = sess.maximumOutputNumberOfChannels;
     uint32_t maxCh = (ch > 0 && ch <= 64) ? (uint32_t)ch : 2u;
-    fprintf(stderr, "[BOOT_MODE_BB] AVAudioSession mode=%u maxOutputCh=%u\n",
-            (unsigned)audioMode, (unsigned)maxCh);
+    /* The guest audio route is stereo (7.1 only when the hardware advertises >= 6
+       channels). Never let a transient 1-channel route report turn into mono. */
+    if (maxCh < 2u) maxCh = 2u;
+    uint32_t routeCh = 2u;
+    if (@available(iOS 15.0, *)) {
+        NSInteger actual = sess.outputNumberOfChannels;
+        if (actual > 0 && actual <= 64) routeCh = (uint32_t)actual;
+    }
+    fprintf(stderr, "[BOOT_MODE_BB] AVAudioSession audioMode=%u maxOutputCh=%u routeCh=%u "
+                    "prefErr=%s activeErr=%s\n",
+            (unsigned)audioMode, (unsigned)maxCh, (unsigned)routeCh,
+            prefErr ? prefErr.localizedDescription.UTF8String : "none",
+            err ? err.localizedDescription.UTF8String : "none");
     fflush(stderr);
     return maxCh;
 }
