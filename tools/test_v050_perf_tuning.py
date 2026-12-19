@@ -149,6 +149,15 @@ class PerfTuningTests(unittest.TestCase):
         bridge = read(RUNTIME / "ios/machbox_bridge/bb_machbox_bridge.m")
         self.assertIn('setenv("BB_PREP_WORKERS", "1", 0);', bridge)
 
+    def test_late_command_write_payload_stays_inline(self) -> None:
+        # Late label/fence writes are 4 or 8 bytes; the per-fence heap vector was pure churn on
+        # the GPU-signal/fence path.
+        h = read(RUNTIME / "gpu/shadps4/video_core/buffer_cache/buffer_cache.h")
+        c = read(RUNTIME / "gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp")
+        self.assertIn("using LateWriteBytes = boost::container::small_vector<u8, 16>;", h)
+        self.assertIn("late_writes.emplace_back(addr, LateWriteBytes(bytes, bytes + size));", c)
+        self.assertIn("std::span<const u8>(bytes.data(), bytes.size())", c)
+
     def test_metal_descriptor_path_skips_empty_slice_checks_and_caches_samplers(self) -> None:
         # Every pushed descriptor used to take maps_mutex + a hash lookup for the slice-view
         # test and another shared lock + lookup per sampler; both are now cached/short-circuited.
