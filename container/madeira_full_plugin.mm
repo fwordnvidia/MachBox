@@ -5,7 +5,12 @@
 #import <AudioToolbox/AudioToolbox.h>
 #import <GameController/GameController.h>
 #import <QuartzCore/QuartzCore.h>
+#import <Metal/Metal.h>
+#import <MetalFX/MetalFX.h>
 #import <dlfcn.h>
+#include <math.h>
+#include <stdatomic.h>
+#include <time.h>
 #import <errno.h>
 #import <mach/mach.h>
 #import <pthread.h>
@@ -1147,6 +1152,400 @@ void machbox_madeira_set_surface_frame(double win_x,
     if (game_w > 0.0 && game_h > 0.0) {
         winios_set_desktop_rect(game_x, game_y, game_w, game_h, 1);
     }
+}
+
+/* ---------------------------------------------------------------------------
+ * MachBox x86 presentation services.
+ *
+ * DXMT renders the game at its own swapchain size (e.g. 1280x720) into a
+ * backbuffer. The presenter asks this layer for a target drawable, then offers
+ * the frame before its own present pass. We can MetalFX-spatial-upscale to the
+ * native retina drawable, apply AMD RCAS sharpening and write either SDR BGRA8
+ * or 32-bit BGR10_XR Auto-HDR, all in the same command buffer as the game.
+ * Settings come from the same NSUserDefaults the x86 drawer writes; the frame
+ * cap is enforced with an absolute-clock producer pacer in the present thunk.
+ * ------------------------------------------------------------------------- */
+
+static _Atomic int g_mc_x86_upscale = 1;
+static _Atomic int g_mc_x86_rcas = 1;
+static _Atomic int g_mc_x86_hdr = 0;
+static _Atomic int g_mc_x86_cap = -1;   /* -1 auto, 0 unlimited, >0 FPS */
+static _Atomic float g_mc_x86_edr = 1.0f;
+static _Atomic int g_mc_x86_target_w = 0;
+static _Atomic int g_mc_x86_target_h = 0;
+static double g_mc_x86_settings_last = 0.0;
+static pthread_mutex_t g_mc_x86_settings_lock = PTHREAD_MUTEX_INITIALIZER;
+
+static void MCRefreshX86Settings(void) {
+    double now = CACurrentMediaTime();
+    pthread_mutex_lock(&g_mc_x86_settings_lock);
+    if (now - g_mc_x86_settings_last < 0.20) {
+        pthread_mutex_unlock(&g_mc_x86_settings_lock);
+        return;
+    }
+    g_mc_x86_settings_last = now;
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    id upObj = [ud objectForKey:@"MCX86MetalFxUpscale"];
+    int up = upObj ? ([ud boolForKey:@"MCX86MetalFxUpscale"] ? 1 : 0) : 1;
+    id rcasObj = [ud objectForKey:@"MCX86RcasMode"];
+    int rcas = rcasObj ? (int)[ud integerForKey:@"MCX86RcasMode"] : 1;
+    if (rcas < 0) rcas = 0;
+    if (rcas > 2) rcas = 2;
+    id hdrObj = [ud objectForKey:@"MCX86AutoHdr"];
+    int hdr = hdrObj ? ([ud boolForKey:@"MCX86AutoHdr"] ? 1 : 0) : 0;
+    NSString *capStr = [ud stringForKey:@"MCFrameCap"];
+    int cap = -1;
+    if (capStr.length && ![capStr isEqualToString:@"auto"]) {
+        cap = [capStr intValue];
+        if (cap < 0) cap = 0;
+    }
+    atomic_store_explicit(&g_mc_x86_upscale, up, memory_order_relaxed);
+    atomic_store_explicit(&g_mc_x86_rcas, rcas, memory_order_relaxed);
+    atomic_store_explicit(&g_mc_x86_hdr, hdr, memory_order_relaxed);
+    atomic_store_explicit(&g_mc_x86_cap, cap, memory_order_relaxed);
+    pthread_mutex_unlock(&g_mc_x86_settings_lock);
+}
+
+extern "C" void machbox_madeira_set_present_target(int32_t width, int32_t height) {
+    if (width > 0 && height > 0) {
+        atomic_store_explicit(&g_mc_x86_target_w, width, memory_order_release);
+        atomic_store_explicit(&g_mc_x86_target_h, height, memory_order_release);
+    }
+}
+
+extern "C" void machbox_madeira_set_hdr_headroom(float current, float potential) {
+    float h = (current > 1.05f) ? current : potential;
+    if (!isfinite(h) || h < 1.0f) h = 1.0f;
+    if (h > 8.0f) h = 8.0f;
+    atomic_store_explicit(&g_mc_x86_edr, h, memory_order_relaxed);
+}
+
+extern "C" int machbox_madeira_present_config(int *w, int *h, int *hdr, int *upscale, int *rcas) {
+    MCRefreshX86Settings();
+    if (w) *w = atomic_load_explicit(&g_mc_x86_target_w, memory_order_acquire);
+    if (h) *h = atomic_load_explicit(&g_mc_x86_target_h, memory_order_acquire);
+    if (hdr) *hdr = atomic_load_explicit(&g_mc_x86_hdr, memory_order_relaxed);
+    if (upscale) *upscale = atomic_load_explicit(&g_mc_x86_upscale, memory_order_relaxed);
+    if (rcas) *rcas = atomic_load_explicit(&g_mc_x86_rcas, memory_order_relaxed);
+    return 1;
+}
+
+extern "C" int machbox_madeira_present_pace(void) {
+    MCRefreshX86Settings();
+    const int cap = atomic_load_explicit(&g_mc_x86_cap, memory_order_relaxed);
+    if (cap < 0) return 0;   /* Auto: keep Madeira's default vsync mode. */
+    if (cap == 0) return 1;  /* Unlimited: plain present, no display minimum. */
+    static double deadline = 0.0;
+    static int last_cap = -1;
+    struct timespec ts = {0};
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    const double now = (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
+    const double period = 1.0 / (double)cap;
+    if (cap != last_cap) { last_cap = cap; deadline = 0.0; }
+    if (deadline == 0.0 || now > deadline + period * 2.0) deadline = now;
+    if (deadline > now + 0.0002) {
+        const double wait = deadline - now;
+        struct timespec req = {(time_t)floor(wait), (long)((wait - floor(wait)) * 1e9)};
+        nanosleep(&req, NULL);
+    }
+    deadline += period;
+    return 1;
+}
+
+@interface MCX86PostProcessor : NSObject
+@property (nonatomic, strong) id<MTLDevice> device;
+@property (nonatomic, strong) id<MTLFXSpatialScaler> scaler;
+@property (nonatomic, strong) id<MTLTexture> intermediate;
+@property (nonatomic, strong) id<MTLTexture> readable;
+@property (nonatomic, strong) id<MTLRenderPipelineState> sdrPipeline;
+@property (nonatomic, strong) id<MTLRenderPipelineState> hdrPipeline;
+@property (nonatomic, strong) id<MTLSamplerState> sampler;
+@property (nonatomic, strong) id<MTLLibrary> library;
+@property (nonatomic, assign) uint32_t inW, inH, outW, outH;
+@property (nonatomic, assign) MTLPixelFormat inFmt;
+@property (nonatomic, assign) MTLPixelFormat outFmt;
+@property (nonatomic, assign) BOOL spatialTried;
+@end
+
+@implementation MCX86PostProcessor
+
+- (id<MTLRenderPipelineState>)pipelineForFormat:(MTLPixelFormat)format {
+    if (format == MTLPixelFormatBGR10_XR || format == MTLPixelFormatBGR10_XR_sRGB || format == MTLPixelFormatRGBA16Float) {
+        if (self.hdrPipeline) return self.hdrPipeline;
+    } else if (self.sdrPipeline) {
+        return self.sdrPipeline;
+    }
+    if (!self.library) {
+        NSString *source = [NSString stringWithUTF8String:R"MSL(
+#include <metal_stdlib>
+using namespace metal;
+struct V { float4 pos [[position]]; float2 uv; };
+vertex V vs(uint id [[vertex_id]]) {
+    float2 p = float2((id << 1) & 2, id & 2);
+    V v; v.pos = float4(p * float2(2.0, -2.0) + float2(-1.0, 1.0), 0.0, 1.0); v.uv = p; return v;
+}
+struct P { float2 texel; float sharp; uint native; uint hdr; uint inputLinear; float headroom; float pad; };
+static inline float3 srgbToLinear(float3 c) {
+    c = clamp(c, 0.0, 1.0);
+    return select(c / 12.92, pow((c + 0.055) / 1.055, float3(2.4)), c > 0.04045);
+}
+static inline float3 linearToSrgb(float3 c) {
+    c = clamp(c, 0.0, 1.0);
+    return select(c * 12.92, 1.055 * pow(c, float3(1.0 / 2.4)) - 0.055, c > 0.0031308);
+}
+fragment float4 fs(V in [[stage_in]], texture2d<float> tex [[texture(0)]],
+                   sampler samp [[sampler(0)]], constant P &p [[buffer(0)]]) {
+    float2 ts = float2(tex.get_width(), tex.get_height());
+    float2 uv = in.uv;
+    if (p.native != 0u) uv = (floor(uv * ts) + 0.5) / ts;
+    float3 c = tex.sample(samp, uv).rgb;
+    if (p.sharp > 0.001) {
+        float2 t = p.texel;
+        float3 n = tex.sample(samp, uv + float2(0.0, -t.y)).rgb;
+        float3 s = tex.sample(samp, uv + float2(0.0,  t.y)).rgb;
+        float3 e = tex.sample(samp, uv + float2( t.x, 0.0)).rgb;
+        float3 w = tex.sample(samp, uv + float2(-t.x, 0.0)).rgb;
+        float3 mn = min(min(n, s), min(min(e, w), c));
+        float3 mx = max(max(n, s), max(max(e, w), c));
+        float3 amp = saturate(min(mn, 1.0 - mx) / max(mx, 1e-5));
+        float peak = -1.0 / (8.0 * (0.5 * p.sharp + 0.5));
+        float3 wgt = amp * peak;
+        c = (n * wgt + s * wgt + e * wgt + w * wgt + c) / (1.0 + 4.0 * wgt);
+    }
+    if (p.hdr != 0u) {
+        float3 lin = (p.inputLinear != 0u) ? c : srgbToLinear(c);
+        float y = dot(lin, float3(0.2126, 0.7152, 0.0722));
+        float yc = clamp(y, 1e-6, 1.0);
+        float h = max(p.headroom, 1.0001);
+        float yp = pow(yc, 0.72);
+        float t = clamp((yp - 0.04) / 0.96, 0.0, 1.0);
+        t = t * t * (3.0 - 2.0 * t);
+        float gain = 1.0 + (h - 1.0) * pow(max(t, 1e-6), 1.45);
+        c = clamp(lin * gain, 0.0, h);
+    } else if (p.inputLinear != 0u) {
+        c = linearToSrgb(c);
+    }
+    return float4(c, 1.0);
+}
+)MSL"];
+        NSError *err = nil;
+        self.library = [self.device newLibraryWithSource:source options:nil error:&err];
+        if (!self.library) {
+            fprintf(stderr, "[MCX86] Metal shader compile failed: %s\n", err.localizedDescription.UTF8String);
+            return nil;
+        }
+    }
+    MTLRenderPipelineDescriptor *pd = [MTLRenderPipelineDescriptor new];
+    pd.vertexFunction = [self.library newFunctionWithName:@"vs"];
+    pd.fragmentFunction = [self.library newFunctionWithName:@"fs"];
+    pd.colorAttachments[0].pixelFormat = format;
+    NSError *err = nil;
+    id<MTLRenderPipelineState> pso = [self.device newRenderPipelineStateWithDescriptor:pd error:&err];
+    if (!pso) {
+        fprintf(stderr, "[MCX86] pipeline fmt=%lu failed: %s\n", (unsigned long)format,
+                err.localizedDescription.UTF8String);
+        return nil;
+    }
+    if (format == MTLPixelFormatBGR10_XR || format == MTLPixelFormatBGR10_XR_sRGB || format == MTLPixelFormatRGBA16Float) {
+        self.hdrPipeline = pso;
+    } else {
+        self.sdrPipeline = pso;
+    }
+    return pso;
+}
+
+@end
+
+static MCX86PostProcessor *MCX86PP(void) {
+    static MCX86PostProcessor *pp = nil;
+    if (!pp) pp = [MCX86PostProcessor new];
+    return pp;
+}
+
+static BOOL MCX86IsHdrFormat(MTLPixelFormat f) {
+    return f == MTLPixelFormatBGR10_XR || f == MTLPixelFormatBGR10_XR_sRGB ||
+           f == MTLPixelFormatRGBA16Float;
+}
+
+static BOOL MCX86IsSrgbFormat(MTLPixelFormat f) {
+    return f == MTLPixelFormatBGRA8Unorm_sRGB || f == MTLPixelFormatRGBA8Unorm_sRGB ||
+           f == MTLPixelFormatBGR10_XR_sRGB;
+}
+
+extern "C" int machbox_madeira_present_postprocess(
+    void *cmdbuf, void *src_tex, void *drawable_obj, void *fence,
+    double src_w, double src_h, double dst_w, double dst_h) {
+    MCRefreshX86Settings();
+    const int up = atomic_load_explicit(&g_mc_x86_upscale, memory_order_relaxed);
+    const int rcas = atomic_load_explicit(&g_mc_x86_rcas, memory_order_relaxed);
+    const int want_hdr = atomic_load_explicit(&g_mc_x86_hdr, memory_order_relaxed);
+    if (!cmdbuf || !src_tex || !drawable_obj) return 0;
+    if (!up && rcas == 0 && !want_hdr) return 0;
+
+    id<MTLCommandBuffer> cmd = (__bridge id<MTLCommandBuffer>)cmdbuf;
+    id<MTLTexture> src = (__bridge id<MTLTexture>)src_tex;
+    id<CAMetalDrawable> drawable = (__bridge id<CAMetalDrawable>)drawable_obj;
+    id<MTLTexture> dst = drawable.texture;
+    if (!cmd || !src || !dst) return 0;
+
+    const MTLPixelFormat dstFmt = dst.pixelFormat;
+    const BOOL outHdr = MCX86IsHdrFormat(dstFmt);
+    if (want_hdr != (outHdr ? 1 : 0)) {
+        /* The presenter changes the layer before nextDrawable; if this mismatches,
+           trust the drawable so we never write linear EDR into an SDR target. */
+    }
+    MCX86PostProcessor *pp = MCX86PP();
+    if (!pp.device) pp.device = src.device;
+    if (!pp.device || pp.device != src.device) return 0;
+    if (!pp.sampler) {
+        MTLSamplerDescriptor *sd = [MTLSamplerDescriptor new];
+        sd.minFilter = MTLSamplerMinMagFilterLinear;
+        sd.magFilter = MTLSamplerMinMagFilterLinear;
+        sd.sAddressMode = MTLSamplerAddressModeClampToEdge;
+        sd.tAddressMode = MTLSamplerAddressModeClampToEdge;
+        pp.sampler = [pp.device newSamplerStateWithDescriptor:sd];
+    }
+    id<MTLRenderPipelineState> pso = [pp pipelineForFormat:dstFmt];
+    if (!pso || !pp.sampler) return 0;
+
+    if (fence) {
+        id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+        [blit waitForFence:(__bridge id<MTLFence>)fence];
+        [blit endEncoding];
+    }
+
+    /* A D3D11 game that did not ask for DXGI_USAGE_SHADER_INPUT gets a
+       render-target-only backbuffer. MetalFX and our RCAS/HDR pass both need to
+       sample it, so take one GPU blit copy into a shader-readable private texture.
+       The copy is small (e.g. 1280x720) and only runs for D3D11 swapchains that
+       really lack the flag. */
+    id<MTLTexture> metalSrc = src;
+    if (!(src.usage & MTLTextureUsageShaderRead)) {
+        if (!pp.readable || pp.readable.width != src.width || pp.readable.height != src.height ||
+            pp.readable.pixelFormat != src.pixelFormat) {
+            MTLTextureDescriptor *td =
+                [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:src.pixelFormat
+                                                                   width:src.width
+                                                                  height:src.height
+                                                               mipmapped:NO];
+            td.storageMode = MTLStorageModePrivate;
+            td.usage = MTLTextureUsageShaderRead;
+            pp.readable = [pp.device newTextureWithDescriptor:td];
+            static int logged_copy = 0;
+            if (!logged_copy && pp.readable) {
+                logged_copy = 1;
+                fprintf(stderr, "[MCX86] shader-readable copy for %lux%lu swapchain\n",
+                        (unsigned long)src.width, (unsigned long)src.height);
+            }
+        }
+        if (!pp.readable) return 0;
+        id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+        [blit copyFromTexture:src
+                  sourceSlice:0
+                  sourceLevel:0
+                 sourceOrigin:MTLOriginMake(0, 0, 0)
+                   sourceSize:MTLSizeMake(src.width, src.height, 1)
+                    toTexture:pp.readable
+             destinationSlice:0
+             destinationLevel:0
+            destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit endEncoding];
+        metalSrc = pp.readable;
+    }
+
+    const uint32_t targetW = (uint32_t)dst.width;
+    const uint32_t targetH = (uint32_t)dst.height;
+    id<MTLTexture> finalTex = metalSrc;
+    BOOL nativeTex = NO;
+    if (up && (metalSrc.width != targetW || metalSrc.height != targetH)) {
+        const MTLPixelFormat outFmt = metalSrc.pixelFormat;
+        if (!pp.spatialTried || pp.inW != (uint32_t)metalSrc.width || pp.inH != (uint32_t)metalSrc.height ||
+            pp.outW != targetW || pp.outH != targetH || pp.inFmt != outFmt) {
+            pp.scaler = nil;
+            pp.intermediate = nil;
+            pp.spatialTried = YES;
+            if ([MTLFXSpatialScalerDescriptor supportsDevice:pp.device]) {
+                MTLFXSpatialScalerDescriptor *sd = [MTLFXSpatialScalerDescriptor new];
+                sd.colorTextureFormat = metalSrc.pixelFormat;
+                sd.outputTextureFormat = outFmt;
+                sd.inputWidth = metalSrc.width;
+                sd.inputHeight = metalSrc.height;
+                sd.outputWidth = targetW;
+                sd.outputHeight = targetH;
+                sd.colorProcessingMode = MTLFXSpatialScalerColorProcessingModePerceptual;
+                pp.scaler = [sd newSpatialScalerWithDevice:pp.device];
+                if (pp.scaler) {
+                    MTLTextureDescriptor *td =
+                        [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:outFmt
+                                                                           width:targetW
+                                                                          height:targetH
+                                                                       mipmapped:NO];
+                    td.storageMode = MTLStorageModePrivate;
+                    td.usage = pp.scaler.outputTextureUsage | MTLTextureUsageShaderRead;
+                    pp.intermediate = [pp.device newTextureWithDescriptor:td];
+                    if (pp.intermediate) {
+                        pp.scaler.colorTexture = src;
+                        pp.scaler.outputTexture = pp.intermediate;
+                        pp.inW = (uint32_t)metalSrc.width; pp.inH = (uint32_t)metalSrc.height;
+                        pp.outW = targetW; pp.outH = targetH;
+                        pp.inFmt = outFmt;
+                    }
+                }
+                if (!pp.scaler || !pp.intermediate) {
+                    fprintf(stderr, "[MCX86] MetalFX spatial unavailable for %lux%lu -> %ux%u; using bilinear\n",
+                            (unsigned long)metalSrc.width, (unsigned long)metalSrc.height, targetW, targetH);
+                } else {
+                    fprintf(stderr, "[MCX86] MetalFX spatial %lux%lu -> %ux%u fmt=%lu\n",
+                            (unsigned long)metalSrc.width, (unsigned long)metalSrc.height, targetW, targetH,
+                            (unsigned long)outFmt);
+                }
+            }
+        }
+        if (pp.scaler && pp.intermediate) {
+            pp.scaler.colorTexture = metalSrc;
+            pp.scaler.outputTexture = pp.intermediate;
+            [pp.scaler encodeToCommandBuffer:cmd];
+            finalTex = pp.intermediate;
+            nativeTex = YES;
+        }
+    } else if (up) {
+        nativeTex = YES;
+    } else {
+        nativeTex = (metalSrc.width == targetW && metalSrc.height == targetH);
+    }
+
+    struct MCX86PostParams {
+        float texelX, texelY;
+        float sharp;
+        uint32_t native;
+        uint32_t hdr;
+        uint32_t inputLinear;
+        float headroom;
+        float pad;
+    } params;
+    params.texelX = 1.0f / (float)MAX(1, (int)finalTex.width);
+    params.texelY = 1.0f / (float)MAX(1, (int)finalTex.height);
+    params.sharp = (rcas == 2) ? 0.75f : ((rcas == 1) ? 0.40f : 0.0f);
+    params.native = nativeTex ? 1u : 0u;
+    params.hdr = outHdr ? 1u : 0u;
+    params.inputLinear = MCX86IsSrgbFormat(finalTex.pixelFormat) ? 1u : 0u;
+    params.headroom = atomic_load_explicit(&g_mc_x86_edr, memory_order_relaxed);
+    params.pad = 0.0f;
+
+    MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
+    rp.colorAttachments[0].texture = dst;
+    rp.colorAttachments[0].loadAction = MTLLoadActionDontCare;
+    rp.colorAttachments[0].storeAction = MTLStoreActionStore;
+    id<MTLRenderCommandEncoder> enc = [cmd renderCommandEncoderWithDescriptor:rp];
+    enc.label = @"MCX86 postprocess (MetalFX/RCAS/Auto-HDR)";
+    [enc setRenderPipelineState:pso];
+    [enc setFragmentTexture:finalTex atIndex:0];
+    [enc setFragmentSamplerState:pp.sampler atIndex:0];
+    [enc setFragmentBytes:&params length:sizeof(params) atIndex:0];
+    [enc setViewport:(MTLViewport){0.0, 0.0, (double)targetW, (double)targetH, 0.0, 1.0}];
+    [enc drawPrimitives:MTLPrimitiveTypeTriangle vertexStart:0 vertexCount:3];
+    [enc endEncoding];
+    return 1;
 }
 
 static void mc_schedule_post_tap_probe(int32_t tapX, int32_t tapY) {

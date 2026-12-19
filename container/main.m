@@ -5700,6 +5700,22 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
                  (double)winRect.size.width, (double)winRect.size.height,
                  (double)vpX, (double)vpY, (double)vpW, (double)vpH);
         }
+        /* Tell the presentation hook the aspect-fitted native pixel target. The
+           game keeps rendering at its own (e.g. 1280x720) swapchain while MetalFX
+           spatial upscales to these pixels on the final drawable. */
+        typedef void (*set_present_target_fn_t)(int32_t, int32_t);
+        set_present_target_fn_t ptFn = (set_present_target_fn_t)dlsym(gMadeiraHandle, "machbox_madeira_set_present_target");
+        UIScreen *scr = self.view.window.windowScene.screen ?: UIScreen.mainScreen;
+        CGFloat nativeScale = (scr.nativeScale > 0.1) ? scr.nativeScale : MAX(1.0, self.traitCollection.displayScale);
+        if (ptFn && targetFrame.size.width > 8.0 && targetFrame.size.height > 8.0) {
+            ptFn((int32_t)llround(targetFrame.size.width * nativeScale),
+                 (int32_t)llround(targetFrame.size.height * nativeScale));
+        }
+        typedef void (*set_hdr_headroom_fn_t)(float, float);
+        set_hdr_headroom_fn_t hdrFn = (set_hdr_headroom_fn_t)dlsym(gMadeiraHandle, "machbox_madeira_set_hdr_headroom");
+        if (hdrFn && scr) {
+            hdrFn((float)scr.currentEDRHeadroom, (float)scr.potentialEDRHeadroom);
+        }
     }
     if (!CGRectEqualToRect(self.lastLoggedContainerBounds, self.view.bounds) ||
         !CGRectEqualToRect(self.lastLoggedMetalFrame, targetFrame) ||

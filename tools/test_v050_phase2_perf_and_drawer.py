@@ -175,7 +175,7 @@ class Phase2DrawerContractTests(unittest.TestCase):
         # Tab 0 画质与帧率
         for item in ("高帧优先", "均衡", "高画质", "360→540", "360→1080",
                      "540→1080", "630→1260", "30", "60", "无限制",
-                     "MetalFX 2× 智能插帧", "SDR 推荐", "Auto-HDR (FP16)"):
+                     "MetalFX 2× 智能插帧", "SDR 推荐", "Auto-HDR (10-bit EDR)"):
             self.assertIn(item, page)
         # Tab 1 操控与触感
         for item in ("屏幕虚拟手柄", "顶部帧率胶囊常驻", "当前外接手柄", "无马达手柄自动回退机身 Taptic Engine",

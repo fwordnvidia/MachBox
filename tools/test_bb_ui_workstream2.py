@@ -146,7 +146,7 @@ class BloodborneUIWorkstream2Tests(unittest.TestCase):
         page = slice_between(self.unified, "- (void)buildBloodbornePageInto:", "- (void)onBBFiChanged:")
         for item in (
             "MetalFX 2× 智能插帧", "帧率上限", "SDR 推荐",
-            "Auto-HDR (FP16)", "模型细节 LOD",
+            "Auto-HDR (10-bit EDR)", "模型细节 LOD",
             "色差", "动态模糊", "景深", "SSAO", "泛光",
             "游戏AA", "胶片颗粒", "动态阴影",
             "屏幕虚拟手柄", "顶部帧率胶囊常驻", "下次启动 CPU 策略", "自动混合 JIT",
@@ -202,7 +202,7 @@ class BloodborneUIWorkstream2Tests(unittest.TestCase):
     def test_hdr_has_fp16_label_and_no_64bit_wording(self) -> None:
         page = slice_between(self.unified, "- (void)buildBloodbornePageInto:", "- (void)onBBFiChanged:")
         self.assertIn("SDR 推荐", page)
-        self.assertIn("Auto-HDR (FP16)", page)
+        self.assertIn("Auto-HDR (10-bit EDR)", page)
         self.assertNotIn("64-bit", page)
         self.assertNotIn("Auto-HDR 64-bit", self.unified)
         self.assertIn("BB_MACHBOX_HDR_PUMBO", self.unified)

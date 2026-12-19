@@ -998,6 +998,9 @@ typedef NS_ENUM(NSInteger, MCPerfOverlayMode) {
 @property (nonatomic, strong) UILabel *hdrTelemetryLabel;
 @property (nonatomic, strong) UISegmentedControl *debandSeg;
 @property (nonatomic, strong) UISegmentedControl *rcasSeg;
+@property (nonatomic, strong) UISegmentedControl *x86UpscaleSeg;
+@property (nonatomic, strong) UISegmentedControl *x86RcasSeg;
+@property (nonatomic, strong) UISegmentedControl *x86HdrSeg;
 @property (nonatomic, strong) UISwitch *frameGenSwitch;
 @property (nonatomic, strong) UISwitch *temporalPassthroughSwitch;
 @property (nonatomic, strong) UISegmentedControl *extMirrorSeg;
@@ -1428,6 +1431,16 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     [panel addSubview:panelScroll];
     self.panelScrollView = panelScroll;
 
+    /* Sticky drawer chrome: the title row, the one live telemetry line and the three
+       tabs live outside the scroll view. Scrolling a long page to the bottom can no
+       longer push the tabs under the top edge or hide the close button. */
+    UIStackView *fixedHeader = [UIStackView new];
+    fixedHeader.translatesAutoresizingMaskIntoConstraints = NO;
+    fixedHeader.axis = UILayoutConstraintAxisVertical;
+    fixedHeader.spacing = 8;
+    fixedHeader.alignment = UIStackViewAlignmentFill;
+    [panel addSubview:fixedHeader];
+
     UIStackView *rootStack = [UIStackView new];
     rootStack.translatesAutoresizingMaskIntoConstraints = NO;
     rootStack.axis = UILayoutConstraintAxisVertical;
@@ -1505,7 +1518,7 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     [hdrRow addArrangedSubview:titleLbl];
     [hdrRow addArrangedSubview:tempPill];
     [hdrRow addArrangedSubview:doneBtn];
-    [rootStack addArrangedSubview:hdrRow];
+    [fixedHeader addArrangedSubview:hdrRow];
 
     // The one and only live telemetry line for the whole drawer.
     UILabel *telemetry = [UILabel new];
@@ -1521,7 +1534,7 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     [telemetry.heightAnchor constraintEqualToConstant:28.0].active = YES;
     self.hudTelemetryLabel = telemetry;
     self.bbStatusLabel = telemetry;
-    [rootStack addArrangedSubview:telemetry];
+    [fixedHeader addArrangedSubview:telemetry];
 
     // Exactly three live tabs, created from the engine's own feature set. No disabled or
     // placeholder fifth tab exists any more.
@@ -1535,7 +1548,13 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     tabSeg.selectedSegmentIndex = 0;
     [tabSeg addTarget:self action:@selector(onHudTabChanged:) forControlEvents:UIControlEventValueChanged];
     self.hudTabSeg = tabSeg;
-    [rootStack addArrangedSubview:tabSeg];
+    [fixedHeader addArrangedSubview:tabSeg];
+
+    UIView *headerSep = [UIView new];
+    headerSep.translatesAutoresizingMaskIntoConstraints = NO;
+    headerSep.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.08];
+    [headerSep.heightAnchor constraintEqualToConstant:0.5].active = YES;
+    [fixedHeader addArrangedSubview:headerSep];
 
     // Legacy builders still target these four scratch stacks; for non-BB engines their
     // sections are re-distributed into the final three pages right after construction.
@@ -1830,7 +1849,7 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     [tab0 addArrangedSubview:vpToolsRow];
 
     // === TAB 1: 画质与 HDR ===
-    [tab1 addArrangedSubview:[self makeSectionLabel:MCLoc(@"帧率、超分、锐化与 Auto HDR", @"Pacing, Upscale, RCAS & Auto HDR")]];
+    UIView *fpsSectionLabel = [self makeSectionLabel:MCLoc(@"帧率、超分、锐化与 Auto HDR", @"Pacing, Upscale, RCAS & Auto HDR")];
 
     UISegmentedControl *fpsSeg = [[UISegmentedControl alloc] initWithItems:@[
         MCLoc(@"自动", @"Auto"), @"30", @"60", @"80", @"120", MCLoc(@"不限", @"Unl")
@@ -1839,12 +1858,18 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
                           forState:UIControlStateNormal];
     self.fpsSeg = fpsSeg;
     [fpsSeg addTarget:self action:@selector(onFpsSegChanged:) forControlEvents:UIControlEventValueChanged];
-    [tab1 addArrangedSubview:[self rowLabeled:MCLoc(@"全局锁帧", @"FPS Cap") control:fpsSeg]];
+    UIView *fpsCapRow = [self rowLabeled:MCLoc(@"全局锁帧", @"FPS Cap") control:fpsSeg];
 
     UISwitch *thSw = [UISwitch new];
     self.thermalSwitch = thSw;
     [thSw addTarget:self action:@selector(onThermalSwitchChanged:) forControlEvents:UIControlEventValueChanged];
-    [tab1 addArrangedSubview:[self rowLabeled:MCLoc(@"过热自动降帧护栏", @"Thermal LTPO Guard") control:thSw]];
+    UIView *thermalRow = [self rowLabeled:MCLoc(@"过热自动降帧护栏", @"Thermal LTPO Guard") control:thSw];
+    /* x86 groups these rows into the dedicated card below; ARM keeps its legacy stack. */
+    if (!isX86) {
+        [tab1 addArrangedSubview:fpsSectionLabel];
+        [tab1 addArrangedSubview:fpsCapRow];
+        [tab1 addArrangedSubview:thermalRow];
+    }
 
     UIStackView *armGfx = [UIStackView new];
     armGfx.axis = UILayoutConstraintAxisVertical;
@@ -1938,26 +1963,48 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     [armGfx addArrangedSubview:[self rowLabeled:MCLoc(@"暗场去色带", @"Debanding") control:debSeg]];
     [tab1 addArrangedSubview:armGfx];
 
-    UIView *x86Gfx = [UIView new];
-    x86Gfx.hidden = !isX86;
-    x86Gfx.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.06];
-    x86Gfx.layer.cornerRadius = 10;
-    UILabel *x86GfxLbl = [UILabel new];
-    x86GfxLbl.translatesAutoresizingMaskIntoConstraints = NO;
-    x86GfxLbl.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
-    x86GfxLbl.textColor = [UIColor colorWithWhite:0.86 alpha:1.0];
-    x86GfxLbl.numberOfLines = 0;
-    x86GfxLbl.text = MCLoc(@"DXMT / Wine 渲染管线 · Win32 客户区触控对齐已启用 · Auto HDR 仅 ARM/BB 原生管线支持",
-                           @"DXMT / Wine pipeline · Win32 client-rect touch aligned · Auto HDR is ARM/BB native only");
-    [x86Gfx addSubview:x86GfxLbl];
-    [NSLayoutConstraint activateConstraints:@[
-        [x86GfxLbl.topAnchor constraintEqualToAnchor:x86Gfx.topAnchor constant:8],
-        [x86GfxLbl.bottomAnchor constraintEqualToAnchor:x86Gfx.bottomAnchor constant:-8],
-        [x86GfxLbl.leadingAnchor constraintEqualToAnchor:x86Gfx.leadingAnchor constant:10],
-        [x86GfxLbl.trailingAnchor constraintEqualToAnchor:x86Gfx.trailingAnchor constant:-10],
+    UISegmentedControl *x86UpSeg = [[UISegmentedControl alloc] initWithItems:@[
+        MCLoc(@"关", @"Off"), MCLoc(@"MetalFX", @"MetalFX")
     ]];
+    x86UpSeg.selectedSegmentIndex = 1;
+    self.x86UpscaleSeg = x86UpSeg;
+    [x86UpSeg addTarget:self action:@selector(onX86UpscaleChanged:) forControlEvents:UIControlEventValueChanged];
+    UIView *x86UpRow = [self rowLabeled:MCLoc(@"MetalFX 空间超分", @"MetalFX Spatial") control:x86UpSeg];
+
+    UISegmentedControl *x86Rcas = [[UISegmentedControl alloc] initWithItems:@[
+        MCLoc(@"关", @"Off"), MCLoc(@"适中", @"Med"), MCLoc(@"清晰", @"High")
+    ]];
+    x86Rcas.selectedSegmentIndex = 1;
+    self.x86RcasSeg = x86Rcas;
+    [x86Rcas addTarget:self action:@selector(onX86RcasChanged:) forControlEvents:UIControlEventValueChanged];
+    UIView *x86RcasRow = [self rowLabeled:MCLoc(@"AMD RCAS 锐化", @"RCAS Sharpness") control:x86Rcas];
+
+    UISegmentedControl *x86Hdr = [[UISegmentedControl alloc] initWithItems:@[
+        MCLoc(@"关", @"Off"), MCLoc(@"开启 (10-bit EDR)", @"On (10-bit EDR)")
+    ]];
+    x86Hdr.selectedSegmentIndex = 0;
+    self.x86HdrSeg = x86Hdr;
+    [x86Hdr addTarget:self action:@selector(onX86HdrChanged:) forControlEvents:UIControlEventValueChanged];
+    UIView *x86HdrRow = [self rowLabeled:MCLoc(@"Auto-HDR", @"Auto-HDR") control:x86Hdr];
+
+    UILabel *x86Note = [UILabel new];
+    x86Note.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightRegular];
+    x86Note.textColor = [UIColor colorWithWhite:1.0 alpha:0.55];
+    x86Note.numberOfLines = 1;
+    x86Note.adjustsFontSizeToFitWidth = YES;
+    x86Note.minimumScaleFactor = 0.80;
+    x86Note.text = MCLoc(@"MetalFX 1280×720→Retina · RCAS · Auto-HDR 32-bit BGR10_XR",
+                         @"MetalFX 1280x720→Retina · RCAS · Auto-HDR 32-bit BGR10_XR");
+    UIView *x86Gfx = nil;
+    if (isX86) {
+        x86Gfx = MCHudMakeSectionCard(MCLoc(@"帧率、超分、锐化与 Auto HDR", @"Pacing, Upscale, RCAS & Auto HDR"),
+                                      @[fpsCapRow, x86UpRow, x86RcasRow, x86HdrRow]);
+    } else {
+        x86Gfx = MCHudMakeSectionCard(nil, @[x86UpRow, x86RcasRow, x86HdrRow, x86Note]);
+        x86Gfx.hidden = YES;
+    }
     self.x86GraphicsContainer = x86Gfx;
-    self.x86GraphicsLabel = x86GfxLbl;
+    self.x86GraphicsLabel = x86Note;
     [tab1 addArrangedSubview:x86Gfx];
 
     // === TAB 2: 显像与音频 (External Display / TV Dock + Spatial Audio + Head Tracking) ===
@@ -2109,16 +2156,18 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     // engine-specific tabs only. Sections are moved out of the scratch stacks in order.
     if (!isBB) {
         if (isX86) {
+            /* The thermal guard is a session control, not part of the compact x86
+               graphics card; put it at the top of the Performance & Session page so
+               the entire FPS + MetalFX/RCAS/Auto-HDR group stays visible together. */
+            [tab3 insertArrangedSubview:thermalRow atIndex:0];
+        }
+        if (isX86) {
             NSArray<UIView *> *extViews = [tab2.arrangedSubviews copy];
             for (UIView *v in extViews) {
                 [tab2 removeArrangedSubview:v];
                 [page0 addArrangedSubview:v];
             }
-            NSArray<UIView *> *gfxViews = [tab1.arrangedSubviews copy];
-            for (NSNumber *n in @[@0, @1, @2, @4]) {
-                NSUInteger idx = n.unsignedIntegerValue;
-                if (idx >= gfxViews.count) continue;
-                UIView *v = gfxViews[idx];
+            for (UIView *v in [tab1.arrangedSubviews copy]) {
                 [tab1 removeArrangedSubview:v];
                 [page0 addArrangedSubview:v];
             }
@@ -2175,9 +2224,11 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
         for (id c in @[self.bbLowPhysicsSwitch, self.bbCpuSeg]) if (c) [b2 addObject:c];
         focus0 = b0; focus1 = b1; focus2 = b2;
     } else if (isX86) {
-        focus0 = @[extSeg, openExtBtn, saSeg, htSw, fpsSeg, thSw];
+        NSMutableArray *x86Focus0 = [NSMutableArray arrayWithObjects:extSeg, openExtBtn, saSeg, htSw, fpsSeg, nil];
+        for (id c in @[self.x86UpscaleSeg, self.x86RcasSeg, self.x86HdrSeg]) if (c) [x86Focus0 addObject:c];
+        focus0 = x86Focus0;
         focus1 = t0Focus;
-        focus2 = t3Focus;
+        focus2 = [@[thSw] arrayByAddingObjectsFromArray:t3Focus];
     } else {
         focus0 = t1Focus;
         focus1 = t0Focus;
@@ -2264,7 +2315,10 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
         [panel.widthAnchor constraintLessThanOrEqualToAnchor:self.view.widthAnchor multiplier:0.44],
         panelWidthPref,
 
-        [panelScroll.topAnchor constraintEqualToAnchor:panel.topAnchor constant:10],
+        [fixedHeader.topAnchor constraintEqualToAnchor:panel.topAnchor constant:10],
+        [fixedHeader.leadingAnchor constraintEqualToAnchor:panel.leadingAnchor constant:16],
+        [fixedHeader.trailingAnchor constraintEqualToAnchor:panel.trailingAnchor constant:-16],
+        [panelScroll.topAnchor constraintEqualToAnchor:fixedHeader.bottomAnchor constant:8],
         [panelScroll.bottomAnchor constraintEqualToAnchor:panel.bottomAnchor constant:-10],
         [panelScroll.leadingAnchor constraintEqualToAnchor:panel.leadingAnchor constant:16],
         [panelScroll.trailingAnchor constraintEqualToAnchor:panel.trailingAnchor constant:-16],
@@ -2548,13 +2602,13 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
 
     UISegmentedControl *hdrSeg = [[UISegmentedControl alloc] initWithItems:@[
         MCLoc(@"SDR 推荐", @"SDR (Recommended)"),
-        MCLoc(@"Auto-HDR (FP16)", @"Auto-HDR (FP16)"),
+        MCLoc(@"Auto-HDR (10-bit EDR)", @"Auto-HDR (10-bit EDR)"),
     ]];
     self.bbHdrSeg = hdrSeg;
     [hdrSeg addTarget:self action:@selector(onBBHdrChanged:) forControlEvents:UIControlEventValueChanged];
     UILabel *hdrNote = [UILabel new];
-    hdrNote.text = MCLoc(@"Auto-HDR 使用 FP16 输出，约 2 倍像素带宽并增加发热；建议 SDR，高温时引擎自动回退。",
-                          @"Auto-HDR uses FP16 output (~2x pixel bandwidth) and runs hot; SDR recommended.");
+    hdrNote.text = MCLoc(@"Auto-HDR 使用 32-bit BGR10_XR 10-bit EDR 输出，与 SDR 同带宽；高温时引擎自动回退。",
+                          @"Auto-HDR uses 32-bit BGR10_XR 10-bit EDR output at SDR bandwidth; the engine falls back automatically when hot.");
     hdrNote.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightRegular];
     hdrNote.textColor = [UIColor colorWithWhite:1.0 alpha:0.55];
     hdrNote.numberOfLines = 0;
@@ -3268,6 +3322,15 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     } else {
         BOOL xpadOn = (self.x86VirtualPadView != nil && !self.x86VirtualPadView.hidden);
         [self refreshVirtualPadIndicators:xpadOn];
+        NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+        BOOL x86Up = ([ud objectForKey:@"MCX86MetalFxUpscale"] != nil)
+            ? [ud boolForKey:@"MCX86MetalFxUpscale"] : YES;
+        if (self.x86UpscaleSeg) self.x86UpscaleSeg.selectedSegmentIndex = x86Up ? 1 : 0;
+        NSInteger x86Rcas = ([ud objectForKey:@"MCX86RcasMode"] != nil)
+            ? [ud integerForKey:@"MCX86RcasMode"] : 1;
+        if (self.x86RcasSeg) self.x86RcasSeg.selectedSegmentIndex = MAX(0, MIN(2, x86Rcas));
+        BOOL x86Hdr = ([ud objectForKey:@"MCX86AutoHdr"] != nil) ? [ud boolForKey:@"MCX86AutoHdr"] : NO;
+        if (self.x86HdrSeg) self.x86HdrSeg.selectedSegmentIndex = x86Hdr ? 1 : 0;
     }
     [self refreshLiveMetrics];
 }
@@ -3798,8 +3861,8 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
             : (gpb.workMode == MCGamepadWorkModeKBM ? @"Pad->KBM" : @"XInput+DInput");
         snprintf(pipe, sizeof(pipe), "DXMT %dx%d · %s · Cap %u Hz", gw, gh, padModeTxt.UTF8String ?: "XInput+DInput", effCap);
         self.x86GraphicsLabel.text = [NSString stringWithFormat:
-            MCLoc(@"DXMT / Wine 渲染 (%dx%d) · 手柄桥接：%@ · Win32 客户区触控对齐",
-                  @"DXMT / Wine (%dx%d) · Controller: %@ · Win32 client-rect touch"),
+            MCLoc(@"DXMT %dx%d · 手柄 %@ · Win32 触控对齐",
+                  @"DXMT %dx%d · Pad %@ · Win32 touch"),
             gw, gh, padModeTxt];
         [self refreshVirtualPadIndicators:(self.x86VirtualPadView != nil && !self.x86VirtualPadView.hidden)];
     }
@@ -4054,6 +4117,27 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
         }
     }
     [self refreshArmPresetHighlight];
+    [self refreshLiveMetrics];
+}
+
+- (void)onX86UpscaleChanged:(UISegmentedControl *)seg {
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    [ud setBool:(seg.selectedSegmentIndex == 1) forKey:@"MCX86MetalFxUpscale"];
+    [ud synchronize];
+    [self refreshLiveMetrics];
+}
+
+- (void)onX86RcasChanged:(UISegmentedControl *)seg {
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    [ud setInteger:MAX(0, MIN(2, seg.selectedSegmentIndex)) forKey:@"MCX86RcasMode"];
+    [ud synchronize];
+    [self refreshLiveMetrics];
+}
+
+- (void)onX86HdrChanged:(UISegmentedControl *)seg {
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    [ud setBool:(seg.selectedSegmentIndex == 1) forKey:@"MCX86AutoHdr"];
+    [ud synchronize];
     [self refreshLiveMetrics];
 }
 
@@ -4688,6 +4772,23 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
         }
         fprintf(stderr, "[MC_UNIFIED_HUD_UI_TEST] open delay=%.2fs close_after=%.2fs\n", openDelay, closeAfter);
         fflush(stderr);
+        /* Screenshot hook: scroll the content view to the very bottom while the fixed
+           header/tab bar stays pinned. Used to verify the sticky header on device. */
+        const char *scrollEnv = getenv("MC_UNIFIED_HUD_UI_TEST_SCROLL_BOTTOM");
+        if (scrollEnv && scrollEnv[0] == '1') {
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                MCUnifiedHUDViewController *svc = weakVC;
+                UIScrollView *sv = svc.panelScrollView;
+                if (!sv) return;
+                [sv layoutIfNeeded];
+                CGFloat maxY = sv.contentSize.height - sv.bounds.size.height + sv.adjustedContentInset.bottom;
+                if (maxY < 0.0) maxY = 0.0;
+                sv.contentOffset = CGPointMake(0.0, maxY);
+                fprintf(stderr, "[MC_UNIFIED_HUD_UI_TEST] scrolled_bottom y=%.1f content=%.1f\n",
+                        (double)maxY, (double)sv.contentSize.height);
+                fflush(stderr);
+            });
+        }
         /* Optional screenshot tour: after the drawer opens, step through the remaining
            tabs so one game session can capture Tab 0 / Tab 1 / Tab 2 in place. */
         const char *cycleEnv = getenv("MC_UNIFIED_HUD_UI_TEST_CYCLE");

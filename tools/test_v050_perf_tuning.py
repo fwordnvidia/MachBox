@@ -82,6 +82,11 @@ class PerfTuningTests(unittest.TestCase):
         self.assertIn('!strcmp(name,"bb:game")', tier)
         self.assertIn('strstr(name,"VkRecorder")', tier)
         self.assertIn('strstr(name,"GpuCommandProcessor")', tier)
+        self.assertIn('runtime_is_audio_thread(name)', tier)
+        self.assertIn('strstr(name,"FMOD")', self.threads)
+        self.assertIn('strstr(name,"Audio")', self.threads)
+        # Audio is explicitly exempt from the utility backoff.
+        self.assertIn("!runtime_audio_thread && bb_thread_qos_self() == QOS_CLASS_UTILITY", self.threads)
         # Tier 1 has no sleep; Tier 2 is USER_INITIATED and never enters the utility backoff.
         y = self.threads[self.threads.index("static ABI int32_t thread_yield"):self.threads.index("static ABI int32_t thread_get_prio")]
         self.assertIn("BB_YIELD_BACKOFF", y)
@@ -110,12 +115,16 @@ class PerfTuningTests(unittest.TestCase):
         self.assertNotIn("clamped == 1", sw)
         self.assertIn("self.hudTabPages[(NSUInteger)i].hidden = (i != clamped);", sw)
 
-    def test_adaptive_fi_yields_below_24_fps(self) -> None:
+    def test_adaptive_fi_uses_hysteresis_and_cooldown(self) -> None:
         mfx = read(RUNTIME / "gpu/shim/bbport_metalfx.mm")
-        self.assertIn("kMinInterpSimDt = 1.0 / 24.0", mfx)
-        fn = mfx[mfx.index("constexpr double kMinInterpSimDt"):mfx.index("if (!s.steady_yielded)")]
-        self.assertIn("sim_dt > kMinInterpSimDt", fn)
-        self.assertIn("sim_dt < kMinInterpSimDt", fn)
+        self.assertIn("constexpr double kYieldSimDt = 1.0 / 20.5;", mfx)
+        self.assertIn("constexpr double kRecoverSimDt = 1.0 / 28.5;", mfx)
+        fn = mfx[mfx.index("constexpr double kYieldSimDt"):mfx.index("if (!s.steady_yielded)")]
+        self.assertIn("sim_dt > kYieldSimDt", fn)
+        self.assertIn("sim_dt < kRecoverSimDt", fn)
+        self.assertIn("s.low_fps_streak >= 45", mfx)
+        self.assertIn("s.recovery_streak >= 90", mfx)
+        self.assertNotIn("kMinInterpSimDt = 1.0 / 24.0", mfx)
         self.assertNotIn("0.0714", fn)
 
     def test_shipped_golden_profile_defaults(self) -> None:

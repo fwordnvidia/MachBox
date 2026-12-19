@@ -468,10 +468,11 @@ class GamepadAndHudConsolidationTest(unittest.TestCase):
         self.assertIn("- (void)positionBuiltinKeyboardAvoidingCapsule", hud_m)
         self.assertGreaterEqual(hud_m.count("[self positionBuiltinKeyboardAvoidingCapsule];"), 3)
 
-        # BOOT_MODE_X86 hides ARM/BB-only HDR controls and states Auto HDR scope clearly
+        # BOOT_MODE_X86 keeps ARM-only controls hidden and gets its own MetalFX/RCAS/HDR group.
         self.assertIn("armGfx.hidden = isX86;", hud_m)
-        self.assertIn("x86Gfx.hidden = !isX86;", hud_m)
-        self.assertIn("Auto HDR is ARM/BB native only", hud_m)
+        self.assertIn('MCHudMakeSectionCard(MCLoc(@"帧率、超分、锐化与 Auto HDR"', hud_m)
+        self.assertIn("@[fpsCapRow, x86UpRow, x86RcasRow, x86HdrRow]", hud_m)
+        self.assertIn("开启 (10-bit EDR)", hud_m)
 
 
 if __name__ == "__main__":

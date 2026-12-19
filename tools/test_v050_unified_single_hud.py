@@ -6,7 +6,7 @@ process (UIKit + the iOS engine build):
   1. Expanding the unified panel hides the collapsed capsule, so the screen shows
      exactly one box (panel) and never a second status/perf/touch pill.
   2. The Bloodborne page renders exactly one live FPS/JIT/temp status line (no
-     duplicated CPU/JIT block) and uses the accurate SDR / Auto-HDR (FP16) wording.
+     duplicated CPU/JIT block) and uses the accurate SDR / Auto-HDR (10-bit EDR) wording.
   3. The iOS engine build strips bbport Dear ImGui/OverlayRing and every implicit
      input source (SDL gamepad/sensor, touch->mouse, mouse look, keyboard, pad file)
      so the host external pad is the only input; the host PS4 virtual pad emits
@@ -94,7 +94,7 @@ class UnifiedSingleHudTests(unittest.TestCase):
         self.assertNotIn("CPU/JIT 状态", self.unified)
         # Accurate HDR labels; no misleading 64-bit wording.
         self.assertIn("SDR 推荐", page)
-        self.assertIn("Auto-HDR (FP16)", page)
+        self.assertIn("Auto-HDR (10-bit EDR)", page)
         self.assertNotIn("Auto-HDR 64-bit", self.unified)
         self.assertNotIn("64-bit", page)
         # All BB controls are wired to the shared profile + engine callbacks.
