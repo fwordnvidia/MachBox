@@ -94,10 +94,10 @@ class Phase3HdrAndFiTests(unittest.TestCase):
         self.assertNotIn("FP16 输出", self.hud)
 
     def test_fi_has_schmitt_trigger_hysteresis_and_cooldown(self) -> None:
-        self.assertIn("constexpr double kYieldSimDt = 1.0 / 20.5;", self.mfx)
-        self.assertIn("constexpr double kRecoverSimDt = 1.0 / 28.5;", self.mfx)
-        self.assertIn("s.low_fps_streak >= 45", self.mfx)
-        self.assertIn("s.recovery_streak >= 90", self.mfx)
+        self.assertIn("constexpr double kYieldSimDt = 1.0 / 13.5;", self.mfx)
+        self.assertIn("constexpr double kRecoverSimDt = 1.0 / 16.5;", self.mfx)
+        self.assertIn("s.low_fps_streak >= 30", self.mfx)
+        self.assertIn("s.recovery_streak >= 15", self.mfx)
         self.assertNotIn("kMinInterpSimDt = 1.0 / 24.0", self.mfx)
         self.assertIn("One blit encoder for both depth and motion", self.mfx)
 

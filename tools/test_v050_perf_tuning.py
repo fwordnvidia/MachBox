@@ -117,13 +117,13 @@ class PerfTuningTests(unittest.TestCase):
 
     def test_adaptive_fi_uses_hysteresis_and_cooldown(self) -> None:
         mfx = read(RUNTIME / "gpu/shim/bbport_metalfx.mm")
-        self.assertIn("constexpr double kYieldSimDt = 1.0 / 20.5;", mfx)
-        self.assertIn("constexpr double kRecoverSimDt = 1.0 / 28.5;", mfx)
+        self.assertIn("constexpr double kYieldSimDt = 1.0 / 13.5;", mfx)
+        self.assertIn("constexpr double kRecoverSimDt = 1.0 / 16.5;", mfx)
         fn = mfx[mfx.index("constexpr double kYieldSimDt"):mfx.index("if (!s.steady_yielded)")]
         self.assertIn("sim_dt > kYieldSimDt", fn)
         self.assertIn("sim_dt < kRecoverSimDt", fn)
-        self.assertIn("s.low_fps_streak >= 45", mfx)
-        self.assertIn("s.recovery_streak >= 90", mfx)
+        self.assertIn("s.low_fps_streak >= 30", mfx)
+        self.assertIn("s.recovery_streak >= 15", mfx)
         self.assertNotIn("kMinInterpSimDt = 1.0 / 24.0", mfx)
         self.assertNotIn("0.0714", fn)
 

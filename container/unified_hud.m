@@ -1055,6 +1055,11 @@ typedef NS_ENUM(NSInteger, MCPerfOverlayMode) {
 @property (nonatomic) uint32_t bbJitBlocks;
 @property (nonatomic, strong, nullable) UIAlertController *activePromptAlert;
 @property (nonatomic) float bbLastFPS;
+@property (nonatomic) float bbLastSimFPS;
+@property (nonatomic) float bbLastPresentFPS;
+@property (nonatomic) BOOL bbFiOn;
+@property (nonatomic) BOOL bbFiEffective;
+@property (nonatomic) uint64_t bbFiEncoded;
 - (void)applyBloodborneContext:(MCBloodborneHUDContext *)context;
 - (void)updateBloodborneAudioRouteMaxChannels:(uint32_t)routeMaxCh;
 - (void)presentNativeTextPromptWithActive:(BOOL)active
@@ -2531,8 +2536,20 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     }
     BOOL jitActive = (rc5 == 0) ? (t5.cpu_jit_active != 0) : (tel.cpu_jit_active != 0);
     uint32_t jitBlocks = (rc5 == 0) ? t5.jit_blocks : tel.jit_blocks;
-    float fps = (rc5 == 0) ? t5.sim_fps : tel.fps;
-    self.bbLastFPS = fps;
+    /* FI is a frame *presented* product: sim_fps can fall when interpolation is enabled while
+       present_fps rises. The HUD must lead with the real presented cadence and only then show
+       the native rate that fed it. */
+    float simFps = (rc5 == 0) ? t5.sim_fps : tel.fps;
+    float presentFps = (rc5 == 0) ? t5.present_fps : tel.fps;
+    if (presentFps <= 0.5f) presentFps = simFps;
+    BOOL fiOn = (rc5 == 0) && (t5.fi_active != 0);
+    BOOL fiEffective = fiOn && simFps > 1.0f && presentFps > simFps * 1.25f;
+    self.bbLastSimFPS = simFps;
+    self.bbLastPresentFPS = presentFps;
+    self.bbLastFPS = presentFps;
+    self.bbFiOn = fiOn;
+    self.bbFiEffective = fiEffective;
+    self.bbFiEncoded = (rc5 == 0) ? t5.fi_encoded_frames : 0;
     float temp = (rc5 == 0) ? t5.die_temp_c : tel.die_temp_c;
     uint32_t hdrActive = (rc5 == 0) ? t5.hdr_mode_active : tel.hdr_mode_active;
     self.bbLastTemp = temp;
@@ -2541,12 +2558,25 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     NSString *cpuModeStr = jitActive
         ? [NSString stringWithFormat:MCLoc(@"⚡ HYBRID JIT (%u)", @"⚡ HYBRID JIT (%u)"), jitBlocks]
         : MCLoc(@"🛡 PURE STATIC", @"🛡 PURE STATIC");
+    NSString *fiCpuModeStr = jitActive ? @"⚡ JIT" : @"🛡 STATIC";
     self.bbCompactMode = jitActive ? @"JIT" : @"STATIC";
     self.bbJitBlocks = jitBlocks;
     uint32_t rh = self.bbEditedProfile.render_height ?: 360u;
     uint32_t oh = self.bbEditedProfile.output_height ?: 1080u;
-    NSString *status = [NSString stringWithFormat:@"FPS %.1f  ·  %@  ·  %up→%up %@",
-                        fps, cpuModeStr, rh, oh, (hdrActive > 0u) ? @"HDR" : @"SDR"];
+    NSString *hdrSuffix = (hdrActive > 0u) ? @"HDR" : @"SDR";
+    NSString *status = nil;
+    if (fiEffective) {
+        NSString *fmt = MCLoc(@"FPS %.1f (原生 %.1f ×2)  ·  %@  ·  %up→%up %@",
+                              @"FPS %.1f (native %.1f ×2) · %@ · %up→%up %@");
+        status = [NSString stringWithFormat:fmt, presentFps, simFps, fiCpuModeStr, rh, oh, hdrSuffix];
+    } else if (fiOn) {
+        NSString *fmt = MCLoc(@"FPS %.1f (2× 待机)  ·  %@  ·  %up→%up %@",
+                              @"FPS %.1f (2× standby) · %@ · %up→%up %@");
+        status = [NSString stringWithFormat:fmt, presentFps, fiCpuModeStr, rh, oh, hdrSuffix];
+    } else {
+        status = [NSString stringWithFormat:@"FPS %.1f  ·  %@  ·  %up→%up %@",
+                  presentFps, cpuModeStr, rh, oh, hdrSuffix];
+    }
     if (![self.bbStatusLabel.text isEqualToString:status]) self.bbStatusLabel.text = status;
     [self updateThermalPillWithCelsius:(temp > 0.1f ? temp : -1.0f)];
 }
@@ -3906,6 +3936,11 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
     NSString *fpsCompact = (fps > 0.5f) ? [NSString stringWithFormat:@"%.1f", fps] : @"--";
     NSString *compactMode = [self isBloodborneEngine] ? (self.bbCompactMode ?: @"JIT")
         : ([self isX86Engine] ? @"x86" : @"ARM");
+    if ([self isBloodborneEngine]) {
+        if (self.bbFiEffective) compactMode = @"2×";
+        else if (self.bbFiOn) compactMode = @"2×待机";
+        else compactMode = self.bbCompactMode ?: @"JIT";
+    }
     self.compactFpsLabel.text = [NSString stringWithFormat:@"%@ FPS · %@", fpsCompact, compactMode];
     if (![self isBloodborneEngine]) {
         self.hudTelemetryLabel.text = [NSString stringWithFormat:@"FPS %.1f  ·  %@", fps, compactMode];
@@ -4500,6 +4535,7 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
 - (void)scheduleSelfTestForVC:(MCUnifiedHUDViewController *)vc;
 - (void)scheduleUITestForVC:(MCUnifiedHUDViewController *)vc;
 - (void)scheduleAutoConfirmForVC:(MCUnifiedHUDViewController *)vc;
+- (void)scheduleFIToggleTestForVC:(MCUnifiedHUDViewController *)vc;
 @end
 
 @implementation MCUnifiedHUDController
@@ -4700,6 +4736,33 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
     dispatch_async(dispatch_get_main_queue(), ^{
         [self.hudVC presentNativeTextPromptWithActive:active prompt:prompt initialText:initialText];
     });
+}
+
+/* Test-only cold-start FI toggle: MC_BB_FI_TEST_TOGGLES="35:1,80:0,85:1" drives the real
+ * HUD switch callback -> MCBloodborneHUDContext.setMetalFxFiFn -> bridge -> engine. */
+- (void)scheduleFIToggleTestForVC:(MCUnifiedHUDViewController *)vc {
+    const char *env = getenv("MC_BB_FI_TEST_TOGGLES");
+    if (!env || !env[0]) return;
+    NSString *spec = [NSString stringWithUTF8String:env] ?: @"";
+    __weak typeof(vc) weakVC = vc;
+    for (NSString *item in [spec componentsSeparatedByString:@","]) {
+        NSArray<NSString *> *parts = [item componentsSeparatedByString:@":"];
+        if (parts.count != 2) continue;
+        double delay = parts[0].doubleValue;
+        int state = parts[1].intValue;
+        if (delay < 0.0 || delay >= 3600.0) continue;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                       dispatch_get_main_queue(), ^{
+            MCUnifiedHUDViewController *v = weakVC;
+            if (!v || !v.isBloodborneEngine || !v.bbFiSwitch) return;
+            v.bbFiSwitch.on = (state != 0);
+            [v onBBFiChanged:v.bbFiSwitch];
+            fprintf(stderr,
+                    "[MC_BB_FI_TOGGLE] t=%.1fs state=%d sim=%.1f present=%.1f effective=%d\n",
+                    delay, state, v.bbLastSimFPS, v.bbLastPresentFPS, v.bbFiEffective ? 1 : 0);
+            fflush(stderr);
+        });
+    }
 }
 
 - (void)scheduleSelfTestForVC:(MCUnifiedHUDViewController *)vc {
@@ -4941,6 +5004,7 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
         [self scheduleSelfTestForVC:vc];
         [self scheduleUITestForVC:vc];
         [self scheduleAutoConfirmForVC:vc];
+        [self scheduleFIToggleTestForVC:vc];
     };
     if ([NSThread isMainThread]) {
         attachBlock();
