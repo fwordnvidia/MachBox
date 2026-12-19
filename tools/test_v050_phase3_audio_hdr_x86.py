@@ -102,6 +102,17 @@ class Phase3HdrAndFiTests(unittest.TestCase):
         self.assertIn("One blit encoder for both depth and motion", self.mfx)
 
 
+_MADEIRA_PRESENT_SRC = (
+    ROOT / "build/madeira-work/dxmt/src/d3d11/d3d11_swapchain.cpp",
+    ROOT / "build/madeira-work/dxmt/src/dxmt/dxmt_presenter.cpp",
+    ROOT / "build/madeira-work/dxmt/src/winemetal/unix/winemetal_unix.c",
+)
+
+
+@unittest.skipUnless(
+    all(p.is_file() for p in _MADEIRA_PRESENT_SRC),
+    "DXMT sources not present under build/madeira-work (clean clone / CI)",
+)
 class Phase3X86AndDrawerTests(unittest.TestCase):
     @classmethod
     def setUpClass(cls) -> None:
