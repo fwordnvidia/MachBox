@@ -149,6 +149,16 @@ class PerfTuningTests(unittest.TestCase):
         bridge = read(RUNTIME / "ios/machbox_bridge/bb_machbox_bridge.m")
         self.assertIn('setenv("BB_PREP_WORKERS", "1", 0);', bridge)
 
+    def test_metal_binds_size_buffer_only_when_changed(self) -> None:
+        # OpArrayLength size buffers are bound once per stage per draw; binding the same 124
+        # bytes again on every draw was a per-draw encoder call in the VkRecorder.
+        h = read(RUNTIME / "gpu/shadps4/video_core/renderer_metal/mtl_frame.h")
+        c = read(RUNTIME / "gpu/shadps4/video_core/renderer_metal/mtl_frame.mm")
+        self.assertIn("struct SizeBytes {", h)
+        self.assertIn("SizeBytes size_bytes[2]{};", h)
+        self.assertIn("cache.index == shader->buffer_size_buffer && cache.count == count &&", c)
+        self.assertIn("cache.values.data(), sizes.data(), sizeof(u32) * count", c)
+
     def test_late_command_write_payload_stays_inline(self) -> None:
         # Late label/fence writes are 4 or 8 bytes; the per-fence heap vector was pure churn on
         # the GPU-signal/fence path.
