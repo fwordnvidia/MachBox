@@ -2123,7 +2123,7 @@ dependencies = [
 
 [[package]]
 name = "maccontainer_desktop"
-version = "0.5.0"
+version = "0.6.0-dev"
 dependencies = [
  "base64 0.22.1",
  "chrono",
