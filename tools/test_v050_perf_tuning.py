@@ -7,8 +7,9 @@ Pins the source invariants behind the real-device A/B measurements:
   * Disable HTTP Requests and Skip Intro are selected by default (offline automatic
     injection), while BB's generic host graphics/HDR frame controls are bypassed;
   * the audio session asks for a stereo route and reports a real route channel count;
-  * guest workers are split to UDP/utility QoS (only GXRenderThread stays with the
-    game main thread) and utility workers pay a small yield backoff;
+  * guest workers use the three-tier BB_QOS_MODE ladder (frame-critical render/recorder/
+    command-processor on USER_INTERACTIVE, fork/join workers on USER_INITIATED without a
+    sleep backoff, audio/file auxiliaries on UTILITY with the small yield backoff);
   * the frame report contains a per-frame CPU/GPU/pacer breakdown.
 """
 from __future__ import annotations
@@ -66,27 +67,48 @@ class PerfTuningTests(unittest.TestCase):
         self.assertIn('env_or("BB_SKIP_INTRO", "1")', self.patches)
         self.assertIn('names_add(&names, "Skip Intro"', self.patches)
 
-    def test_qos_split_only_render_thread_stays_interactive_and_workers_backoff(self) -> None:
+    def test_qos_mode_three_tier_ladder_and_utility_only_backoff(self) -> None:
         fn = self.threads[self.threads.index("static void *host_start"):self.threads.index("static int32_t create(")]
-        self.assertIn("BB_QOS_SPLIT", self.threads)
-        self.assertIn("runtime_qos_critical_thread(t->name)", fn)
-        self.assertIn("pthread_set_qos_class_self_np(QOS_CLASS_UTILITY,0)", fn)
-        self.assertIn('strstr(name,"GXRender")', self.threads)
+        self.assertIn("BB_QOS_MODE", self.threads)
+        self.assertIn("runtime_qos_mode()", fn)
+        self.assertIn("runtime_qos_tier(t->name)", fn)
+        self.assertIn("bb_game_thread_priority()", fn)
+        self.assertIn("QOS_CLASS_USER_INITIATED", fn)
+        self.assertIn("QOS_CLASS_UTILITY", fn)
+        tier = self.threads[self.threads.index("static int runtime_qos_tier"):self.threads.index("static int runtime_qos_legacy_critical")]
+        self.assertIn('strstr(name,"GXRender")', tier)
+        self.assertIn('strstr(name,"GXWorker")', tier)
+        self.assertIn('strstr(name,"HavokWorker")', tier)
+        self.assertIn('!strcmp(name,"bb:game")', tier)
+        self.assertIn('strstr(name,"VkRecorder")', tier)
+        self.assertIn('strstr(name,"GpuCommandProcessor")', tier)
+        # Tier 1 has no sleep; Tier 2 is USER_INITIATED and never enters the utility backoff.
         y = self.threads[self.threads.index("static ABI int32_t thread_yield"):self.threads.index("static ABI int32_t thread_get_prio")]
         self.assertIn("BB_YIELD_BACKOFF", y)
         self.assertIn("QOS_CLASS_UTILITY", y)
         self.assertIn("usleep(75)", y)
+        cpp = read(RUNTIME / "gpu/shim/bbport_threads.h")
+        self.assertIn("inline int QosMode()", cpp)
+        self.assertIn('getenv("BB_QOS_MODE")', cpp)
+        self.assertIn("QOS_CLASS_USER_INITIATED", cpp)
 
     def test_audio_session_stereo_and_hud_generic_frame_paths_bypassed(self) -> None:
         self.assertIn("setPreferredOutputNumberOfChannels:2", self.main)
         self.assertIn("outputNumberOfChannels", self.main)
         self.assertIn("if (maxCh < 2u) maxCh = 2u;", self.main)
-        self.assertIn("[tabSeg setEnabled:NO forSegmentAtIndex:1];", self.hud)
+        # The v0.5.0 Phase-2 drawer creates exactly three live tabs for the mode; no
+        # disabled placeholder segment and no fifth "血源" tab remain.
+        self.assertNotIn("setEnabled:NO forSegmentAtIndex", self.hud)
+        self.assertNotIn("setEnabled:NO forSegmentAtIndex:1", self.hud)
+        for tab in ('@"画质与帧率", @"Graphics & FPS"', '@"操控与触感", @"Controls & Haptics"',
+                    '@"系统与特效", @"System & Effects"'):
+            self.assertIn(tab, self.hud)
         for sel in ("onFpsSegChanged", "onFrameGenChanged", "onHdrModeSegChanged", "onArmUpscaleChanged"):
             fn = self.hud[self.hud.index("- (void)" + sel + ":"):]
             self.assertIn("[self isBloodborneEngine]", fn[:400], sel)
         sw = self.hud[self.hud.index("- (void)switchToTabIndex:"):self.hud.index("- (void)onHudTabChanged:")]
-        self.assertIn("clamped == 1", sw)
+        self.assertNotIn("clamped == 1", sw)
+        self.assertIn("self.hudTabPages[(NSUInteger)i].hidden = (i != clamped);", sw)
 
     def test_adaptive_fi_yields_below_24_fps(self) -> None:
         mfx = read(RUNTIME / "gpu/shim/bbport_metalfx.mm")
@@ -98,15 +120,21 @@ class PerfTuningTests(unittest.TestCase):
 
     def test_shipped_golden_profile_defaults(self) -> None:
         bb = read(ROOT / "container" / "bb_hud_overlay.m")
-        self.assertIn("outProfile->metalfx_fi = 1;", bb)
+        self.assertIn("outProfile->metalfx_fi = 0;", bb)
+        self.assertIn("outProfile->model_lod = 1;", bb)
+        self.assertIn("outProfile->low_physics = 1;", bb)
         self.assertIn("outProfile->fps_limit = 60;", bb)
-        self.assertIn("UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone", bb)
-        self.assertIn("isPhoneIdiom ? BBProfilePresetLow1080 : BBProfilePresetBal1080", bb)
+        self.assertIn("outProfile->preset = highMemoryAvailable ? BBProfilePresetLow1080 : BBProfilePresetCompat540;", bb)
         mask = bb[bb.index("outProfile->effects_mask ="):bb.index("outProfile->touch_controls")]
         self.assertIn("BB_MACHBOX_FX_SKIP_INTRO", mask)
+        self.assertIn("BB_MACHBOX_FX_SHARPEN", mask)
+        self.assertIn("BB_MACHBOX_FX_BLOOM", mask)
         self.assertNotIn("BB_MACHBOX_FX_CA", mask)
         self.assertNotIn("BB_MACHBOX_FX_MOTION_BLUR", mask)
-        self.assertIn("BB_MACHBOX_FX_DYNAMIC_SHADOWS", mask)
+        self.assertNotIn("BB_MACHBOX_FX_DYNAMIC_SHADOWS", mask)
+        self.assertNotIn("BB_MACHBOX_FX_SSAO", mask)
+        self.assertNotIn("BB_MACHBOX_FX_DOF", mask)
+        self.assertNotIn("BB_MACHBOX_FX_GAME_AA", mask)
 
     def test_perf_breakdown_and_thread_profile_are_reported(self) -> None:
         for token in ("Perf breakdown: sim_p50_ms", "gpu_encode_cpu_ms",

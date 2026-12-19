@@ -37,6 +37,7 @@ typedef struct {
     uint32_t haptics_mode;         /* BBHapticsMode: 0=Auto, 1=Native, 2=Audio, 3=Off */
     int32_t show_debug_imgui_btn;  /* 0 default (hidden), 1 shown */
     int32_t show_fps_bar;          /* 0 hidden, 1 MachBox top FPS/status bar (default) */
+    int32_t low_physics;           /* 0 or 1: non-asset "Lower object/corpse physics" patch (next boot) */
 } BBMachBoxProfile;
 
 /* Resolve active profile from <dataDir>/machbox_bb_profile.json (enforcing <4.5 GiB safe lock). */

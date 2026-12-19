@@ -925,6 +925,7 @@ typedef NS_ENUM(NSInteger, MCPerfOverlayMode) {
 @property (nonatomic, strong) UIButton *virtualPadCapsuleBtn;
 @property (nonatomic, strong) UIButton *hudButton;
 @property (nonatomic, strong) UIView *thermalDotView;
+@property (nonatomic, strong) UIVisualEffectView *capsuleBlurView;
 @property (nonatomic, strong) UIButton *edgeHandleView;
 @property (nonatomic, strong) UIView *miniPerfBarView;
 @property (nonatomic, strong) UILabel *miniPerfBarLabel;
@@ -953,7 +954,13 @@ typedef NS_ENUM(NSInteger, MCPerfOverlayMode) {
 @property (nonatomic, assign) NSInteger activeHudTab;
 @property (nonatomic, strong) UILabel *metricsLabel;
 @property (nonatomic, strong) UILabel *pipelineStatusLabel;
+@property (nonatomic, strong) UILabel *hudTelemetryLabel;
+@property (nonatomic, strong) UILabel *hudGameTitleLabel;
+@property (nonatomic, strong) UIButton *hudCloseButton;
+@property (nonatomic, strong) UIVisualEffectView *panelBlurView;
 @property (nonatomic, strong) UILabel *thermalBadge;
+@property (nonatomic, strong) UIView *thermalPillView;
+@property (nonatomic, strong) UIView *thermalPillDotView;
 @property (nonatomic, strong) UISegmentedControl *perfOverlaySeg;
 @property (nonatomic, strong) UISwitch *miniPerfSwitch;
 @property (nonatomic, strong) UISegmentedControl *touchMouseSeg;
@@ -1034,6 +1041,15 @@ typedef NS_ENUM(NSInteger, MCPerfOverlayMode) {
 @property (nonatomic, strong) UISegmentedControl *bbHapticsSeg;
 @property (nonatomic, strong) UILabel *bbGameInfoLabel;
 @property (nonatomic, strong) UIButton *bbShareButton;
+@property (nonatomic, strong) UISegmentedControl *bbPresetSeg;
+@property (nonatomic, strong) UISegmentedControl *bbResSeg;
+@property (nonatomic, strong) UISwitch *bbShowFpsSwitch;
+@property (nonatomic, strong) UISwitch *bbLowPhysicsSwitch;
+@property (nonatomic, strong) UILabel *bbPadStatusLabel;
+@property (nonatomic, strong) UILabel *bbHapticsNoteLabel;
+@property (nonatomic, copy) NSString *bbCompactMode;
+@property (nonatomic) float bbLastTemp;
+@property (nonatomic) uint32_t bbJitBlocks;
 @property (nonatomic, strong, nullable) UIAlertController *activePromptAlert;
 @property (nonatomic) float bbLastFPS;
 - (void)applyBloodborneContext:(MCBloodborneHUDContext *)context;
@@ -1043,9 +1059,12 @@ typedef NS_ENUM(NSInteger, MCPerfOverlayMode) {
                               initialText:(nullable NSString *)initialText;
 - (void)refreshVirtualPadIndicators:(BOOL)padOn;
 - (void)buildBloodbornePageInto:(UIStackView *)page;
+- (void)buildBloodborneControlsPageInto:(UIStackView *)page;
+- (void)buildBloodborneSystemPageInto:(UIStackView *)page;
 - (void)loadBloodborneProfileIfNeeded;
 - (void)reloadBloodborneControls;
 - (void)refreshBloodborneTelemetry;
+- (void)updateThermalPillWithCelsius:(float)celsius;
 - (void)saveBBProfile;
 - (void)pushBBLiveEffects;
 - (void)confirmBBRestart;
@@ -1071,6 +1090,96 @@ static UIButton *MCBBHudActionButton(NSString *title, UIColor *bg) {
     b.titleLabel.adjustsFontSizeToFitWidth = YES;
     b.titleLabel.minimumScaleFactor = 0.75;
     return b;
+}
+
+/* ---- v0.5.0 drawer design system: one factory for every segmented control and section card. ---- */
+static void MCHudStyleSegmented(UISegmentedControl *seg, BOOL isTopTabBar) {
+    if (!seg) return;
+    seg.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.08];
+    seg.selectedSegmentTintColor = isTopTabBar
+        ? [UIColor colorWithWhite:1.0 alpha:0.22]
+        : [UIColor colorWithRed:0.04 green:0.52 blue:1.00 alpha:0.92];
+    NSDictionary *normal = @{
+        NSForegroundColorAttributeName: [UIColor colorWithRed:0.92 green:0.92 blue:0.96 alpha:0.80],
+        NSFontAttributeName: [UIFont systemFontOfSize:12.0 weight:UIFontWeightMedium],
+    };
+    NSDictionary *selected = @{
+        NSForegroundColorAttributeName: UIColor.whiteColor,
+        NSFontAttributeName: [UIFont systemFontOfSize:12.0 weight:UIFontWeightSemibold],
+    };
+    [seg setTitleTextAttributes:normal forState:UIControlStateNormal];
+    [seg setTitleTextAttributes:selected forState:UIControlStateSelected];
+    if (@available(iOS 15.0, *)) {
+        seg.focusEffect = nil;
+    }
+    seg.layer.borderWidth = 0;
+    seg.apportionsSegmentWidthsByContent = YES;
+    seg.clipsToBounds = YES;
+    seg.layer.cornerRadius = 8;
+    seg.layer.cornerCurve = kCACornerCurveContinuous;
+}
+
+static UIView *MCHudMakeSectionCard(NSString *title, NSArray<UIView *> *rows) {
+    UIStackView *outer = [UIStackView new];
+    outer.translatesAutoresizingMaskIntoConstraints = NO;
+    outer.axis = UILayoutConstraintAxisVertical;
+    outer.spacing = 6;
+    outer.alignment = UIStackViewAlignmentFill;
+    if (title.length) {
+        UILabel *heading = [UILabel new];
+        heading.text = title;
+        heading.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightMedium];
+        heading.textColor = [UIColor colorWithRed:235.0 / 255.0 green:235.0 / 255.0 blue:245.0 / 255.0 alpha:0.55];
+        [outer addArrangedSubview:heading];
+    }
+    UIView *card = [UIView new];
+    card.translatesAutoresizingMaskIntoConstraints = NO;
+    card.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.06];
+    card.layer.cornerRadius = 14.0;
+    card.layer.cornerCurve = kCACornerCurveContinuous;
+    card.clipsToBounds = YES;
+    UIStackView *stack = [UIStackView new];
+    stack.translatesAutoresizingMaskIntoConstraints = NO;
+    stack.axis = UILayoutConstraintAxisVertical;
+    stack.spacing = 0;
+    stack.alignment = UIStackViewAlignmentFill;
+    [card addSubview:stack];
+    [NSLayoutConstraint activateConstraints:@[
+        [stack.topAnchor constraintEqualToAnchor:card.topAnchor],
+        [stack.bottomAnchor constraintEqualToAnchor:card.bottomAnchor],
+        [stack.leadingAnchor constraintEqualToAnchor:card.leadingAnchor constant:12],
+        [stack.trailingAnchor constraintEqualToAnchor:card.trailingAnchor constant:-12],
+    ]];
+    BOOL first = YES;
+    for (UIView *row in rows) {
+        if (!row) continue;
+        if (!first) {
+            UIView *divider = [UIView new];
+            divider.translatesAutoresizingMaskIntoConstraints = NO;
+            divider.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.08];
+            [divider.heightAnchor constraintEqualToConstant:0.5].active = YES;
+            [stack addArrangedSubview:divider];
+        }
+        first = NO;
+        row.translatesAutoresizingMaskIntoConstraints = NO;
+        [row.heightAnchor constraintGreaterThanOrEqualToConstant:42.0].active = YES;
+        [stack addArrangedSubview:row];
+    }
+    [outer addArrangedSubview:card];
+    return outer;
+}
+
+static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
+    if (!view) return;
+    if ([view isKindOfClass:UISegmentedControl.class]) {
+        UISegmentedControl *seg = (UISegmentedControl *)view;
+        MCHudStyleSegmented(seg, seg == topTabBar);
+    } else if ([view isKindOfClass:UISwitch.class]) {
+        UISwitch *sw = (UISwitch *)view;
+        sw.onTintColor = [UIColor colorWithRed:0.19 green:0.82 blue:0.35 alpha:1.0]; /* #30D158 */
+        sw.transform = CGAffineTransformMakeScale(0.88, 0.88);
+    }
+    for (UIView *child in view.subviews) MCHudStyleControlTree(child, topTabBar);
 }
 
 @implementation MCUnifiedHUDViewController
@@ -1170,172 +1279,83 @@ static UIButton *MCBBHudActionButton(NSString *title, UIColor *bg) {
         [self setArmTouchMode:[self currentArmTouchMode]];
     }
 
-    // Unified single floating capsule: [ FPS | Mode ▾ | ⌨️ | 🎮(ARM) | ⚙ HUD ]
+    // Collapsed state: one frosted-glass mini capsule (dot · FPS · gear). It is hidden
+    // while the right-side drawer is expanded.
     UIView *capsule = [UIView new];
     capsule.translatesAutoresizingMaskIntoConstraints = NO;
-    capsule.backgroundColor = [UIColor colorWithRed:0.06 green:0.10 blue:0.16 alpha:0.86];
+    capsule.backgroundColor = UIColor.clearColor;
     capsule.layer.cornerRadius = 15;
     capsule.layer.cornerCurve = kCACornerCurveContinuous;
     capsule.layer.borderWidth = 1.0;
-    capsule.layer.borderColor = [UIColor colorWithRed:0.35 green:0.85 blue:1.0 alpha:0.42].CGColor;
+    capsule.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.12].CGColor;
+    capsule.layer.masksToBounds = YES;
     UIPanGestureRecognizer *pillPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPanTouchPill:)];
     pillPan.cancelsTouchesInView = NO;
     pillPan.delaysTouchesBegan = NO;
     [capsule addGestureRecognizer:pillPan];
+    UITapGestureRecognizer *pillTap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(toggleExpanded)];
+    pillTap.cancelsTouchesInView = NO;
+    [capsule addGestureRecognizer:pillTap];
     [self.view addSubview:capsule];
     self.unifiedCapsuleView = capsule;
 
-    UIStackView *capsuleStack = [UIStackView new];
-    capsuleStack.translatesAutoresizingMaskIntoConstraints = NO;
-    capsuleStack.axis = UILayoutConstraintAxisHorizontal;
-    capsuleStack.spacing = 0;
-    capsuleStack.alignment = UIStackViewAlignmentCenter;
-    [capsule addSubview:capsuleStack];
+    UIVisualEffectView *capBlur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark]];
+    capBlur.translatesAutoresizingMaskIntoConstraints = NO;
+    capBlur.userInteractionEnabled = NO;
+    [capsule addSubview:capBlur];
+    self.capsuleBlurView = capBlur;
     [NSLayoutConstraint activateConstraints:@[
-        [capsuleStack.topAnchor constraintEqualToAnchor:capsule.topAnchor],
-        [capsuleStack.bottomAnchor constraintEqualToAnchor:capsule.bottomAnchor],
-        [capsuleStack.leadingAnchor constraintEqualToAnchor:capsule.leadingAnchor],
-        [capsuleStack.trailingAnchor constraintEqualToAnchor:capsule.trailingAnchor],
-        [capsuleStack.heightAnchor constraintEqualToConstant:30],
+        [capBlur.topAnchor constraintEqualToAnchor:capsule.topAnchor],
+        [capBlur.bottomAnchor constraintEqualToAnchor:capsule.bottomAnchor],
+        [capBlur.leadingAnchor constraintEqualToAnchor:capsule.leadingAnchor],
+        [capBlur.trailingAnchor constraintEqualToAnchor:capsule.trailingAnchor],
     ]];
-
-    UILabel *compactFps = [UILabel new];
-    compactFps.translatesAutoresizingMaskIntoConstraints = NO;
-    compactFps.font = [UIFont monospacedDigitSystemFontOfSize:11.0 weight:UIFontWeightBold];
-    compactFps.textColor = [UIColor colorWithRed:0.45 green:0.95 blue:0.75 alpha:1.0];
-    compactFps.textAlignment = NSTextAlignmentCenter;
-    compactFps.text = @" -- ";
-    [compactFps.widthAnchor constraintGreaterThanOrEqualToConstant:36].active = YES;
-    self.compactFpsLabel = compactFps;
-
-    UIView *vSep0 = [UIView new];
-    vSep0.translatesAutoresizingMaskIntoConstraints = NO;
-    vSep0.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.22];
-    [vSep0.widthAnchor constraintEqualToConstant:1.0].active = YES;
-    [vSep0.heightAnchor constraintEqualToConstant:16.0].active = YES;
-    self.fpsSepView = vSep0;
-
-    UIButton *tPill = [UIButton buttonWithType:UIButtonTypeSystem];
-    tPill.translatesAutoresizingMaskIntoConstraints = NO;
-    if (@available(iOS 15.0, *)) {
-        UIButtonConfiguration *tcfg = [UIButtonConfiguration plainButtonConfiguration];
-        tcfg.contentInsets = NSDirectionalEdgeInsetsMake(4, 9, 4, 8);
-        tcfg.baseForegroundColor = UIColor.whiteColor;
-        tcfg.titleLineBreakMode = NSLineBreakByClipping;
-        tPill.configuration = tcfg;
-    }
-    tPill.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
-    tPill.titleLabel.lineBreakMode = NSLineBreakByClipping;
-    [tPill setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-    [tPill setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-    [tPill setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    [tPill addTarget:self action:@selector(onTapTouchPill) forControlEvents:UIControlEventTouchUpInside];
-    self.touchPillButton = tPill;
-
-    UIView *vSep1 = [UIView new];
-    vSep1.translatesAutoresizingMaskIntoConstraints = NO;
-    vSep1.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.22];
-    [vSep1.widthAnchor constraintEqualToConstant:1.0].active = YES;
-    [vSep1.heightAnchor constraintEqualToConstant:16.0].active = YES;
-    self.touchSepView = vSep1;
-
-    UIButton *tKbd = [UIButton buttonWithType:UIButtonTypeSystem];
-    tKbd.translatesAutoresizingMaskIntoConstraints = NO;
-    if (@available(iOS 15.0, *)) {
-        UIButtonConfiguration *kcfg = [UIButtonConfiguration plainButtonConfiguration];
-        kcfg.contentInsets = NSDirectionalEdgeInsetsMake(4, 5, 4, 5);
-        kcfg.baseForegroundColor = UIColor.whiteColor;
-        kcfg.titleLineBreakMode = NSLineBreakByClipping;
-        tKbd.configuration = kcfg;
-    }
-    [tKbd setTitle:@"⌨️" forState:UIControlStateNormal];
-    tKbd.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
-    [tKbd.widthAnchor constraintEqualToConstant:34.0].active = YES;
-    [tKbd.heightAnchor constraintEqualToConstant:30.0].active = YES;
-    [tKbd addTarget:self action:@selector(onTapKeyboardPill) forControlEvents:UIControlEventTouchUpInside];
-    self.touchKbdButton = tKbd;
-
-    UIView *vSepPad = [UIView new];
-    vSepPad.translatesAutoresizingMaskIntoConstraints = NO;
-    vSepPad.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.22];
-    [vSepPad.widthAnchor constraintEqualToConstant:1.0].active = YES;
-    [vSepPad.heightAnchor constraintEqualToConstant:16.0].active = YES;
-    vSepPad.hidden = NO;
-    self.padSepView = vSepPad;
-
-    UIButton *padCapsuleBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    padCapsuleBtn.translatesAutoresizingMaskIntoConstraints = NO;
-    if (@available(iOS 15.0, *)) {
-        UIButtonConfiguration *pcfg = [UIButtonConfiguration plainButtonConfiguration];
-        pcfg.contentInsets = NSDirectionalEdgeInsetsMake(4, 5, 4, 5);
-        pcfg.baseForegroundColor = UIColor.whiteColor;
-        pcfg.titleLineBreakMode = NSLineBreakByClipping;
-        padCapsuleBtn.configuration = pcfg;
-    }
-    [padCapsuleBtn setTitle:@"🎮" forState:UIControlStateNormal];
-    padCapsuleBtn.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
-    [padCapsuleBtn.widthAnchor constraintEqualToConstant:34.0].active = YES;
-    [padCapsuleBtn.heightAnchor constraintEqualToConstant:30.0].active = YES;
-    padCapsuleBtn.hidden = NO;
-    [padCapsuleBtn addTarget:self action:@selector(onTapVirtualPadToggle) forControlEvents:UIControlEventTouchUpInside];
-    self.virtualPadCapsuleBtn = padCapsuleBtn;
-
-    UIView *vSep2 = [UIView new];
-    vSep2.translatesAutoresizingMaskIntoConstraints = NO;
-    vSep2.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.22];
-    [vSep2.widthAnchor constraintEqualToConstant:1.0].active = YES;
-    [vSep2.heightAnchor constraintEqualToConstant:16.0].active = YES;
-
-    // Bloodborne is host-input only: the engine no longer owns a keyboard/touch-mode
-    // pill, so the single capsule keeps just [status | FPS | virtual pad | HUD].
-    if (isBB) {
-        tPill.hidden = YES;
-        tKbd.hidden = YES;
-        self.fpsSepView.hidden = YES;
-        self.touchSepView.hidden = YES;
-        self.padSepView.hidden = YES;
-    }
-
-    UIButton *hudBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    hudBtn.translatesAutoresizingMaskIntoConstraints = NO;
-    if (@available(iOS 15.0, *)) {
-        UIButtonConfiguration *hcfg = [UIButtonConfiguration plainButtonConfiguration];
-        hcfg.contentInsets = NSDirectionalEdgeInsetsMake(4, 18, 4, 10);
-        hcfg.baseForegroundColor = [UIColor colorWithWhite:0.95 alpha:0.95];
-        hcfg.titleLineBreakMode = NSLineBreakByClipping;
-        hudBtn.configuration = hcfg;
-    }
-    [hudBtn setTitle:@"⚙︎ HUD" forState:UIControlStateNormal];
-    hudBtn.titleLabel.font = [UIFont monospacedSystemFontOfSize:11.5 weight:UIFontWeightBold];
-    hudBtn.titleLabel.lineBreakMode = NSLineBreakByClipping;
-    [hudBtn setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-    [hudBtn setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
-    [hudBtn addTarget:self action:@selector(toggleExpanded) forControlEvents:UIControlEventTouchUpInside];
-    self.hudButton = hudBtn;
 
     UIView *dot = [UIView new];
     dot.translatesAutoresizingMaskIntoConstraints = NO;
-    dot.layer.cornerRadius = 3.5;
-    dot.backgroundColor = [UIColor colorWithRed:0.20 green:0.82 blue:0.45 alpha:1.0];
+    dot.layer.cornerRadius = 3.0;
+    dot.backgroundColor = [UIColor colorWithRed:0.19 green:0.82 blue:0.35 alpha:1.0];
     dot.userInteractionEnabled = NO;
-    [hudBtn addSubview:dot];
-    [NSLayoutConstraint activateConstraints:@[
-        [dot.leadingAnchor constraintEqualToAnchor:hudBtn.leadingAnchor constant:7],
-        [dot.centerYAnchor constraintEqualToAnchor:hudBtn.centerYAnchor],
-        [dot.widthAnchor constraintEqualToConstant:7.0],
-        [dot.heightAnchor constraintEqualToConstant:7.0],
-    ]];
+    [capsule addSubview:dot];
     self.thermalDotView = dot;
 
-    [capsuleStack addArrangedSubview:compactFps];
-    [capsuleStack addArrangedSubview:vSep0];
-    [capsuleStack addArrangedSubview:tPill];
-    [capsuleStack addArrangedSubview:vSep1];
-    [capsuleStack addArrangedSubview:tKbd];
-    [capsuleStack addArrangedSubview:vSepPad];
-    [capsuleStack addArrangedSubview:padCapsuleBtn];
-    [capsuleStack addArrangedSubview:vSep2];
-    [capsuleStack addArrangedSubview:hudBtn];
+    UILabel *compactFps = [UILabel new];
+    compactFps.translatesAutoresizingMaskIntoConstraints = NO;
+    compactFps.font = [UIFont monospacedDigitSystemFontOfSize:12.0 weight:UIFontWeightSemibold];
+    compactFps.textColor = UIColor.whiteColor;
+    compactFps.text = @"-- FPS · --";
+    compactFps.textAlignment = NSTextAlignmentCenter;
+    [capsule addSubview:compactFps];
+    self.compactFpsLabel = compactFps;
+
+    UIButton *hudBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    hudBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    if (@available(iOS 13.0, *)) {
+        UIImageConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:12.0 weight:UIImageSymbolWeightSemibold];
+        [hudBtn setImage:[UIImage systemImageNamed:@"gearshape.fill" withConfiguration:cfg] forState:UIControlStateNormal];
+    } else {
+        [hudBtn setTitle:@"⚙" forState:UIControlStateNormal];
+    }
+    hudBtn.tintColor = [UIColor colorWithWhite:1.0 alpha:0.88];
+    [hudBtn addTarget:self action:@selector(toggleExpanded) forControlEvents:UIControlEventTouchUpInside];
+    [capsule addSubview:hudBtn];
+    self.hudButton = hudBtn;
+
+    [NSLayoutConstraint activateConstraints:@[
+        [dot.leadingAnchor constraintEqualToAnchor:capsule.leadingAnchor constant:10.0],
+        [dot.centerYAnchor constraintEqualToAnchor:capsule.centerYAnchor],
+        [dot.widthAnchor constraintEqualToConstant:6.0],
+        [dot.heightAnchor constraintEqualToConstant:6.0],
+        [compactFps.leadingAnchor constraintEqualToAnchor:dot.trailingAnchor constant:6.0],
+        [compactFps.centerYAnchor constraintEqualToAnchor:capsule.centerYAnchor],
+        [compactFps.heightAnchor constraintEqualToAnchor:capsule.heightAnchor],
+        [hudBtn.leadingAnchor constraintEqualToAnchor:compactFps.trailingAnchor constant:6.0],
+        [hudBtn.trailingAnchor constraintEqualToAnchor:capsule.trailingAnchor constant:-8.0],
+        [hudBtn.centerYAnchor constraintEqualToAnchor:capsule.centerYAnchor],
+        [hudBtn.widthAnchor constraintEqualToConstant:22.0],
+        [hudBtn.heightAnchor constraintEqualToConstant:22.0],
+    ]];
+
 
     // Semi-hidden edge-dock handle (<= 24pt edge snap -> 10x48pt @ 0.18 alpha)
     UIButton *edgeHandle = [UIButton buttonWithType:UIButtonTypeCustom];
@@ -1358,7 +1378,9 @@ static UIButton *MCBBHudActionButton(NSString *title, UIColor *bg) {
 
     UIView *backdrop = [UIView new];
     backdrop.translatesAutoresizingMaskIntoConstraints = NO;
-    backdrop.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.55];
+    // Fully transparent: the left ~56% of the screen keeps showing the live 3D frame;
+    // a tap on that empty area closes the drawer.
+    backdrop.backgroundColor = UIColor.clearColor;
     backdrop.hidden = YES;
     UITapGestureRecognizer *tapBg = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(collapseHUD)];
     [backdrop addGestureRecognizer:tapBg];
@@ -1367,14 +1389,37 @@ static UIButton *MCBBHudActionButton(NSString *title, UIColor *bg) {
 
     UIView *panel = [UIView new];
     panel.translatesAutoresizingMaskIntoConstraints = NO;
-    panel.backgroundColor = [UIColor colorWithRed:0.07 green:0.09 blue:0.14 alpha:0.96];
+    panel.backgroundColor = UIColor.clearColor;
     panel.layer.cornerRadius = 22;
     panel.layer.cornerCurve = kCACornerCurveContinuous;
     panel.layer.borderWidth = 1.0;
-    panel.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.16].CGColor;
+    panel.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.12].CGColor;
+    panel.layer.masksToBounds = YES;
     panel.hidden = YES;
     [self.view addSubview:panel];
     self.panelView = panel;
+
+    // Right-side floating glass: SystemChromeMaterialDark blur + 68% dark scrim.
+    UIVisualEffectView *panelBlur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemChromeMaterialDark]];
+    panelBlur.translatesAutoresizingMaskIntoConstraints = NO;
+    panelBlur.userInteractionEnabled = NO;
+    [panel addSubview:panelBlur];
+    self.panelBlurView = panelBlur;
+    UIView *panelScrim = [UIView new];
+    panelScrim.translatesAutoresizingMaskIntoConstraints = NO;
+    panelScrim.backgroundColor = [UIColor colorWithRed:18.0 / 255.0 green:18.0 / 255.0 blue:22.0 / 255.0 alpha:0.68];
+    panelScrim.userInteractionEnabled = NO;
+    [panel addSubview:panelScrim];
+    [NSLayoutConstraint activateConstraints:@[
+        [panelBlur.topAnchor constraintEqualToAnchor:panel.topAnchor],
+        [panelBlur.bottomAnchor constraintEqualToAnchor:panel.bottomAnchor],
+        [panelBlur.leadingAnchor constraintEqualToAnchor:panel.leadingAnchor],
+        [panelBlur.trailingAnchor constraintEqualToAnchor:panel.trailingAnchor],
+        [panelScrim.topAnchor constraintEqualToAnchor:panel.topAnchor],
+        [panelScrim.bottomAnchor constraintEqualToAnchor:panel.bottomAnchor],
+        [panelScrim.leadingAnchor constraintEqualToAnchor:panel.leadingAnchor],
+        [panelScrim.trailingAnchor constraintEqualToAnchor:panel.trailingAnchor],
+    ]];
 
     UIScrollView *panelScroll = [UIScrollView new];
     panelScroll.translatesAutoresizingMaskIntoConstraints = NO;
@@ -1389,100 +1434,140 @@ static UIButton *MCBBHudActionButton(NSString *title, UIColor *bg) {
     rootStack.spacing = 10;
     [panelScroll addSubview:rootStack];
 
-    // Header
+    // Compact header: clean game name · subtle thermal pill · round xmark close.
     UIStackView *hdrRow = [UIStackView new];
     hdrRow.axis = UILayoutConstraintAxisHorizontal;
-    hdrRow.spacing = 10;
+    hdrRow.spacing = 8;
     hdrRow.alignment = UIStackViewAlignmentCenter;
+    [hdrRow.heightAnchor constraintEqualToConstant:44.0].active = YES;
 
     UILabel *titleLbl = [UILabel new];
-    titleLbl.font = [UIFont systemFontOfSize:16.5 weight:UIFontWeightBold];
+    titleLbl.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightSemibold];
     titleLbl.textColor = UIColor.whiteColor;
-    titleLbl.text = [NSString stringWithFormat:@"MachBox HUD · %@ (%@)",
-        self.gameTitle ?: @"Game", isX86 ? @"x86" : (isBB ? @"BB" : @"ARM")];
+    titleLbl.text = (self.gameTitle.length ? self.gameTitle : @"MachBox");
     titleLbl.adjustsFontSizeToFitWidth = YES;
-    titleLbl.minimumScaleFactor = 0.78;
+    titleLbl.minimumScaleFactor = 0.80;
+    titleLbl.lineBreakMode = NSLineBreakByTruncatingTail;
     [titleLbl setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
+    self.hudGameTitleLabel = titleLbl;
 
+    UIView *tempPill = [UIView new];
+    tempPill.translatesAutoresizingMaskIntoConstraints = NO;
+    tempPill.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.08];
+    tempPill.layer.cornerRadius = 12.0;
+    tempPill.layer.cornerCurve = kCACornerCurveContinuous;
+    [tempPill.heightAnchor constraintEqualToConstant:24.0].active = YES;
+    UIView *tempDot = [UIView new];
+    tempDot.translatesAutoresizingMaskIntoConstraints = NO;
+    tempDot.layer.cornerRadius = 3.0;
+    tempDot.backgroundColor = [UIColor colorWithRed:0.19 green:0.82 blue:0.35 alpha:1.0];
+    [tempPill addSubview:tempDot];
     UILabel *badge = [UILabel new];
-    badge.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightBold];
+    badge.translatesAutoresizingMaskIntoConstraints = NO;
+    badge.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightMedium];
+    badge.textColor = [UIColor colorWithRed:235.0 / 255.0 green:235.0 / 255.0 blue:245.0 / 255.0 alpha:1.0];
+    badge.text = MCLoc(@"--°C 正常", @"--°C OK");
     badge.textAlignment = NSTextAlignmentCenter;
-    badge.layer.cornerRadius = 8;
-    badge.clipsToBounds = YES;
-    [badge.widthAnchor constraintGreaterThanOrEqualToConstant:78].active = YES;
-    [badge.heightAnchor constraintEqualToConstant:24].active = YES;
+    [tempPill addSubview:badge];
+    [NSLayoutConstraint activateConstraints:@[
+        [tempDot.leadingAnchor constraintEqualToAnchor:tempPill.leadingAnchor constant:8.0],
+        [tempDot.centerYAnchor constraintEqualToAnchor:tempPill.centerYAnchor],
+        [tempDot.widthAnchor constraintEqualToConstant:6.0],
+        [tempDot.heightAnchor constraintEqualToConstant:6.0],
+        [badge.leadingAnchor constraintEqualToAnchor:tempDot.trailingAnchor constant:5.0],
+        [badge.trailingAnchor constraintEqualToAnchor:tempPill.trailingAnchor constant:-8.0],
+        [badge.centerYAnchor constraintEqualToAnchor:tempPill.centerYAnchor],
+    ]];
+    self.thermalPillView = tempPill;
+    self.thermalPillDotView = tempDot;
     self.thermalBadge = badge;
+    [self.thermalBadge setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
 
     UIButton *doneBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    doneBtn.backgroundColor = [UIColor colorWithRed:0.18 green:0.56 blue:0.52 alpha:0.95];
-    doneBtn.layer.cornerRadius = 8;
-    if (@available(iOS 15.0, *)) {
-        UIButtonConfiguration *dcfg = [UIButtonConfiguration plainButtonConfiguration];
-        dcfg.contentInsets = NSDirectionalEdgeInsetsMake(4, 10, 4, 10);
-        dcfg.baseForegroundColor = UIColor.whiteColor;
-        doneBtn.configuration = dcfg;
+    doneBtn.translatesAutoresizingMaskIntoConstraints = NO;
+    doneBtn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.12];
+    doneBtn.layer.cornerRadius = 14.0;
+    doneBtn.tintColor = [UIColor colorWithRed:235.0 / 255.0 green:235.0 / 255.0 blue:245.0 / 255.0 alpha:1.0];
+    if (@available(iOS 13.0, *)) {
+        UIImageConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:13.0 weight:UIImageSymbolWeightBold];
+        [doneBtn setImage:[UIImage systemImageNamed:@"xmark" withConfiguration:cfg] forState:UIControlStateNormal];
+    } else {
+        [doneBtn setTitle:@"✕" forState:UIControlStateNormal];
+        [doneBtn setTitleColor:doneBtn.tintColor forState:UIControlStateNormal];
     }
-    [doneBtn setTitle:MCLoc(@"完成", @"Done") forState:UIControlStateNormal];
-    [doneBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    doneBtn.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightBold];
     [doneBtn addTarget:self action:@selector(collapseHUD) forControlEvents:UIControlEventTouchUpInside];
+    self.hudCloseButton = doneBtn;
+    [NSLayoutConstraint activateConstraints:@[
+        [doneBtn.widthAnchor constraintEqualToConstant:28.0],
+        [doneBtn.heightAnchor constraintEqualToConstant:28.0],
+    ]];
 
     [hdrRow addArrangedSubview:titleLbl];
-    [hdrRow addArrangedSubview:badge];
+    [hdrRow addArrangedSubview:tempPill];
     [hdrRow addArrangedSubview:doneBtn];
     [rootStack addArrangedSubview:hdrRow];
 
-    UISegmentedControl *tabSeg = [[UISegmentedControl alloc] initWithItems:@[
-        MCLoc(@"操控手柄", @"Controls"),
-        MCLoc(@"画质HDR", @"Graphics"),
-        MCLoc(@"显像音频", @"Display"),
-        MCLoc(@"性能会话", @"Session"),
-    ]];
-    tabSeg.selectedSegmentTintColor = [UIColor colorWithRed:0.18 green:0.78 blue:0.74 alpha:1.0];
-    [tabSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: [UIColor colorWithWhite:0.88 alpha:1.0],
-                                     NSFontAttributeName: [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold]}
-                          forState:UIControlStateNormal];
-    [tabSeg setTitleTextAttributes:@{NSForegroundColorAttributeName: UIColor.blackColor,
-                                     NSFontAttributeName: [UIFont systemFontOfSize:12 weight:UIFontWeightBold]}
-                          forState:UIControlStateSelected];
+    // The one and only live telemetry line for the whole drawer.
+    UILabel *telemetry = [UILabel new];
+    telemetry.font = [UIFont monospacedDigitSystemFontOfSize:11.5 weight:UIFontWeightMedium];
+    telemetry.textColor = [UIColor colorWithRed:174.0 / 255.0 green:174.0 / 255.0 blue:178.0 / 255.0 alpha:1.0];
+    telemetry.numberOfLines = 1;
+    telemetry.adjustsFontSizeToFitWidth = YES;
+    telemetry.minimumScaleFactor = 0.72;
+    telemetry.lineBreakMode = NSLineBreakByTruncatingTail;
+    telemetry.accessibilityIdentifier = @"bb_hud_live_status";
+    telemetry.text = MCLoc(@"FPS --  ·  ⚡ HYBRID JIT (--)  ·  --p→--p SDR",
+                           @"FPS --  ·  ⚡ HYBRID JIT (--)  ·  --p→--p SDR");
+    [telemetry.heightAnchor constraintEqualToConstant:28.0].active = YES;
+    self.hudTelemetryLabel = telemetry;
+    self.bbStatusLabel = telemetry;
+    [rootStack addArrangedSubview:telemetry];
+
+    // Exactly three live tabs, created from the engine's own feature set. No disabled or
+    // placeholder fifth tab exists any more.
+    NSArray<NSString *> *tabTitles = isBB
+        ? @[MCLoc(@"画质与帧率", @"Graphics & FPS"), MCLoc(@"操控与触感", @"Controls & Haptics"), MCLoc(@"系统与特效", @"System & Effects")]
+        : (isX86
+            ? @[MCLoc(@"显示与容器", @"Display & Container"), MCLoc(@"触控与键鼠", @"Touch & Input"), MCLoc(@"性能与会话", @"Performance & Session")]
+            : @[MCLoc(@"画质与插帧", @"Graphics & Frame Gen"), MCLoc(@"操控与触感", @"Controls & Haptics"), MCLoc(@"性能与会话", @"Performance & Session")]);
+    UISegmentedControl *tabSeg = [[UISegmentedControl alloc] initWithItems:tabTitles];
+    [tabSeg.heightAnchor constraintEqualToConstant:32.0].active = YES;
     tabSeg.selectedSegmentIndex = 0;
     [tabSeg addTarget:self action:@selector(onHudTabChanged:) forControlEvents:UIControlEventValueChanged];
     self.hudTabSeg = tabSeg;
-    if (isBB) {
-        // The Bloodborne tab is the primary in-game control surface. The generic
-        // graphics/HDR tab owns a second frame-cap + Metal optical-flow surface that
-        // must never run alongside the BB engine's own pacer and MetalFX FI.
-        [tabSeg setEnabled:NO forSegmentAtIndex:1];
-        tabSeg.selectedSegmentIndex = 4;
-        self.activeHudTab = 4;
-    }
     [rootStack addArrangedSubview:tabSeg];
 
+    // Legacy builders still target these four scratch stacks; for non-BB engines their
+    // sections are re-distributed into the final three pages right after construction.
     UIStackView *tab0 = [UIStackView new];
     tab0.axis = UILayoutConstraintAxisVertical;
     tab0.spacing = 8;
     UIStackView *tab1 = [UIStackView new];
     tab1.axis = UILayoutConstraintAxisVertical;
     tab1.spacing = 8;
-    tab1.hidden = YES;
     UIStackView *tab2 = [UIStackView new];
     tab2.axis = UILayoutConstraintAxisVertical;
     tab2.spacing = 8;
-    tab2.hidden = YES;
     UIStackView *tab3 = [UIStackView new];
     tab3.axis = UILayoutConstraintAxisVertical;
     tab3.spacing = 8;
-    tab3.hidden = YES;
-    NSMutableArray<UIStackView *> *pages = [@[tab0, tab1, tab2, tab3] mutableCopy];
-    UIStackView *bbPage = nil;
+
+    UIStackView *page0 = [UIStackView new];
+    page0.axis = UILayoutConstraintAxisVertical;
+    page0.spacing = 10;
+    UIStackView *page1 = [UIStackView new];
+    page1.axis = UILayoutConstraintAxisVertical;
+    page1.spacing = 10;
+    page1.hidden = YES;
+    UIStackView *page2 = [UIStackView new];
+    page2.axis = UILayoutConstraintAxisVertical;
+    page2.spacing = 10;
+    page2.hidden = YES;
+    NSArray<UIStackView *> *pages = @[page0, page1, page2];
     if (isBB) {
-        bbPage = [UIStackView new];
-        bbPage.axis = UILayoutConstraintAxisVertical;
-        bbPage.spacing = 8;
-        bbPage.hidden = YES;
-        [tabSeg insertSegmentWithTitle:MCLoc(@"血源", @"Bloodborne") atIndex:4 animated:NO];
-        [pages addObject:bbPage];
-        [self buildBloodbornePageInto:bbPage];
+        [self buildBloodbornePageInto:page0];
+        [self buildBloodborneControlsPageInto:page1];
+        [self buildBloodborneSystemPageInto:page2];
     }
     self.hudTabPages = pages;
     for (UIStackView *tp in self.hudTabPages) {
@@ -2020,6 +2105,51 @@ static UIButton *MCBBHudActionButton(NSString *title, UIColor *bg) {
     self.exitBtn = exitBtn;
     [tab3 addArrangedSubview:exitBtn];
 
+    // Non-Bloodborne engines keep all legacy controls but expose them through the three
+    // engine-specific tabs only. Sections are moved out of the scratch stacks in order.
+    if (!isBB) {
+        if (isX86) {
+            NSArray<UIView *> *extViews = [tab2.arrangedSubviews copy];
+            for (UIView *v in extViews) {
+                [tab2 removeArrangedSubview:v];
+                [page0 addArrangedSubview:v];
+            }
+            NSArray<UIView *> *gfxViews = [tab1.arrangedSubviews copy];
+            for (NSNumber *n in @[@0, @1, @2, @4]) {
+                NSUInteger idx = n.unsignedIntegerValue;
+                if (idx >= gfxViews.count) continue;
+                UIView *v = gfxViews[idx];
+                [tab1 removeArrangedSubview:v];
+                [page0 addArrangedSubview:v];
+            }
+            for (UIView *v in [tab0.arrangedSubviews copy]) {
+                [tab0 removeArrangedSubview:v];
+                [page1 addArrangedSubview:v];
+            }
+            for (UIView *v in [tab3.arrangedSubviews copy]) {
+                [tab3 removeArrangedSubview:v];
+                [page2 addArrangedSubview:v];
+            }
+        } else {
+            for (UIView *v in [tab1.arrangedSubviews copy]) {
+                [tab1 removeArrangedSubview:v];
+                [page0 addArrangedSubview:v];
+            }
+            for (UIView *v in [tab0.arrangedSubviews copy]) {
+                [tab0 removeArrangedSubview:v];
+                [page1 addArrangedSubview:v];
+            }
+            for (UIView *v in [tab3.arrangedSubviews copy]) {
+                [tab3 removeArrangedSubview:v];
+                [page2 addArrangedSubview:v];
+            }
+            for (UIView *v in [tab2.arrangedSubviews copy]) {
+                [tab2 removeArrangedSubview:v];
+                [page2 addArrangedSubview:v];
+            }
+        }
+    }
+
     NSMutableArray *t0Focus = [NSMutableArray arrayWithObjects:
         touchSeg, topKbdBtn, padPanelBtn, gpCtrlSw, gpModeSeg, hkSeg, hapModeSeg, hapStrSeg, ns2Sw, ns2SplitSeg, ns2MouseSw, ns2SwapSw, vpSeg, vpEditBtn, nil];
     if (isX86) {
@@ -2033,19 +2163,29 @@ static UIButton *MCBBHudActionButton(NSString *title, UIColor *bg) {
     }
     NSArray *t2Focus = @[extSeg, openExtBtn, saSeg, htSw];
     NSArray *t3Focus = @[perfModeSeg, dockBtn, hideHudBtn, snapBtn, doctorBtn, exitBtn];
-    if (isBB && bbPage) {
-        NSMutableArray *t4Focus = [NSMutableArray array];
-        if (self.bbFiSwitch) [t4Focus addObject:self.bbFiSwitch];
-        if (self.bbFpsSeg) [t4Focus addObject:self.bbFpsSeg];
-        if (self.bbHdrSeg) [t4Focus addObject:self.bbHdrSeg];
-        if (self.bbTouchSwitch) [t4Focus addObject:self.bbTouchSwitch];
-        if (self.bbCpuSeg) [t4Focus addObject:self.bbCpuSeg];
-        self.tabFocusRows = @[t0Focus, t1Focus, t2Focus, t3Focus, t4Focus];
+    NSArray *focus0 = nil, *focus1 = nil, *focus2 = nil;
+    if (isBB) {
+        NSMutableArray *b0 = [NSMutableArray array];
+        for (id c in @[self.bbPresetSeg, self.bbResSeg, self.bbFpsSeg, self.bbFiSwitch, self.bbHdrSeg]) if (c) [b0 addObject:c];
+        NSMutableArray *b1 = [NSMutableArray array];
+        for (id c in @[self.bbTouchSwitch, self.bbShowFpsSwitch, self.bbHapticsSeg]) if (c) [b1 addObject:c];
+        NSMutableArray *b2 = [NSMutableArray array];
+        if (self.bbLodSeg) [b2 addObject:self.bbLodSeg];
+        [b2 addObjectsFromArray:self.bbFxSwitches ?: @[]];
+        for (id c in @[self.bbLowPhysicsSwitch, self.bbCpuSeg]) if (c) [b2 addObject:c];
+        focus0 = b0; focus1 = b1; focus2 = b2;
+    } else if (isX86) {
+        focus0 = @[extSeg, openExtBtn, saSeg, htSw, fpsSeg, thSw];
+        focus1 = t0Focus;
+        focus2 = t3Focus;
     } else {
-        self.tabFocusRows = @[t0Focus, t1Focus, t2Focus, t3Focus];
+        focus0 = t1Focus;
+        focus1 = t0Focus;
+        focus2 = [t3Focus arrayByAddingObjectsFromArray:t2Focus];
     }
-    self.focusableRows = self.tabFocusRows[(NSUInteger)(isBB ? 4 : 0)];
-    self.activeHudTab = isBB ? 4 : 0;
+    self.tabFocusRows = @[focus0, focus1, focus2];
+    self.focusableRows = focus0;
+    self.activeHudTab = 0;
     [self switchToTabIndex:self.activeHudTab];
 
     if (isX86 || isBB) {
@@ -2099,8 +2239,9 @@ static UIButton *MCBBHudActionButton(NSString *title, UIColor *bg) {
     self.edgeHandleTopConstraint = [edgeHandle.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:8];
     self.edgeHandleLeadingConstraint.active = NO;
 
-    NSLayoutConstraint *panelHeightFit = [panel.heightAnchor constraintEqualToAnchor:panelScroll.contentLayoutGuide.heightAnchor constant:32];
-    panelHeightFit.priority = UILayoutPriorityDefaultHigh;
+    // Right-side floating drawer: width = MIN(372, screenWidth * 0.44), 10 pt margins.
+    NSLayoutConstraint *panelWidthPref = [panel.widthAnchor constraintEqualToConstant:372.0];
+    panelWidthPref.priority = 750;
     [NSLayoutConstraint activateConstraints:@[
         self.capsuleTrailingConstraint,
         self.capsuleTopConstraint,
@@ -2117,16 +2258,14 @@ static UIButton *MCBBHudActionButton(NSString *title, UIColor *bg) {
         [backdrop.trailingAnchor constraintEqualToAnchor:self.view.trailingAnchor],
         [backdrop.bottomAnchor constraintEqualToAnchor:self.view.bottomAnchor],
 
-        [panel.centerXAnchor constraintEqualToAnchor:self.view.centerXAnchor],
-        [panel.centerYAnchor constraintEqualToAnchor:self.view.centerYAnchor],
-        [panel.widthAnchor constraintLessThanOrEqualToConstant:520],
-        [panel.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.view.safeAreaLayoutGuide.leadingAnchor constant:16],
-        [panel.trailingAnchor constraintLessThanOrEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-16],
-        [panel.heightAnchor constraintLessThanOrEqualToAnchor:self.view.safeAreaLayoutGuide.heightAnchor constant:-20],
-        panelHeightFit,
+        [panel.topAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.topAnchor constant:10],
+        [panel.bottomAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.bottomAnchor constant:-10],
+        [panel.trailingAnchor constraintEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-10],
+        [panel.widthAnchor constraintLessThanOrEqualToAnchor:self.view.widthAnchor multiplier:0.44],
+        panelWidthPref,
 
-        [panelScroll.topAnchor constraintEqualToAnchor:panel.topAnchor constant:16],
-        [panelScroll.bottomAnchor constraintEqualToAnchor:panel.bottomAnchor constant:-16],
+        [panelScroll.topAnchor constraintEqualToAnchor:panel.topAnchor constant:10],
+        [panelScroll.bottomAnchor constraintEqualToAnchor:panel.bottomAnchor constant:-10],
         [panelScroll.leadingAnchor constraintEqualToAnchor:panel.leadingAnchor constant:16],
         [panelScroll.trailingAnchor constraintEqualToAnchor:panel.trailingAnchor constant:-16],
 
@@ -2150,6 +2289,9 @@ static UIButton *MCBBHudActionButton(NSString *title, UIColor *bg) {
         [bkbd.trailingAnchor constraintLessThanOrEqualToAnchor:self.view.safeAreaLayoutGuide.trailingAnchor constant:-8],
     ]];
 
+    // Every segmented control / switch in the tree gets the same readable light-on-dark
+    // styling and the top tab bar gets its translucent selection tint. Focus rings are cleared.
+    MCHudStyleControlTree(self.view, self.hudTabSeg);
     [self reloadControlsFromState];
     [self refreshOverlayVisibilityState];
     [self scheduleTouchPillIdleFade];
@@ -2185,26 +2327,55 @@ static UIButton *MCBBHudActionButton(NSString *title, UIColor *bg) {
 - (void)reloadBloodborneControls {
     if (!self.bbContext || !self.bbProfileLoaded) return;
     BBMachBoxProfile p = self.bbEditedProfile;
-    self.bbFiSwitch.on = (p.metalfx_fi != 0);
-    self.bbFpsSeg.selectedSegmentIndex = (p.fps_limit >= 1000) ? 2 : ((p.fps_limit >= 50) ? 1 : 0);
-    self.bbHdrSeg.selectedSegmentIndex = (p.hdr_mode == BB_MACHBOX_HDR_OFF) ? 0 : 1;
-    static const int kLodVals[] = {-2, 0, 1, 2};
+    if (self.bbFiSwitch) self.bbFiSwitch.on = (p.metalfx_fi != 0);
+    if (self.bbFpsSeg) self.bbFpsSeg.selectedSegmentIndex = (p.fps_limit >= 1000) ? 2 : ((p.fps_limit >= 50) ? 1 : 0);
+    if (self.bbHdrSeg) self.bbHdrSeg.selectedSegmentIndex = (p.hdr_mode == BB_MACHBOX_HDR_OFF) ? 0 : 1;
+    static const int kLodVals[] = {0, 1, 2, 3};
     NSInteger lodIdx = 1;
     for (NSInteger i = 0; i < 4; i++) {
         if (kLodVals[i] == p.model_lod) { lodIdx = i; break; }
     }
-    self.bbLodSeg.selectedSegmentIndex = lodIdx;
-    self.bbTouchSwitch.on = (self.x86VirtualPadView != nil && !self.x86VirtualPadView.hidden);
-    if (p.cpu_mode == BBProfileCpuModeForceJIT) self.bbCpuSeg.selectedSegmentIndex = 1;
-    else if (p.cpu_mode == BBProfileCpuModePureStatic) self.bbCpuSeg.selectedSegmentIndex = 2;
-    else self.bbCpuSeg.selectedSegmentIndex = 0;
-    self.bbAudioSeg.selectedSegmentIndex = (p.audio_mode == BB_MACHBOX_AUDIO_STEREO) ? 0 : 1;
-    self.bbSwapOxSwitch.on = (p.swap_ox != 0);
-    self.bbHapticsSeg.selectedSegmentIndex = (NSInteger)MIN(3u, p.haptics_mode);
+    if (self.bbLodSeg) self.bbLodSeg.selectedSegmentIndex = lodIdx;
+    if (self.bbTouchSwitch) self.bbTouchSwitch.on = (self.x86VirtualPadView != nil && !self.x86VirtualPadView.hidden);
+    if (self.bbCpuSeg) self.bbCpuSeg.selectedSegmentIndex = (p.cpu_mode == BBProfileCpuModePureStatic) ? 1 : 0;
+    if (self.bbAudioSeg) self.bbAudioSeg.selectedSegmentIndex = (p.audio_mode == BB_MACHBOX_AUDIO_STEREO) ? 0 : 1;
+    if (self.bbSwapOxSwitch) self.bbSwapOxSwitch.on = (p.swap_ox != 0);
+    if (self.bbHapticsSeg) {
+        NSInteger hapIdx = (p.haptics_mode == BBHapticsModeOff) ? 0
+            : ((p.haptics_mode == BBHapticsModeNative) ? 2
+                : ((p.haptics_mode == BBHapticsModeAudio) ? 3 : 1));
+        self.bbHapticsSeg.selectedSegmentIndex = hapIdx;
+    }
+    if (self.bbShowFpsSwitch) self.bbShowFpsSwitch.on = (p.show_fps_bar != 0);
+    if (self.bbLowPhysicsSwitch) self.bbLowPhysicsSwitch.on = (p.low_physics != 0);
+    if (self.bbResSeg) {
+        NSInteger resIdx = 1;
+        switch (p.preset) {
+            case BBProfilePresetCompat540: resIdx = 0; break;
+            case BBProfilePresetLow1080: resIdx = 1; break;
+            case BBProfilePresetBal1080: resIdx = 2; break;
+            case BBProfilePresetRet1260: resIdx = 3; break;
+        }
+        self.bbResSeg.selectedSegmentIndex = resIdx;
+    }
+    if (self.bbPresetSeg) {
+        NSInteger presetIdx = 0;
+        if (p.preset == BBProfilePresetBal1080 && p.effects_mask == 892u) presetIdx = 2;
+        else if (p.effects_mask == (BB_MACHBOX_FX_DYNAMIC_SHADOWS | BB_MACHBOX_FX_SHARPEN |
+                                    BB_MACHBOX_FX_GAME_AA | BB_MACHBOX_FX_BLOOM | BB_MACHBOX_FX_SKIP_INTRO)) presetIdx = 1;
+        self.bbPresetSeg.selectedSegmentIndex = presetIdx;
+    }
     for (UISwitch *sw in self.bbFxSwitches) {
         sw.on = ((p.effects_mask & (uint32_t)sw.tag) != 0);
     }
-    self.bbGameInfoLabel.text = BBMachBoxGameInfoLine(self.bbContext.dataDir ?: @"") ?: @"Bloodborne";
+    if (self.bbGameInfoLabel) self.bbGameInfoLabel.text = BBMachBoxGameInfoLine(self.bbContext.dataDir ?: @"") ?: @"Bloodborne";
+    if (self.bbPadStatusLabel) {
+        MCGamepadBus *gpb = [MCGamepadBus shared];
+        NSString *summary = [gpb connectedControllersSummary] ?: @"";
+        NSString *hw = [[MCControllerHaptics shared] activeHardwareSummary] ?: @"";
+        if (hw.length) summary = summary.length ? [NSString stringWithFormat:@"%@ · %@", summary, hw] : hw;
+        self.bbPadStatusLabel.text = summary.length ? summary : MCLoc(@"未连接外接手柄 · 使用屏幕虚拟手柄", @"No external controller · using on-screen pad");
+    }
     [self refreshBloodborneTelemetry];
 }
 
@@ -2295,7 +2466,8 @@ static UIButton *MCBBHudActionButton(NSString *title, UIColor *bg) {
     tel.struct_size = sizeof(tel);
     int rc4 = (rc5 != 0 && ctx.telemetryFn) ? ctx.telemetryFn(&tel) : rc5;
     if (rc5 != 0 && rc4 != 0) {
-        self.bbStatusLabel.text = MCLoc(@"FPS -- · JIT -- · 温度 --°C", @"FPS -- · JIT -- · Temp --°C");
+        self.bbStatusLabel.text = MCLoc(@"FPS --  ·  ⚡ HYBRID JIT (--)  ·  --p→--p SDR",
+                                        @"FPS --  ·  ⚡ HYBRID JIT (--)  ·  --p→--p SDR");
         return;
     }
     BOOL jitActive = (rc5 == 0) ? (t5.cpu_jit_active != 0) : (tel.cpu_jit_active != 0);
@@ -2304,191 +2476,205 @@ static UIButton *MCBBHudActionButton(NSString *title, UIColor *bg) {
     self.bbLastFPS = fps;
     float temp = (rc5 == 0) ? t5.die_temp_c : tel.die_temp_c;
     uint32_t hdrActive = (rc5 == 0) ? t5.hdr_mode_active : tel.hdr_mode_active;
-    NSString *tempStr = (temp > 0.1f) ? [NSString stringWithFormat:@"%.0f°C", temp] : @"Nominal";
+    self.bbLastTemp = temp;
     /* Report the runtime CPU/JIT mode, not the saved next-boot preset. A manual
      * CS_DEBUGGED launch can enter HYBRID JIT even when the preset says Pure Static. */
     NSString *cpuModeStr = jitActive
-        ? [NSString stringWithFormat:MCLoc(@"⚡ HYBRID JIT (%u 块)", @"⚡ HYBRID JIT (%u blocks)"), jitBlocks]
+        ? [NSString stringWithFormat:MCLoc(@"⚡ HYBRID JIT (%u)", @"⚡ HYBRID JIT (%u)"), jitBlocks]
         : MCLoc(@"🛡 PURE STATIC", @"🛡 PURE STATIC");
-    NSString *status = [NSString stringWithFormat:
-        MCLoc(@"FPS %.1f · %@ · 温度 %@ · HDR %@",
-              @"FPS %.1f · %@ · Temp %@ · HDR %@"),
-        fps, cpuModeStr, tempStr,
-        (hdrActive > 0u) ? @"ON" : @"SDR"];
+    self.bbCompactMode = jitActive ? @"JIT" : @"STATIC";
+    self.bbJitBlocks = jitBlocks;
+    uint32_t rh = self.bbEditedProfile.render_height ?: 360u;
+    uint32_t oh = self.bbEditedProfile.output_height ?: 1080u;
+    NSString *status = [NSString stringWithFormat:@"FPS %.1f  ·  %@  ·  %up→%up %@",
+                        fps, cpuModeStr, rh, oh, (hdrActive > 0u) ? @"HDR" : @"SDR"];
     if (![self.bbStatusLabel.text isEqualToString:status]) self.bbStatusLabel.text = status;
+    [self updateThermalPillWithCelsius:(temp > 0.1f ? temp : -1.0f)];
+}
+
+- (void)updateThermalPillWithCelsius:(float)celsius {
+    MachBoxThermalLevel lvl = MCThermalGuard.shared.currentThermalLevel;
+    NSString *state = MCLoc(@"正常", @"OK");
+    UIColor *color = [UIColor colorWithRed:0.19 green:0.82 blue:0.35 alpha:1.0];
+    if (lvl == MB_THERMAL_FAIR) {
+        state = MCLoc(@"偏高", @"Warm");
+        color = [UIColor colorWithRed:1.0 green:0.84 blue:0.04 alpha:1.0]; /* #FFD60A */
+    } else if (lvl == MB_THERMAL_SERIOUS) {
+        state = MCLoc(@"过热", @"Hot");
+        color = [UIColor colorWithRed:1.0 green:0.62 blue:0.04 alpha:1.0]; /* #FF9F0A */
+    } else if (lvl >= MB_THERMAL_CRITICAL) {
+        state = MCLoc(@"危急", @"Critical");
+        color = [UIColor systemRedColor];
+    }
+    NSString *text = (celsius > 0.1f)
+        ? [NSString stringWithFormat:@"%.0f°C %@", celsius, state]
+        : [NSString stringWithFormat:@"%@ %@", state, MCLoc(@"状态", @"State")];
+    self.thermalBadge.text = text;
+    self.thermalPillDotView.backgroundColor = color;
+    self.thermalDotView.backgroundColor = color;
 }
 
 - (void)buildBloodbornePageInto:(UIStackView *)page {
-    self.bbFxSwitches = [NSMutableArray array];
+    /* Tab 0 画质与帧率: one-tap presets, resolution, frame cap, MetalFX 2x FI, colour space. */
+    UISegmentedControl *preset = [[UISegmentedControl alloc] initWithItems:@[
+        MCLoc(@"高帧优先", @"High FPS"), MCLoc(@"均衡", @"Balanced"), MCLoc(@"高画质", @"High Quality"),
+    ]];
+    preset.accessibilityIdentifier = @"bb_hud_preset";
+    [preset addTarget:self action:@selector(onBBPresetChanged:) forControlEvents:UIControlEventValueChanged];
+    self.bbPresetSeg = preset;
+    [page addArrangedSubview:MCHudMakeSectionCard(MCLoc(@"一键画质预设", @"One-Tap Quality Preset"),
+                                                  @[[self rowLabeled:MCLoc(@"性能 ↔ 画质", @"Performance ↔ Quality") control:preset]])];
 
-    UIStackView *hdr = [UIStackView new];
-    hdr.axis = UILayoutConstraintAxisHorizontal;
-    hdr.alignment = UIStackViewAlignmentCenter;
-    hdr.spacing = 8;
-    UILabel *title = [UILabel new];
-    title.text = MCLoc(@"MachBox · Bloodborne", @"MachBox · Bloodborne");
-    title.font = [UIFont systemFontOfSize:17 weight:UIFontWeightBold];
-    title.textColor = UIColor.whiteColor;
-    title.adjustsFontSizeToFitWidth = YES;
-    title.minimumScaleFactor = 0.75;
-    [title setContentHuggingPriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
-    UIButton *cont = MCBBHudActionButton(MCLoc(@"✕ 继续游戏", @"✕ Continue"), [UIColor colorWithRed:0.18 green:0.56 blue:0.52 alpha:0.95]);
-    [cont addTarget:self action:@selector(collapseHUD) forControlEvents:UIControlEventTouchUpInside];
-    [hdr addArrangedSubview:title];
-    [hdr addArrangedSubview:cont];
-    [page addArrangedSubview:hdr];
-
-    UILabel *status = [UILabel new];
-    status.font = [UIFont monospacedDigitSystemFontOfSize:11 weight:UIFontWeightMedium];
-    status.textColor = [UIColor colorWithRed:0.55 green:0.86 blue:0.95 alpha:1.0];
-    status.numberOfLines = 0;
-    status.text = MCLoc(@"FPS -- · JIT -- · 温度 --°C", @"FPS -- · JIT -- · Temp --°C");
-    status.accessibilityIdentifier = @"bb_hud_live_status";
-    [status setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
-    [status.heightAnchor constraintGreaterThanOrEqualToConstant:18.0].active = YES;
-    self.bbStatusLabel = status;
-    [page addArrangedSubview:status];
-
-    UIButton *library = MCBBHudActionButton(MCLoc(@"⌂ 返回游戏库", @"⌂ Back to Library"), [UIColor colorWithRed:0.48 green:0.18 blue:0.20 alpha:1.0]);
-    [library addTarget:self action:@selector(onBBBackToLibrary) forControlEvents:UIControlEventTouchUpInside];
-    [page addArrangedSubview:library];
-
-    [page addArrangedSubview:[self makeSectionLabel:MCLoc(@"性能与帧率", @"Performance & Frame Pacing")]];
-    UISwitch *fi = [UISwitch new];
-    self.bbFiSwitch = fi;
-    [fi addTarget:self action:@selector(onBBFiChanged:) forControlEvents:UIControlEventValueChanged];
-    [page addArrangedSubview:[self rowLabeled:MCLoc(@"MetalFX 60 帧生成 (30→60 插帧)", @"MetalFX 60 FPS Frame Gen (30→60)") control:fi]];
+    UISegmentedControl *res = [[UISegmentedControl alloc] initWithItems:@[
+        MCLoc(@"360→540", @"360→540"), MCLoc(@"360→1080", @"360→1080"),
+        MCLoc(@"540→1080", @"540→1080"), MCLoc(@"630→1260", @"630→1260"),
+    ]];
+    res.accessibilityIdentifier = @"bb_hud_resolution";
+    [res addTarget:self action:@selector(onBBResChanged:) forControlEvents:UIControlEventValueChanged];
+    self.bbResSeg = res;
+    [page addArrangedSubview:MCHudMakeSectionCard(MCLoc(@"超分档位（重进生效）", @"Upscale Tier (restart to apply)"),
+                                                  @[res])];
 
     UISegmentedControl *fps = [[UISegmentedControl alloc] initWithItems:@[@"30", @"60", MCLoc(@"无限制", @"Unlimited")]];
     self.bbFpsSeg = fps;
     [fps addTarget:self action:@selector(onBBFpsChanged:) forControlEvents:UIControlEventValueChanged];
-    [page addArrangedSubview:[self rowLabeled:MCLoc(@"帧率上限", @"Frame Rate Limit") control:fps]];
+    UISwitch *fi = [UISwitch new];
+    self.bbFiSwitch = fi;
+    fi.accessibilityIdentifier = @"bb_hud_frame_interp";
+    [fi addTarget:self action:@selector(onBBFiChanged:) forControlEvents:UIControlEventValueChanged];
+    [page addArrangedSubview:MCHudMakeSectionCard(MCLoc(@"帧率与插帧", @"Frame Rate & Interpolation"),
+        @[[self rowLabeled:MCLoc(@"帧率上限", @"Frame Rate Limit") control:fps],
+          [self rowLabeled:MCLoc(@"MetalFX 2× 智能插帧", @"MetalFX 2× Smart Interpolation") control:fi]])];
 
-    [page addArrangedSubview:[self makeSectionLabel:MCLoc(@"HDR 输出", @"HDR Output")]];
     UISegmentedControl *hdrSeg = [[UISegmentedControl alloc] initWithItems:@[
-        MCLoc(@"SDR（推荐）", @"SDR (Recommended)"),
-        MCLoc(@"Auto-HDR（FP16 高功耗）", @"Auto-HDR (FP16, high power)"),
+        MCLoc(@"SDR 推荐", @"SDR (Recommended)"),
+        MCLoc(@"Auto-HDR (FP16)", @"Auto-HDR (FP16)"),
     ]];
     self.bbHdrSeg = hdrSeg;
     [hdrSeg addTarget:self action:@selector(onBBHdrChanged:) forControlEvents:UIControlEventValueChanged];
-    [page addArrangedSubview:hdrSeg];
     UILabel *hdrNote = [UILabel new];
     hdrNote.text = MCLoc(@"Auto-HDR 使用 FP16 输出，约 2 倍像素带宽并增加发热；建议 SDR，高温时引擎自动回退。",
-                          @"Auto-HDR uses FP16 output (~2x pixel bandwidth) and runs hot; SDR recommended. The engine falls back under thermal pressure.");
-    hdrNote.font = [UIFont systemFontOfSize:10.5];
-    hdrNote.textColor = [UIColor colorWithRed:1.0 green:0.72 blue:0.30 alpha:1.0];
+                          @"Auto-HDR uses FP16 output (~2x pixel bandwidth) and runs hot; SDR recommended.");
+    hdrNote.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightRegular];
+    hdrNote.textColor = [UIColor colorWithWhite:1.0 alpha:0.55];
     hdrNote.numberOfLines = 0;
-    [page addArrangedSubview:hdrNote];
+    [page addArrangedSubview:MCHudMakeSectionCard(MCLoc(@"色彩空间", @"Colour Space"), @[hdrSeg, hdrNote])];
+}
 
-    [page addArrangedSubview:[self makeSectionLabel:MCLoc(@"画面特效（热调）", @"Visual Effects (Live)")]];
-    NSArray<NSDictionary *> *fxList = @[
-        @{@"bit": @(BB_MACHBOX_FX_CA), @"name": MCLoc(@"色差 (Chromatic Aberration)", @"Chromatic Aberration")},
-        @{@"bit": @(BB_MACHBOX_FX_MOTION_BLUR), @"name": MCLoc(@"动态模糊 (Motion Blur)", @"Motion Blur")},
-        @{@"bit": @(BB_MACHBOX_FX_DOF), @"name": MCLoc(@"景深 (Depth of Field)", @"Depth of Field")},
-        @{@"bit": @(BB_MACHBOX_FX_SSAO), @"name": MCLoc(@"环境光遮蔽 (SSAO)", @"SSAO")},
-        @{@"bit": @(BB_MACHBOX_FX_SSR), @"name": MCLoc(@"屏幕空间反射 (SSR)", @"Screen-Space Reflections")},
-        @{@"bit": @(BB_MACHBOX_FX_BLOOM), @"name": MCLoc(@"泛光辉光 (Bloom)", @"Bloom")},
-        @{@"bit": @(BB_MACHBOX_FX_GAME_AA), @"name": MCLoc(@"游戏内抗锯齿 (Game AA)", @"Game Anti-Aliasing")},
-        @{@"bit": @(BB_MACHBOX_FX_FILM_GRAIN), @"name": MCLoc(@"胶片颗粒 (Film Grain)", @"Film Grain")},
-        @{@"bit": @(BB_MACHBOX_FX_SKIP_INTRO), @"name": MCLoc(@"跳过开场动画（下次启动生效）", @"Skip Intro (next launch)")},
-        @{@"bit": @(BB_MACHBOX_FX_DYNAMIC_SHADOWS), @"name": MCLoc(@"动态阴影 (Dynamic Shadows)", @"Dynamic Shadows")},
-        @{@"bit": @(BB_MACHBOX_FX_SHARPEN), @"name": MCLoc(@"MetalFX 锐化 (Sharpen)", @"MetalFX Sharpen")},
-    ];
-    for (NSDictionary *fx in fxList) {
-        UISwitch *sw = [UISwitch new];
-        sw.tag = [fx[@"bit"] integerValue];
-        sw.accessibilityIdentifier = [NSString stringWithFormat:@"bb_hud_fx_%ld", (long)sw.tag];
-        [sw addTarget:self action:@selector(onBBEffectToggled:) forControlEvents:UIControlEventValueChanged];
-        [page addArrangedSubview:[self rowLabeled:fx[@"name"] control:sw]];
-        [self.bbFxSwitches addObject:sw];
-    }
-
-    UISegmentedControl *lod = [[UISegmentedControl alloc] initWithItems:@[
-        MCLoc(@"极高 (-2)", @"Ultra (-2)"), MCLoc(@"默认 (0)", @"Default (0)"),
-        MCLoc(@"中 (+1)", @"Med (+1)"), MCLoc(@"低 (+2)", @"Low (+2)"),
-    ]];
-    self.bbLodSeg = lod;
-    [lod addTarget:self action:@selector(onBBLodChanged:) forControlEvents:UIControlEventValueChanged];
-    [page addArrangedSubview:[self rowLabeled:MCLoc(@"Model LOD（4 档）", @"Model LOD (4 levels)") control:lod]];
-
-    [page addArrangedSubview:[self makeSectionLabel:MCLoc(@"触控与 CPU / JIT", @"Touch & CPU / JIT")]];
+- (void)buildBloodborneControlsPageInto:(UIStackView *)page {
+    /* Tab 1 操控与触感: virtual pad, capsule persistence, controller summary, haptics. */
     UISwitch *touch = [UISwitch new];
     self.bbTouchSwitch = touch;
     [touch addTarget:self action:@selector(onBBTouchChanged:) forControlEvents:UIControlEventValueChanged];
-    [page addArrangedSubview:[self rowLabeled:MCLoc(@"屏幕虚拟触控手柄", @"On-Screen Touch Controls") control:touch]];
+    UISwitch *showFps = [UISwitch new];
+    self.bbShowFpsSwitch = showFps;
+    showFps.accessibilityIdentifier = @"bb_hud_show_fps";
+    [showFps addTarget:self action:@selector(onBBShowFpsChanged:) forControlEvents:UIControlEventValueChanged];
+    [page addArrangedSubview:MCHudMakeSectionCard(MCLoc(@"屏幕与胶囊", @"Screen & Capsule"),
+        @[[self rowLabeled:MCLoc(@"屏幕虚拟手柄", @"On-Screen Virtual Pad") control:touch],
+          [self rowLabeled:MCLoc(@"顶部帧率胶囊常驻", @"Keep Top FPS Capsule") control:showFps]])];
 
-    UISegmentedControl *cpu = [[UISegmentedControl alloc] initWithItems:@[
-        MCLoc(@"⚡ 自动混合 JIT", @"⚡ Auto JIT"),
-        MCLoc(@"🔥 强制混合 JIT", @"🔥 Force JIT"),
-        MCLoc(@"🛡 纯静态", @"🛡 Pure Static"),
-    ]];
-    self.bbCpuSeg = cpu;
-    [cpu addTarget:self action:@selector(onBBCpuModeChanged:) forControlEvents:UIControlEventValueChanged];
-    [page addArrangedSubview:[self rowLabeled:MCLoc(@"下次启动 CPU / JIT 预设", @"Next-Boot CPU / JIT Preset") control:cpu]];
-    UILabel *cpuNote = [UILabel new];
-    cpuNote.text = MCLoc(@"实际模式需冷启动决定；切换会保存配置并询问是否立即热重启。",
-                          @"The active mode is fixed at boot; changing this saves the profile and asks before a hot restart.");
-    cpuNote.font = [UIFont systemFontOfSize:10.5];
-    cpuNote.textColor = [UIColor colorWithWhite:0.70 alpha:1.0];
-    cpuNote.numberOfLines = 0;
-    [page addArrangedSubview:cpuNote];
-
-    UIButton *restart = MCBBHudActionButton(MCLoc(@"保存并热重启", @"Save & Restart"), [UIColor colorWithRed:0.44 green:0.24 blue:0.12 alpha:1.0]);
-    [restart addTarget:self action:@selector(confirmBBRestart) forControlEvents:UIControlEventTouchUpInside];
-    [page addArrangedSubview:restart];
-
-    [page addArrangedSubview:[self makeSectionLabel:MCLoc(@"音频 / 震动 / 按键", @"Audio / Haptics / Buttons")]];
-    UISegmentedControl *audio = [[UISegmentedControl alloc] initWithItems:@[
-        MCLoc(@"立体声 2.0", @"Stereo 2.0"), MCLoc(@"原生 7.1 空间音频", @"Native 7.1 Spatial"),
-    ]];
-    self.bbAudioSeg = audio;
-    [audio addTarget:self action:@selector(onBBAudioChanged:) forControlEvents:UIControlEventValueChanged];
-    [page addArrangedSubview:[self rowLabeled:MCLoc(@"音频输出", @"Audio Output") control:audio]];
-
-    UISwitch *swap = [UISwitch new];
-    self.bbSwapOxSwitch = swap;
-    [swap addTarget:self action:@selector(onBBSwapOxChanged:) forControlEvents:UIControlEventValueChanged];
-    [page addArrangedSubview:[self rowLabeled:MCLoc(@"O / X 确认键互换", @"Swap O / X Confirm") control:swap]];
+    UILabel *padStatus = [UILabel new];
+    padStatus.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightRegular];
+    padStatus.textColor = [UIColor colorWithWhite:1.0 alpha:0.62];
+    padStatus.numberOfLines = 0;
+    padStatus.text = MCLoc(@"外接手柄：检测中…", @"External controller: detecting…");
+    self.bbPadStatusLabel = padStatus;
+    [page addArrangedSubview:MCHudMakeSectionCard(MCLoc(@"当前外接手柄", @"Connected Controller"), @[padStatus])];
 
     UISegmentedControl *hap = [[UISegmentedControl alloc] initWithItems:@[
-        MCLoc(@"触感自动", @"Auto"), MCLoc(@"仅原生", @"Native"),
-        MCLoc(@"音频加强", @"Audio"), MCLoc(@"关闭", @"Off"),
+        MCLoc(@"关", @"Off"), MCLoc(@"自动", @"Auto"), MCLoc(@"原生", @"Native"), MCLoc(@"音频", @"Audio"),
     ]];
     self.bbHapticsSeg = hap;
     [hap addTarget:self action:@selector(onBBHapticsChanged:) forControlEvents:UIControlEventValueChanged];
-    [page addArrangedSubview:[self rowLabeled:MCLoc(@"HD 震动模式", @"HD Haptics") control:hap]];
+
+    UILabel *hapNote = [UILabel new];
+    hapNote.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightRegular];
+    hapNote.textColor = [UIColor colorWithWhite:1.0 alpha:0.55];
+    hapNote.numberOfLines = 0;
+    hapNote.text = MCLoc(@"无马达手柄自动回退机身 Taptic Engine。", @"Controllers without motors fall back to the device Taptic Engine.");
+    self.bbHapticsNoteLabel = hapNote;
 
     UIStackView *hapTests = [[UIStackView alloc] initWithArrangedSubviews:@[
-        MCBBHudActionButton(MCLoc(@"测试左马达", @"Test Left"), [UIColor colorWithRed:0.20 green:0.32 blue:0.48 alpha:1.0]),
-        MCBBHudActionButton(MCLoc(@"测试右马达", @"Test Right"), [UIColor colorWithRed:0.20 green:0.32 blue:0.48 alpha:1.0]),
-        MCBBHudActionButton(MCLoc(@"测试双震", @"Test Both"), [UIColor colorWithRed:0.30 green:0.26 blue:0.48 alpha:1.0]),
+        MCBBHudActionButton(MCLoc(@"轻震", @"Light"), [UIColor colorWithRed:0.16 green:0.34 blue:0.50 alpha:1.0]),
+        MCBBHudActionButton(MCLoc(@"重震", @"Heavy"), [UIColor colorWithRed:0.22 green:0.30 blue:0.52 alpha:1.0]),
+        MCBBHudActionButton(MCLoc(@"音频脉冲", @"Audio Pulse"), [UIColor colorWithRed:0.30 green:0.24 blue:0.50 alpha:1.0]),
     ]];
     hapTests.axis = UILayoutConstraintAxisHorizontal;
     hapTests.spacing = 8;
     hapTests.distribution = UIStackViewDistributionFillEqually;
-    [(UIButton *)hapTests.arrangedSubviews[0] addTarget:[MCControllerHaptics shared]
-                                                  action:@selector(playLeftMotorTestPulse)
-                                        forControlEvents:UIControlEventTouchUpInside];
-    [(UIButton *)hapTests.arrangedSubviews[1] addTarget:[MCControllerHaptics shared]
-                                                  action:@selector(playRightMotorTestPulse)
-                                        forControlEvents:UIControlEventTouchUpInside];
-    [(UIButton *)hapTests.arrangedSubviews[2] addTarget:[MCControllerHaptics shared]
-                                                  action:@selector(playDualVisceralTestPulse)
-                                        forControlEvents:UIControlEventTouchUpInside];
-    [page addArrangedSubview:hapTests];
+    [(UIButton *)hapTests.arrangedSubviews[0] addTarget:self action:@selector(onBBHapticLight) forControlEvents:UIControlEventTouchUpInside];
+    [(UIButton *)hapTests.arrangedSubviews[1] addTarget:self action:@selector(onBBHapticHeavy) forControlEvents:UIControlEventTouchUpInside];
+    [(UIButton *)hapTests.arrangedSubviews[2] addTarget:self action:@selector(onBBHapticAudio) forControlEvents:UIControlEventTouchUpInside];
 
-    [page addArrangedSubview:[self makeSectionLabel:MCLoc(@"游戏信息与存档", @"Game Info & Saves")]];
+    [page addArrangedSubview:MCHudMakeSectionCard(MCLoc(@"震动", @"Haptics"), @[hap, hapNote, hapTests])];
+}
+
+- (void)buildBloodborneSystemPageInto:(UIStackView *)page {
+    /* Tab 2 系统与特效: live effect switches, LOD, CPU preset, restart, back to library. */
+    self.bbFxSwitches = [NSMutableArray array];
+    UISegmentedControl *lod = [[UISegmentedControl alloc] initWithItems:@[@"0", @"1", @"2", @"3"]];
+    self.bbLodSeg = lod;
+    [lod addTarget:self action:@selector(onBBLodChanged:) forControlEvents:UIControlEventValueChanged];
+
+    NSMutableArray<UIView *> *detailRows = [NSMutableArray array];
+    [detailRows addObject:[self rowLabeled:MCLoc(@"模型细节 LOD", @"Model Detail LOD") control:lod]];
+    NSArray<NSDictionary *> *fxRows = @[
+        @{@"bit": @(BB_MACHBOX_FX_DYNAMIC_SHADOWS), @"name": MCLoc(@"动态阴影", @"Dynamic Shadows")},
+        @{@"bit": @(BB_MACHBOX_FX_SSAO), @"name": MCLoc(@"SSAO", @"SSAO")},
+        @{@"bit": @(BB_MACHBOX_FX_DOF), @"name": MCLoc(@"景深", @"Depth of Field")},
+        @{@"bit": @(BB_MACHBOX_FX_BLOOM), @"name": MCLoc(@"泛光", @"Bloom")},
+        @{@"bit": @(BB_MACHBOX_FX_GAME_AA), @"name": MCLoc(@"游戏AA", @"Game AA")},
+        @{@"bit": @(BB_MACHBOX_FX_CA), @"name": MCLoc(@"色差", @"Chromatic Aberration")},
+        @{@"bit": @(BB_MACHBOX_FX_MOTION_BLUR), @"name": MCLoc(@"动态模糊", @"Motion Blur")},
+        @{@"bit": @(BB_MACHBOX_FX_FILM_GRAIN), @"name": MCLoc(@"胶片颗粒", @"Film Grain")},
+    ];
+    for (NSDictionary *fx in fxRows) {
+        UISwitch *sw = [UISwitch new];
+        sw.tag = [fx[@"bit"] integerValue];
+        sw.accessibilityIdentifier = [NSString stringWithFormat:@"bb_hud_fx_%ld", (long)sw.tag];
+        [sw addTarget:self action:@selector(onBBEffectToggled:) forControlEvents:UIControlEventValueChanged];
+        [self.bbFxSwitches addObject:sw];
+        [detailRows addObject:[self rowLabeled:fx[@"name"] control:sw]];
+    }
+    UISwitch *lowPhysics = [UISwitch new];
+    self.bbLowPhysicsSwitch = lowPhysics;
+    lowPhysics.accessibilityIdentifier = @"bb_hud_low_physics";
+    [lowPhysics addTarget:self action:@selector(onBBLowPhysicsChanged:) forControlEvents:UIControlEventValueChanged];
+    [detailRows addObject:[self rowLabeled:MCLoc(@"物理减负（重进生效）", @"Lower Physics (restart)") control:lowPhysics]];
+    [page addArrangedSubview:MCHudMakeSectionCard(MCLoc(@"画面细节与减负", @"Detail & Relief"), detailRows)];
+
+    UISegmentedControl *cpu = [[UISegmentedControl alloc] initWithItems:@[
+        MCLoc(@"自动混合 JIT", @"Auto Hybrid JIT"), MCLoc(@"纯静态", @"Pure Static"),
+    ]];
+    self.bbCpuSeg = cpu;
+    [cpu addTarget:self action:@selector(onBBCpuModeChanged:) forControlEvents:UIControlEventValueChanged];
+    UISwitch *fi = self.bbFiSwitch;
     UILabel *info = [UILabel new];
-    info.font = [UIFont monospacedSystemFontOfSize:11.5 weight:UIFontWeightSemibold];
-    info.textColor = [UIColor colorWithWhite:0.88 alpha:1.0];
+    info.font = [UIFont monospacedSystemFontOfSize:11.0 weight:UIFontWeightMedium];
+    info.textColor = [UIColor colorWithWhite:1.0 alpha:0.55];
     info.numberOfLines = 0;
     info.text = self.bbContext ? (BBMachBoxGameInfoLine(self.bbContext.dataDir ?: @"") ?: @"Bloodborne") : @"Bloodborne";
     self.bbGameInfoLabel = info;
-    [page addArrangedSubview:info];
-    UIButton *share = MCBBHudActionButton(MCLoc(@"备份并分享血源存档", @"Backup & Share Bloodborne Saves"), [UIColor colorWithRed:0.18 green:0.38 blue:0.52 alpha:1.0]);
+    UIButton *restart = MCBBHudActionButton(MCLoc(@"保存并热重启", @"Save & Restart"), [UIColor colorWithRed:0.20 green:0.32 blue:0.48 alpha:1.0]);
+    [restart addTarget:self action:@selector(confirmBBRestart) forControlEvents:UIControlEventTouchUpInside];
+    UIButton *share = MCBBHudActionButton(MCLoc(@"备份并分享血源存档", @"Backup & Share Saves"), [UIColor colorWithWhite:1.0 alpha:0.08]);
     self.bbShareButton = share;
     [share addTarget:self action:@selector(onBBShareSaves) forControlEvents:UIControlEventTouchUpInside];
-    [page addArrangedSubview:share];
+    [page addArrangedSubview:MCHudMakeSectionCard(MCLoc(@"引擎与会话", @"Engine & Session"),
+        @[[self rowLabeled:MCLoc(@"下次启动 CPU 策略", @"Next-Boot CPU Strategy") control:cpu], info, restart, share])];
+
+    UIButton *back = [UIButton buttonWithType:UIButtonTypeSystem];
+    back.backgroundColor = [UIColor colorWithRed:255.0 / 255.0 green:69.0 / 255.0 blue:58.0 / 255.0 alpha:0.18];
+    back.layer.cornerRadius = 12.0;
+    back.layer.cornerCurve = kCACornerCurveContinuous;
+    [back.heightAnchor constraintEqualToConstant:40.0].active = YES;
+    [back setTitle:MCLoc(@"返回游戏库", @"Back to Library") forState:UIControlStateNormal];
+    [back setTitleColor:[UIColor colorWithRed:1.0 green:0.41 blue:0.38 alpha:1.0] forState:UIControlStateNormal];
+    back.titleLabel.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightSemibold];
+    [back addTarget:self action:@selector(onBBBackToLibrary) forControlEvents:UIControlEventTouchUpInside];
+    [page addArrangedSubview:back];
+    (void)fi;
 }
 
 - (void)onBBFiChanged:(UISwitch *)sw {
@@ -2500,6 +2686,92 @@ static UIButton *MCBBHudActionButton(NSString *title, UIColor *bg) {
     self.bbActiveProfile = active;
     [self saveBBProfile];
     if (self.bbContext.setMetalFxFiFn) self.bbContext.setMetalFxFiFn(next.metalfx_fi);
+}
+
+- (void)onBBPresetChanged:(UISegmentedControl *)seg {
+    BBMachBoxProfile next = self.bbEditedProfile;
+    BBMachBoxProfile before = next;
+    BOOL lowPhysics = (next.effects_mask & BB_MACHBOX_FX_SKIP_INTRO) != 0; /* keep boot-only bit */
+    (void)lowPhysics;
+    switch (seg.selectedSegmentIndex) {
+        case 0: /* high FPS: only bloom/sharpen/skip intro, LOD 1 */
+            next.preset = BBProfilePresetLow1080;
+            next.effects_mask = BB_MACHBOX_FX_BLOOM | BB_MACHBOX_FX_SHARPEN | BB_MACHBOX_FX_SKIP_INTRO;
+            next.model_lod = 1;
+            break;
+        case 1: /* balanced: shadows + AA + bloom + sharpen */
+            next.preset = BBProfilePresetLow1080;
+            next.effects_mask = BB_MACHBOX_FX_DYNAMIC_SHADOWS | BB_MACHBOX_FX_SHARPEN |
+                                BB_MACHBOX_FX_GAME_AA | BB_MACHBOX_FX_BLOOM | BB_MACHBOX_FX_SKIP_INTRO;
+            next.model_lod = 0;
+            break;
+        default: /* high quality: 960x540 -> 1080p, full 892 mask */
+            next.preset = BBProfilePresetBal1080;
+            next.effects_mask = 892u;
+            next.model_lod = 0;
+            break;
+    }
+    BBMachBoxComputeDimensions(next.preset, next.aspect_mode, &next.render_width, &next.render_height,
+                               &next.output_width, &next.output_height);
+    BOOL needRestart = (before.preset != next.preset) ||
+                       (before.render_width != next.render_width) ||
+                       (before.render_height != next.render_height);
+    self.bbEditedProfile = next;
+    BBMachBoxProfile active = self.bbActiveProfile;
+    active.effects_mask = next.effects_mask;
+    active.model_lod = next.model_lod;
+    self.bbActiveProfile = active;
+    [self saveBBProfile];
+    [self pushBBLiveEffects];
+    [self reloadBloodborneControls];
+    if (needRestart) [self confirmBBRestart];
+}
+
+- (void)onBBResChanged:(UISegmentedControl *)seg {
+    static const BBProfilePreset presets[] = {BBProfilePresetCompat540, BBProfilePresetLow1080,
+                                              BBProfilePresetBal1080, BBProfilePresetRet1260};
+    NSInteger idx = MAX(0, MIN(3, seg.selectedSegmentIndex));
+    BBMachBoxProfile next = self.bbEditedProfile;
+    BBMachBoxProfile before = next;
+    next.preset = presets[idx];
+    BBMachBoxComputeDimensions(next.preset, next.aspect_mode, &next.render_width, &next.render_height,
+                               &next.output_width, &next.output_height);
+    self.bbEditedProfile = next;
+    [self saveBBProfile];
+    BOOL needRestart = (before.preset != next.preset) ||
+                       (before.render_width != next.render_width) ||
+                       (before.render_height != next.render_height);
+    [self reloadBloodborneControls];
+    if (needRestart) [self confirmBBRestart];
+}
+
+- (void)onBBShowFpsChanged:(UISwitch *)sw {
+    BBMachBoxProfile next = self.bbEditedProfile;
+    next.show_fps_bar = sw.isOn ? 1 : 0;
+    self.bbEditedProfile = next;
+    [self saveBBProfile];
+    [self scheduleTouchPillIdleFade];
+}
+
+- (void)onBBLowPhysicsChanged:(UISwitch *)sw {
+    BBMachBoxProfile next = self.bbEditedProfile;
+    next.low_physics = sw.isOn ? 1 : 0;
+    self.bbEditedProfile = next;
+    [self saveBBProfile];
+    [self showToast:MCLoc(@"物理减负已保存，重进 Bloodborne 后生效", @"Lower physics saved; restart Bloodborne to apply")
+           duration:1.8];
+}
+
+- (void)onBBHapticLight {
+    [[MCControllerHaptics shared] playLeftMotorTestPulse];
+}
+
+- (void)onBBHapticHeavy {
+    [[MCControllerHaptics shared] playDualVisceralTestPulse];
+}
+
+- (void)onBBHapticAudio {
+    [[MCControllerHaptics shared] submitAudioImpulseLow:0.85f high:0.65f];
 }
 
 - (void)onBBFpsChanged:(UISegmentedControl *)seg {
@@ -2549,7 +2821,7 @@ static UIButton *MCBBHudActionButton(NSString *title, UIColor *bg) {
 }
 
 - (void)onBBLodChanged:(UISegmentedControl *)seg {
-    static const int kLodVals[] = {-2, 0, 1, 2};
+    static const int kLodVals[] = {0, 1, 2, 3};
     NSInteger idx = MAX(0, MIN(3, seg.selectedSegmentIndex));
     BBMachBoxProfile next = self.bbEditedProfile;
     next.model_lod = kLodVals[idx];
@@ -2584,9 +2856,9 @@ static UIButton *MCBBHudActionButton(NSString *title, UIColor *bg) {
 
 - (void)onBBCpuModeChanged:(UISegmentedControl *)seg {
     BBMachBoxProfile next = self.bbEditedProfile;
-    if (seg.selectedSegmentIndex == 1) next.cpu_mode = BBProfileCpuModeForceJIT;
-    else if (seg.selectedSegmentIndex == 2) next.cpu_mode = BBProfileCpuModePureStatic;
-    else next.cpu_mode = BBProfileCpuModeAutoJIT;
+    /* The drawer exposes the two measured modes: Auto Hybrid JIT (index 0) and Pure Static
+       (index 1). The legacy three-way Force JIT value is still understood by the loader. */
+    next.cpu_mode = (seg.selectedSegmentIndex == 1) ? BBProfileCpuModePureStatic : BBProfileCpuModeAutoJIT;
     self.bbEditedProfile = next;
     [self saveBBProfile];
     [self confirmBBRestart];
@@ -2617,7 +2889,11 @@ static UIButton *MCBBHudActionButton(NSString *title, UIColor *bg) {
 }
 
 - (void)onBBHapticsChanged:(UISegmentedControl *)seg {
-    uint32_t mode = (uint32_t)MAX(0, MIN(3, seg.selectedSegmentIndex));
+    /* Segment order is 关 | 自动 | 原生 | 音频; the engine enum is Auto=0, Native=1, Audio=2, Off=3. */
+    NSInteger idx = MAX(0, MIN(3, seg.selectedSegmentIndex));
+    uint32_t mode = (idx == 0) ? (uint32_t)BBHapticsModeOff
+        : ((idx == 1) ? (uint32_t)BBHapticsModeAuto
+            : ((idx == 2) ? (uint32_t)BBHapticsModeNative : (uint32_t)BBHapticsModeAudio));
     BBMachBoxProfile next = self.bbEditedProfile;
     next.haptics_mode = mode;
     next.haptics_enabled = (mode != BBHapticsModeOff) ? 1 : 0;
@@ -2741,8 +3017,8 @@ static UIButton *MCBBHudActionButton(NSString *title, UIColor *bg) {
 - (UILabel *)makeSectionLabel:(NSString *)title {
     UILabel *l = [UILabel new];
     l.text = title;
-    l.font = [UIFont systemFontOfSize:12 weight:UIFontWeightBold];
-    l.textColor = [UIColor colorWithRed:0.45 green:0.86 blue:0.98 alpha:0.95];
+    l.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightMedium];
+    l.textColor = [UIColor colorWithRed:235.0 / 255.0 green:235.0 / 255.0 blue:245.0 / 255.0 alpha:0.55];
     return l;
 }
 
@@ -2753,10 +3029,16 @@ static UIButton *MCBBHudActionButton(NSString *title, UIColor *bg) {
     row.alignment = UIStackViewAlignmentCenter;
     UILabel *lbl = [UILabel new];
     lbl.text = title;
-    lbl.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightMedium];
-    lbl.textColor = [UIColor colorWithWhite:0.92 alpha:1.0];
+    lbl.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightRegular];
+    lbl.textColor = [UIColor colorWithRed:242.0 / 255.0 green:242.0 / 255.0 blue:247.0 / 255.0 alpha:1.0];
+    lbl.numberOfLines = 2;
     [lbl setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
     [row addArrangedSubview:lbl];
+    if ([ctrl isKindOfClass:UISwitch.class]) {
+        UISwitch *sw = (UISwitch *)ctrl;
+        sw.onTintColor = [UIColor colorWithRed:0.19 green:0.82 blue:0.35 alpha:1.0];
+        sw.transform = CGAffineTransformMakeScale(0.88, 0.88);
+    }
     [row addArrangedSubview:ctrl];
     return row;
 }
@@ -2832,7 +3114,6 @@ static UIButton *MCBBHudActionButton(NSString *title, UIColor *bg) {
     NSInteger count = (NSInteger)self.hudTabPages.count;
     if (count <= 0) return;
     NSInteger clamped = MAX(0, MIN(count - 1, tabIndex));
-    if ([self isBloodborneEngine] && clamped == 1 && count > 4) clamped = 4;
     self.activeHudTab = clamped;
     if (self.hudTabSeg.selectedSegmentIndex != clamped) {
         self.hudTabSeg.selectedSegmentIndex = clamped;
@@ -3548,29 +3829,19 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
     }
 
     MachBoxThermalLevel lvl = MCThermalGuard.shared.currentThermalLevel;
-    NSString *lvlStr = @"Nominal";
-    UIColor *bg = [UIColor colorWithRed:0.12 green:0.42 blue:0.22 alpha:1.0];
-    UIColor *dotColor = [UIColor colorWithRed:0.20 green:0.82 blue:0.45 alpha:1.0];
-    if (lvl == MB_THERMAL_FAIR) {
-        lvlStr = @"Fair";
-        bg = [UIColor colorWithRed:0.45 green:0.40 blue:0.10 alpha:1.0];
-        dotColor = [UIColor colorWithRed:0.95 green:0.78 blue:0.18 alpha:1.0];
-    } else if (lvl == MB_THERMAL_SERIOUS) {
-        lvlStr = @"Serious";
-        bg = [UIColor colorWithRed:0.65 green:0.32 blue:0.08 alpha:1.0];
-        dotColor = [UIColor colorWithRed:0.98 green:0.52 blue:0.14 alpha:1.0];
-    } else if (lvl >= MB_THERMAL_CRITICAL) {
-        lvlStr = @"Critical";
-        bg = [UIColor colorWithRed:0.62 green:0.12 blue:0.14 alpha:1.0];
-        dotColor = [UIColor colorWithRed:0.95 green:0.25 blue:0.25 alpha:1.0];
-    }
-    self.thermalBadge.text = lvlStr;
-    self.thermalBadge.backgroundColor = bg;
-    self.thermalBadge.textColor = UIColor.whiteColor;
-    self.thermalDotView.backgroundColor = dotColor;
+    NSString *lvlStr = @"OK";
+    if (lvl == MB_THERMAL_FAIR) lvlStr = @"Fair";
+    else if (lvl == MB_THERMAL_SERIOUS) lvlStr = @"Serious";
+    else if (lvl >= MB_THERMAL_CRITICAL) lvlStr = @"Critical";
+    [self updateThermalPillWithCelsius:([self isBloodborneEngine] && self.bbLastTemp > 0.1f) ? self.bbLastTemp : -1.0f];
 
-    NSString *fpsCompact = (fps > 0.5f) ? [NSString stringWithFormat:@"%.0f", fps] : @"--";
-    self.compactFpsLabel.text = [NSString stringWithFormat:@"%@ FPS", fpsCompact];
+    NSString *fpsCompact = (fps > 0.5f) ? [NSString stringWithFormat:@"%.1f", fps] : @"--";
+    NSString *compactMode = [self isBloodborneEngine] ? (self.bbCompactMode ?: @"JIT")
+        : ([self isX86Engine] ? @"x86" : @"ARM");
+    self.compactFpsLabel.text = [NSString stringWithFormat:@"%@ FPS · %@", fpsCompact, compactMode];
+    if (![self isBloodborneEngine]) {
+        self.hudTelemetryLabel.text = [NSString stringWithFormat:@"FPS %.1f  ·  %@", fps, compactMode];
+    }
     self.miniPerfBarLabel.text = [NSString stringWithFormat:
         @"%@ FPS · %.1fms · CPU %.0f%% · %.0f/%.0f MB · %@",
         fpsCompact, ms, cpuPct, usedMB, usedMB + availMB, lvlStr];
@@ -3614,7 +3885,21 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
     }
     _expanded = expanded;
     [[MCGamepadBus shared] setHudModalOpen:expanded];
+    if (expanded) {
+        // Slide in from the right edge over 0.22 s with a gentle spring.
+        CGFloat off = MAX(self.view.bounds.size.width * 0.5, 320.0);
+        self.panelView.transform = CGAffineTransformMakeTranslation(off, 0.0);
+    }
     [self refreshOverlayVisibilityState];
+    if (expanded) {
+        __weak typeof(self) weakSelf = self;
+        [UIView animateWithDuration:0.22 delay:0.0 usingSpringWithDamping:0.88 initialSpringVelocity:0.2
+                            options:UIViewAnimationOptionCurveEaseOut animations:^{
+            weakSelf.panelView.transform = CGAffineTransformIdentity;
+        } completion:nil];
+    } else {
+        self.panelView.transform = CGAffineTransformIdentity;
+    }
     [self scheduleTouchPillIdleFade];
     [self restartPerfTimer];
     if (expanded) {
@@ -4057,10 +4342,12 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
 }
 
 - (void)highlightFocusRow {
-    for (NSInteger i = 0; i < (NSInteger)self.focusableRows.count; i++) {
-        UIView *v = self.focusableRows[(NSUInteger)i];
-        v.layer.borderWidth = (self.expanded && i == self.focusRow) ? 2.0 : 0.0;
-        v.layer.borderColor = [UIColor colorWithRed:0.35 green:0.85 blue:1.0 alpha:0.95].CGColor;
+    /* The old 2pt cyan row outline was the "focus frame" left over from the 5-tab panel.
+       The redesigned drawer marks the active choice with the segment/switch state only;
+       gamepad navigation still moves focusRow, but it no longer paints any outline. */
+    for (UIView *v in self.focusableRows) {
+        v.layer.borderWidth = 0.0;
+        v.layer.borderColor = UIColor.clearColor.CGColor;
     }
 }
 
@@ -4390,7 +4677,7 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
         const char *tabEnv = getenv("MC_UNIFIED_HUD_UI_TEST_TAB");
         NSInteger wantTab = -1;
         if (tabEnv && tabEnv[0]) {
-            if (strcmp(tabEnv, "bb") == 0 && strongVC.hudTabPages.count > 4) wantTab = 4;
+            if (strcmp(tabEnv, "bb") == 0 && strongVC.hudTabPages.count >= 3) wantTab = 0;
             else if (tabEnv[0] >= '0' && tabEnv[0] <= '9') wantTab = atoi(tabEnv);
         }
         if (wantTab >= 0) {
@@ -4401,6 +4688,18 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
         }
         fprintf(stderr, "[MC_UNIFIED_HUD_UI_TEST] open delay=%.2fs close_after=%.2fs\n", openDelay, closeAfter);
         fflush(stderr);
+        /* Optional screenshot tour: after the drawer opens, step through the remaining
+           tabs so one game session can capture Tab 0 / Tab 1 / Tab 2 in place. */
+        const char *cycleEnv = getenv("MC_UNIFIED_HUD_UI_TEST_CYCLE");
+        if (cycleEnv && cycleEnv[0] == '1' && strongVC.hudTabPages.count >= 3) {
+            for (NSInteger step = 1; step <= 2; step++) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(step * 20.0 * NSEC_PER_SEC)),
+                               dispatch_get_main_queue(), ^{
+                    MCUnifiedHUDViewController *vct = weakVC;
+                    if (vct) [vct switchToTabIndex:step];
+                });
+            }
+        }
         if (closeAfter > 0.0) {
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(closeAfter * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 MCUnifiedHUDViewController *vc2 = weakVC;

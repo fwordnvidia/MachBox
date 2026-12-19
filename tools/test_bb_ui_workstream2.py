@@ -145,25 +145,31 @@ class BloodborneUIWorkstream2Tests(unittest.TestCase):
     def test_bloodborne_tab_controls(self) -> None:
         page = slice_between(self.unified, "- (void)buildBloodbornePageInto:", "- (void)onBBFiChanged:")
         for item in (
-            "MetalFX 60 帧生成", "帧率上限", "SDR（推荐）",
-            "Auto-HDR（FP16 高功耗）", "Model LOD（4 档）",
-            "色差", "动态模糊", "景深", "SSAO", "屏幕空间反射", "Bloom",
-            "游戏内抗锯齿", "胶片颗粒", "跳过开场动画", "动态阴影", "MetalFX 锐化",
-            "屏幕虚拟触控手柄", "下次启动 CPU / JIT 预设", "自动混合 JIT", "强制混合 JIT",
-            "纯静态", "返回游戏库", "继续游戏", "备份并分享血源存档", "保存并热重启",
+            "MetalFX 2× 智能插帧", "帧率上限", "SDR 推荐",
+            "Auto-HDR (FP16)", "模型细节 LOD",
+            "色差", "动态模糊", "景深", "SSAO", "泛光",
+            "游戏AA", "胶片颗粒", "动态阴影",
+            "屏幕虚拟手柄", "顶部帧率胶囊常驻", "下次启动 CPU 策略", "自动混合 JIT",
+            "纯静态", "返回游戏库", "备份并分享血源存档", "保存并热重启",
+            "高帧优先", "均衡", "高画质", "物理减负",
         ):
             self.assertIn(item, page)
         self.assertNotIn("64-bit", page)
-        self.assertIn("self.bbStatusLabel = status;", page)
         self.assertIn("BBMachBoxGameInfoLine", page)
         self.assertIn("@selector(onBBBackToLibrary)", page)
         self.assertIn("UIAlertController", self.unified)
         self.assertIn("BBMachBoxSaveProfile", self.unified)
         self.assertIn("BBMachBoxLoadProfile", self.unified)
-        # One realtime FPS/JIT/temp status, not a duplicate top+bottom CPU/JIT block.
+        # One realtime telemetry bar, not a duplicate top+bottom CPU/JIT block.
         self.assertNotIn("self.cpuStatusLabel", self.unified)
         self.assertNotIn("self.statsHeaderLabel", self.unified)
-        self.assertEqual(page.count("self.bbStatusLabel = status;"), 1)
+        # Strictly three dynamic BB tabs, with no disabled/fifth segment.
+        self.assertIn('@"画质与帧率", @"Graphics & FPS"', self.unified)
+        self.assertIn('@"操控与触感", @"Controls & Haptics"', self.unified)
+        self.assertIn('@"系统与特效", @"System & Effects"', self.unified)
+        self.assertNotIn("setEnabled:NO forSegmentAtIndex", self.unified)
+        tabs = slice_between(self.unified, "NSArray<NSString *> *tabTitles", "UISegmentedControl *tabSeg")
+        self.assertNotIn("血源", tabs)
 
     def test_film_grain_bit_10_profile_roundtrip(self) -> None:
         self.assertIn("#define BB_MACHBOX_FX_FILM_GRAIN         (1u << 10)", self.bridge_h)
@@ -195,8 +201,8 @@ class BloodborneUIWorkstream2Tests(unittest.TestCase):
 
     def test_hdr_has_fp16_label_and_no_64bit_wording(self) -> None:
         page = slice_between(self.unified, "- (void)buildBloodbornePageInto:", "- (void)onBBFiChanged:")
-        self.assertIn("SDR（推荐）", page)
-        self.assertIn("Auto-HDR（FP16 高功耗）", page)
+        self.assertIn("SDR 推荐", page)
+        self.assertIn("Auto-HDR (FP16)", page)
         self.assertNotIn("64-bit", page)
         self.assertNotIn("Auto-HDR 64-bit", self.unified)
         self.assertIn("BB_MACHBOX_HDR_PUMBO", self.unified)

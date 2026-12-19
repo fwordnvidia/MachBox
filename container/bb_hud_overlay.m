@@ -402,35 +402,31 @@ static uint32_t BBHapticsModeFromObject(id obj, BOOL fallbackEnabled) {
 void BBMachBoxLoadProfile(NSString *dataDir, BOOL highMemoryAvailable, BBMachBoxProfile *outProfile) {
     if (!outProfile) return;
     memset(outProfile, 0, sizeof(*outProfile));
-    /* Golden preset measured on iPhone Air (2026-12-19): 640x360 internal + MetalFX
-       Spatial to 1920x1080 keeps the 3D scene at ~23 FPS / ~321% CPU while the 960x540
-       preset is ~21 FPS / ~332% CPU. iPad Pro keeps the balanced 960x540 default because
-       it has ample GPU headroom. Existing profiles are untouched; this is only the
-       fresh-install default. */
-    BOOL isPhoneIdiom = (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone);
-    outProfile->preset = highMemoryAvailable
-        ? (isPhoneIdiom ? BBProfilePresetLow1080 : BBProfilePresetBal1080)
-        : BBProfilePresetCompat540;
+    /* Golden default locked by the Phase-2 device A/B (2026-12-19): "High FPS" preset
+       at 640x360 + MetalFX Spatial 1920x1080, model LOD 1, bloom/sharpen/skip-intro only,
+       and the non-asset corpse-physics reduction. Adaptive MetalFX FI measured only
+       ~25 FPS present (the thermal gate yields at <24 FPS input), so the factory default
+       keeps FI off; it remains one switch away in the drawer. Existing profiles are
+       untouched; this is only the fresh-install default. */
+    outProfile->preset = highMemoryAvailable ? BBProfilePresetLow1080 : BBProfilePresetCompat540;
     outProfile->cpu_mode = BBProfileCpuModeAutoJIT;
     outProfile->aspect_mode = BB_MACHBOX_ASPECT_16_9;
-    /* Shipped defaults for the v0.5.0 performance profile: drop the two safe,
-       purely cinematic effects (chromatic aberration + motion blur), keep the
-       scene-quality effects, and auto-skip the intro. Every switch stays live
-       in the Bloodborne tab. */
-    outProfile->effects_mask = BB_MACHBOX_FX_DOF |
-                               BB_MACHBOX_FX_SSAO | BB_MACHBOX_FX_DYNAMIC_SHADOWS | BB_MACHBOX_FX_SHARPEN |
-                               BB_MACHBOX_FX_GAME_AA | BB_MACHBOX_FX_BLOOM | BB_MACHBOX_FX_SKIP_INTRO;
+    /* High-FPS mask: keep bloom, sharpen and the intro skip; drop shadows, SSAO, DOF,
+       game AA and the cinematic effects. Every switch stays live in the drawer. */
+    outProfile->effects_mask = BB_MACHBOX_FX_SHARPEN | BB_MACHBOX_FX_BLOOM |
+                               BB_MACHBOX_FX_SKIP_INTRO;
     outProfile->touch_controls = 1;
     outProfile->hdr_mode = BB_MACHBOX_HDR_OFF;
     outProfile->audio_mode = BB_MACHBOX_AUDIO_SPATIAL_7_1;
     outProfile->haptics_mode = BBHapticsModeAuto;
     outProfile->haptics_enabled = 1;
     outProfile->swap_ox = 0;
-    outProfile->metalfx_fi = 1;
-    outProfile->model_lod = 0;
+    outProfile->metalfx_fi = 0;
+    outProfile->model_lod = 1;
     outProfile->fps_limit = 60;
     outProfile->show_debug_imgui_btn = 0;
     outProfile->show_fps_bar = 1;
+    outProfile->low_physics = 1;
 
     NSData *raw = dataDir.length ? [NSData dataWithContentsOfFile:BBProfilePath(dataDir)] : nil;
     NSDictionary *dict = raw ? [NSJSONSerialization JSONObjectWithData:raw options:0 error:nil] : nil;
@@ -505,6 +501,9 @@ void BBMachBoxLoadProfile(NSString *dataDir, BOOL highMemoryAvailable, BBMachBox
         if ([dict[@"show_fps_bar"] isKindOfClass:NSNumber.class]) {
             outProfile->show_fps_bar = [dict[@"show_fps_bar"] intValue] ? 1 : 0;
         }
+        if ([dict[@"low_physics"] isKindOfClass:NSNumber.class]) {
+            outProfile->low_physics = [dict[@"low_physics"] intValue] ? 1 : 0;
+        }
     }
     BBMachBoxComputeDimensions(outProfile->preset, outProfile->aspect_mode,
                                &outProfile->render_width, &outProfile->render_height,
@@ -551,6 +550,7 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
         @"fps_limit": @(profile->fps_limit),
         @"show_debug_imgui_btn": @(profile->show_debug_imgui_btn ? 1 : 0),
         @"show_fps_bar": @(profile->show_fps_bar ? 1 : 0),
+        @"low_physics": @(profile->low_physics ? 1 : 0),
     };
     NSData *json = [NSJSONSerialization dataWithJSONObject:dict options:NSJSONWritingPrettyPrinted error:nil];
     if (!json) return NO;

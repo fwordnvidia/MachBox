@@ -435,7 +435,7 @@ class TouchMouseTests(unittest.TestCase):
             "hitTest:(CGPoint)point withEvent:(UIEvent *)event",
             "machbox_hud_passthrough_should_intercept",
             "unifiedCapsuleView",
-            "⚙︎ HUD",
+            "gearshape.fill",
             "⌨️",
             "显示触点准星",
             "NSLineBreakByClipping",

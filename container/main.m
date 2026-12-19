@@ -3821,6 +3821,14 @@ static void MCPopulateBootTicketInMemory(MCGameEntry *g,
               "To keep Madeira VA and AppKit shim states cleanly isolated, exit now and reopen MachBox.%@"),
         title, modeStr, madeiraHint];
 
+    /* Unattended device automation: arm the ticket and exit immediately so the caller can
+       relaunch the icon itself (the alert is otherwise the only path to the exit action). */
+    const char *autoConfirm = getenv("MC_AUTO_CONFIRM_COLD_BOOT");
+    if (autoConfirm && autoConfirm[0] == '1') {
+        MCCloudTriggerActiveGamePushIfNeeded("coldBootArmedExit");
+        MCHardExitWithCleanFlush(NO, g.gameId, title, modeStr);
+        return;
+    }
     UIAlertController *ac = [UIAlertController alertControllerWithTitle:MCLoc(@"干净冷启动已就绪 (45s)", @"Clean Cold Boot Armed (45s)")
                                                                 message:msg
                                                          preferredStyle:UIAlertControllerStyleAlert];
@@ -7085,6 +7093,7 @@ int main(int argc, char *argv[]) {
             gBBLaunchConfig.output_height = gBBActiveProfile.output_height;
             gBBLaunchConfig.fps_limit = (uint32_t)(gBBActiveProfile.fps_limit > 0 ? gBBActiveProfile.fps_limit : 30);
             setenv("BB_METALFX_FI", gBBActiveProfile.metalfx_fi ? "1" : "0", 0);
+            setenv("BB_PATCH_LOW_PHYSICS", gBBActiveProfile.low_physics ? "1" : "0", 0);
             {
                 char lodStr[16];
                 snprintf(lodStr, sizeof(lodStr), "%d", (int)gBBActiveProfile.model_lod);

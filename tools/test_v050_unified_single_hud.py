@@ -80,27 +80,33 @@ class UnifiedSingleHudTests(unittest.TestCase):
         self.assertIn('getenv("MC_HUD_DEMO_KIND")', self.main)
         self.assertIn("MC_UNIFIED_HUD_UI_TEST", self.unified)
 
-    # ② One live CPU/JIT/FPS/temp summary and accurate SDR / Auto-HDR wording.
+    # ② One live telemetry line and the new right-side drawer labels.
     def test_single_live_status_and_hdr_wording(self) -> None:
         page = between(self.unified, "- (void)buildBloodbornePageInto:", "- (void)onBBFiChanged:")
-        self.assertEqual(page.count("self.bbStatusLabel = status;"), 1)
-        self.assertEqual(page.count("@\"bb_hud_live_status\""), 1)
-        self.assertIn("FPS -- · JIT -- · 温度 --°C", page)
+        # One live telemetry line for the whole drawer, created in viewDidLoad (not per-tab).
+        self.assertIn('telemetry.accessibilityIdentifier = @"bb_hud_live_status";', self.unified)
+        self.assertIn('FPS --  ·  ⚡ HYBRID JIT (--)  ·  --p→--p SDR', self.unified)
+        self.assertIn("self.hudTelemetryLabel = telemetry;", self.unified)
+        self.assertIn("self.bbStatusLabel = telemetry;", self.unified)
+        self.assertEqual(self.unified.count('@"bb_hud_live_status"'), 1)
         # The old duplicated CPU/JIT status section heading is gone.
         self.assertNotIn("CPU / JIT 状态", self.unified)
         self.assertNotIn("CPU/JIT 状态", self.unified)
         # Accurate HDR labels; no misleading 64-bit wording.
-        self.assertIn("SDR（推荐）", page)
-        self.assertIn("Auto-HDR（FP16 高功耗）", page)
+        self.assertIn("SDR 推荐", page)
+        self.assertIn("Auto-HDR (FP16)", page)
         self.assertNotIn("Auto-HDR 64-bit", self.unified)
         self.assertNotIn("64-bit", page)
         # All BB controls are wired to the shared profile + engine callbacks.
-        for item in ("MetalFX 60 帧生成", "帧率上限", "Model LOD（4 档）", "胶片颗粒",
-                     "下次启动 CPU / JIT 预设", "返回游戏库", "继续游戏", "保存并热重启"):
+        for item in ("MetalFX 2× 智能插帧", "帧率上限", "模型细节 LOD", "胶片颗粒",
+                     "下次启动 CPU 策略", "返回游戏库", "保存并热重启", "物理减负",
+                     "屏幕虚拟手柄", "顶部帧率胶囊常驻", "轻震", "重震", "音频脉冲"):
             self.assertIn(item, page)
         self.assertIn("BBMachBoxSaveProfile", self.unified)
         self.assertIn("BBMachBoxLoadProfile", self.unified)
         self.assertIn("machbox_bb_profile.json", self.bb_data)
+        # The screen behind the drawer stays live: no full-screen dark scrim.
+        self.assertIn("backdrop.backgroundColor = UIColor.clearColor;", self.unified)
 
     # ③ Host virtual pad: PS4 layout, TP-L/TP-R high bits, forced neutral release.
     def test_host_ps4_pad_touchpad_bits_and_neutral_release(self) -> None:

@@ -78,7 +78,7 @@ class LiveFixTests(unittest.TestCase):
         self.assertIn("MCMadeiraAppIdFromManifestDir(parentDir)", self.plugin)
 
     def test_hud_reports_runtime_jit_mode_and_auto_confirm_hook(self) -> None:
-        self.assertIn("⚡ HYBRID JIT (%u 块)", self.unified)
+        self.assertIn("⚡ HYBRID JIT (%u)", self.unified)
         self.assertIn("🛡 PURE STATIC", self.unified)
         self.assertIn("jitActive", self.unified)
         # The old status suffix echoed the saved next-boot preset and could say
