@@ -33,7 +33,7 @@ typedef struct {
     int32_t swap_ox;               /* 0 or 1 */
     int32_t metalfx_fi;            /* 0 or 1 (MetalFX 30->60 Frame Interpolation) */
     int32_t model_lod;             /* -2 (Ultra) .. 2 (Low), 0 default */
-    int32_t fps_limit;             /* 30 (default), 60, or 1000 (unlimited -> 0) */
+    int32_t fps_limit;             /* 24, 30, 60, or 1000 (unlimited -> 0) */
     uint32_t haptics_mode;         /* BBHapticsMode: 0=Auto, 1=Native, 2=Audio, 3=Off */
     int32_t show_debug_imgui_btn;  /* 0 default (hidden), 1 shown */
     int32_t show_fps_bar;          /* 0 hidden, 1 MachBox top FPS/status bar (default) */

@@ -11,6 +11,7 @@
 #import <pthread.h>
 #import <stdatomic.h>
 #import <time.h>
+#import <stdlib.h>
 
 NSNotificationName const MCControllerHapticsDidChangeNotification = @"MCControllerHapticsDidChangeNotification";
 
@@ -51,7 +52,18 @@ static inline void mc_atomic_max_u64(_Atomic uint64_t *slot, uint64_t val) {
     }
 }
 
+static int mc_haptics_perf_enabled(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *a = getenv("BB_AUDIO_STATS");
+        const char *b = getenv("MC_HAPTICS_PERF");
+        enabled = ((a && a[0] == '1') || (b && b[0] == '1')) ? 1 : 0;
+    }
+    return enabled;
+}
+
 static void mc_maybe_log_haptics_perf(uint64_t nowMs) {
+    if (!mc_haptics_perf_enabled()) return;
     uint64_t last = atomic_load_explicit(&g_hp_last_perf_log_ms, memory_order_relaxed);
     if (last == 0) {
         atomic_compare_exchange_strong_explicit(&g_hp_last_perf_log_ms, &last, nowMs, memory_order_relaxed, memory_order_relaxed);
@@ -1303,28 +1315,44 @@ void machbox_haptics_submit_audio_impulse(float low, float high) {
 
 void machbox_haptics_submit_audio_pcm_f32(const float *pcm, int frames, int channels, int sample_rate) {
     (void)sample_rate;
-    uint64_t t0 = mc_now_ns();
+    /* Off/Native mode (or background) must cost zero: do not even take timestamps or touch
+       the diagnostic counters. The core keeps the same guard for direct callers. */
+    if (!atomic_load_explicit(&g_hc_lf_audio.audio_enabled, memory_order_relaxed) ||
+        atomic_load_explicit(&g_hc_lf_audio.in_background, memory_order_relaxed)) {
+        return;
+    }
+    const int perf = mc_haptics_perf_enabled();
+    uint64_t t0 = perf ? mc_now_ns() : 0;
     if (mc_haptics_lf_submit_pcm_f32(&g_hc_lf_audio, pcm, frames, channels, mc_now_ms())) {
         mc_haptics_wake_worker();
     }
-    uint64_t dt = mc_now_ns() - t0;
-    atomic_fetch_add_explicit(&g_hp_pcm_calls, 1, memory_order_relaxed);
-    atomic_fetch_add_explicit(&g_hp_pcm_dwell_ns, dt, memory_order_relaxed);
-    mc_atomic_max_u64(&g_hp_pcm_dwell_max_ns, dt);
-    mc_maybe_log_haptics_perf(mc_now_ms());
+    if (perf) {
+        uint64_t dt = mc_now_ns() - t0;
+        atomic_fetch_add_explicit(&g_hp_pcm_calls, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_hp_pcm_dwell_ns, dt, memory_order_relaxed);
+        mc_atomic_max_u64(&g_hp_pcm_dwell_max_ns, dt);
+    }
+    if (perf) mc_maybe_log_haptics_perf(mc_now_ms());
 }
 
 void machbox_haptics_submit_audio_pcm_s16(const int16_t *pcm, int frames, int channels, int sample_rate) {
     (void)sample_rate;
-    uint64_t t0 = mc_now_ns();
+    if (!atomic_load_explicit(&g_hc_lf_audio.audio_enabled, memory_order_relaxed) ||
+        atomic_load_explicit(&g_hc_lf_audio.in_background, memory_order_relaxed)) {
+        return;
+    }
+    const int perf = mc_haptics_perf_enabled();
+    uint64_t t0 = perf ? mc_now_ns() : 0;
     if (mc_haptics_lf_submit_pcm_s16(&g_hc_lf_audio, pcm, frames, channels, mc_now_ms())) {
         mc_haptics_wake_worker();
     }
-    uint64_t dt = mc_now_ns() - t0;
-    atomic_fetch_add_explicit(&g_hp_pcm_calls, 1, memory_order_relaxed);
-    atomic_fetch_add_explicit(&g_hp_pcm_dwell_ns, dt, memory_order_relaxed);
-    mc_atomic_max_u64(&g_hp_pcm_dwell_max_ns, dt);
-    mc_maybe_log_haptics_perf(mc_now_ms());
+    if (perf) {
+        uint64_t dt = mc_now_ns() - t0;
+        atomic_fetch_add_explicit(&g_hp_pcm_calls, 1, memory_order_relaxed);
+        atomic_fetch_add_explicit(&g_hp_pcm_dwell_ns, dt, memory_order_relaxed);
+        mc_atomic_max_u64(&g_hp_pcm_dwell_max_ns, dt);
+    }
+    if (perf) mc_maybe_log_haptics_perf(mc_now_ms());
 }
 
 bool machbox_haptics_has_external(void) {

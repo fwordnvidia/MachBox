@@ -145,6 +145,37 @@ class PerfTuningTests(unittest.TestCase):
         self.assertNotIn("BB_MACHBOX_FX_DOF", mask)
         self.assertNotIn("BB_MACHBOX_FX_GAME_AA", mask)
 
+    def test_24fps_promotion_bin_is_live_on_the_uncap_pacer(self) -> None:
+        self.assertIn('initWithItems:@[@"24", @"30", @"60", MCLoc(@"无限制", @"Unlimited")]', self.hud)
+        self.assertIn("static const int caps[] = {24, 30, 60, 1000};", self.hud)
+        self.assertIn("constexpr float Frame24 = 1.0f / 24.0f;", self.rate)
+        self.assertIn("std::clamp(mode, 24, MaxRate)", self.rate)
+        self.assertIn("const int rate = fps > 0 ? std::clamp(fps, 24, MaxRate) : MaxRate;", self.rate)
+        bb = read(ROOT / "container" / "bb_hud_overlay.m")
+        self.assertIn("else if (fl >= 29) outProfile->fps_limit = 30;", bb)
+        self.assertIn('if (p.fps_limit >= 1000) self.bbFpsSeg.selectedSegmentIndex = 3;', self.hud)
+
+    def test_gpu_signal_wait_is_event_driven_not_a_5ms_poll(self) -> None:
+        raster = read(RUNTIME / "gpu/shadps4/video_core/renderer_vulkan/vk_rasterizer.cpp")
+        self.assertIn("device.WaitFor(tick, 100'000'000)", raster)
+        layer = read(RUNTIME / "gpu/shadps4/video_core/renderer_metal/mtl_vk_layer.mm")
+        self.assertIn("waitUntilSignaledValue:value timeoutMS:ms", layer)
+
+    def test_idle_host_and_diagnostic_overhead_is_gated(self) -> None:
+        bus = read(ROOT / "container" / "gamepad_bus.m")
+        self.assertIn("[self applyPollIntervalMs:(anyPhys || vConn || ns2On) ? 8 : 100];", bus)
+        hap = read(ROOT / "container" / "controller_haptics.m")
+        self.assertIn("static int mc_haptics_perf_enabled(void)", hap)
+        self.assertIn("if (!mc_haptics_perf_enabled()) return;", hap)
+        self.assertIn("MC_BB_FPS_TEST", self.hud)
+        self.assertIn("static const int caps[] = {24, 30, 60, 1000};", self.hud)
+        self.assertIn("NSTimeInterval interval = self.expanded ? 0.25 : 1.0;", self.hud)
+        self.assertIn("if (self.expanded) {\n        MCSampleProcessCpuAndMem", self.hud)
+        layer = read(RUNTIME / "gpu/shadps4/video_core/renderer_metal/mtl_vk_layer.mm")
+        self.assertIn("bool FrameStats()", layer)
+        self.assertIn("if (frame_enabled && FrameStats())", layer)
+        self.assertIn('static const bool on = std::getenv("BB_FRAME_STATS") != nullptr;', layer)
+
     def test_perf_breakdown_and_thread_profile_are_reported(self) -> None:
         for token in ("Perf breakdown: sim_p50_ms", "gpu_encode_cpu_ms",
                       "next_drawable_wait_ms", "main_sleep_ms"):

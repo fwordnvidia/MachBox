@@ -285,6 +285,9 @@ static void mc_emit_kbm_mouse(uint32_t kind, int32_t x, int32_t y, void *ctx) {
 }
 @property (nonatomic, strong) NSMutableArray<GCController *> *slots;
 @property (nonatomic, strong, nullable) dispatch_source_t pollTimer;
+/* bb: 125 Hz only while a physical/virtual/BLE pad can produce input; 10 Hz otherwise so an
+ * idle Bloodborne session does not wake a GCD worker 125 times a second just to find no pad. */
+@property (nonatomic, assign) uint64_t pollIntervalMs;
 @property (nonatomic, assign, nullable) void *madeiraHandle;
 @property (nonatomic, assign, nullable) mc_madeira_set_pad_fn_t fnSetPad;
 @property (nonatomic, assign, nullable) mc_madeira_enable_pad_fn_t fnEnablePad;
@@ -665,6 +668,7 @@ static void mc_gamepad_bus_madeira_rumble_cb(int32_t slot, uint16_t left, uint16
 
     dispatch_queue_t q = dispatch_get_global_queue(QOS_CLASS_USER_INTERACTIVE, 0);
     dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, q);
+    self.pollIntervalMs = 8;
     dispatch_source_set_timer(timer, DISPATCH_TIME_NOW, 8ULL * NSEC_PER_MSEC, 1ULL * NSEC_PER_MSEC);
     __weak typeof(self) weakSelf = self;
     dispatch_source_set_event_handler(timer, ^{
@@ -734,10 +738,21 @@ static void mc_gamepad_bus_madeira_rumble_cb(int32_t slot, uint16_t left, uint16
     }
 }
 
+- (void)applyPollIntervalMs:(uint64_t)ms {
+    if (ms == 0) ms = 8;
+    if (self.pollIntervalMs == ms) return;
+    self.pollIntervalMs = ms;
+    if (self.pollTimer) {
+        dispatch_source_set_timer(self.pollTimer, DISPATCH_TIME_NOW,
+                                  ms * NSEC_PER_MSEC, 1ULL * NSEC_PER_MSEC);
+    }
+}
+
 - (void)publishTick {
     if (self.bbBridgeActive && self.bbPadHandler) {
         bool ctrlOn = [self isControlEnabled] ? true : false;
         if (!ctrlOn || atomic_load(&_hudModalOpen)) {
+            [self applyPollIntervalMs:100];
             [self publishButtons:0 connected:NO];
             self.bbPadHandler(NULL, ctrlOn ? YES : NO);
             return;
@@ -751,6 +766,7 @@ static void mc_gamepad_bus_madeira_rumble_cb(int32_t slot, uint16_t left, uint16
         MachBoxGamepadState p0;
         memset(&p0, 0, sizeof(p0));
         BOOL anyPhys = NO;
+        const BOOL ns2On = (self.ns2Poll && [self ns2Enabled]);
         if (pads.count > 0) {
             [self sampleGCController:pads[0] into:&p0];
             if (p0.connected) anyPhys = YES;
@@ -773,7 +789,7 @@ static void mc_gamepad_bus_madeira_rumble_cb(int32_t slot, uint16_t left, uint16
                 fflush(stderr);
             }
         }
-        if (self.ns2Poll && [self ns2Enabled]) {
+        if (ns2On) {
             MachBoxGamepadState ns2St;
             if (self.ns2Poll(0, &ns2St) && ns2St.connected) {
                 MachBoxGamepadState merged;
@@ -791,6 +807,7 @@ static void mc_gamepad_bus_madeira_rumble_cb(int32_t slot, uint16_t left, uint16
             machbox_gamepad_merge_states(&p0, &vSt, &merged);
             p0 = merged;
         }
+        [self applyPollIntervalMs:(anyPhys || vConn || ns2On) ? 8 : 100];
         if (anyPhys || vConn) {
             [self publishButtons:p0.buttons connected:YES];
             self.bbPadHandler(&p0, anyPhys);

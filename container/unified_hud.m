@@ -2392,7 +2392,12 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     if (!self.bbContext || !self.bbProfileLoaded) return;
     BBMachBoxProfile p = self.bbEditedProfile;
     if (self.bbFiSwitch) self.bbFiSwitch.on = (p.metalfx_fi != 0);
-    if (self.bbFpsSeg) self.bbFpsSeg.selectedSegmentIndex = (p.fps_limit >= 1000) ? 2 : ((p.fps_limit >= 50) ? 1 : 0);
+    if (self.bbFpsSeg) {
+        if (p.fps_limit >= 1000) self.bbFpsSeg.selectedSegmentIndex = 3;
+        else if (p.fps_limit >= 50) self.bbFpsSeg.selectedSegmentIndex = 2;
+        else if (p.fps_limit >= 29) self.bbFpsSeg.selectedSegmentIndex = 1;
+        else self.bbFpsSeg.selectedSegmentIndex = 0;
+    }
     if (self.bbHdrSeg) self.bbHdrSeg.selectedSegmentIndex = (p.hdr_mode == BB_MACHBOX_HDR_OFF) ? 0 : 1;
     static const int kLodVals[] = {0, 1, 2, 3};
     NSInteger lodIdx = 1;
@@ -2624,7 +2629,9 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     [page addArrangedSubview:MCHudMakeSectionCard(MCLoc(@"超分档位（重进生效）", @"Upscale Tier (restart to apply)"),
                                                   @[res])];
 
-    UISegmentedControl *fps = [[UISegmentedControl alloc] initWithItems:@[@"30", @"60", MCLoc(@"无限制", @"Unlimited")]];
+    /* ProMotion-friendly integer divisors: 24 (120/5), 30, 60 and unlimited. All run on the
+       engine's uncap + Fake Flip pacer; the cap only sets the pacer's earliest-frame target. */
+    UISegmentedControl *fps = [[UISegmentedControl alloc] initWithItems:@[@"24", @"30", @"60", MCLoc(@"无限制", @"Unlimited")]];
     self.bbFpsSeg = fps;
     [fps addTarget:self action:@selector(onBBFpsChanged:) forControlEvents:UIControlEventValueChanged];
     UISwitch *fi = [UISwitch new];
@@ -2864,7 +2871,9 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
 }
 
 - (void)onBBFpsChanged:(UISegmentedControl *)seg {
-    int lim = (seg.selectedSegmentIndex == 1) ? 60 : ((seg.selectedSegmentIndex == 2) ? 1000 : 30);
+    static const int caps[] = {24, 30, 60, 1000};
+    NSInteger idx = MAX(0, MIN(3, seg.selectedSegmentIndex));
+    int lim = caps[idx];
     BBMachBoxProfile next = self.bbEditedProfile;
     next.fps_limit = lim;
     self.bbEditedProfile = next;
@@ -3135,7 +3144,9 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
 - (void)restartPerfTimer {
     [self.perfTimer invalidate];
     self.perfTimer = nil;
-    NSTimeInterval interval = self.expanded ? 0.5 : 1.0;
+    /* Collapsed capsule needs only FPS/temperature once a second; the expanded drawer
+       refreshes its CPU/memory/thread metrics at 4 Hz. */
+    NSTimeInterval interval = self.expanded ? 0.25 : 1.0;
     __weak typeof(self) weakSelf = self;
     self.perfTimer = [NSTimer scheduledTimerWithTimeInterval:interval repeats:YES block:^(__unused NSTimer *t) {
         [weakSelf refreshLiveMetrics];
@@ -3830,7 +3841,12 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
     int hdrMode = 0, rcasMode = 1, fgMode = 0;
     char pipe[192] = "";
     double cpuPct = 0.0, usedMB = 0.0, availMB = 0.0;
-    MCSampleProcessCpuAndMem(&threads, &cpuPct, &usedMB, &availMB);
+    /* The v0.5.0 single-box HUD has no collapsed perf labels: the capsule shows FPS/mode only.
+       Walking task_threads + THREAD_BASIC_INFO for every thread once a second while collapsed
+       was pure background sampling. Sample CPU/threads/memory only while the drawer is open. */
+    if (self.expanded) {
+        MCSampleProcessCpuAndMem(&threads, &cpuPct, &usedMB, &availMB);
+    }
 
     if ([self isBloodborneEngine]) {
         [self refreshVirtualPadIndicators:(self.x86VirtualPadView != nil && !self.x86VirtualPadView.hidden)];
@@ -4536,6 +4552,7 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
 - (void)scheduleUITestForVC:(MCUnifiedHUDViewController *)vc;
 - (void)scheduleAutoConfirmForVC:(MCUnifiedHUDViewController *)vc;
 - (void)scheduleFIToggleTestForVC:(MCUnifiedHUDViewController *)vc;
+- (void)scheduleFpsTestForVC:(MCUnifiedHUDViewController *)vc;
 @end
 
 @implementation MCUnifiedHUDController
@@ -4703,7 +4720,9 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
 - (void)startComboMonitor {
     [self.comboPollTimer invalidate];
     __weak typeof(self) weakSelf = self;
-    self.comboPollTimer = [NSTimer scheduledTimerWithTimeInterval:0.05 repeats:YES block:^(__unused NSTimer *t) {
+    /* The HUD hotkey hold is 0.35 s; 10 Hz polling is enough for the combo and menu edges and
+       halves the idle GCController.controllers scan while the game is running. */
+    self.comboPollTimer = [NSTimer scheduledTimerWithTimeInterval:0.10 repeats:YES block:^(__unused NSTimer *t) {
         [weakSelf pollGamepadMenuAndComboTick];
     }];
 }
@@ -4763,6 +4782,29 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
             fflush(stderr);
         });
     }
+}
+
+/* Test-only cold-start FPS bin: MC_BB_FPS_TEST="12:24" drives the real HUD FPS segment
+ * callback -> saveBBProfile -> pushBBLiveEffects -> engine SetLimit. */
+- (void)scheduleFpsTestForVC:(MCUnifiedHUDViewController *)vc {
+    const char *env = getenv("MC_BB_FPS_TEST");
+    if (!env || !env[0]) return;
+    NSArray<NSString *> *parts = [@(env) componentsSeparatedByString:@":"];
+    if (parts.count != 2) return;
+    double delay = parts[0].doubleValue;
+    int fps = parts[1].intValue;
+    if (delay < 0.0 || delay >= 3600.0) return;
+    NSInteger idx = fps <= 24 ? 0 : (fps <= 30 ? 1 : (fps <= 60 ? 2 : 3));
+    __weak typeof(vc) weakVC = vc;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delay * NSEC_PER_SEC)),
+                   dispatch_get_main_queue(), ^{
+        MCUnifiedHUDViewController *v = weakVC;
+        if (!v || !v.bbFpsSeg) return;
+        v.bbFpsSeg.selectedSegmentIndex = idx;
+        [v onBBFpsChanged:v.bbFpsSeg];
+        fprintf(stderr, "[MC_BB_FPS_TEST] t=%.1fs fps=%d index=%ld\n", delay, fps, (long)idx);
+        fflush(stderr);
+    });
 }
 
 - (void)scheduleSelfTestForVC:(MCUnifiedHUDViewController *)vc {
@@ -5005,6 +5047,7 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
         [self scheduleUITestForVC:vc];
         [self scheduleAutoConfirmForVC:vc];
         [self scheduleFIToggleTestForVC:vc];
+        [self scheduleFpsTestForVC:vc];
     };
     if ([NSThread isMainThread]) {
         attachBlock();

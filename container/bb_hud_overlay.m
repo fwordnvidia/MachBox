@@ -493,7 +493,10 @@ void BBMachBoxLoadProfile(NSString *dataDir, BOOL highMemoryAvailable, BBMachBox
         }
         if ([dict[@"fps_limit"] isKindOfClass:NSNumber.class]) {
             int fl = [dict[@"fps_limit"] intValue];
-            outProfile->fps_limit = (fl >= 1000 || fl == 0) ? 1000 : ((fl >= 50) ? 60 : 30);
+            if (fl >= 1000 || fl == 0) outProfile->fps_limit = 1000;
+            else if (fl >= 50) outProfile->fps_limit = 60;
+            else if (fl >= 29) outProfile->fps_limit = 30;
+            else outProfile->fps_limit = 24;
         }
         if ([dict[@"show_debug_imgui_btn"] isKindOfClass:NSNumber.class]) {
             outProfile->show_debug_imgui_btn = [dict[@"show_debug_imgui_btn"] intValue] ? 1 : 0;
