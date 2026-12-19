@@ -1457,7 +1457,12 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     UILabel *titleLbl = [UILabel new];
     titleLbl.font = [UIFont systemFontOfSize:15.0 weight:UIFontWeightSemibold];
     titleLbl.textColor = UIColor.whiteColor;
-    titleLbl.text = (self.gameTitle.length ? self.gameTitle : @"MachBox");
+    NSString *rawTitle = (self.gameTitle.length ? self.gameTitle : @"MachBox");
+    NSRange shortSep = [rawTitle rangeOfString:@":"];
+    NSString *displayTitle = (shortSep.location != NSNotFound && shortSep.location > 0)
+        ? [rawTitle substringToIndex:shortSep.location]
+        : rawTitle;
+    titleLbl.text = displayTitle;
     titleLbl.adjustsFontSizeToFitWidth = YES;
     titleLbl.minimumScaleFactor = 0.80;
     titleLbl.lineBreakMode = NSLineBreakByTruncatingTail;

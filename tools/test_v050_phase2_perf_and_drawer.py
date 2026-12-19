@@ -147,7 +147,9 @@ class Phase2DrawerContractTests(unittest.TestCase):
     def test_header_telemetry_and_three_dynamic_tabs(self) -> None:
         h = self.hud
         hdr = between(h, "// Compact header: clean game name", "// The one and only live telemetry line")
-        self.assertIn("titleLbl.text = (self.gameTitle.length ? self.gameTitle : @\"MachBox\");", hdr)
+        self.assertIn("NSString *rawTitle = (self.gameTitle.length ? self.gameTitle : @\"MachBox\");", hdr)
+        self.assertIn("NSRange shortSep = [rawTitle rangeOfString:@\":\"];", hdr)
+        self.assertIn("titleLbl.text = displayTitle;", hdr)
         self.assertIn('@"xmark"', hdr)
         self.assertIn("hdrRow.heightAnchor constraintEqualToConstant:44.0", hdr)
         self.assertIn("tempPill.layer.cornerRadius = 12.0", hdr)
