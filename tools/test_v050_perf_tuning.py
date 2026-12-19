@@ -145,6 +145,10 @@ class PerfTuningTests(unittest.TestCase):
         self.assertNotIn("BB_MACHBOX_FX_DOF", mask)
         self.assertNotIn("BB_MACHBOX_FX_GAME_AA", mask)
 
+    def test_ios_draw_preparation_defaults_to_one_worker(self) -> None:
+        bridge = read(RUNTIME / "ios/machbox_bridge/bb_machbox_bridge.m")
+        self.assertIn('setenv("BB_PREP_WORKERS", "1", 0);', bridge)
+
     def test_24fps_promotion_bin_is_live_on_the_uncap_pacer(self) -> None:
         self.assertIn('initWithItems:@[@"24", @"30", @"60", MCLoc(@"无限制", @"Unlimited")]', self.hud)
         self.assertIn("static const int caps[] = {24, 30, 60, 1000};", self.hud)
