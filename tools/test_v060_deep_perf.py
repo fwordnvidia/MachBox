@@ -1,16 +1,17 @@
 #!/usr/bin/env python3
-"""MachBox v0.6.0 phase-1 contract tests: atomic librecomp swap, silent bbcpu stats, Core.Res QoS
-tier, lock-free host-copy fast path.  Source checks on the sibling BB repos are skipped when the
-checkouts are not present (CI / public clones)."""
+"""MachBox v0.6.0 contract tests: atomic librecomp swap, silent bbcpu stats, Core.Res QoS tier,
+built-in direct RcFn HLE hooks (zlib -lz, memcpy, DL::SpinLock, Havok math), bbcpu fast rc_cond
+& indirect-call inline cache, bbrecomp v2 mnemonics, 32-bit MetalFX scene path (BB_SCENE_32BIT),
+and widened host-copy table. Source checks on sibling BB repos skip cleanly when absent."""
 from __future__ import annotations
 
-import re
 import unittest
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
 BB = Path("/Volumes/2tb（游戏）/kurosaki/Developer/_research/bloodborne-native")
 RUNTIME = BB / "bloodborne-runtime"
+RECOMP = BB / "bloodborne-recomp"
 
 
 def read(p: Path) -> str:
@@ -22,15 +23,13 @@ class HostContract(unittest.TestCase):
         self.assertTrue(read(ROOT / "VERSION").strip().startswith("0.6.0"))
 
     def test_atomic_install_is_name_agnostic(self) -> None:
-        """Any lib*.machbox-new (libBloodborneEngine and the 311 MiB librecomp) is renamed to a
-        new inode before dlopen, with a log line per file."""
         main = read(ROOT / "container" / "main.m")
         body = main[main.index("static void MCMainAtomicInstallRunners"):]
         body = body[: body.index("MCRedactDyldPaths")]
         self.assertIn('".machbox-new"', body)
         self.assertIn("rename(src, dst)", body)
         self.assertIn("atomic runner install %s", body)
-        self.assertNotIn("libBloodborneEngine", body, "installer must not special-case one dylib")
+        self.assertNotIn("libBloodborneEngine", body)
 
     def test_presign_handles_large_dylib_streaming(self) -> None:
         sh = read(ROOT / "tools" / "presign_bb_runner.sh")
@@ -44,12 +43,10 @@ class RuntimeContract(unittest.TestCase):
         src = read(RUNTIME / "bbcpu" / "src" / "cpu" / "recomp.c")
         self.assertIn("recomp_stats_verbose", src)
         self.assertIn('getenv("BB_JIT_STATS")', src)
-        # Every periodic printf inside report() is behind the verbose switch.
         report = src[src.index("static void *report("):]
         report = report[: report.index("\n}\n")]
         self.assertIn("if (recomp_stats_verbose())", report)
         self.assertIn("count_targets() && recomp_stats_verbose()", report)
-        # The HUD's translator-rate counter is still maintained unconditionally.
         self.assertIn("recomp_last_translator_cps", report)
 
     def test_core_res_threads_stay_on_utility_tier(self) -> None:
@@ -59,13 +56,48 @@ class RuntimeContract(unittest.TestCase):
         self.assertIn('strstr(name,"Core.Res")', fn)
         self.assertIn("BB_RES_QOS_TIER", fn)
         self.assertLess(fn.index("Core.Res"), fn.index("GXWorker"))
-        # Tier 3 is the default answer for the streaming threads.
         self.assertRegex(fn, r"\?\s*2\s*:\s*3")
 
-    def test_host_copy_check_has_lock_free_fast_path(self) -> None:
+    def test_builtin_hle_hooks_wired(self) -> None:
+        hle = read(RUNTIME / "src" / "runtime_hle.c")
+        for needle in (
+            "0x2067aa0", "0x2067900", "0x2067850", "0x2067ac0", "0x20697c0",
+            "0x261e1d0", "0x261e670", "0x261a1b0", "0x261af30",
+            "0x207f880", "0x207f8c0", "0x043b7e0", "0x0429b00",
+            "inflateInit2_", "inflateReset", "inflateEnd",
+            "runtime_memory_note_cpu_write", "bbcpu_recomp_set_rc_hook",
+        ):
+            self.assertIn(needle, hle)
+        probe = read(RUNTIME / "src" / "probe.c")
+        self.assertLess(probe.index("runtime_hle_load("), probe.index("bbcpu_recomp_load("))
+
+    def test_bbcpu_fast_rc_cond_and_inline_cache(self) -> None:
+        rc_h = read(RUNTIME / "bbcpu" / "src" / "recomp" / "rc.h")
+        fn = rc_h[rc_h.index("static inline int rc_cond("):]
+        fn = fn[: fn.index("\n}\n")]
+        self.assertNotIn("rc_flags(", fn, "rc_cond must compute only required condition bits")
+        self.assertIn("__builtin_parity", fn)
+        recomp_c = read(RUNTIME / "bbcpu" / "src" / "cpu" / "recomp.c")
+        self.assertIn("RC_IC_SLOTS", recomp_c)
+        self.assertIn("bbcpu_recomp_set_rc_hook", recomp_c)
+        self.assertIn("bbcpu_recomp_snapshot", recomp_c)
+
+    def test_scene_32bit_metalfx_path(self) -> None:
+        h = read(RUNTIME / "gpu" / "shim" / "bbport_metalfx.h")
+        mm = read(RUNTIME / "gpu" / "shim" / "bbport_metalfx.mm")
+        up = read(RUNTIME / "gpu" / "shadps4" / "video_core" / "renderer_vulkan" / "vk_temporal_upscaler.cpp")
+        self.assertIn("Rg11b10Float", h)
+        self.assertIn("MTLPixelFormatRG11B10Float", mm)
+        self.assertIn("falling back to RGBA16Float", mm)
+        self.assertIn('getenv("BB_SCENE_32BIT")', up)
+        self.assertIn("eB10G11R11UfloatPack32", up)
+
+    def test_host_copy_check_fast_path_and_widened_slots(self) -> None:
         d = RUNTIME / "gpu" / "shadps4" / "video_core" / "renderer_vulkan"
         cpp, hdr = read(d / "vk_scheduler.cpp"), read(d / "vk_scheduler.h")
         self.assertIn("std::atomic<bool> host_copy_any_pending", hdr)
+        self.assertIn("HostCopySlots = 8192", hdr)
+        self.assertIn("HostCopyMaxGranules = 256", cpp)
         pending = cpp[cpp.index("bool Scheduler::HostCopiesPendingFor"):]
         pending = pending[: pending.index("\n}\n")]
         self.assertLess(pending.index("host_copy_any_pending.load"), pending.index("scoped_lock"))
@@ -81,6 +113,17 @@ class RuntimeContract(unittest.TestCase):
         host_h = read(ROOT / "container" / "include" / "bb_machbox_bridge.h")
         rt_h = read(RUNTIME / "ios" / "machbox_bridge" / "bb_machbox_bridge.h")
         self.assertEqual(host_h, rt_h)
+
+
+@unittest.skipUnless(RECOMP.exists(), "bloodborne-recomp checkout not present")
+class RecompContract(unittest.TestCase):
+    def test_v2_mnemonics_and_sdkless_memmove(self) -> None:
+        src = read(RECOMP / "tools" / "recomp" / "bbrecomp.c")
+        for m in ("M(RDTSCP)", "M(MOVDDUP)", "M(VMOVDDUP)", "M(CVTPD2PS)", "M(VCVTPD2PS)",
+                  "M(CVTPS2PD)", "M(VCVTPS2PD)", "M(PSADBW)", "M(VPSADBW)"):
+            self.assertIn(m, src)
+        str_h = read(RECOMP / "tools" / "recomp" / "sdkless" / "string.h")
+        self.assertIn("memmove", str_h)
 
 
 if __name__ == "__main__":
