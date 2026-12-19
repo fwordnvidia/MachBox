@@ -27,7 +27,7 @@ const OPEN_TM_DRAWERS = new Set();
 const I18N = {
   zh: {
     app_title: "MachBox Desktop",
-    app_sub: "v0.4.0 可选桌面伴侣 · 手机已支持独立下载换壳 · 7 天无线全 Frameworks 续签 · ARM/x86 双引擎存档冷备",
+    app_sub: "v0.5.0 可选桌面伴侣 · 手机已支持独立下载换壳 · 7 天无线全 Frameworks 续签 · ARM/x86 双引擎存档冷备",
     btn_auto_scan: "自动找设备",
     btn_connect: "连接设备",
     tab_onboard: "1. 新手安装与免费账号",
@@ -136,7 +136,7 @@ const I18N = {
   },
   en: {
     app_title: "MachBox Desktop",
-    app_sub: "v0.4.0 Companion · Phone-First Direct Install · 7-Day Wireless Full-Frameworks Resign · Dual-Engine Save Vault",
+    app_sub: "v0.5.0 Companion · Phone-First Direct Install · 7-Day Wireless Full-Frameworks Resign · Dual-Engine Save Vault",
     btn_auto_scan: "Find Devices",
     btn_connect: "Connect",
     tab_onboard: "1. Free Account Setup",

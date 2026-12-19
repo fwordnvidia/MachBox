@@ -1,6 +1,6 @@
 [package]
 name = "machbox-wg-relay"
-version = "0.4.0"
+version = "0.5.0"
 edition = "2021"
 license = "MIT OR GPL-3.0-or-later"
 description = "Zero-credential userspace WireGuard loopback reflector for iOS JIT without custom App Store VPN extensions"

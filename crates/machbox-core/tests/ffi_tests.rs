@@ -52,7 +52,7 @@ unsafe extern "C" fn progress_hook(cur: u64, _tot: u64, ctx: *mut c_void) {
 fn ffi_version_and_free_string_null_safe() {
     unsafe {
         let ver = CStr::from_ptr(machbox_core_version()).to_str().unwrap();
-        assert_eq!(ver, "0.4.0");
+        assert_eq!(ver, env!("CARGO_PKG_VERSION"));
         machbox_free_string(std::ptr::null_mut());
     }
 }

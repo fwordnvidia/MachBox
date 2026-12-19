@@ -972,13 +972,14 @@ mod tests {
     }
 
     #[test]
-    fn desktop_package_versions_match_0_4_0() {
+    fn desktop_package_versions_match_release_version() {
         let ver = fs::read_to_string("../../VERSION").unwrap();
+        let ver = ver.trim();
         let pkg: Value = serde_json::from_str(&fs::read_to_string("../package.json").unwrap()).unwrap();
         let tauri_cfg: Value = serde_json::from_str(&fs::read_to_string("tauri.conf.json").unwrap()).unwrap();
-        assert_eq!(ver.trim(), "0.4.0");
-        assert_eq!(pkg["version"], "0.4.0");
-        assert_eq!(tauri_cfg["version"], "0.4.0");
+        assert_eq!(ver, "0.5.0");
+        assert_eq!(pkg["version"], ver);
+        assert_eq!(tauri_cfg["version"], ver);
     }
 
     #[test]

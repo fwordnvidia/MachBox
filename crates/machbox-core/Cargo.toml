@@ -1,6 +1,6 @@
 [package]
 name = "machbox-core"
-version = "0.4.0"
+version = "0.5.0"
 description = "Cross-platform pure-Rust core library for MachBox (Mach-O retagging, L0-L5 inspection, UTF-8 NFC ZIP64 archive, L1/L2 repack, Save Vault, and panic-safe C FFI)"
 authors = ["MachBox contributors"]
 license = "MIT OR GPL-3.0-or-later"
