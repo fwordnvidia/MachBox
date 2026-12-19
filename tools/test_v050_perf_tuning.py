@@ -149,6 +149,15 @@ class PerfTuningTests(unittest.TestCase):
         bridge = read(RUNTIME / "ios/machbox_bridge/bb_machbox_bridge.m")
         self.assertIn('setenv("BB_PREP_WORKERS", "1", 0);', bridge)
 
+    def test_videoout_frame_limit_is_released_once_pacer_hooks_unlock(self) -> None:
+        # A 24/30 boot profile must not cap the queue forever once the game's pacer hooks are
+        # installed; otherwise a live 24->60 switch reports success while still presenting 24.
+        drv = read(RUNTIME / "gpu/shadps4/core/libraries/videoout/driver.cpp")
+        self.assertIn("u32 frame_limit = BbFrameRate::Unlocked() ? 0 : EmulatorSettings.GetFrameLimit();", drv)
+        self.assertIn("bool hooks_unlocked = BbFrameRate::Unlocked();", drv)
+        self.assertIn("if (!hooks_unlocked && BbFrameRate::Unlocked())", drv)
+        self.assertIn("immediate_flips = EmulatorSettings.IsUncappedVblank();", drv)
+
     def test_24fps_promotion_bin_is_live_on_the_uncap_pacer(self) -> None:
         self.assertIn('initWithItems:@[@"24", @"30", @"60", MCLoc(@"无限制", @"Unlimited")]', self.hud)
         self.assertIn("static const int caps[] = {24, 30, 60, 1000};", self.hud)
