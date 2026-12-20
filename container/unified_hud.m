@@ -3189,12 +3189,16 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     uint32_t hdrActive = (rc5 == 0) ? t5.hdr_mode_active : tel.hdr_mode_active;
     self.bbLastTemp = temp;
     /* Report the runtime CPU/JIT mode, not the saved next-boot preset. A manual
-     * CS_DEBUGGED launch can enter HYBRID JIT even when the preset says Pure Static. */
+     * CS_DEBUGGED launch can enter HYBRID JIT even when the preset says Pure Static.
+     * In v0.7.0 M1 (BB_ZERO_JIT_BAKED=1), pure static runs full-speed Native AOT. */
+    const char *envBakedHud = getenv("BB_ZERO_JIT_BAKED");
+    const BOOL bakedAot = !(envBakedHud && envBakedHud[0] == '0' && envBakedHud[1] == '\0');
     NSString *cpuModeStr = jitActive
         ? [NSString stringWithFormat:MCLoc(@"⚡ HYBRID JIT (%u)", @"⚡ HYBRID JIT (%u)"), jitBlocks]
-        : MCLoc(@"🛡 PURE STATIC", @"🛡 PURE STATIC");
-    NSString *fiCpuModeStr = jitActive ? @"⚡ JIT" : @"🛡 STATIC";
-    self.bbCompactMode = jitActive ? @"JIT" : @"STATIC";
+        : (bakedAot ? MCLoc(@"⚡ 纯原生 AOT", @"⚡ NATIVE AOT")
+                    : MCLoc(@"🛡 PURE STATIC", @"🛡 PURE STATIC"));
+    NSString *fiCpuModeStr = jitActive ? @"⚡ JIT" : (bakedAot ? @"⚡ AOT" : @"🛡 STATIC");
+    self.bbCompactMode = jitActive ? @"JIT" : (bakedAot ? @"AOT" : @"STATIC");
     self.bbJitBlocks = jitBlocks;
     uint32_t rh = self.bbEditedProfile.render_height ?: 360u;
     uint32_t oh = self.bbEditedProfile.output_height ?: 1080u;

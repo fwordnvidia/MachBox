@@ -6371,10 +6371,30 @@ static void MCSimDiagLatchStatic(void) {
             UIWindowScene *ws = [scene isKindOfClass:UIWindowScene.class] ? (UIWindowScene *)scene : nil;
             dispatch_async(dispatch_get_main_queue(), ^{
                 const char *envCpuJit = getenv("BB_CPU_JIT");
-                const BOOL envForceStatic = (envCpuJit && envCpuJit[0] == '0');
-                const BOOL envForceJit = (envCpuJit && envCpuJit[0] == '1');
+                const char *envJit = getenv("BB_JIT");
+                const char *envBaked = getenv("BB_ZERO_JIT_BAKED");
+                const BOOL bakedZeroJit = !(envBaked && envBaked[0] == '0' && envBaked[1] == '\0');
+                const BOOL envForceStatic = (envCpuJit && envCpuJit[0] == '0') || (envJit && envJit[0] == '0');
+                const BOOL envForceJit = (envCpuJit && envCpuJit[0] == '1') || (envJit && envJit[0] == '1');
                 const BOOL csDebugged = machbox_is_jit_enabled();
                 const BOOL profilePureStatic = (gBBActiveProfile.cpu_mode == BBProfileCpuModePureStatic);
+                if (bakedZeroJit) {
+                    setenv("BB_ZERO_JIT_BAKED", "1", 0);
+                }
+
+                /* v0.7.0 M1 (BB_ZERO_JIT_BAKED=1): if pure AOT is requested or CS_DEBUGGED=0
+                 * without forcing JIT, boot cleanly into full-speed Native AOT without allocating
+                 * the 16 MiB JIT pool or requiring WireGuard / StikJIT pairing. */
+                if (bakedZeroJit && (envForceStatic || (!csDebugged && !envForceJit && profilePureStatic))) {
+                    setenv("BB_JIT_FALLBACK_REASON", "native_aot", 1);
+                    if (gBBLatchStaticCpuFn) gBBLatchStaticCpuFn();
+                    gBBLaunchConfig.cpu_jit_mode = 0;
+                    fprintf(stderr, "[BOOT_MODE_BB] CPU mode=NATIVE_AOT (BB_ZERO_JIT_BAKED=1, 0-JIT pool, CS_DEBUGGED=%d)\n",
+                            csDebugged ? 1 : 0);
+                    fflush(stderr);
+                    [self launchResolvedBBGameOnScene:ws];
+                    return;
+                }
 
                 /* Highest priority: a manually/externally enabled JIT (CS_DEBUGGED)
                  * always enters HYBRID JIT, even when the saved next-boot preset is
@@ -6417,10 +6437,11 @@ static void MCSimDiagLatchStatic(void) {
                 MCBuiltinJITImportStagedPairingIfPresent();
                 BOOL canTryBuiltin = MCBuiltinJITHelperIsEmbedded() && (MCKeychainLoadJitPairingData().length > 0);
                 if (!canTryBuiltin) {
-                    setenv("BB_JIT_FALLBACK_REASON", "no_pairing", 1);
+                    setenv("BB_JIT_FALLBACK_REASON", bakedZeroJit ? "native_aot" : "no_pairing", 1);
                     if (gBBLatchStaticCpuFn) gBBLatchStaticCpuFn();
                     gBBLaunchConfig.cpu_jit_mode = 0;
-                    fprintf(stderr, "[BOOT_MODE_BB] auto_jit: no pairing/helper, silent fallback to STATIC\n");
+                    fprintf(stderr, "[BOOT_MODE_BB] auto_jit: no pairing/helper, %s\n",
+                            bakedZeroJit ? "instant NATIVE_AOT (BB_ZERO_JIT_BAKED=1, full speed)" : "silent fallback to STATIC");
                     fflush(stderr);
                     [self launchResolvedBBGameOnScene:ws];
                     return;
