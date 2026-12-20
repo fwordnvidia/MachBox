@@ -1129,8 +1129,8 @@ typedef NS_ENUM(NSInteger, MCPerfOverlayMode) {
         [self.guideOverlayView setNeedsDisplay];
         self.editTopBar.hidden = NO;
         [self bringSubviewToFront:self.guideOverlayView];
-        for (UIView *v in self.editableControls.allValues) {
-            [self bringSubviewToFront:v];
+        for (NSString *k in [self.editableControls.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+            [self bringSubviewToFront:self.editableControls[k]];
         }
         [self bringSubviewToFront:self.editTopBar];
         [self applySavedOffsets];
@@ -5856,17 +5856,18 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
             CGRect safe = [p2 safeLayoutBounds];
             UIView *rs = [p2 controlForKey:@"rs"];
             UIView *bb = [p2 controlForKey:@"bb"];
+            BOOL compactH = (safe.size.height < 520.0);
             if (rs && safe.size.width > 100.0) {
                 NSMutableDictionary *entry = p2.controlConfigs[@"rs"] ?: [NSMutableDictionary dictionary];
-                entry[@"normX"] = @(0.74);
-                entry[@"normY"] = @(0.68);
+                entry[@"normX"] = @(compactH ? 0.68 : 0.74);
+                entry[@"normY"] = @(compactH ? 0.66 : 0.68);
                 entry[@"scale"] = @(1.40);
                 p2.controlConfigs[@"rs"] = entry;
             }
             if (bb && safe.size.width > 100.0) {
                 NSMutableDictionary *entry = p2.controlConfigs[@"bb"] ?: [NSMutableDictionary dictionary];
-                entry[@"normX"] = @(0.90);
-                entry[@"normY"] = @(0.62);
+                entry[@"normX"] = @(compactH ? 0.88 : 0.90);
+                entry[@"normY"] = @(compactH ? 0.34 : 0.62);
                 entry[@"scale"] = @(1.30);
                 p2.controlConfigs[@"bb"] = entry;
             }

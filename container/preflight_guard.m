@@ -367,8 +367,14 @@ static NSString *const kMCLastWgConfKey = @"mc_last_wg_conf_text";
     // Concise 3-step visual cards (Built-in StikJIT + WireGuard / P2P)
     NSInteger major = NSProcessInfo.processInfo.operatingSystemVersion.majorVersion;
     NSString *step1Detail = (major >= 27)
-        ? MCLoc(@"首次使用点「📱 iOS 27 本机配对」，按提示前往系统设置 › 开发者模式点击「与 MachBox 配对」即可免电脑保存配对文件；也支持「📂 导入配对文件」。",
-                @"Once per device: tap '📱 On-Device Pair' and confirm in Settings › Privacy & Security › Developer Mode (or import a pairingFile.plist).")
+        ? MCLoc(@"⚠️ 注意：不是去「通用 › VPN与设备管理」点信任！\n"
+                @"① 点「📱 iOS 27 本机配对」，弹出「本地网络」与「通知」请点允许（配对瞬间若开着 Shadowrocket 等全局代理请先暂关，配完再开 WireGuard 回环）；\n"
+                @"② 保持本配对广播开启（切勿上滑关闭 MachBox），切到系统「设置 › 隐私与安全性 › 最底部『开发者模式』」；\n"
+                @"③ 点击底部动态刷出的「与 MachBox 配对 (Pair with MachBox)」并输入 6 位 PIN 码；也支持「📂 导入配对文件」。",
+                @"⚠️ NOT in General › VPN & Device Management › Trust!\n"
+                @"(1) Tap '📱 On-Device Pair' and allow Local Network & Notifications (temporarily pause global proxy VPNs like Shadowrocket while pairing).\n"
+                @"(2) Keep MachBox advertising open (do NOT swipe it closed) and go to Settings › Privacy & Security › Developer Mode (bottom).\n"
+                @"(3) Tap 'Pair with MachBox' and enter the 6-digit PIN (or import pairingFile.plist).")
         : MCLoc(@"iOS 26 及以下或需要手工导入时，点「📂 导入配对文件」选取 pairingFile.plist / .mobiledevicepairing，将安全加密存入系统钥匙串。",
                 @"Tap '📂 Import Pairing' to pick your pairingFile.plist (stored encrypted in iOS Keychain).");
     NSString *step2Detail = MCLoc(
@@ -741,8 +747,16 @@ static NSString *const kMCLastWgConfKey = @"mc_last_wg_conf_text";
         }
         ss.pairingBanner.hidden = NO;
         if (state == MCPairingStateWaiting) {
-            ss.pairingBannerTitle.text = MCLoc(@"📡 等待手机在设置中发起配对...", @"📡 Advertising _remotepairing host...");
-            ss.pairingBannerDetail.text = detail ?: @"";
+            ss.pairingBannerTitle.text = MCLoc(@"📡 配对广播已开启（切勿划掉 MachBox）", @"📡 Pairing Broadcast Active (Keep App Open)");
+            ss.pairingBannerDetail.text = detail.length ? detail
+                : MCLoc(@"⚠️ 不是去「通用 › VPN与设备管理」点信任！\n"
+                        @"① 若弹出「本地网络 / 通知」请点允许，并暂关 Shadowrocket 等全局代理；\n"
+                        @"② 保持本窗口广播开启，切到「设置 › 隐私与安全性 › 最底部『开发者模式』」；\n"
+                        @"③ 点击「与 MachBox 配对 (Pair with MachBox)」并输入 6 位 PIN 码。",
+                        @"⚠️ NOT General › VPN & Device Management › Trust!\n"
+                        @"(1) Allow Local Network & Notifications; pause global proxy VPNs.\n"
+                        @"(2) Keep MachBox open and go to Settings › Privacy & Security › Developer Mode.\n"
+                        @"(3) Tap 'Pair with MachBox' and enter the 6-digit PIN.");
             ss.pairingPinLabel.hidden = YES;
         } else if (state == MCPairingStatePin) {
             ss.pairingBannerTitle.text = MCLoc(@"🔑 请输入以下 6 位配对 PIN 码", @"🔑 Enter 6-Digit Pairing PIN");

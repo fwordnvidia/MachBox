@@ -29,6 +29,8 @@ BB_H = ROOT / "container" / "bb_hud_overlay.h"
 BB_M = ROOT / "container" / "bb_hud_overlay.m"
 OVERLAY = ROOT / "shim" / "overrides" / "AppKit_InputOverlay.m"
 VP_PROFILES = ROOT / "shim" / "overrides" / "VirtualPadProfiles.h"
+PREFLIGHT = ROOT / "container" / "preflight_guard.m"
+BUILTIN_JIT = ROOT / "container" / "builtin_jit.m"
 
 
 def read(path: Path) -> str:
@@ -196,6 +198,17 @@ class VirtualPadBlindTouchAndEditorTests(unittest.TestCase):
         self.assertIn("void ShimOverlaySetPadAlpha(double alpha)", self.overlay)
         self.assertIn("void ShimOverlaySetPadGlobalScale(double scale)", self.overlay)
         self.assertIn("void ShimOverlayResetPadLayout(void)", self.overlay)
+
+
+class PairingWizardGuidanceTests(unittest.TestCase):
+    def test_anti_confusion_ios27_pairing_copy(self) -> None:
+        for path in (PREFLIGHT, BUILTIN_JIT):
+            src = read(path)
+            self.assertIn("VPN与设备管理", src, str(path))
+            self.assertIn("开发者模式", src, str(path))
+            self.assertIn("Pair with", src, str(path))
+            self.assertIn("本地网络", src, str(path))
+            self.assertIn("切勿上滑关闭 MachBox", src, str(path))
 
 
 if __name__ == "__main__":

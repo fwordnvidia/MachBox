@@ -1441,7 +1441,8 @@ static NSString * _Nullable mc_take_rppairing_string(char *cstr) {
 
     id request = [[reqCls alloc] initWithIdentifier:ident
                                               title:MCLoc(@"正在等待 MachBox 本机配对", @"Waiting for MachBox Pairing")
-                                           subtitle:MCLoc(@"设置 › 隐私与安全性 › 开发者模式", @"Settings › Privacy & Security › Developer Mode")];
+                                           subtitle:MCLoc(@"设置 › 隐私与安全性 › 开发者模式 › 与 MachBox 配对",
+                                                          @"Settings › Privacy & Security › Developer Mode › Pair with MachBox")];
     if ([request respondsToSelector:@selector(setStrategy:)]) {
         [request setStrategy:1]; // fail strategy
     }
@@ -1537,7 +1538,8 @@ static NSString * _Nullable mc_take_rppairing_string(char *cstr) {
 
     if ([self.rpContinuedTask respondsToSelector:@selector(updateTitle:subtitle:)]) {
         [self.rpContinuedTask updateTitle:[NSString stringWithFormat:@"MachBox 配对码 %@", pin]
-                                 subtitle:MCLoc(@"请在「开发者模式」中输入此 PIN 码", @"Enter this PIN in Developer Mode")];
+                                 subtitle:MCLoc(@"设置 › 隐私与安全性 › 开发者模式 › 与 MachBox 配对",
+                                                @"Settings › Privacy & Security › Developer Mode › Pair with MachBox")];
     }
     if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
         [self postPairingNotificationWithTitle:[NSString stringWithFormat:@"MachBox 配对码: %@", pin]
@@ -1687,13 +1689,25 @@ static NSString * _Nullable mc_take_rppairing_string(char *cstr) {
             effectiveHost]
         : (self.rpBgLimited
             ? [NSString stringWithFormat:
-                MCLoc(@"打开「设置 › 隐私与安全性 › 开发者模式」，下拉点击「与 %@ 配对」（后台等待窗口约 30 秒，请立即前往设置）。",
-                      @"Open Settings › Privacy & Security › Developer Mode and tap Pair with %@ (~30s background grace)."),
-                effectiveHost]
+                MCLoc(@"⚠️ 不是去「通用 › VPN与设备管理」点信任！\n"
+                      @"① 允许「本地网络」与「通知」（配对瞬间暂关 Shadowrocket 等全局代理，配完再开 WireGuard 回环）；\n"
+                      @"② 保持本配对窗口广播开启（切勿上滑关闭 MachBox），切到「设置 › 隐私与安全性 › 拉到最底部『开发者模式』」（后台窗口约 30 秒，请立即前往）；\n"
+                      @"③ 点击动态刷出的「与 %@ 配对 (Pair with %@)」并输入上方显示的 6 位 PIN 码。",
+                      @"⚠️ NOT in General › VPN & Device Management › Trust!\n"
+                      @"(1) Allow Local Network & Notifications; pause global proxy VPNs like Shadowrocket (re-enable WireGuard after pairing).\n"
+                      @"(2) Keep this broadcast open (do NOT swipe MachBox closed) and go to Settings › Privacy & Security › Developer Mode (~30s background grace).\n"
+                      @"(3) Tap 'Pair with %@' and enter the 6-digit PIN."),
+                effectiveHost, effectiveHost]
             : [NSString stringWithFormat:
-                MCLoc(@"打开「设置 › 隐私与安全性 › 开发者模式」，下拉点击「与 %@ 配对」，系统弹窗会要求输入下方显示的 6 位 PIN 码。",
-                      @"Open Settings › Privacy & Security › Developer Mode and tap Pair with %@, then enter the 6-digit PIN."),
-                effectiveHost]);
+                MCLoc(@"⚠️ 不是去「通用 › VPN与设备管理」点信任！\n"
+                      @"① 允许「本地网络」与「通知」（配对瞬间暂关 Shadowrocket 等全局代理，配完再开 WireGuard 回环）；\n"
+                      @"② 保持本配对窗口广播开启（切勿上滑关闭 MachBox），切到「设置 › 隐私与安全性 › 拉到最底部『开发者模式』」；\n"
+                      @"③ 点击动态刷出的「与 %@ 配对 (Pair with %@)」并输入上方显示的 6 位 PIN 码。",
+                      @"⚠️ NOT in General › VPN & Device Management › Trust!\n"
+                      @"(1) Allow Local Network & Notifications; pause global proxy VPNs like Shadowrocket (re-enable WireGuard after pairing).\n"
+                      @"(2) Keep this broadcast open (do NOT swipe MachBox closed) and go to Settings › Privacy & Security › Developer Mode.\n"
+                      @"(3) Tap 'Pair with %@' and enter the 6-digit PIN."),
+                effectiveHost, effectiveHost]);
     [self emitPairingState:MCPairingStateWaiting pin:nil detail:waitDetail];
 
     __weak typeof(self) weakSelf = self;
