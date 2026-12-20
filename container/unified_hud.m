@@ -4949,6 +4949,38 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
  * external-pad path at MC_AUTO_CONFIRM_DELAYS seconds after HUD attach. The gamepad
  * bus is the same path the physical / on-screen virtual pad uses. */
 - (void)scheduleAutoConfirmForVC:(MCUnifiedHUDViewController *)vc {
+    const char *rotStartEnv = getenv("MC_AUTO_ROTATE_START");
+    if (rotStartEnv && rotStartEnv[0]) {
+        double rotStart = atof(rotStartEnv);
+        const char *rotSecsEnv = getenv("MC_AUTO_ROTATE_SECS");
+        double rotSecs = (rotSecsEnv && rotSecsEnv[0]) ? atof(rotSecsEnv) : 60.0;
+        const char *rotRxEnv = getenv("MC_AUTO_ROTATE_RX");
+        int rxRaw = (rotRxEnv && rotRxEnv[0]) ? atoi(rotRxEnv) : 12000;
+        if (rxRaw < -32767) rxRaw = -32767;
+        if (rxRaw > 32767) rxRaw = 32767;
+        if (rotStart >= 0.0 && rotStart < 3600.0 && rotSecs > 0.0 && rotSecs <= 600.0) {
+            __weak typeof(vc) weakRotVC = vc;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(rotStart * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                MCUnifiedHUDViewController *strongVC = weakRotVC;
+                if (!strongVC) return;
+                MachBoxGamepadState st;
+                memset(&st, 0, sizeof(st));
+                st.rx = (int16_t)rxRaw;
+                st.connected = 1;
+                [[MCGamepadBus shared] setVirtualPadState:st connected:YES];
+                fprintf(stderr, "[MC_AUTO_ROTATE] start rx=%d at=%.2fs dur=%.2fs\n", rxRaw, rotStart, rotSecs);
+                fflush(stderr);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(rotSecs * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    MachBoxGamepadState neutral;
+                    memset(&neutral, 0, sizeof(neutral));
+                    neutral.connected = 1;
+                    [[MCGamepadBus shared] setVirtualPadState:neutral connected:YES];
+                    fprintf(stderr, "[MC_AUTO_ROTATE] stop at=%.2fs\n", rotStart + rotSecs);
+                    fflush(stderr);
+                });
+            });
+        }
+    }
     const char *env = getenv("MC_AUTO_CONFIRM_PAD");
     if (!env || env[0] != '1') return;
     NSMutableArray<NSNumber *> *delays = [NSMutableArray array];

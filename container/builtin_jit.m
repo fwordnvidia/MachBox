@@ -1911,7 +1911,9 @@ static NSString * _Nullable mc_find_active_utun_with_ipv4(const char *ipStr) {
     NSString *subnetMatch = nil;
     NSString *privateMatch = nil;
     NSString *pointToPointMatch = nil;
+    BOOL p2pHasV4 = NO;
     NSString *runningMatch = nil;
+    BOOL runningHasV4 = NO;
     NSString *upMatch = nil;
     for (struct ifaddrs *cur = list; cur != NULL; cur = cur->ifa_next) {
         if (!cur->ifa_name) continue;
@@ -1920,8 +1922,9 @@ static NSString * _Nullable mc_find_active_utun_with_ipv4(const char *ipStr) {
         if ((flags & IFF_UP) == 0) continue;
         BOOL running = (flags & IFF_RUNNING) != 0;
         BOOL pointToPoint = (flags & IFF_POINTOPOINT) != 0;
+        BOOL isV4 = (cur->ifa_addr && cur->ifa_addr->sa_family == AF_INET);
 
-        if (cur->ifa_addr && cur->ifa_addr->sa_family == AF_INET) {
+        if (isV4) {
             const struct sockaddr_in *sin = (const struct sockaddr_in *)cur->ifa_addr;
             if (haveExact && sin->sin_addr.s_addr == target.s_addr && !exactMatch) {
                 exactMatch = [NSString stringWithUTF8String:cur->ifa_name];
@@ -1935,14 +1938,16 @@ static NSString * _Nullable mc_find_active_utun_with_ipv4(const char *ipStr) {
             }
         }
         /* A local loopback VPN can be IPv4, IPv6-only, or briefly address-less while
-         * WireGuard / LocalDevVPN / StikDebug brings the tunnel up. These fallbacks
-         * accept any UP point-to-point tunnel for the subsequent handshake attempt;
-         * the handshake itself is still the gate that enables JIT. */
-        if (pointToPoint && !pointToPointMatch) {
+         * WireGuard / LocalDevVPN / StikDebug brings the tunnel up. Prefer tunnels with
+         * an IPv4 address over link-local IPv6 system utun interfaces; the handshake
+         * itself is still the gate that enables JIT. */
+        if (pointToPoint && (!pointToPointMatch || (isV4 && !p2pHasV4))) {
             pointToPointMatch = [NSString stringWithUTF8String:cur->ifa_name];
+            if (isV4) p2pHasV4 = YES;
         }
-        if (running && !runningMatch) {
+        if (running && (!runningMatch || (isV4 && !runningHasV4))) {
             runningMatch = [NSString stringWithUTF8String:cur->ifa_name];
+            if (isV4) runningHasV4 = YES;
         }
         if (!upMatch) {
             upMatch = [NSString stringWithUTF8String:cur->ifa_name];

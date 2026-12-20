@@ -36,6 +36,15 @@ class HostContract(unittest.TestCase):
         self.assertIn("codesign", sh)
         self.assertIn("librecomp", sh)
 
+    def test_phase3_global_keepalive_and_utun_v4_priority(self) -> None:
+        main = read(ROOT / "container" / "main.m")
+        self.assertIn("UIApplicationDidBecomeActiveNotification", main)
+        self.assertIn("applicationDidBecomeActive:", main)
+        self.assertGreaterEqual(main.count("idleTimerDisabled = YES"), 6)
+        jit = read(ROOT / "container" / "builtin_jit.m")
+        self.assertIn("p2pHasV4", jit)
+        self.assertIn("runningHasV4", jit)
+
 
 @unittest.skipUnless(RUNTIME.exists(), "bloodborne-runtime checkout not present")
 class RuntimeContract(unittest.TestCase):
@@ -113,10 +122,41 @@ class RuntimeContract(unittest.TestCase):
         pending = cpp[cpp.index("bool Scheduler::HostCopiesPendingFor"):]
         pending = pending[: pending.index("\n}\n")]
         self.assertLess(pending.index("host_copy_any_pending.load"), pending.index("scoped_lock"))
-        note = cpp[cpp.index("void Scheduler::NoteHostCopySource"):]
+        note = cpp[cpp.index("void Scheduler::NoteHostCopySource(u64 address, u64 size, u64 copy_seq"):]
         note = note[: note.index("\n}\n")]
         self.assertIn("host_copy_any_pending.store(true", note)
         self.assertRegex(cpp, r"host_copy_any_pending\.store\(false")
+
+    def test_phase3_host_copy_seq_and_work_helping(self) -> None:
+        d = RUNTIME / "gpu" / "shadps4" / "video_core" / "renderer_vulkan"
+        cpp, hdr = read(d / "vk_scheduler.cpp"), read(d / "vk_scheduler.h")
+        self.assertIn("HostCopiesPendingSeqFor", hdr)
+        self.assertIn("WaitHostCopiesUpTo", hdr)
+        self.assertIn("HostCopyTask", hdr)
+        self.assertIn("BB_FAST_HOST_COPY", cpp)
+        self.assertIn("ExecuteHostCopyTask", cpp)
+        bc = read(RUNTIME / "gpu" / "shadps4" / "video_core" / "buffer_cache" / "buffer_cache.cpp")
+        self.assertIn("BB_INLINE_HOST_COPY_KB", bc)
+        self.assertIn("RecordHostCopySeq", bc)
+
+    def test_phase3_cb_coalescing_and_vkrecorder_dirty_bitmask(self) -> None:
+        layer = read(RUNTIME / "gpu" / "shadps4" / "video_core" / "renderer_metal" / "mtl_vk_layer.mm")
+        for needle in ("BB_COALESCE_CB", "CommitCoalescedLocked", "AttachCombinedCompletionHandler",
+                       "FlushCoalesced", "TakeCommittedCommandBuffers"):
+            self.assertIn(needle, layer)
+        frame_h = read(RUNTIME / "gpu" / "shadps4" / "video_core" / "renderer_metal" / "mtl_frame.h")
+        frame_mm = read(RUNTIME / "gpu" / "shadps4" / "video_core" / "renderer_metal" / "mtl_frame.mm")
+        self.assertIn("buffers[3]", frame_h)
+        self.assertIn("ResidencyDedup", frame_h)
+        self.assertIn("bound_desc_gen[si]", frame_mm)
+        self.assertIn("setBufferOffset:offset atIndex:index", frame_mm)
+        self.assertIn("ReturnScratchBuffers", frame_mm)
+
+    def test_phase3_neon_helpers_in_rc_h(self) -> None:
+        rc_h = read(RUNTIME / "bbcpu" / "src" / "recomp" / "rc.h")
+        for needle in ("#include <arm_neon.h>", "rc_vzero", "rc_vminps", "rc_vmaxps",
+                       "vbslq_f32", "vbicq_u64", "rc_vshufps", "rc_vunpcklps"):
+            self.assertIn(needle, rc_h)
 
     def test_bridge_abi_unchanged(self) -> None:
         exports = read(RUNTIME / "ios" / "machbox_bridge" / "exports.txt")
@@ -136,6 +176,13 @@ class RecompContract(unittest.TestCase):
             self.assertIn(m, src)
         str_h = read(RECOMP / "tools" / "recomp" / "sdkless" / "string.h")
         self.assertIn("memmove", str_h)
+
+    def test_phase3_dead_flags_and_neon_wiring(self) -> None:
+        src = read(RECOMP / "tools" / "recomp" / "bbrecomp.c")
+        for needle in ("FLIVE_CF", "FLIVE_REST", "compute_flag_liveness", "dead_flags_pruned",
+                       "BB_DEAD_FLAGS", "rc_vzero(&xmm[", "rc_vaddps", "rc_vminps", "rc_vandn",
+                       "rc_vshufps", "retry_all_live"):
+            self.assertIn(needle, src)
 
 
 if __name__ == "__main__":

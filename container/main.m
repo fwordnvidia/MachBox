@@ -1016,6 +1016,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    UIApplication.sharedApplication.idleTimerDisabled = YES;
     self.controllerUserInteractionEnabled = NO;
     self.view.backgroundColor = [UIColor colorWithRed:0.03 green:0.04 blue:0.06 alpha:1.0];
     self.games = [NSMutableArray new];
@@ -1906,6 +1907,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
 
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
+    UIApplication.sharedApplication.idleTimerDisabled = YES;
     [self becomeFirstResponder];
 
     const char *suppressBootEnv = getenv("MC_SUPPRESS_BOOT_ALERTS");
@@ -4313,6 +4315,7 @@ static void MCPopulateBootTicketInMemory(MCGameEntry *g,
 - (BOOL)prefersHomeIndicatorAutoHidden { return YES; }
 - (void)viewDidLoad {
     [super viewDidLoad];
+    UIApplication.sharedApplication.idleTimerDisabled = YES;
     self.controllerUserInteractionEnabled = NO;
     self.view.backgroundColor = [UIColor colorWithRed:0.03 green:0.04 blue:0.06 alpha:1.0];
 
@@ -6285,6 +6288,7 @@ static void MCSimDiagLatchStatic(void) {
 }
 
 - (void)sceneDidBecomeActive:(UIScene *)scene {
+    UIApplication.sharedApplication.idleTimerDisabled = YES;
     // v0.5.0 simulator/test HUD demo hooks (no engine/game window needed):
     //   MC_HUD_DEMO_KIND=arm|x86|bb  attaches MCUnifiedHUD for that engine kind;
     //   MC_BB_HUD_DEMO=1             legacy Bloodborne-only alias.
@@ -6553,6 +6557,21 @@ interfaceOrientation:(UIInterfaceOrientation)previousInterfaceOrientation
 @end
 
 @implementation MCAppDelegate
+- (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
+    (void)launchOptions;
+    application.idleTimerDisabled = YES;
+    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification
+                                                    object:nil
+                                                     queue:NSOperationQueue.mainQueue
+                                                usingBlock:^(NSNotification * _Nonnull note) {
+        (void)note;
+        UIApplication.sharedApplication.idleTimerDisabled = YES;
+    }];
+    return YES;
+}
+- (void)applicationDidBecomeActive:(UIApplication *)application {
+    application.idleTimerDisabled = YES;
+}
 - (UISceneConfiguration *)application:(UIApplication *)application
 configurationForConnectingSceneSession:(UISceneSession *)connectingSceneSession
                              options:(UISceneConnectionOptions *)options {
