@@ -132,14 +132,16 @@ class PerfTuningTests(unittest.TestCase):
         self.assertIn("outProfile->metalfx_fi = 0;", bb)
         self.assertIn("outProfile->model_lod = 0;", bb)
         self.assertIn("outProfile->low_physics = 1;", bb)
-        # v0.5.0 factory defaults: phone 24 FPS (ProMotion /5 steady bin), pad 60 FPS,
-        # full model geometry so the hunter's hat is not clipped at 360p.
-        self.assertIn("outProfile->fps_limit = (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad) ? 60 : 24;", bb)
+        # v0.6.0 Phase 4 factory defaults: phone 24 FPS / low_1080, pad 30 FPS / bal_1080,
+        # full model geometry so the hunter's hat is not clipped.
+        self.assertIn("const BOOL isPad = (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad);", bb)
+        self.assertIn("outProfile->fps_limit = isPad ? 30 : 24;", bb)
+        self.assertIn("outProfile->touch_controls = isPad ? 0 : 1;", bb)
         # The one-click "high FPS" preset must keep LOD 0 as well.
         preset = self.hud[self.hud.index("case 0: /* high FPS"):self.hud.index("case 1: /* balanced")]
         self.assertIn("next.model_lod = 0;", preset)
         self.assertIn('getenv("MC_BB_LOD_TEST")', self.hud)
-        self.assertIn("outProfile->preset = highMemoryAvailable ? BBProfilePresetLow1080 : BBProfilePresetCompat540;", bb)
+        self.assertIn("isPad ? BBProfilePresetBal1080 : BBProfilePresetLow1080", bb)
         mask = bb[bb.index("outProfile->effects_mask ="):bb.index("outProfile->touch_controls")]
         self.assertIn("BB_MACHBOX_FX_SKIP_INTRO", mask)
         self.assertIn("BB_MACHBOX_FX_SHARPEN", mask)
@@ -161,7 +163,7 @@ class PerfTuningTests(unittest.TestCase):
         h = read(RUNTIME / "gpu/shadps4/video_core/renderer_metal/mtl_frame.h")
         c = read(RUNTIME / "gpu/shadps4/video_core/renderer_metal/mtl_frame.mm")
         self.assertIn("struct SizeBytes {", h)
-        self.assertIn("SizeBytes size_bytes[2]{};", h)
+        self.assertIn("SizeBytes size_bytes[3]{};", h)
         self.assertIn("cache.index == shader->buffer_size_buffer && cache.count == count &&", c)
         self.assertIn("cache.values.data(), sizes.data(), sizeof(u32) * count", c)
 

@@ -168,6 +168,11 @@ static void MCBBTextPromptBridgeCallback(int active, const char *prompt, const c
                                                            initialText:tStr];
 }
 static struct bb_machbox_launch_config gBBLaunchConfig;
+static CFAbsoluteTime gBBBootT0 = 0.0;
+static inline double MCBBBootElapsedMs(void) {
+    if (gBBBootT0 <= 0.0) gBBBootT0 = CFAbsoluteTimeGetCurrent();
+    return (CFAbsoluteTimeGetCurrent() - gBBBootT0) * 1000.0;
+}
 static BBMachBoxProfile gBBActiveProfile;
 static BOOL gBBHighMemAvailable = NO;
 static uint32_t gBBAudioRouteMaxCh = 2u;
@@ -6225,6 +6230,7 @@ static void MCSimDiagLatchStatic(void) {
         }];
     }
     int rc = gBBStartGameFn(&gBBLaunchConfig);
+    fprintf(stderr, "[BB_BOOT_PROF] start_game_returned=%.1fms rc=%d\n", MCBBBootElapsedMs(), rc);
     fprintf(stderr, "[BOOT_MODE_BB] bb_machbox_start_game returned %d (cpu_jit_mode=%u hdr=%u edr=%.2f/%.2f audio=%u maxCh=%u swap_ox=%u)\n",
             rc, (unsigned)gBBLaunchConfig.cpu_jit_mode, (unsigned)gBBLaunchConfig.hdr_mode,
             curEDR, potEDR, (unsigned)gBBLaunchConfig.audio_mode, (unsigned)gBBAudioRouteMaxCh,
@@ -6408,6 +6414,7 @@ static void MCSimDiagLatchStatic(void) {
                     return;
                 }
 
+                MCBuiltinJITImportStagedPairingIfPresent();
                 BOOL canTryBuiltin = MCBuiltinJITHelperIsEmbedded() && (MCKeychainLoadJitPairingData().length > 0);
                 if (!canTryBuiltin) {
                     setenv("BB_JIT_FALLBACK_REASON", "no_pairing", 1);
@@ -6464,6 +6471,8 @@ static void MCSimDiagLatchStatic(void) {
                         fprintf(stderr, "[BOOT_MODE_BB] auto_jit silent fallback to STATIC (%s)\n",
                                 reason ? reason.UTF8String : "done");
                     }
+                    fprintf(stderr, "[BB_BOOT_PROF] auto_jit_done=%.1fms cpu_jit_mode=%u\n",
+                            MCBBBootElapsedMs(), (unsigned)gBBLaunchConfig.cpu_jit_mode);
                     fflush(stderr);
                     [self launchResolvedBBGameOnScene:ws];
                 }];
@@ -6882,11 +6891,15 @@ int main(int argc, char *argv[]) {
             MCRecordBlackboxWithTicket(home, MB_STAGE_01_TICKET_CONSUMED, &gBootTicket, 0, 0, false, gBBEarlyBootErr);
             gBootMode = BOOT_MODE_LAUNCHER;
         } else {
+            gBBBootT0 = CFAbsoluteTimeGetCurrent();
+            fprintf(stderr, "[BB_BOOT_PROF] start=0.0ms\n");
             fprintf(stderr, "[BOOT_MODE_BB] attempting dlopen(%s)\n", enginePath);
             fflush(stderr);
             machbox_diag_log(MB_DIAG_INFO, "BB", "attempting dlopen(%s)", enginePath);
             dlerror();
             gBBEngineHandle = dlopen(enginePath, RTLD_NOW | RTLD_LOCAL);
+            fprintf(stderr, "[BB_BOOT_PROF] dlopen_engine_ok=%.1fms ok=%d\n",
+                    MCBBBootElapsedMs(), gBBEngineHandle ? 1 : 0);
             if (!gBBEngineHandle) {
                 const char *de = dlerror();
                 @autoreleasepool {
@@ -6975,6 +6988,8 @@ int main(int argc, char *argv[]) {
                     } else {
                         char preErr[256] = "";
                         int preRc = preloadFn(recompPath, preErr, sizeof(preErr));
+                        fprintf(stderr, "[BB_BOOT_PROF] preload_recomp_ok=%.1fms rc=%d\n",
+                                MCBBBootElapsedMs(), preRc);
                         fprintf(stderr, "[BOOT_MODE_BB] preload_recomp=%s rc=%d err=%s\n", recompPath, preRc, preErr);
                         fflush(stderr);
                         machbox_diag_log(preRc == BB_MACHBOX_OK ? MB_DIAG_INFO : MB_DIAG_ERR, "BB",
@@ -7197,6 +7212,7 @@ int main(int argc, char *argv[]) {
         }
 
         // Branch A: BOOT_MODE_LAUNCHER — Pure native UI (neither libMachBoxShim nor libMadeiraEngine loaded).
+        MCBuiltinJITImportStagedPairingIfPresent();
         MCSaveDetectUncleanPreviousSessionOnBoot();
         return UIApplicationMain(argc, argv, nil, NSStringFromClass(MCAppDelegate.class));
     }

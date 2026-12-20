@@ -105,6 +105,9 @@ NSURL * _Nullable MCWriteLocalWireGuardConfTempFile(NSString *confText);
 /// Validates and stores a user-selected pairingFile.plist in Keychain.
 - (BOOL)importPairingFileFromURL:(NSURL *)url error:(NSError * _Nullable * _Nullable)outError;
 
+/// Imports Documents/pairingFile.plist into Keychain if present, then immediately unlinks it.
+BOOL MCBuiltinJITImportStagedPairingIfPresent(void);
+
 /// Validates a pairing file from URL without saving to local device Keychain (for P2P peer import).
 - (nullable NSData *)readValidatedPairingDataFromURL:(NSURL *)url error:(NSError * _Nullable * _Nullable)outError;
 

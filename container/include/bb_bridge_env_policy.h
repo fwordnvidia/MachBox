@@ -112,13 +112,28 @@ static inline uint64_t bb_bridge_apply_working_set_policy(void) {
                     (unsigned long long)(rec_ws >> 20));
         }
         setenv("BB_POOL_SPLIT", "0", 1);
-        setenv("BB_POOL_PIECE_MB", "16", 0);
-        setenv("BB_POOL_BUDGET_MB", "3072", 0);
+#if defined(__APPLE__) && TARGET_OS_IOS && !TARGET_OS_SIMULATOR
+        const uint64_t pool_avail = (uint64_t)os_proc_available_memory();
+#else
+        const uint64_t pool_avail = 0ULL;
+#endif
+        if (pool_avail >= BB_BRIDGE_LOW_WS_THRESHOLD_BYTES) {
+            /* 8 GiB iPad Pro (increased-memory-limit -> ~8 GiB Jetsam budget, ~6 GiB free):
+             * 64 MiB pieces cut PoolPiece regions 54->22 (-59%) & merges 37->13 (-65%) while
+             * GC budget 6400 MiB (70% = 4480 MiB) prevents colliding with the 3822 MiB mark. */
+            setenv("BB_POOL_PIECE_MB", "64", 0);
+            setenv("BB_POOL_BUDGET_MB", "3584", 0);
+            setenv("BB_GC_BUDGET_MB", "6400", 0);
+        } else {
+            setenv("BB_POOL_PIECE_MB", "16", 0);
+            setenv("BB_POOL_BUDGET_MB", "3072", 0);
+        }
         fprintf(stderr,
-                "[BB_BRIDGE] low Metal working set (%llu MiB) -> auto BB_POOL_PIECE_MB=%s budget=%s\n",
+                "[BB_BRIDGE] low Metal working set (%llu MiB) -> auto BB_POOL_PIECE_MB=%s budget=%s gc=%s\n",
                 (unsigned long long)(rec_ws >> 20),
                 getenv("BB_POOL_PIECE_MB") ? getenv("BB_POOL_PIECE_MB") : "16",
-                getenv("BB_POOL_BUDGET_MB") ? getenv("BB_POOL_BUDGET_MB") : "3072");
+                getenv("BB_POOL_BUDGET_MB") ? getenv("BB_POOL_BUDGET_MB") : "3072",
+                getenv("BB_GC_BUDGET_MB") ? getenv("BB_GC_BUDGET_MB") : "auto");
         fflush(stderr);
     } else {
         setenv("BB_POOL_SPLIT", "0", 0);

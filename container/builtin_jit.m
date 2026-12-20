@@ -1259,6 +1259,53 @@ BOOL MCBuiltinJITHasLocalWireGuardConfig(void) {
     return YES;
 }
 
+static BOOL mc_is_legacy_lockdown_plist(NSData *data) {
+    if (!data.length) return NO;
+    id parsed = [NSPropertyListSerialization propertyListWithData:data
+                                                          options:NSPropertyListImmutable
+                                                           format:NULL
+                                                            error:nil];
+    if (![parsed isKindOfClass:NSDictionary.class]) return NO;
+    NSDictionary *dict = (NSDictionary *)parsed;
+    BOOL hasLockdown = (dict[@"DeviceCertificate"] != nil || dict[@"HostCertificate"] != nil);
+    BOOL hasPublicKey = (dict[@"public_key"] != nil);
+    return hasLockdown && !hasPublicKey;
+}
+
+BOOL MCBuiltinJITImportStagedPairingIfPresent(void) {
+    NSData *existing = MCKeychainLoadJitPairingData();
+    if (mc_is_legacy_lockdown_plist(existing)) {
+        MCKeychainClearJitPairingData();
+        fprintf(stderr, "[JITDIAG] purged incompatible legacy Lockdown pairing from Keychain (missing public_key)\n");
+        fflush(stderr);
+    }
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    if (!docs.length) return NO;
+    NSString *stagedPath = [docs stringByAppendingPathComponent:@"pairingFile.plist"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (![fm fileExistsAtPath:stagedPath]) return NO;
+    NSData *raw = [NSData dataWithContentsOfFile:stagedPath];
+    if (mc_is_legacy_lockdown_plist(raw)) {
+        [fm removeItemAtPath:stagedPath error:nil];
+        fprintf(stderr, "[JITDIAG] rejected legacy Lockdown Documents/pairingFile.plist (missing public_key, unlinked)\n");
+        fflush(stderr);
+        return NO;
+    }
+    NSURL *url = [NSURL fileURLWithPath:stagedPath];
+    NSError *err = nil;
+    BOOL ok = [[MCBuiltinJITManager shared] importPairingFileFromURL:url error:&err];
+    [fm removeItemAtPath:stagedPath error:nil];
+    if (ok) {
+        fprintf(stderr, "[JITDIAG] imported staged Documents/pairingFile.plist into Keychain (unlinked)\n");
+        fflush(stderr);
+    } else {
+        fprintf(stderr, "[JITDIAG] staged Documents/pairingFile.plist import failed (%s) (unlinked)\n",
+                err ? err.localizedDescription.UTF8String : "unknown");
+        fflush(stderr);
+    }
+    return ok;
+}
+
 #pragma mark - iOS 27 On-Device Pairing
 
 #if MC_RPPAIRING_ACTIVE

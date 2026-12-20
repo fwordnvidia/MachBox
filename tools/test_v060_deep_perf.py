@@ -185,5 +185,47 @@ class RecompContract(unittest.TestCase):
             self.assertIn(needle, src)
 
 
+class Phase4Contract(unittest.TestCase):
+    def test_8gb_pool_policy_and_cross_repo_sync(self) -> None:
+        host_hdr = read(ROOT / "container" / "include" / "bb_bridge_env_policy.h")
+        for needle in (
+            'setenv("BB_POOL_PIECE_MB", "64", 0);',
+            'setenv("BB_POOL_BUDGET_MB", "3584", 0);',
+            'setenv("BB_GC_BUDGET_MB", "6400", 0);',
+            'setenv("BB_POOL_PIECE_MB", "16", 0);',
+            'setenv("BB_POOL_BUDGET_MB", "3072", 0);',
+            "pool_avail >= BB_BRIDGE_LOW_WS_THRESHOLD_BYTES",
+        ):
+            self.assertIn(needle, host_hdr)
+        rt_hdr_path = RUNTIME / "ios" / "machbox_bridge" / "bb_bridge_env_policy.h"
+        if rt_hdr_path.exists():
+            self.assertEqual(host_hdr, read(rt_hdr_path))
+
+    def test_staged_pairing_auto_import_and_legacy_purge(self) -> None:
+        jit_h = read(ROOT / "container" / "builtin_jit.h")
+        jit_m = read(ROOT / "container" / "builtin_jit.m")
+        main_m = read(ROOT / "container" / "main.m")
+        self.assertIn("MCBuiltinJITImportStagedPairingIfPresent", jit_h)
+        for needle in (
+            "mc_is_legacy_lockdown_plist",
+            "MCKeychainClearJitPairingData()",
+            'dict[@"public_key"]',
+            'dict[@"DeviceCertificate"]',
+            "purged incompatible legacy Lockdown pairing",
+        ):
+            self.assertIn(needle, jit_m)
+        self.assertGreaterEqual(main_m.count("MCBuiltinJITImportStagedPairingIfPresent()"), 2)
+
+    def test_ipad_golden_defaults_and_boot_profiler(self) -> None:
+        bb = read(ROOT / "container" / "bb_hud_overlay.m")
+        self.assertIn("outProfile->fps_limit = isPad ? 30 : 24;", bb)
+        self.assertIn("outProfile->touch_controls = isPad ? 0 : 1;", bb)
+        self.assertIn("isPad ? BBProfilePresetBal1080 : BBProfilePresetLow1080", bb)
+        self.assertIn("outProfile->metalfx_fi = 0;", bb)
+        main_m = read(ROOT / "container" / "main.m")
+        self.assertIn("[BB_BOOT_PROF] dlopen_engine_ok=", main_m)
+        self.assertIn("[BB_BOOT_PROF] preload_recomp_ok=", main_m)
+
+
 if __name__ == "__main__":
     unittest.main()

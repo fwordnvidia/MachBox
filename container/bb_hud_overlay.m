@@ -402,20 +402,23 @@ static uint32_t BBHapticsModeFromObject(id obj, BOOL fallbackEnabled) {
 void BBMachBoxLoadProfile(NSString *dataDir, BOOL highMemoryAvailable, BBMachBoxProfile *outProfile) {
     if (!outProfile) return;
     memset(outProfile, 0, sizeof(*outProfile));
-    /* Golden default locked for v0.5.0 (2026-12-19): "High FPS" preset at 640x360 +
-       MetalFX Spatial 1920x1080, full model LOD 0, bloom/sharpen/skip-intro only, and
-       the non-asset corpse-physics reduction. Adaptive MetalFX FI measured only ~25 FPS
-       present (the thermal gate yields at <24 FPS input), so the factory default keeps
-       FI off; it remains one switch away in the drawer. Existing profiles are untouched;
-       this is only the fresh-install default. */
-    outProfile->preset = highMemoryAvailable ? BBProfilePresetLow1080 : BBProfilePresetCompat540;
+    const BOOL isPad = (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad);
+    /* Golden default locked for v0.6.0 Phase 4 (2026-12-20):
+       - Phone: 640x360 -> 1920x1080 (low_1080), 24 FPS ProMotion steady bin, touch controls ON.
+       - iPad:  960x540 -> 1920x1080 (bal_1080), 30 FPS (avoids 85.3C thermal cliff -> 70.5-77.2C),
+                controller-friendly touch controls OFF.
+       Both keep full model LOD 0, bloom/sharpen/skip-intro, low_physics=1, and MetalFX FI off
+       by default (FI remains one toggle away in the HUD drawer). */
+    outProfile->preset = highMemoryAvailable
+        ? (isPad ? BBProfilePresetBal1080 : BBProfilePresetLow1080)
+        : BBProfilePresetCompat540;
     outProfile->cpu_mode = BBProfileCpuModeAutoJIT;
     outProfile->aspect_mode = BB_MACHBOX_ASPECT_16_9;
     /* High-FPS mask: keep bloom, sharpen and the intro skip; drop shadows, SSAO, DOF,
        game AA and the cinematic effects. Every switch stays live in the drawer. */
     outProfile->effects_mask = BB_MACHBOX_FX_SHARPEN | BB_MACHBOX_FX_BLOOM |
                                BB_MACHBOX_FX_SKIP_INTRO;
-    outProfile->touch_controls = 1;
+    outProfile->touch_controls = isPad ? 0 : 1;
     outProfile->hdr_mode = BB_MACHBOX_HDR_OFF;
     outProfile->audio_mode = BB_MACHBOX_AUDIO_SPATIAL_7_1;
     outProfile->haptics_mode = BBHapticsModeAuto;
@@ -423,13 +426,10 @@ void BBMachBoxLoadProfile(NSString *dataDir, BOOL highMemoryAvailable, BBMachBox
     outProfile->swap_ox = 0;
     outProfile->metalfx_fi = 0;
     /* Full model geometry by default: 360p + LOD 1 clipped the hunter's near-camera
-       triangle hat brim into the head wrap on device; the 24 FPS phone default leaves
-       enough headroom to keep the character model intact. The drawer's 0|1|2|3 control
-       stays live for players who want it. */
+       triangle hat brim into the head wrap on device; keeping LOD 0 preserves the hat. */
     outProfile->model_lod = 0;
-    /* Phone: 24 FPS (120 Hz / 5 = 41.67 ms) is the ProMotion integer-division steady bin
-       that avoids the 30 FPS cliff and the 60 FPS heat jitter. Pad keeps 60 FPS. */
-    outProfile->fps_limit = (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad) ? 60 : 24;
+    /* Phone: 24 FPS (120 Hz / 5 = 41.67 ms). iPad: 30 FPS eliminates the 85.3C thermal cliff. */
+    outProfile->fps_limit = isPad ? 30 : 24;
     outProfile->show_debug_imgui_btn = 0;
     outProfile->show_fps_bar = 1;
     outProfile->low_physics = 1;
