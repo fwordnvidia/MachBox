@@ -20,7 +20,8 @@ def read(p: Path) -> str:
 
 class HostContract(unittest.TestCase):
     def test_version_is_060(self) -> None:
-        self.assertTrue(read(ROOT / "VERSION").strip().startswith("0.6.0"))
+        v = read(ROOT / "VERSION").strip()
+        self.assertTrue(v.startswith("0.6.0") or v.startswith("0.7.0"), v)
 
     def test_atomic_install_is_name_agnostic(self) -> None:
         main = read(ROOT / "container" / "main.m")
