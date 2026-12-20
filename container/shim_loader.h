@@ -68,6 +68,9 @@ void ShimOverlaySetVirtualPadEnabled(BOOL enabled);
 void ShimOverlayToggleVirtualPad(void);
 void ShimOverlayEnterPadEditMode(void);
 BOOL ShimOverlayIsPadEditMode(void);
+void ShimOverlaySetPadAlpha(double alpha);
+void ShimOverlaySetPadGlobalScale(double scale);
+void ShimOverlayResetPadLayout(void);
 
 NSString *ShimVirtualPadGetLayout(void);
 void ShimVirtualPadSetLayout(NSString *layout);

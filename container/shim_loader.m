@@ -607,3 +607,18 @@ BOOL ShimOverlayIsPadEditMode(void) {
     RESOLVE_FN(BOOL, ShimOverlayIsPadEditMode, void);
     return fn ? fn() : NO;
 }
+
+void ShimOverlaySetPadAlpha(double alpha) {
+    RESOLVE_FN(void, ShimOverlaySetPadAlpha, double);
+    if (fn) fn(alpha);
+}
+
+void ShimOverlaySetPadGlobalScale(double scale) {
+    RESOLVE_FN(void, ShimOverlaySetPadGlobalScale, double);
+    if (fn) fn(scale);
+}
+
+void ShimOverlayResetPadLayout(void) {
+    RESOLVE_FN(void, ShimOverlayResetPadLayout, void);
+    if (fn) fn();
+}

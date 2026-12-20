@@ -433,6 +433,8 @@ void BBMachBoxLoadProfile(NSString *dataDir, BOOL highMemoryAvailable, BBMachBox
     outProfile->show_debug_imgui_btn = 0;
     outProfile->show_fps_bar = 1;
     outProfile->low_physics = 1;
+    outProfile->vpad_opacity = 0.75f;
+    outProfile->vpad_global_scale = 1.0f;
 
     NSData *raw = dataDir.length ? [NSData dataWithContentsOfFile:BBProfilePath(dataDir)] : nil;
     NSDictionary *dict = raw ? [NSJSONSerialization JSONObjectWithData:raw options:0 error:nil] : nil;
@@ -513,6 +515,20 @@ void BBMachBoxLoadProfile(NSString *dataDir, BOOL highMemoryAvailable, BBMachBox
         if ([dict[@"low_physics"] isKindOfClass:NSNumber.class]) {
             outProfile->low_physics = [dict[@"low_physics"] intValue] ? 1 : 0;
         }
+        if ([dict[@"vpad_opacity"] isKindOfClass:NSNumber.class]) {
+            float op = [dict[@"vpad_opacity"] floatValue];
+            if (isnan(op)) op = 0.75f;
+            if (op < 0.0f) op = 0.0f;
+            if (op > 1.0f) op = 1.0f;
+            outProfile->vpad_opacity = op;
+        }
+        if ([dict[@"vpad_global_scale"] isKindOfClass:NSNumber.class]) {
+            float gs = [dict[@"vpad_global_scale"] floatValue];
+            if (isnan(gs)) gs = 1.0f;
+            if (gs < 0.60f) gs = 0.60f;
+            if (gs > 1.50f) gs = 1.50f;
+            outProfile->vpad_global_scale = gs;
+        }
     }
     BBMachBoxComputeDimensions(outProfile->preset, outProfile->aspect_mode,
                                &outProfile->render_width, &outProfile->render_height,
@@ -538,6 +554,12 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
     NSString *cpuStr = @"auto_jit";
     if (profile->cpu_mode == BBProfileCpuModePureStatic) cpuStr = @"pure_static";
     else if (profile->cpu_mode == BBProfileCpuModeForceJIT) cpuStr = @"force_jit";
+    float op = profile->vpad_opacity;
+    if (isnan(op)) op = 0.75f;
+    op = fmaxf(0.0f, fminf(1.0f, op));
+    float gs = profile->vpad_global_scale;
+    if (isnan(gs) || gs <= 0.0f) gs = 1.0f;
+    gs = fmaxf(0.60f, fminf(1.50f, gs));
     NSDictionary *dict = @{
         @"schema_version": @5,
         @"preset": BBPresetKey(profile->preset),
@@ -560,6 +582,8 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
         @"show_debug_imgui_btn": @(profile->show_debug_imgui_btn ? 1 : 0),
         @"show_fps_bar": @(profile->show_fps_bar ? 1 : 0),
         @"low_physics": @(profile->low_physics ? 1 : 0),
+        @"vpad_opacity": @(roundf(op * 1000.0f) / 1000.0f),
+        @"vpad_global_scale": @(roundf(gs * 1000.0f) / 1000.0f),
     };
     NSData *json = [NSJSONSerialization dataWithJSONObject:dict options:NSJSONWritingPrettyPrinted error:nil];
     if (!json) return NO;
