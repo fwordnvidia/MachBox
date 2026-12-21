@@ -133,9 +133,13 @@ class RuntimeContract(unittest.TestCase):
         cpp, hdr = read(d / "vk_scheduler.cpp"), read(d / "vk_scheduler.h")
         self.assertIn("HostCopiesPendingSeqFor", hdr)
         self.assertIn("WaitHostCopiesUpTo", hdr)
-        self.assertIn("HostCopyTask", hdr)
+        # v0.7.0-fix3 (Fix A): work-stealing HostCopyTask removed to prevent out-of-order
+        # concurrent writes tearing float words; sequence counters must be atomic.
+        self.assertNotIn("HostCopyTask", hdr)
+        self.assertNotIn("ExecuteHostCopyTask", cpp)
+        self.assertIn("std::atomic<u64> host_copies_issued", hdr)
+        self.assertIn("std::atomic<u64> host_copy_source_seq", hdr)
         self.assertIn("BB_FAST_HOST_COPY", cpp)
-        self.assertIn("ExecuteHostCopyTask", cpp)
         bc = read(RUNTIME / "gpu" / "shadps4" / "video_core" / "buffer_cache" / "buffer_cache.cpp")
         self.assertIn("BB_INLINE_HOST_COPY_KB", bc)
         self.assertIn("RecordHostCopySeq", bc)
