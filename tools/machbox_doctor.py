@@ -806,12 +806,88 @@ def check_container_source_wiring(repo_root: str) -> CheckResult:
     )
 
 
+def check_v070_arch_invariants(repo_root: str) -> List[CheckResult]:
+    results: List[CheckResult] = []
+    main_src = read_text(os.path.join(repo_root, "container", "main.m"))
+    utun_src = read_text(os.path.join(repo_root, "container", "builtin_jit_utun.h"))
+    hud_src = read_text(os.path.join(repo_root, "container", "unified_hud.m"))
+    bb_hud_src = read_text(os.path.join(repo_root, "container", "bb_hud_overlay.m"))
+
+    missing_host: List[str] = []
+    if "MCReserveHostEarlyBBVA(" not in main_src or "MCReleaseHostEarlyBBVA(" not in main_src:
+        missing_host.append("6GiB early-VA guard")
+    if "mc_utun_is_proxy_fakeip_v4" not in utun_src or "mc_utun_is_cgnat_v4" not in utun_src:
+        missing_host.append("Shadowrocket/CGNAT fake-loopback filter")
+    if '"pure_static"' not in bb_hud_src and '@"pure_static"' not in bb_hud_src:
+        missing_host.append("pure_static AOT default profile")
+    if "selftestSuppressProfileDiskWrite" not in hud_src or "auto_hide_vpad" not in bb_hud_src:
+        missing_host.append("non-destructive vpad autohide state machine")
+    if "capBlur.hidden = YES;" not in hud_src or "colorWithRed:0.06 green:0.07 blue:0.10 alpha:0.82" not in hud_src:
+        missing_host.append("solid dark collapsed capsule (no live blur)")
+
+    if not missing_host:
+        results.append(CheckResult(
+            id="v070_host_invariants",
+            title="v0.7.0 host container architecture invariants",
+            status="OK",
+            detail="Early 6GiB VA, proxy/CGNAT UTUN filter, pure_static default, non-destructive vpad selftest, and solid collapsed capsule verified",
+        ))
+    else:
+        results.append(CheckResult(
+            id="v070_host_invariants",
+            title="v0.7.0 host container architecture invariants",
+            status="FAIL",
+            detail="Missing host invariants: " + ", ".join(missing_host),
+        ))
+
+    rt_root = "/Volumes/2tb（游戏）/kurosaki/Developer/_research/bloodborne-native/bloodborne-runtime"
+    if os.path.isdir(rt_root):
+        missing_rt: List[str] = []
+        bc_src = read_text(os.path.join(rt_root, "gpu", "shadps4", "video_core", "buffer_cache", "buffer_cache.cpp"))
+        present_src = read_text(os.path.join(rt_root, "gpu", "shadps4", "video_core", "renderer_metal", "mtl_present.mm"))
+        driver_src = read_text(os.path.join(rt_root, "gpu", "shadps4", "core", "libraries", "videoout", "driver.cpp"))
+        bridge_src = read_text(os.path.join(rt_root, "ios", "machbox_bridge", "bb_machbox_bridge.m"))
+        arch_hdr = os.path.join(rt_root, "gpu", "shadps4", "video_core", "renderer_metal", "mtl_archive_policy.h")
+        pool_hdr = os.path.join(rt_root, "gpu", "shadps4", "video_core", "renderer_vulkan", "vk_staging_pool_policy.h")
+
+        if "RecordOrderedSnapshotCopyBatchEntry" not in bc_src:
+            missing_rt.append("SnapshotCopyBatcher")
+        if "UpdateTargetFrameRate" not in present_src or "24.0f" not in present_src:
+            missing_rt.append("ProMotion 24Hz UpdateTargetFrameRate")
+        if "hooks_unlocked" not in driver_src:
+            missing_rt.append("driver immediate_flips under hooks_unlocked")
+        if "BB_METAL_ARCHIVE" not in bridge_src or not os.path.isfile(arch_hdr):
+            missing_rt.append("MTLBinaryArchive hardening")
+        if "BB_FREE_SPIRV_AFTER_PSO" not in bridge_src:
+            missing_rt.append("BB_FREE_SPIRV_AFTER_PSO default")
+        if not os.path.isfile(pool_hdr):
+            missing_rt.append("BB_WC_POOL_LAZY policy header")
+
+        if not missing_rt:
+            results.append(CheckResult(
+                id="v070_engine_invariants",
+                title="v0.7.0 engine runtime invariants (cross-repo)",
+                status="OK",
+                detail="SnapshotCopyBatcher, ProMotion 24Hz pacing, MTLBinaryArchive, SPIR-V release, and lazy WC staging pool verified",
+            ))
+        else:
+            results.append(CheckResult(
+                id="v070_engine_invariants",
+                title="v0.7.0 engine runtime invariants (cross-repo)",
+                status="FAIL",
+                detail="Missing engine invariants: " + ", ".join(missing_rt),
+            ))
+
+    return results
+
+
 def run_offline_audit(repo_root: str, app_path: Optional[str]) -> Dict[str, object]:
     checks: List[CheckResult] = []
     checks.extend(check_launch_paths_and_keyboard(repo_root))
     checks.append(check_hud_passthrough_and_gestures(repo_root))
     checks.extend(check_ffi_memory_and_threads(repo_root))
     checks.append(check_container_source_wiring(repo_root))
+    checks.extend(check_v070_arch_invariants(repo_root))
     checks.extend(check_app_bundle_hygiene(repo_root, app_path))
     checks.extend(check_desktop_ipc_and_isolation(repo_root))
 

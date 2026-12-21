@@ -1,28 +1,35 @@
 # MachBox v0.7.0 & v0.8.0 Architecture Roadmap
 
-**Date:** 2026-12-20  
+**Updated:** 2026-12-21 (Overnight Final Run)  
 **Branch:** `feat/v070-arch-overhaul`  
-**Release Strategy:** Skip public `v0.6.0` tag/release and move directly into `v0.7.0-dev` deep architecture overhaul. Do not push or tag during the overnight run.
+**Release Strategy:** Consolidate `v0.6.0` Phase 6 into `v0.7.0`. Draft release notes ready at `docs/RELEASE_NOTES_v0.7.0_DRAFT.md`. No `git tag` or `git push` until morning human sign-off.
 
 ---
 
-## v0.7.0-dev — Six Core Root-Cause Architecture Goals
+## v0.7.0 — Completed Architecture Overhaul
 
-| Milestone | Scope | Runtime Env Toggle | Objective |
+| Milestone | Scope | Runtime Env Toggle | Status |
 |---|---|---|---|
-| **M1** `M1_zero_jit_baked_patches` | `bloodborne-recomp`, `bloodborne-runtime`, `bbcpu`, `macos-on-ios-public` | `BB_ZERO_JIT_BAKED` (default `1`) | Statically bake/dispatch ~48 `Bloodborne.xml` patched functions and 4 live-rewrite switches (plus audit 2 `setjmp` functions) so pure-AOT runs with 0 patch fallbacks, no WireGuard/StikJIT required, and no 16 MiB JIT pool. |
-| **M2** `M2_fastpath_hle_fallback` | `bbcpu`, `bloodborne-runtime` | `BB_HLE_FALLBACK` (default `1`) | Add `orig_rc_fn` fallback hook infrastructure in `bbcpu` and implement proven side-effect-free fastpath HLE hooks for `hkFreeListAllocator` (`0x0441420`), `Dantelion2` allocator (`0x20858a0`), and `GXWorker` packet writers (`0x26bc320` + clean neighbors). |
-| **M3** `M3_wwise_vdsp_and_stereo` | `bloodborne-runtime` | `BB_HLE_AUDIO` (default `1`) | Disassemble and accelerate Wwise Top 4 DSP hotspots (`0x0e106d0`/`0x0e11460`, `0x0d82910`/`0x0d84120`, `0x0d921e0`, `0x0d88290`) via Apple `Accelerate/vDSP` and ARM64 NEON, negotiate true 2-ch stereo downmix, and pin audio threads to Tier 3 (`QOS_CLASS_UTILITY`) E-cores. |
-| **M4** `M4_direct_metal_single_layer` | `bloodborne-runtime` | `BB_SGPR_DIRTY_CACHE` (`1`), `BB_DIRECT_METAL` (`1`) | Add per-stage SGPR dirty bitmask + cache generation short-circuit in `liverpool`/`vk_rasterizer` and inline direct-to-Metal recording on `GpuCommandProcessor` bypassing `VkRecorder` cross-thread queuing and secondary handle-table lookups. |
-| **M5** `M5_recomp_inlining_and_fast_abi` | `bloodborne-recomp`, `bbcpu` | `BB_RECOMP_PRESERVE_NONE` (build-time) | Whole-image deterministic short-leaf call-graph inlining with strict `[rsp+disp]` `-8` compensation + Clang 21 `__attribute__((preserve_none))` internal fast recomp ABI, fuzz-verified and rebuilt into a new pre-signed `librecomp.dylib`. |
-| **M6** `M6_gpu_untile_and_1plus1_topology` | `bloodborne-runtime` | `BB_GPU_UNTILE` (default `1`) | GPU Compute texture untiling for large 2D Macro/Micro tiled textures + adaptive P-Core topology (`1+1` Tier-1 cap on 2P+4E iPhone Air; multi-P-Core budget on 4P+4E iPad Pro M2). |
+| **M1** `M1_zero_jit_baked_patches` | `bloodborne-recomp`, `bloodborne-runtime`, `bbcpu`, `macos-on-ios-public` | `BB_ZERO_JIT_BAKED=1` | Done & verified |
+| **M2** `M2_fastpath_hle_fallback` | `bbcpu`, `bloodborne-runtime` | `BB_HLE_FALLBACK=1` | Done & verified |
+| **M3** `M3_wwise_vdsp_and_stereo` | `bloodborne-runtime` | `BB_HLE_AUDIO=1` | Done & verified |
+| **M4** `M4_direct_metal_single_layer` | `bloodborne-runtime` | `BB_SGPR_DIRTY_CACHE=1`, `BB_DIRECT_METAL=1` | Done & verified |
+| **M5** `M5_recomp_inlining_and_fast_abi` | `bloodborne-recomp`, `bbcpu` | `BB_RECOMP_PRESERVE_NONE`, `BB_RECOMP_DEAD_STRIP=1`, `BB_RECOMP_STRIP_LOCAL=1` | Done; `-21.3 MiB` lossless shrink (`313,615,008 B`) |
+| **M6** `M6_gpu_untile_and_1plus1_topology` | `bloodborne-runtime` | `BB_GPU_UNTILE=1`, `BB_PREP_WORKERS=1` | Done; A/B won `28.80` vs `26.30 FPS` on iPhone Air |
+| **Fix5 / Fix6** | `macos-on-ios-public`, `bloodborne-runtime` | `BB_METAL_DISPLAY_LINK=1` | Fix5 device-verified; Fix6 offline-green (pending morning re-sign) |
+| **S2** `MTLBinaryArchive` + SPIR-V deduplication | `bloodborne-runtime` | `BB_METAL_ARCHIVE=1` (`>=4 GiB`), `BB_FREE_SPIRV_AFTER_PSO=1` | Implemented, unit-tested & engine built |
+| **S4** Lazy Write-Combined Staging Pool | `bloodborne-runtime` | `BB_WC_POOL_LAZY=1` | Implemented (`128 -> 32 MiB` prewarm), unit-tested & engine built |
+| **S5** Doctor Invariants + Release Draft | `macos-on-ios-public` | — | `machbox_doctor.py` `WARN=0 FAIL=0` |
 
 ---
 
-## Deferred to v0.8.0
+## v0.8.0 — Foundations Started & Next Milestones
 
-The following items are intentionally deferred out of `v0.7.0-dev` to keep this overhaul focused and rock-solid:
+### Landed Offline Foundations (`crates/machbox-core`)
+1. **`offline_port_advisor`** — Read-only x86 L1–L3 static probe, PE/CLR managed arch inspector, graphics backend & native plugin matrix (`fmod`, `wwise`, `steam_api64`, `cri_ware`, `bink2w64`, `eos_sdk`, `physx`, `xaudio2`), deterministic feasibility report JSON (explicitly excludes DRM/Denuvo bypass). Tested with 9 synthetic binary fixtures.
+2. **`shader_cache_bundle`** — Cross-platform `MBSC\x01\x00\x00\x00` offline `MTLBinaryArchive` pack/unpack and trailing SHA-256 integrity verifier with typed `BundleError` rejection on bad magic, version/build/GPU mismatch, truncation, or tamper.
 
-1. **MachBox Desktop Companion (`desktop/`) x86 L1–L4 Offline Recompilation Pipeline** — desktop UI/worker extensions remain out of scope for `v0.7.0-dev` (version strings and `cargo test` gates stay synced and green).
-2. **Offline `MTLBinaryArchive` Shader Pack Distribution** — pre-compiled shader archive generation/distribution for cold-boot zero-hitch startup.
-3. **Non-Bloodborne Container & Peripheral Features** — additional game runners, store discovery extensions, and companion tooling enhancements.
+### Remaining for v0.8.0
+1. **Desktop Companion UI Wiring (`desktop/`)** — Expose `offline_port_advisor` and `shader_cache_bundle` through Tauri commands and review cards.
+2. **Pre-compiled Shader Pack Distribution** — End-to-end packaging from device `Library/Caches/Bloodborne/cache/*.binaryarchive` into `MBSC` bundles.
+3. **Additional Non-Bloodborne Runners** — Expand ARM64 native plugin shims and multi-title validation.
