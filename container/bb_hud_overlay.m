@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later WITH MachBox-Linking-Runtime-Exception
 #import "bb_hud_overlay.h"
+#import <GameController/GameController.h>
 #import "bb_haptics.h"
 #import "bb_fingerprint.h"
 #import "preflight_guard.h"
@@ -12,6 +13,53 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <zlib.h>
+
+NSString *const MCAutoHideVirtualPadDefaultsKey = @"MCAutoHideVirtualPadOnController";
+static NSString *g_simulatedPhysicalPadName = nil;
+
+BOOL MCAutoHideVirtualPadEnabled(void) {
+    id val = [NSUserDefaults.standardUserDefaults objectForKey:MCAutoHideVirtualPadDefaultsKey];
+    if (val == nil) return YES;
+    return [val boolValue];
+}
+
+void MCSetAutoHideVirtualPadEnabled(BOOL enabled) {
+    [NSUserDefaults.standardUserDefaults setBool:enabled forKey:MCAutoHideVirtualPadDefaultsKey];
+    [NSUserDefaults.standardUserDefaults synchronize];
+}
+
+void MCSetSimulatedPhysicalControllerName(NSString * _Nullable name) {
+    g_simulatedPhysicalPadName = name.length ? [name copy] : nil;
+}
+
+NSString * _Nullable MCPrimaryPhysicalControllerName(void) {
+    if (g_simulatedPhysicalPadName.length) {
+        return g_simulatedPhysicalPadName;
+    }
+    const char *simEnv = getenv("MC_SIMULATE_PHYSICAL_CONTROLLER");
+    if (simEnv && simEnv[0] != '\0' && strcmp(simEnv, "0") != 0) {
+        return [NSString stringWithUTF8String:simEnv];
+    }
+    for (GCController *c in GCController.controllers) {
+        if (!c || (c.extendedGamepad == nil && c.microGamepad == nil)) continue;
+        NSString *ven = c.vendorName ?: @"";
+        NSString *cat = c.productCategory ?: @"";
+        NSString *venLow = ven.lowercaseString;
+        NSString *catLow = cat.lowercaseString;
+        if ([venLow containsString:@"virtual"] || [catLow containsString:@"virtual"]) continue;
+        if (ven.length) return ven;
+        if (cat.length) return cat;
+        return @"Controller";
+    }
+    if ([[MCGamepadBus shared] ns2Connected]) {
+        return @"Switch 2 Controller";
+    }
+    return nil;
+}
+
+BOOL MCHasPhysicalControllerConnected(void) {
+    return MCPrimaryPhysicalControllerName().length > 0;
+}
 
 static uint32_t bb_round_even(double v) {
     uint32_t r = (uint32_t)(llround(v / 2.0) * 2LL);
@@ -436,6 +484,7 @@ void BBMachBoxLoadProfile(NSString *dataDir, BOOL highMemoryAvailable, BBMachBox
     outProfile->show_debug_imgui_btn = 0;
     outProfile->show_fps_bar = 1;
     outProfile->low_physics = 1;
+    outProfile->auto_hide_vpad = MCAutoHideVirtualPadEnabled() ? 1 : 0;
     outProfile->vpad_opacity = 0.75f;
     outProfile->vpad_global_scale = 1.0f;
 
@@ -518,6 +567,9 @@ void BBMachBoxLoadProfile(NSString *dataDir, BOOL highMemoryAvailable, BBMachBox
         if ([dict[@"low_physics"] isKindOfClass:NSNumber.class]) {
             outProfile->low_physics = [dict[@"low_physics"] intValue] ? 1 : 0;
         }
+        if ([dict[@"auto_hide_vpad"] isKindOfClass:NSNumber.class]) {
+            outProfile->auto_hide_vpad = [dict[@"auto_hide_vpad"] intValue] ? 1 : 0;
+        }
         if ([dict[@"vpad_opacity"] isKindOfClass:NSNumber.class]) {
             float op = [dict[@"vpad_opacity"] floatValue];
             if (isnan(op)) op = 0.75f;
@@ -585,9 +637,11 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
         @"show_debug_imgui_btn": @(profile->show_debug_imgui_btn ? 1 : 0),
         @"show_fps_bar": @(profile->show_fps_bar ? 1 : 0),
         @"low_physics": @(profile->low_physics ? 1 : 0),
+        @"auto_hide_vpad": @(profile->auto_hide_vpad ? 1 : 0),
         @"vpad_opacity": @(roundf(op * 1000.0f) / 1000.0f),
         @"vpad_global_scale": @(roundf(gs * 1000.0f) / 1000.0f),
     };
+    MCSetAutoHideVirtualPadEnabled(profile->auto_hide_vpad != 0);
     NSData *json = [NSJSONSerialization dataWithJSONObject:dict options:NSJSONWritingPrettyPrinted error:nil];
     if (!json) return NO;
     return [json writeToFile:BBProfilePath(dataDir) atomically:YES];

@@ -38,6 +38,7 @@ typedef struct {
     int32_t show_debug_imgui_btn;  /* 0 default (hidden), 1 shown */
     int32_t show_fps_bar;          /* 0 hidden, 1 MachBox top FPS/status bar (default) */
     int32_t low_physics;           /* 0 or 1: non-asset "Lower object/corpse physics" patch (next boot) */
+    int32_t auto_hide_vpad;        /* 0 or 1: auto-hide on-screen vpad when physical controller connects (default 1) */
     float vpad_opacity;            /* 0.0 (true blind-touch) .. 1.0 (default 0.75) */
     float vpad_global_scale;       /* 0.60 .. 1.50 (default 1.0) */
 } BBMachBoxProfile;
@@ -67,6 +68,14 @@ void BBMachBoxComputeDimensions(BBProfilePreset preset,
 
 /* Query current & potential EDR headroom from active scene screen (defaults 1.0 if SDR). */
 void BBMachBoxQueryScreenEDR(UIWindowScene * _Nullable scene, float * _Nullable outCurrent, float * _Nullable outPotential);
+
+/* Global auto-hide virtual pad when physical controller is connected (default YES). */
+extern NSString *const MCAutoHideVirtualPadDefaultsKey;
+BOOL MCAutoHideVirtualPadEnabled(void);
+void MCSetAutoHideVirtualPadEnabled(BOOL enabled);
+BOOL MCHasPhysicalControllerConnected(void);
+NSString * _Nullable MCPrimaryPhysicalControllerName(void);
+void MCSetSimulatedPhysicalControllerName(NSString * _Nullable name);
 
 /* Localized short label helper for preset/CPU mode. */
 NSString *BBMachBoxPresetDisplayTitle(BBProfilePreset preset, BOOL highMemoryAvailable);

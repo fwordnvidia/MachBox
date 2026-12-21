@@ -1891,6 +1891,7 @@ typedef NS_ENUM(NSInteger, MCPerfOverlayMode) {
 @property (nonatomic, strong) UIButton *hudVirtualPadBtn;
 @property (nonatomic, strong) UILabel *touchMouseHintLabel;
 @property (nonatomic, strong) UISwitch *gamepadControlSwitch;
+@property (nonatomic, strong) UISwitch *autoHideVPadSwitch;
 @property (nonatomic, strong) UISegmentedControl *gamepadModeSeg;
 @property (nonatomic, strong) UISegmentedControl *hudHotkeySeg;
 @property (nonatomic, strong) UILabel *connectedPadLabel;
@@ -1966,6 +1967,11 @@ typedef NS_ENUM(NSInteger, MCPerfOverlayMode) {
 @property (nonatomic, strong) NSMutableArray<UISwitch *> *bbFxSwitches;
 @property (nonatomic, strong) UISegmentedControl *bbLodSeg;
 @property (nonatomic, strong) UISwitch *bbTouchSwitch;
+@property (nonatomic, strong) UISwitch *bbAutoHideVPadSwitch;
+@property (nonatomic) BOOL vpadSuppressedByPhysicalController;
+@property (nonatomic) BOOL vpadManualOverrideWhileControllerConnected;
+@property (nonatomic) BOOL vpadDesiredByUser;
+@property (nonatomic) BOOL lastObservedPhysicalPadConnected;
 @property (nonatomic, strong) UISegmentedControl *bbCpuSeg;
 @property (nonatomic, strong) UISegmentedControl *bbAudioSeg;
 @property (nonatomic, strong) UISwitch *bbSwapOxSwitch;
@@ -2205,6 +2211,14 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
                                            selector:@selector(onGamepadBusChangedNotification:)
                                                name:MCGamepadBusDidChangeNotification
                                              object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self
+                                           selector:@selector(onPhysicalControllerChangedNotification:)
+                                               name:GCControllerDidConnectNotification
+                                             object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self
+                                           selector:@selector(onPhysicalControllerChangedNotification:)
+                                               name:GCControllerDidDisconnectNotification
+                                             object:nil];
 
     BOOL isX86 = [self isX86Engine];
     BOOL isBB = [self isBloodborneEngine];
@@ -2217,13 +2231,15 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
 
     // Collapsed state: one frosted-glass mini capsule (dot · FPS · gear). It is hidden
     // while the right-side drawer is expanded.
+    // v0.7.0-fix5: solid translucent dark fill instead of UIVisualEffectView (CABackdropLayer)
+    // to eliminate 60-120 Hz cross-window blur readback; drawer panelBlurView retains frosted glass.
     UIView *capsule = [UIView new];
     capsule.translatesAutoresizingMaskIntoConstraints = NO;
-    capsule.backgroundColor = UIColor.clearColor;
+    capsule.backgroundColor = [UIColor colorWithRed:0.06 green:0.07 blue:0.10 alpha:0.82];
     capsule.layer.cornerRadius = 15;
     capsule.layer.cornerCurve = kCACornerCurveContinuous;
     capsule.layer.borderWidth = 1.0;
-    capsule.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.12].CGColor;
+    capsule.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.14].CGColor;
     capsule.layer.masksToBounds = YES;
     UIPanGestureRecognizer *pillPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPanTouchPill:)];
     pillPan.cancelsTouchesInView = NO;
@@ -2238,6 +2254,7 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     UIVisualEffectView *capBlur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark]];
     capBlur.translatesAutoresizingMaskIntoConstraints = NO;
     capBlur.userInteractionEnabled = NO;
+    capBlur.hidden = YES;
     [capsule addSubview:capBlur];
     self.capsuleBlurView = capBlur;
     [NSLayoutConstraint activateConstraints:@[
@@ -2608,6 +2625,13 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     self.gamepadControlSwitch = gpCtrlSw;
     [gpCtrlSw addTarget:self action:@selector(onGamepadControlChanged:) forControlEvents:UIControlEventValueChanged];
     [tab0 addArrangedSubview:[self rowLabeled:MCLoc(@"手柄控制模式 (物理 / 虚拟)", @"Gamepad Control Mode") control:gpCtrlSw]];
+
+    UISwitch *autoHideSw = [UISwitch new];
+    autoHideSw.on = MCAutoHideVirtualPadEnabled();
+    autoHideSw.accessibilityIdentifier = @"hud_auto_hide_vpad";
+    self.autoHideVPadSwitch = autoHideSw;
+    [autoHideSw addTarget:self action:@selector(onAutoHideVPadChanged:) forControlEvents:UIControlEventValueChanged];
+    [tab0 addArrangedSubview:[self rowLabeled:MCLoc(@"连上手柄自动隐藏", @"Auto-Hide When Controller Connected") control:autoHideSw]];
 
     UISegmentedControl *gpModeSeg = [[UISegmentedControl alloc] initWithItems:@[
         MCLoc(@"原生手柄 (XInput+DInput)", @"Native (XInput+DInput)"),
@@ -3156,7 +3180,7 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
         NSMutableArray *b0 = [NSMutableArray array];
         for (id c in @[self.bbPresetSeg, self.bbResSeg, self.bbFpsSeg, self.bbFiSwitch, self.bbHdrSeg]) if (c) [b0 addObject:c];
         NSMutableArray *b1 = [NSMutableArray array];
-        for (id c in @[self.bbTouchSwitch, self.bbShowFpsSwitch, self.bbHapticsSeg]) if (c) [b1 addObject:c];
+        for (id c in @[self.bbTouchSwitch, self.bbAutoHideVPadSwitch, self.bbShowFpsSwitch, self.bbHapticsSeg]) if (c) [b1 addObject:c];
         NSMutableArray *b2 = [NSMutableArray array];
         if (self.bbLodSeg) [b2 addObject:self.bbLodSeg];
         [b2 addObjectsFromArray:self.bbFxSwitches ?: @[]];
@@ -3285,7 +3309,15 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     // Every segmented control / switch in the tree gets the same readable light-on-dark
     // styling and the top tab bar gets its translucent selection tint. Focus rings are cleared.
     MCHudStyleControlTree(self.view, self.hudTabSeg);
+    if (isBB && self.bbProfileLoaded) {
+        self.vpadDesiredByUser = (self.bbEditedProfile.touch_controls != 0);
+    } else if ([self usesHostVirtualPad]) {
+        self.vpadDesiredByUser = (self.x86VirtualPadView != nil && !self.x86VirtualPadView.hidden);
+    } else {
+        self.vpadDesiredByUser = ShimOverlayIsVirtualPadEnabled();
+    }
     [self reloadControlsFromState];
+    [self evaluateEffectiveVirtualPadVisibilityForReason:@"init" allowToast:NO];
     [self refreshOverlayVisibilityState];
     [self scheduleTouchPillIdleFade];
     [self restartPerfTimer];
@@ -3298,9 +3330,11 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     if (self.x86VirtualPadView) {
         [self.x86VirtualPadView setPadOpacityValue:(CGFloat)self.bbEditedProfile.vpad_opacity persist:NO];
         [self.x86VirtualPadView setGlobalScaleValue:(CGFloat)self.bbEditedProfile.vpad_global_scale persist:NO];
-        self.x86VirtualPadView.hidden = (self.bbEditedProfile.touch_controls == 0);
+        self.vpadDesiredByUser = (self.bbEditedProfile.touch_controls != 0);
+        self.x86VirtualPadView.hidden = !self.vpadDesiredByUser;
         [self refreshVirtualPadIndicators:!self.x86VirtualPadView.hidden];
     }
+    [self evaluateEffectiveVirtualPadVisibilityForReason:@"bb_context" allowToast:NO];
     [self reloadBloodborneControls];
     [self refreshVirtualPadIndicators:(self.x86VirtualPadView != nil && !self.x86VirtualPadView.hidden)];
 }
@@ -3337,6 +3371,8 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     }
     if (self.bbLodSeg) self.bbLodSeg.selectedSegmentIndex = lodIdx;
     if (self.bbTouchSwitch) self.bbTouchSwitch.on = (p.touch_controls != 0);
+    if (self.bbAutoHideVPadSwitch) self.bbAutoHideVPadSwitch.on = (p.auto_hide_vpad != 0);
+    if (self.autoHideVPadSwitch) self.autoHideVPadSwitch.on = (p.auto_hide_vpad != 0);
     [self syncVirtualPadTuningControls];
     if (self.bbCpuSeg) self.bbCpuSeg.selectedSegmentIndex = (p.cpu_mode == BBProfileCpuModePureStatic) ? 1 : 0;
     if (self.bbAudioSeg) self.bbAudioSeg.selectedSegmentIndex = (p.audio_mode == BB_MACHBOX_AUDIO_STEREO) ? 0 : 1;
@@ -3372,10 +3408,15 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     if (self.bbGameInfoLabel) self.bbGameInfoLabel.text = BBMachBoxGameInfoLine(self.bbContext.dataDir ?: @"") ?: @"Bloodborne";
     if (self.bbPadStatusLabel) {
         MCGamepadBus *gpb = [MCGamepadBus shared];
-        NSString *summary = [gpb connectedControllersSummary] ?: @"";
-        NSString *hw = [[MCControllerHaptics shared] activeHardwareSummary] ?: @"";
-        if (hw.length) summary = summary.length ? [NSString stringWithFormat:@"%@ · %@", summary, hw] : hw;
-        self.bbPadStatusLabel.text = summary.length ? summary : MCLoc(@"未连接外接手柄 · 使用屏幕虚拟手柄", @"No external controller · using on-screen pad");
+        NSString *padName = MCPrimaryPhysicalControllerName();
+        if (self.vpadSuppressedByPhysicalController && padName.length) {
+            self.bbPadStatusLabel.text = [NSString stringWithFormat:MCLoc(@"已连接 %@ · 虚拟按键已自动隐藏", @"Connected %@ · virtual pad auto-hidden"), padName];
+        } else {
+            NSString *summary = [gpb connectedControllersSummary] ?: @"";
+            NSString *hw = [[MCControllerHaptics shared] activeHardwareSummary] ?: @"";
+            if (hw.length) summary = summary.length ? [NSString stringWithFormat:@"%@ · %@", summary, hw] : hw;
+            self.bbPadStatusLabel.text = summary.length ? summary : MCLoc(@"未连接外接手柄 · 使用屏幕虚拟手柄", @"No external controller · using on-screen pad");
+        }
     }
     [self refreshBloodborneTelemetry];
 }
@@ -3598,12 +3639,18 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     UISwitch *touch = [UISwitch new];
     self.bbTouchSwitch = touch;
     [touch addTarget:self action:@selector(onBBTouchChanged:) forControlEvents:UIControlEventValueChanged];
+    UISwitch *autoHide = [UISwitch new];
+    self.bbAutoHideVPadSwitch = autoHide;
+    autoHide.accessibilityIdentifier = @"bb_hud_auto_hide_vpad";
+    autoHide.on = self.bbProfileLoaded ? (self.bbEditedProfile.auto_hide_vpad != 0) : MCAutoHideVirtualPadEnabled();
+    [autoHide addTarget:self action:@selector(onBBAutoHideVPadChanged:) forControlEvents:UIControlEventValueChanged];
     UISwitch *showFps = [UISwitch new];
     self.bbShowFpsSwitch = showFps;
     showFps.accessibilityIdentifier = @"bb_hud_show_fps";
     [showFps addTarget:self action:@selector(onBBShowFpsChanged:) forControlEvents:UIControlEventValueChanged];
     [page addArrangedSubview:MCHudMakeSectionCard(MCLoc(@"屏幕与胶囊", @"Screen & Capsule"),
         @[[self rowLabeled:MCLoc(@"屏幕虚拟手柄", @"On-Screen Virtual Pad") control:touch],
+          [self rowLabeled:MCLoc(@"连上手柄自动隐藏", @"Auto-Hide When Controller Connected") control:autoHide],
           [self rowLabeled:MCLoc(@"顶部帧率胶囊常驻", @"Keep Top FPS Capsule") control:showFps]])];
     [page addArrangedSubview:[self buildVirtualPadTuningCardForBloodborne:YES]];
 
@@ -3797,7 +3844,39 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     next.show_fps_bar = sw.isOn ? 1 : 0;
     self.bbEditedProfile = next;
     [self saveBBProfile];
+    [self refreshOverlayVisibilityState];
     [self scheduleTouchPillIdleFade];
+}
+
+- (void)onBBAutoHideVPadChanged:(UISwitch *)sw {
+    BOOL on = sw.isOn;
+    BBMachBoxProfile next = self.bbEditedProfile;
+    next.auto_hide_vpad = on ? 1 : 0;
+    self.bbEditedProfile = next;
+    BBMachBoxProfile active = self.bbActiveProfile;
+    active.auto_hide_vpad = next.auto_hide_vpad;
+    self.bbActiveProfile = active;
+    if (self.autoHideVPadSwitch) self.autoHideVPadSwitch.on = on;
+    [self saveBBProfile];
+    if (on) self.vpadManualOverrideWhileControllerConnected = NO;
+    [self evaluateEffectiveVirtualPadVisibilityForReason:@"bb_auto_hide_toggle" allowToast:YES];
+}
+
+- (void)onAutoHideVPadChanged:(UISwitch *)sw {
+    BOOL on = sw.isOn;
+    MCSetAutoHideVirtualPadEnabled(on);
+    if (self.isBloodborneEngine && self.bbProfileLoaded) {
+        BBMachBoxProfile next = self.bbEditedProfile;
+        next.auto_hide_vpad = on ? 1 : 0;
+        self.bbEditedProfile = next;
+        BBMachBoxProfile active = self.bbActiveProfile;
+        active.auto_hide_vpad = next.auto_hide_vpad;
+        self.bbActiveProfile = active;
+        if (self.bbAutoHideVPadSwitch) self.bbAutoHideVPadSwitch.on = on;
+        [self saveBBProfile];
+    }
+    if (on) self.vpadManualOverrideWhileControllerConnected = NO;
+    [self evaluateEffectiveVirtualPadVisibilityForReason:@"auto_hide_toggle" allowToast:YES];
 }
 
 - (void)onBBLowPhysicsChanged:(UISwitch *)sw {
@@ -3897,15 +3976,24 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
 - (void)onBBTouchChanged:(UISwitch *)sw {
     // The host owns all input now: this switch controls the UIKit virtual pad, not the
     // old ImGui touch overlay (which is compiled out in host-owned mode).
+    BOOL wantOn = sw.isOn;
+    self.vpadDesiredByUser = wantOn;
+    if (wantOn && MCHasPhysicalControllerConnected()) {
+        self.vpadManualOverrideWhileControllerConnected = YES;
+        self.vpadSuppressedByPhysicalController = NO;
+    } else if (!wantOn) {
+        self.vpadManualOverrideWhileControllerConnected = NO;
+        self.vpadSuppressedByPhysicalController = NO;
+    }
     BBMachBoxProfile next = self.bbEditedProfile;
-    next.touch_controls = sw.isOn ? 1 : 0;
+    next.touch_controls = wantOn ? 1 : 0;
     self.bbEditedProfile = next;
     BBMachBoxProfile active = self.bbActiveProfile;
     active.touch_controls = next.touch_controls;
     self.bbActiveProfile = active;
     [self saveBBProfile];
     if (self.x86VirtualPadView) {
-        if (!sw.isOn) {
+        if (!wantOn) {
             self.virtualPadWasVisibleBeforePanel = NO;
             self.x86VirtualPadView.previewOnly = NO;
             self.x86VirtualPadView.editingLayout = NO;
@@ -3917,8 +4005,9 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
             self.x86VirtualPadView.hidden = NO;
             [self.x86VirtualPadView reloadLabelsForLayout:@"ps"];
         }
-        [self refreshVirtualPadIndicators:sw.isOn];
+        [self refreshVirtualPadIndicators:wantOn];
     }
+    [self updatePassthroughWindowIdleVisibility];
 }
 
 - (void)onBBCpuModeChanged:(UISegmentedControl *)seg {
@@ -4132,6 +4221,129 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     return MCPerfOverlayModeOff;
 }
 
+- (BOOL)effectiveAutoHideVPadEnabled {
+    if (self.isBloodborneEngine && self.bbProfileLoaded) {
+        return self.bbEditedProfile.auto_hide_vpad != 0;
+    }
+    return MCAutoHideVirtualPadEnabled();
+}
+
+- (void)updatePassthroughWindowIdleVisibility {
+    UIWindow *win = self.view.window;
+    if (!win) return;
+    BOOL toastVisible = (self.toastLabel != nil && !self.toastLabel.hidden);
+    BOOL kbdVisible = (self.builtinKbdView != nil && !self.builtinKbdView.hidden);
+    BOOL padVisible = (self.x86VirtualPadView != nil && !self.x86VirtualPadView.hidden);
+    BOOL capsuleSuppressed = self.fullHidden ||
+        (self.isBloodborneEngine && self.bbProfileLoaded && self.bbEditedProfile.show_fps_bar == 0);
+    BOOL shouldHideWindow = (!self.expanded && !self.edgeDocked && !toastVisible &&
+                             !kbdVisible && !padVisible && capsuleSuppressed);
+    if (win.hidden != shouldHideWindow) {
+        win.hidden = shouldHideWindow;
+    }
+}
+
+- (void)evaluateEffectiveVirtualPadVisibilityForReason:(NSString *)reason allowToast:(BOOL)allowToast {
+    (void)reason;
+    NSString *padName = MCPrimaryPhysicalControllerName();
+    BOOL hasPad = (padName.length > 0);
+    BOOL autoHide = [self effectiveAutoHideVPadEnabled];
+    BOOL wasConnected = self.lastObservedPhysicalPadConnected;
+    self.lastObservedPhysicalPadConnected = hasPad;
+
+    BOOL desired = (self.isBloodborneEngine && self.bbProfileLoaded)
+        ? (self.bbEditedProfile.touch_controls != 0)
+        : self.vpadDesiredByUser;
+
+    // Respect layout editing and drawer left-side preview states.
+    if ([self usesHostVirtualPad] && self.x86VirtualPadView &&
+        (self.x86VirtualPadView.editingLayout || self.x86VirtualPadView.previewOnly)) {
+        [self updatePassthroughWindowIdleVisibility];
+        return;
+    }
+
+    if (autoHide && hasPad && !self.vpadManualOverrideWhileControllerConnected) {
+        if ([self usesHostVirtualPad] && self.x86VirtualPadView) {
+            BOOL wasVisibleOrDesired = (!self.x86VirtualPadView.hidden || desired);
+            if (wasVisibleOrDesired) {
+                [self.x86VirtualPadView resetToNeutralAndEmit];
+                self.x86VirtualPadView.hidden = YES;
+                self.virtualPadWasVisibleBeforePanel = NO;
+                self.vpadSuppressedByPhysicalController = YES;
+                [self refreshVirtualPadIndicators:NO];
+                if (allowToast && !wasConnected && desired) {
+                    [self showToast:[NSString stringWithFormat:MCLoc(@"已连接 %@ · 虚拟按键已自动隐藏", @"Connected %@ · virtual pad auto-hidden"), padName]
+                           duration:1.4];
+                }
+            }
+        } else {
+            if (ShimOverlayIsVirtualPadEnabled() || desired) {
+                if (ShimOverlayIsVirtualPadEnabled()) ShimOverlayToggleVirtualPad();
+                self.vpadSuppressedByPhysicalController = YES;
+                [self refreshVirtualPadIndicators:NO];
+                if (allowToast && !wasConnected && desired) {
+                    [self showToast:[NSString stringWithFormat:MCLoc(@"已连接 %@ · 虚拟按键已自动隐藏", @"Connected %@ · virtual pad auto-hidden"), padName]
+                           duration:1.4];
+                }
+            }
+        }
+    } else if (!hasPad) {
+        self.vpadManualOverrideWhileControllerConnected = NO;
+        if (self.vpadSuppressedByPhysicalController || desired) {
+            self.vpadSuppressedByPhysicalController = NO;
+            if ([self usesHostVirtualPad] && self.x86VirtualPadView) {
+                if (self.expanded) {
+                    self.virtualPadWasVisibleBeforePanel = YES;
+                } else {
+                    self.x86VirtualPadView.hidden = NO;
+                    [self refreshVirtualPadIndicators:YES];
+                }
+            } else if (!ShimOverlayIsVirtualPadEnabled()) {
+                ShimOverlayToggleVirtualPad();
+                [self refreshVirtualPadIndicators:YES];
+            }
+            if (allowToast && wasConnected) {
+                [self showToast:MCLoc(@"物理手柄已断开 · 虚拟按键已恢复", @"Controller disconnected · virtual pad restored")
+                       duration:1.4];
+            }
+        }
+    } else {
+        // Controller connected, auto-hide disabled OR user manually overrode while connected.
+        self.vpadSuppressedByPhysicalController = NO;
+        if ([self usesHostVirtualPad] && self.x86VirtualPadView && !self.expanded) {
+            self.x86VirtualPadView.hidden = !desired;
+            [self refreshVirtualPadIndicators:desired];
+        }
+    }
+
+    if (self.bbPadStatusLabel) {
+        if (self.vpadSuppressedByPhysicalController && hasPad) {
+            self.bbPadStatusLabel.text = [NSString stringWithFormat:MCLoc(@"已连接 %@ · 虚拟按键已自动隐藏", @"Connected %@ · virtual pad auto-hidden"), padName];
+        } else {
+            MCGamepadBus *gpb = [MCGamepadBus shared];
+            NSString *summary = [gpb connectedControllersSummary] ?: @"";
+            NSString *hw = [[MCControllerHaptics shared] activeHardwareSummary] ?: @"";
+            if (hw.length) summary = summary.length ? [NSString stringWithFormat:@"%@ · %@", summary, hw] : hw;
+            self.bbPadStatusLabel.text = summary.length ? summary : MCLoc(@"未连接外接手柄 · 使用屏幕虚拟手柄", @"No external controller · using on-screen pad");
+        }
+    }
+    if (self.connectedPadLabel) {
+        if (self.vpadSuppressedByPhysicalController && hasPad) {
+            self.connectedPadLabel.text = [NSString stringWithFormat:MCLoc(@"已连接 %@ · 虚拟按键已自动隐藏", @"Connected %@ · virtual pad auto-hidden"), padName];
+        } else {
+            self.connectedPadLabel.text = [[MCGamepadBus shared] connectedControllersSummary];
+        }
+    }
+    [self updatePassthroughWindowIdleVisibility];
+}
+
+- (void)onPhysicalControllerChangedNotification:(NSNotification *)n {
+    (void)n;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self evaluateEffectiveVirtualPadVisibilityForReason:@"gc_controller_change" allowToast:YES];
+    });
+}
+
 - (void)refreshOverlayVisibilityState {
     // v0.5.0 single-box invariant: legacy mini/full perf boxes and the touch mode
     // strip are never attached to the view hierarchy. The only collapsed box is
@@ -4152,6 +4364,7 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
         self.fullPerfCardView.hidden = YES;
         self.backdropView.hidden = YES;
         self.panelView.hidden = YES;
+        [self updatePassthroughWindowIdleVisibility];
         return;
     }
 
@@ -4172,11 +4385,14 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
         self.backdropView.hidden = YES;
         self.panelView.hidden = YES;
     } else {
+        BOOL hideCapsule = (self.isBloodborneEngine && self.bbProfileLoaded &&
+                            self.bbEditedProfile.show_fps_bar == 0);
         self.edgeHandleView.hidden = YES;
-        self.unifiedCapsuleView.hidden = NO;
+        self.unifiedCapsuleView.hidden = hideCapsule;
         self.backdropView.hidden = YES;
         self.panelView.hidden = YES;
     }
+    [self updatePassthroughWindowIdleVisibility];
 }
 
 - (void)switchToTabIndex:(NSInteger)tabIndex {
@@ -4214,6 +4430,7 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
 
     MCGamepadBus *gpb = [MCGamepadBus shared];
     self.gamepadControlSwitch.on = gpb.isControlEnabled;
+    if (self.autoHideVPadSwitch) self.autoHideVPadSwitch.on = [self effectiveAutoHideVPadEnabled];
     self.gamepadModeSeg.selectedSegmentIndex = (gpb.workMode == MCGamepadWorkModeKBM) ? 1 : 0;
     self.connectedPadLabel.text = [gpb connectedControllersSummary];
 
@@ -4589,6 +4806,14 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
 - (void)onTapVirtualPadToggle {
     if ([self usesHostVirtualPad]) {
         BOOL nextShow = (self.x86VirtualPadView != nil && self.x86VirtualPadView.hidden);
+        self.vpadDesiredByUser = nextShow;
+        if (nextShow && MCHasPhysicalControllerConnected()) {
+            self.vpadManualOverrideWhileControllerConnected = YES;
+            self.vpadSuppressedByPhysicalController = NO;
+        } else if (!nextShow) {
+            self.vpadManualOverrideWhileControllerConnected = NO;
+            self.vpadSuppressedByPhysicalController = NO;
+        }
         if (!nextShow) {
             self.virtualPadWasVisibleBeforePanel = NO;
             self.x86VirtualPadView.previewOnly = NO;
@@ -4615,12 +4840,22 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
             }
         }
         [self refreshVirtualPadIndicators:nextShow];
+        [self updatePassthroughWindowIdleVisibility];
         [self scheduleTouchPillIdleFade];
         return;
     }
     ShimOverlayToggleVirtualPad();
     BOOL padOn = ShimOverlayIsVirtualPadEnabled();
+    self.vpadDesiredByUser = padOn;
+    if (padOn && MCHasPhysicalControllerConnected()) {
+        self.vpadManualOverrideWhileControllerConnected = YES;
+        self.vpadSuppressedByPhysicalController = NO;
+    } else if (!padOn) {
+        self.vpadManualOverrideWhileControllerConnected = NO;
+        self.vpadSuppressedByPhysicalController = NO;
+    }
     [self refreshVirtualPadIndicators:padOn];
+    [self updatePassthroughWindowIdleVisibility];
     [self scheduleTouchPillIdleFade];
 }
 
@@ -4632,6 +4867,7 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
         self.gamepadModeSeg.selectedSegmentIndex = (gpb.workMode == MCGamepadWorkModeKBM) ? 1 : 0;
         self.connectedPadLabel.text = [gpb connectedControllersSummary];
         self.ns2StatusLabel.text = [NSString stringWithFormat:@"NS2 BLE: %@", [gpb ns2StatusSummary]];
+        [self evaluateEffectiveVirtualPadVisibilityForReason:@"gamepad_bus_change" allowToast:YES];
     });
 }
 
@@ -5217,9 +5453,11 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
             self.x86VirtualPadView.editingLayout = NO;
             self.x86VirtualPadView.hidden = YES;
             [self refreshVirtualPadIndicators:NO];
-        } else if (self.virtualPadWasVisibleBeforePanel) {
+        } else if (self.virtualPadWasVisibleBeforePanel && !self.vpadSuppressedByPhysicalController) {
             self.x86VirtualPadView.hidden = NO;
             [self refreshVirtualPadIndicators:YES];
+            self.virtualPadWasVisibleBeforePanel = NO;
+        } else {
             self.virtualPadWasVisibleBeforePanel = NO;
         }
     }
@@ -5536,12 +5774,15 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
 }
 
 - (void)showToast:(NSString *)text duration:(NSTimeInterval)secs {
+    if (self.view.window) self.view.window.hidden = NO;
     self.toastLabel.text = [NSString stringWithFormat:@"  %@  ", text];
     self.toastLabel.hidden = NO;
+    [self updatePassthroughWindowIdleVisibility];
     NSString *captured = [text copy];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(secs * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if ([self.toastLabel.text containsString:captured]) {
             self.toastLabel.hidden = YES;
+            [self updatePassthroughWindowIdleVisibility];
         }
     });
 }
@@ -6532,6 +6773,7 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
         [self scheduleFIToggleTestForVC:vc];
         [self scheduleFpsTestForVC:vc];
         [self scheduleLodTestForVC:vc];
+        [self scheduleVPadAutoHideSelfTestForVC:vc];
     };
     if ([NSThread isMainThread]) {
         attachBlock();
@@ -6540,9 +6782,66 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
     }
 }
 
-- (void)showHUD { self.hudVC.expanded = YES; }
+- (void)scheduleVPadAutoHideSelfTestForVC:(MCUnifiedHUDViewController *)vc {
+    const char *env = getenv("MC_VPAD_AUTOHIDE_SELFTEST");
+    if (!env || env[0] != '1') return;
+    __weak MCUnifiedHUDViewController *weakVC = vc;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        MCUnifiedHUDViewController *v = weakVC;
+        if (!v || !v.x86VirtualPadView) return;
+        // Ensure clean starting state: auto-hide ON, touch_controls=1
+        int32_t savedTouch = v.bbProfileLoaded ? v.bbEditedProfile.touch_controls : 1;
+        MCSetSimulatedPhysicalControllerName(@"DualSense Wireless Controller");
+        [v evaluateEffectiveVirtualPadVisibilityForReason:@"selftest_connect" allowToast:YES];
+        BOOL step1Hidden = v.x86VirtualPadView.hidden;
+        BOOL step1Suppressed = v.vpadSuppressedByPhysicalController;
+        int32_t diskTouchAfterConnect = v.bbProfileLoaded ? v.bbEditedProfile.touch_controls : 1;
+        // Check JSON on disk was NOT mutated to 0
+        BOOL diskPreserved = YES;
+        if (v.isBloodborneEngine && v.bbContext.dataDir.length) {
+            BBMachBoxProfile check;
+            BBMachBoxLoadProfile(v.bbContext.dataDir, v.bbContext.highMemoryAvailable, &check);
+            diskPreserved = (check.touch_controls == savedTouch);
+        }
+        // Step 2: manual override ON while controller connected
+        if (v.bbTouchSwitch) {
+            v.bbTouchSwitch.on = YES;
+            [v onBBTouchChanged:v.bbTouchSwitch];
+        } else {
+            [v onTapVirtualPadToggle];
+        }
+        BOOL step2Visible = !v.x86VirtualPadView.hidden;
+        BOOL step2Override = v.vpadManualOverrideWhileControllerConnected;
+        // Step 3: disconnect physical controller -> override resets, vpad stays visible
+        MCSetSimulatedPhysicalControllerName(nil);
+        [v evaluateEffectiveVirtualPadVisibilityForReason:@"selftest_disconnect" allowToast:YES];
+        BOOL step3Visible = !v.x86VirtualPadView.hidden;
+        BOOL step3OverrideCleared = !v.vpadManualOverrideWhileControllerConnected;
+        // Step 4: reconnect physical controller -> auto-hides again!
+        MCSetSimulatedPhysicalControllerName(@"DualSense Wireless Controller");
+        [v evaluateEffectiveVirtualPadVisibilityForReason:@"selftest_reconnect" allowToast:YES];
+        BOOL step4Hidden = v.x86VirtualPadView.hidden;
+        // Cleanup: remove simulation so virtual pad returns to normal
+        MCSetSimulatedPhysicalControllerName(nil);
+        [v evaluateEffectiveVirtualPadVisibilityForReason:@"selftest_cleanup" allowToast:NO];
+        BOOL ok = (step1Hidden && step1Suppressed && diskPreserved && diskTouchAfterConnect == savedTouch &&
+                   step2Visible && step2Override && step3Visible && step3OverrideCleared && step4Hidden);
+        fprintf(stderr, "[MC_VPAD_AUTOHIDE_SELFTEST] %s s1_hidden=%d s1_supp=%d disk_preserved=%d s2_vis=%d s2_ovr=%d s3_vis=%d s3_clr=%d s4_hidden=%d\n",
+                ok ? "PASS" : "FAIL", step1Hidden, step1Suppressed, diskPreserved, step2Visible,
+                step2Override, step3Visible, step3OverrideCleared, step4Hidden);
+        fflush(stderr);
+    });
+}
+
+- (void)showHUD {
+    if (self.window) self.window.hidden = NO;
+    self.hudVC.expanded = YES;
+}
 - (void)hideHUD { self.hudVC.expanded = NO; }
-- (void)toggleHUD { [self.hudVC toggleExpanded]; }
+- (void)toggleHUD {
+    if (self.window) self.window.hidden = NO;
+    [self.hudVC toggleExpanded];
+}
 
 - (void)setFullHidden:(BOOL)fullHidden {
     dispatch_block_t blk = ^{
@@ -6561,6 +6860,7 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
 
 - (void)revealFromFullHideIfNeeded {
     dispatch_block_t blk = ^{
+        if (self.window) self.window.hidden = NO;
         if (self.hudVC.fullHidden) {
             self.lastFullHideRevealMediaTime = CACurrentMediaTime();
         }
