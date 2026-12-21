@@ -368,7 +368,7 @@ NSString *BBMachBoxPresetDisplayTitle(BBProfilePreset preset, BOOL highMemoryAva
 
 NSString *BBMachBoxCpuModeShortTitle(BBProfileCpuMode mode) {
     switch (mode) {
-        case BBProfileCpuModePureStatic: return MCLoc(@"🛡 纯静态 (免VPN)", @"🛡 Pure Static");
+        case BBProfileCpuModePureStatic: return MCLoc(@"⚡ 纯静态 AOT (零等待免VPN)", @"⚡ Pure Static AOT");
         case BBProfileCpuModeForceJIT: return MCLoc(@"🔥 强制混合 JIT", @"🔥 Force JIT");
         case BBProfileCpuModeAutoJIT:
         default: return MCLoc(@"⚡ 自动混合 JIT", @"⚡ Auto JIT");
@@ -412,7 +412,10 @@ void BBMachBoxLoadProfile(NSString *dataDir, BOOL highMemoryAvailable, BBMachBox
     outProfile->preset = highMemoryAvailable
         ? (isPad ? BBProfilePresetBal1080 : BBProfilePresetLow1080)
         : BBProfilePresetCompat540;
-    outProfile->cpu_mode = BBProfileCpuModeAutoJIT;
+    /* v0.7.0-fix4: default to Pure Static AOT (NATIVE_AOT, 0-wait, VPN-free) since all
+       181,570 game functions are baked AOT with zero live rewrites. Users can still opt
+       into Auto JIT or Force Hybrid JIT from the HUD drawer. */
+    outProfile->cpu_mode = BBProfileCpuModePureStatic;
     outProfile->aspect_mode = BB_MACHBOX_ASPECT_16_9;
     /* High-FPS mask: keep bloom, sharpen and the intro skip; drop shadows, SSAO, DOF,
        game AA and the cinematic effects. Every switch stays live in the drawer. */

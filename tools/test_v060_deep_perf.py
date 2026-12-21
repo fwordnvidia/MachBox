@@ -43,8 +43,10 @@ class HostContract(unittest.TestCase):
         self.assertIn("applicationDidBecomeActive:", main)
         self.assertGreaterEqual(main.count("idleTimerDisabled = YES"), 6)
         jit = read(ROOT / "container" / "builtin_jit.m")
-        self.assertIn("p2pHasV4", jit)
-        self.assertIn("runningHasV4", jit)
+        self.assertIn("mc_utun_pick_loopback_index", jit)
+        utun_h = read(ROOT / "container" / "builtin_jit_utun.h")
+        self.assertIn("mc_utun_is_proxy_fakeip_v4", utun_h)
+        self.assertIn("mc_utun_is_cgnat_v4", utun_h)
 
 
 @unittest.skipUnless(RUNTIME.exists(), "bloodborne-runtime checkout not present")

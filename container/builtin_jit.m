@@ -1949,82 +1949,50 @@ static NSString * _Nullable mc_ifname_for_ipv4(in_addr_t ip) {
     return found;
 }
 
-static BOOL mc_is_tun_like_name(const char *name) {
-    if (!name) return NO;
-    return strncmp(name, "utun", 4) == 0 ||
-           strncmp(name, "ipsec", 5) == 0 ||
-           strncmp(name, "ppp", 3) == 0;
-}
-
-static BOOL mc_is_private_v4(uint32_t h) {
-    return (h & 0xFF000000u) == 0x0A000000u ||      /* 10.0.0.0/8 */
-           (h & 0xFFFF0000u) == 0xAC100000u ||      /* 172.16.0.0/12 */
-           (h & 0xFFFF0000u) == 0xC0A80000u ||      /* 192.168.0.0/16 */
-           (h & 0xFFFF0000u) == 0xA9FE0000u;        /* 169.254.0.0/16 */
-}
+#include "builtin_jit_utun.h"
 
 static NSString * _Nullable mc_find_active_utun_with_ipv4(const char *ipStr) {
     struct in_addr target;
     BOOL haveExact = (ipStr && ipStr[0] && inet_pton(AF_INET, ipStr, &target) == 1);
+    uint32_t exactHost = haveExact ? ntohl(target.s_addr) : 0u;
     struct ifaddrs *list = NULL;
     if (getifaddrs(&list) != 0 || !list) return nil;
-    NSString *exactMatch = nil;
-    NSString *subnetMatch = nil;
-    NSString *privateMatch = nil;
-    NSString *pointToPointMatch = nil;
-    BOOL p2pHasV4 = NO;
-    NSString *runningMatch = nil;
-    BOOL runningHasV4 = NO;
-    NSString *upMatch = nil;
-    for (struct ifaddrs *cur = list; cur != NULL; cur = cur->ifa_next) {
-        if (!cur->ifa_name) continue;
-        if (!mc_is_tun_like_name(cur->ifa_name)) continue;
-        unsigned int flags = cur->ifa_flags;
-        if ((flags & IFF_UP) == 0) continue;
-        BOOL running = (flags & IFF_RUNNING) != 0;
-        BOOL pointToPoint = (flags & IFF_POINTOPOINT) != 0;
-        BOOL isV4 = (cur->ifa_addr && cur->ifa_addr->sa_family == AF_INET);
 
-        if (isV4) {
+    MCUtunIfEntry entries[128];
+    size_t count = 0;
+    for (struct ifaddrs *cur = list; cur != NULL && count < 128; cur = cur->ifa_next) {
+        if (!cur->ifa_name) continue;
+        MCUtunIfEntry *e = &entries[count++];
+        e->name = cur->ifa_name;
+        e->flags = cur->ifa_flags;
+        e->family = cur->ifa_addr ? cur->ifa_addr->sa_family : -1;
+        e->ipv4_host = 0u;
+        if (e->family == AF_INET) {
             const struct sockaddr_in *sin = (const struct sockaddr_in *)cur->ifa_addr;
-            if (haveExact && sin->sin_addr.s_addr == target.s_addr && !exactMatch) {
-                exactMatch = [NSString stringWithUTF8String:cur->ifa_name];
-            }
-            uint32_t h = ntohl(sin->sin_addr.s_addr);
-            if (!subnetMatch && ((h & 0xFFFF0000u) == 0x0A070000u || (h & 0xFFFF0000u) == 0xAC120000u)) {
-                subnetMatch = [NSString stringWithUTF8String:cur->ifa_name];
-            }
-            if (!privateMatch && mc_is_private_v4(h)) {
-                privateMatch = [NSString stringWithUTF8String:cur->ifa_name];
-            }
-        }
-        /* A local loopback VPN can be IPv4, IPv6-only, or briefly address-less while
-         * WireGuard / LocalDevVPN / StikDebug brings the tunnel up. Prefer tunnels with
-         * an IPv4 address over link-local IPv6 system utun interfaces; the handshake
-         * itself is still the gate that enables JIT. */
-        if (pointToPoint && (!pointToPointMatch || (isV4 && !p2pHasV4))) {
-            pointToPointMatch = [NSString stringWithUTF8String:cur->ifa_name];
-            if (isV4) p2pHasV4 = YES;
-        }
-        if (running && (!runningMatch || (isV4 && !runningHasV4))) {
-            runningMatch = [NSString stringWithUTF8String:cur->ifa_name];
-            if (isV4) runningHasV4 = YES;
-        }
-        if (!upMatch) {
-            upMatch = [NSString stringWithUTF8String:cur->ifa_name];
+            e->ipv4_host = ntohl(sin->sin_addr.s_addr);
         }
     }
+
+    /* v0.7.0-fix4: strictly reject Shadowrocket/Clash 198.18.0.0/15 Fake-IP TUN,
+     * Tailscale/CGNAT 100.64.0.0/10, pure IPv6 link-local utun, and indiscriminate
+     * p2p/running/up blind fallbacks. Only exact configured IP or 10.7.0.0/24 /
+     * 172.18.0.0/16 StikJIT/LocalDevVPN subnets qualify as active loopback. */
+    MCUtunPickResult pick = mc_utun_pick_loopback_index(entries, count, haveExact ? 1 : 0, exactHost);
+    NSString *exactMatch = (pick.exact_idx >= 0) ? [NSString stringWithUTF8String:entries[pick.exact_idx].name] : nil;
+    NSString *subnetMatch = (pick.subnet_idx >= 0) ? [NSString stringWithUTF8String:entries[pick.subnet_idx].name] : nil;
+    NSString *found = (pick.picked_idx >= 0) ? [NSString stringWithUTF8String:entries[pick.picked_idx].name] : nil;
     freeifaddrs(list);
-    NSString *found = exactMatch ?: subnetMatch ?: privateMatch ?: pointToPointMatch ?: runningMatch ?: upMatch;
-    if (found.length) {
-        fprintf(stderr, "[JITDIAG] utun candidate: exact=%s subnet=%s private=%s p2p=%s running=%s up=%s -> picked=%s\n",
+
+    if (found.length || pick.skipped_proxy_count > 0 || pick.skipped_cgnat_count > 0) {
+        fprintf(stderr,
+                "[JITDIAG] utun candidate: exact=%s subnet=%s skipped_proxy=%d skipped_cgnat=%d skipped_nonv4=%d skipped_otherv4=%d -> picked=%s\n",
                 exactMatch ? exactMatch.UTF8String : "-",
                 subnetMatch ? subnetMatch.UTF8String : "-",
-                privateMatch ? privateMatch.UTF8String : "-",
-                pointToPointMatch ? pointToPointMatch.UTF8String : "-",
-                runningMatch ? runningMatch.UTF8String : "-",
-                upMatch ? upMatch.UTF8String : "-",
-                found.UTF8String);
+                pick.skipped_proxy_count,
+                pick.skipped_cgnat_count,
+                pick.skipped_non_v4_count,
+                pick.skipped_other_v4_count,
+                found ? found.UTF8String : "(none)");
         fflush(stderr);
     }
     return found;

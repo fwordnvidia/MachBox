@@ -65,21 +65,38 @@ def check_launch_paths_and_keyboard(repo_root: str) -> List[CheckResult]:
     has_cold_x86 = "gBootMode == BOOT_MODE_X86" in src
     has_same_pid_arm = "- (void)launchArmInCurrentPIDForGame:" in src
     has_cold_arm = "gBootMode == BOOT_MODE_ARM" in src
+    has_same_pid_bb = "- (void)launchBBInCurrentPIDForGame:" in src
+    has_cold_bb = "gBootMode == BOOT_MODE_BB" in src
+    has_bb_early_va = "MCReserveHostEarlyBBVA(" in src and "MCReleaseHostEarlyBBVA(" in src
+    has_bb_shared_loader = "MCBBLoadEngineAndPreloadRecomp(" in src and "MCBBPopulateLaunchConfig(" in src
     hud_attach_count = src.count("attachToWindowScene:")
 
-    if has_same_pid_x86 and has_cold_x86 and has_same_pid_arm and has_cold_arm and hud_attach_count >= 2:
+    if (
+        has_same_pid_x86
+        and has_cold_x86
+        and has_same_pid_arm
+        and has_cold_arm
+        and has_same_pid_bb
+        and has_cold_bb
+        and has_bb_early_va
+        and has_bb_shared_loader
+        and hud_attach_count >= 2
+    ):
         results.append(CheckResult(
             id="launch_symmetry",
             title="Multi-launch-path symmetry (cold-boot vs same-PID)",
             status="OK",
-            detail=f"ARM/x86 cold-boot & same-PID routes present; MCUnifiedHUDController attached {hud_attach_count} times",
+            detail=(
+                f"ARM/x86/BB cold-boot & same-PID routes present with BB 6GiB early-VA guard "
+                f"and shared loader/config; MCUnifiedHUDController attached {hud_attach_count} times"
+            ),
         ))
     else:
         results.append(CheckResult(
             id="launch_symmetry",
             title="Multi-launch-path symmetry (cold-boot vs same-PID)",
             status="FAIL",
-            detail="Missing ARM or x86 launch route or HUD attachment in container/main.m",
+            detail="Missing ARM/x86/BB launch route, BB early-VA guard, shared loader, or HUD attachment in container/main.m",
         ))
 
     kf_bad = re.search(r"kf\.userInteractionEnabled\s*=\s*NO\b", src) is not None
