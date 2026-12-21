@@ -118,6 +118,14 @@ class TestVpadFix1(unittest.TestCase):
         for dx, dy, expected in cases:
             self.assertEqual(_dpad_mask(dx, dy), expected, f"dx={dx}, dy={dy}")
 
+    def test_dpad_zero_opacity_blind_touch_separation(self):
+        m_dpad = re.search(r'@implementation MCX86DPadView(.*?)@end', self.src, re.S)
+        self.assertIsNotNone(m_dpad)
+        dpad_impl = m_dpad.group(1)
+        self.assertIn('self.alpha = 1.0;', dpad_impl)
+        self.assertIn('vis.userInteractionEnabled = NO;', dpad_impl)
+        self.assertRegex(self.src, r'isKindOfClass:MCX86DPadView\.class[\s\S]{0,200}dp\.visualOpacity = eff;')
+
     def test_fi_30_60_pairing_wired(self):
         self.assertIn('if (next.metalfx_fi && next.fps_limit >= 50)', self.src)
         main_src = (ROOT / "container" / "main.m").read_text(encoding="utf-8")
