@@ -1972,6 +1972,7 @@ typedef NS_ENUM(NSInteger, MCPerfOverlayMode) {
 @property (nonatomic) BOOL vpadManualOverrideWhileControllerConnected;
 @property (nonatomic) BOOL vpadDesiredByUser;
 @property (nonatomic) BOOL lastObservedPhysicalPadConnected;
+@property (nonatomic) BOOL selftestSuppressProfileDiskWrite;
 @property (nonatomic, strong) UISegmentedControl *bbCpuSeg;
 @property (nonatomic, strong) UISegmentedControl *bbAudioSeg;
 @property (nonatomic, strong) UISwitch *bbSwapOxSwitch;
@@ -3422,7 +3423,7 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
 }
 
 - (void)saveBBProfile {
-    if (!self.bbContext) return;
+    if (!self.bbContext || self.selftestSuppressProfileDiskWrite) return;
     BBMachBoxProfile profile = self.bbEditedProfile;
     self.bbContext.profile = profile;
     BBMachBoxSaveProfile(self.bbContext.dataDir ?: @"", &profile);
@@ -6789,21 +6790,61 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         MCUnifiedHUDViewController *v = weakVC;
         if (!v || !v.x86VirtualPadView) return;
-        // Ensure clean starting state: auto-hide ON, touch_controls=1
-        int32_t savedTouch = v.bbProfileLoaded ? v.bbEditedProfile.touch_controls : 1;
+
+        // v0.7.0-fix6: Snapshot both disk and in-memory state so selftest is 100% deterministic
+        // regardless of initial touch_controls (0 or 1), with zero disk mutation.
+        int32_t diskOrigTouch = v.bbProfileLoaded ? v.bbEditedProfile.touch_controls : 1;
+        if (v.isBloodborneEngine && v.bbContext.dataDir.length) {
+            BBMachBoxProfile diskSnap;
+            BBMachBoxLoadProfile(v.bbContext.dataDir, v.bbContext.highMemoryAvailable, &diskSnap);
+            diskOrigTouch = diskSnap.touch_controls;
+        }
+        BBMachBoxProfile origEdited = v.bbEditedProfile;
+        BBMachBoxProfile origActive = v.bbActiveProfile;
+        BOOL origDesired = v.vpadDesiredByUser;
+        BOOL origHidden = v.x86VirtualPadView.hidden;
+        BOOL origSuppressed = v.vpadSuppressedByPhysicalController;
+        BOOL origOverride = v.vpadManualOverrideWhileControllerConnected;
+        BOOL origLastObs = v.lastObservedPhysicalPadConnected;
+        BOOL origTouchSw = v.bbTouchSwitch ? v.bbTouchSwitch.on : NO;
+        BOOL origBBAutoHideSw = v.bbAutoHideVPadSwitch ? v.bbAutoHideVPadSwitch.on : NO;
+        BOOL origAutoHideSw = v.autoHideVPadSwitch ? v.autoHideVPadSwitch.on : NO;
+
+        // Suppress disk writes and stage pure-in-memory preconditions.
+        v.selftestSuppressProfileDiskWrite = YES;
+        if (v.bbProfileLoaded) {
+            BBMachBoxProfile preE = origEdited;
+            preE.touch_controls = 1;
+            preE.auto_hide_vpad = 1;
+            v.bbEditedProfile = preE;
+            BBMachBoxProfile preA = origActive;
+            preA.touch_controls = 1;
+            preA.auto_hide_vpad = 1;
+            v.bbActiveProfile = preA;
+        }
+        v.vpadDesiredByUser = YES;
+        v.vpadSuppressedByPhysicalController = NO;
+        v.vpadManualOverrideWhileControllerConnected = NO;
+        v.lastObservedPhysicalPadConnected = NO;
+        v.x86VirtualPadView.hidden = NO;
+        if (v.bbTouchSwitch) v.bbTouchSwitch.on = YES;
+        if (v.bbAutoHideVPadSwitch) v.bbAutoHideVPadSwitch.on = YES;
+        if (v.autoHideVPadSwitch) v.autoHideVPadSwitch.on = YES;
+
+        // Step 1: connect physical controller -> auto-hide, disk untouched.
         MCSetSimulatedPhysicalControllerName(@"DualSense Wireless Controller");
         [v evaluateEffectiveVirtualPadVisibilityForReason:@"selftest_connect" allowToast:YES];
         BOOL step1Hidden = v.x86VirtualPadView.hidden;
         BOOL step1Suppressed = v.vpadSuppressedByPhysicalController;
-        int32_t diskTouchAfterConnect = v.bbProfileLoaded ? v.bbEditedProfile.touch_controls : 1;
-        // Check JSON on disk was NOT mutated to 0
+        BOOL memTouchPreserved = (!v.bbProfileLoaded || v.bbEditedProfile.touch_controls == 1);
         BOOL diskPreserved = YES;
         if (v.isBloodborneEngine && v.bbContext.dataDir.length) {
             BBMachBoxProfile check;
             BBMachBoxLoadProfile(v.bbContext.dataDir, v.bbContext.highMemoryAvailable, &check);
-            diskPreserved = (check.touch_controls == savedTouch);
+            diskPreserved = (check.touch_controls == diskOrigTouch);
         }
-        // Step 2: manual override ON while controller connected
+
+        // Step 2: manual override ON while controller connected (disk write suppressed).
         if (v.bbTouchSwitch) {
             v.bbTouchSwitch.on = YES;
             [v onBBTouchChanged:v.bbTouchSwitch];
@@ -6812,23 +6853,47 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
         }
         BOOL step2Visible = !v.x86VirtualPadView.hidden;
         BOOL step2Override = v.vpadManualOverrideWhileControllerConnected;
-        // Step 3: disconnect physical controller -> override resets, vpad stays visible
+
+        // Step 3: disconnect physical controller -> override resets, vpad stays visible.
         MCSetSimulatedPhysicalControllerName(nil);
         [v evaluateEffectiveVirtualPadVisibilityForReason:@"selftest_disconnect" allowToast:YES];
         BOOL step3Visible = !v.x86VirtualPadView.hidden;
         BOOL step3OverrideCleared = !v.vpadManualOverrideWhileControllerConnected;
-        // Step 4: reconnect physical controller -> auto-hides again!
+
+        // Step 4: reconnect physical controller -> auto-hides again.
         MCSetSimulatedPhysicalControllerName(@"DualSense Wireless Controller");
         [v evaluateEffectiveVirtualPadVisibilityForReason:@"selftest_reconnect" allowToast:YES];
         BOOL step4Hidden = v.x86VirtualPadView.hidden;
-        // Cleanup: remove simulation so virtual pad returns to normal
+
+        // Restore 100% of original state cleanly.
         MCSetSimulatedPhysicalControllerName(nil);
-        [v evaluateEffectiveVirtualPadVisibilityForReason:@"selftest_cleanup" allowToast:NO];
-        BOOL ok = (step1Hidden && step1Suppressed && diskPreserved && diskTouchAfterConnect == savedTouch &&
-                   step2Visible && step2Override && step3Visible && step3OverrideCleared && step4Hidden);
-        fprintf(stderr, "[MC_VPAD_AUTOHIDE_SELFTEST] %s s1_hidden=%d s1_supp=%d disk_preserved=%d s2_vis=%d s2_ovr=%d s3_vis=%d s3_clr=%d s4_hidden=%d\n",
-                ok ? "PASS" : "FAIL", step1Hidden, step1Suppressed, diskPreserved, step2Visible,
-                step2Override, step3Visible, step3OverrideCleared, step4Hidden);
+        v.bbEditedProfile = origEdited;
+        v.bbActiveProfile = origActive;
+        v.vpadDesiredByUser = origDesired;
+        v.vpadSuppressedByPhysicalController = origSuppressed;
+        v.vpadManualOverrideWhileControllerConnected = origOverride;
+        v.lastObservedPhysicalPadConnected = origLastObs;
+        v.x86VirtualPadView.hidden = origHidden;
+        if (v.bbTouchSwitch) v.bbTouchSwitch.on = origTouchSw;
+        if (v.bbAutoHideVPadSwitch) v.bbAutoHideVPadSwitch.on = origBBAutoHideSw;
+        if (v.autoHideVPadSwitch) v.autoHideVPadSwitch.on = origAutoHideSw;
+        v.selftestSuppressProfileDiskWrite = NO;
+
+        BOOL diskFinalPreserved = YES;
+        if (v.isBloodborneEngine && v.bbContext.dataDir.length) {
+            BBMachBoxProfile checkFinal;
+            BBMachBoxLoadProfile(v.bbContext.dataDir, v.bbContext.highMemoryAvailable, &checkFinal);
+            diskFinalPreserved = (checkFinal.touch_controls == diskOrigTouch);
+        }
+        [v evaluateEffectiveVirtualPadVisibilityForReason:@"selftest_restore" allowToast:NO];
+
+        BOOL ok = (step1Hidden && step1Suppressed && memTouchPreserved && diskPreserved &&
+                   diskFinalPreserved && step2Visible && step2Override &&
+                   step3Visible && step3OverrideCleared && step4Hidden);
+        fprintf(stderr, "[MC_VPAD_AUTOHIDE_SELFTEST] %s orig_disk_touch=%d s1_hidden=%d s1_supp=%d mem_touch=%d disk_preserved=%d disk_final=%d s2_vis=%d s2_ovr=%d s3_vis=%d s3_clr=%d s4_hidden=%d\n",
+                ok ? "PASS" : "FAIL", diskOrigTouch, step1Hidden, step1Suppressed, memTouchPreserved,
+                diskPreserved, diskFinalPreserved, step2Visible, step2Override, step3Visible,
+                step3OverrideCleared, step4Hidden);
         fflush(stderr);
     });
 }
