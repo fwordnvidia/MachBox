@@ -6322,6 +6322,60 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
 }
 
 - (void)scheduleAutoConfirmForVC:(MCUnifiedHUDViewController *)vc {
+    /* v0.7.0-fix2: deterministic timed FX trigger script (MC_AUTO_FX_SCRIPT).
+     * Semicolon-separated events: "at=82,btn=0x0001,r2=0,rx=0,ly=0,ms=220;..." */
+    const char *fxEnv = getenv("MC_AUTO_FX_SCRIPT");
+    if (fxEnv && fxEnv[0]) {
+        __weak typeof(vc) weakFxVC = vc;
+        NSString *spec = [NSString stringWithUTF8String:fxEnv];
+        for (NSString *rawEv in [spec componentsSeparatedByString:@";"]) {
+            NSString *ev = [rawEv stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            if (!ev.length) continue;
+            double atSec = -1.0;
+            uint32_t btn = 0;
+            int r2 = 0, l2 = 0, rx = 0, ry = 0, lx = 0, ly = 0, holdMs = 220;
+            for (NSString *kv in [ev componentsSeparatedByString:@","]) {
+                NSArray<NSString *> *parts = [kv componentsSeparatedByString:@"="];
+                if (parts.count != 2) continue;
+                NSString *k = [parts[0] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+                NSString *v = [parts[1] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+                if ([k isEqualToString:@"at"]) atSec = v.doubleValue;
+                else if ([k isEqualToString:@"btn"]) btn = (uint32_t)strtoul(v.UTF8String, NULL, 0);
+                else if ([k isEqualToString:@"r2"]) r2 = MAX(0, MIN(255, v.intValue));
+                else if ([k isEqualToString:@"l2"]) l2 = MAX(0, MIN(255, v.intValue));
+                else if ([k isEqualToString:@"rx"]) rx = MAX(-32767, MIN(32767, v.intValue));
+                else if ([k isEqualToString:@"ry"]) ry = MAX(-32767, MIN(32767, v.intValue));
+                else if ([k isEqualToString:@"lx"]) lx = MAX(-32767, MIN(32767, v.intValue));
+                else if ([k isEqualToString:@"ly"]) ly = MAX(-32767, MIN(32767, v.intValue));
+                else if ([k isEqualToString:@"ms"]) holdMs = MAX(20, MIN(10000, v.intValue));
+            }
+            if (atSec < 0.0 || atSec >= 3600.0) continue;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(atSec * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                MCUnifiedHUDViewController *strongVC = weakFxVC;
+                if (!strongVC) return;
+                MachBoxGamepadState st;
+                memset(&st, 0, sizeof(st));
+                st.buttons = (uint16_t)(btn & 0xFFFFu);
+                st.left_trigger = (uint8_t)l2;
+                st.right_trigger = (uint8_t)r2;
+                st.lx = (int16_t)lx; st.ly = (int16_t)ly;
+                st.rx = (int16_t)rx; st.ry = (int16_t)ry;
+                st.connected = 1;
+                [[MCGamepadBus shared] setVirtualPadState:st connected:YES];
+                fprintf(stderr, "[MC_AUTO_FX] start at=%.2fs btn=0x%x r2=%d rx=%d ry=%d ly=%d ms=%d\n",
+                        atSec, btn, r2, rx, ry, ly, holdMs);
+                fflush(stderr);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(holdMs * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                    MachBoxGamepadState neutral;
+                    memset(&neutral, 0, sizeof(neutral));
+                    neutral.connected = 1;
+                    [[MCGamepadBus shared] setVirtualPadState:neutral connected:YES];
+                    fprintf(stderr, "[MC_AUTO_FX] stop at=%.2fs\n", atSec + (double)holdMs / 1000.0);
+                    fflush(stderr);
+                });
+            });
+        }
+    }
     const char *rotStartEnv = getenv("MC_AUTO_ROTATE_START");
     if (rotStartEnv && rotStartEnv[0]) {
         double rotStart = atof(rotStartEnv);
