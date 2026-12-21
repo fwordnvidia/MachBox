@@ -6713,6 +6713,11 @@ static void MCMainAtomicInstallRunners(const char *home) {
         }
     }
     closedir(d);
+    /* v0.7.0-fix1: remove stray machbox_bb_profile.json accidentally pushed to Runners/ by test harness;
+     * the real profile lives in Documents/Games/Bloodborne/machbox_bb_profile.json. */
+    char staleProfile[1024];
+    snprintf(staleProfile, sizeof(staleProfile), "%s/machbox_bb_profile.json", dir);
+    unlink(staleProfile);
 }
 
 /* Redact the per-install container prefix that made the dlopen error dialog hide
@@ -7192,6 +7197,10 @@ int main(int argc, char *argv[]) {
             gBBLaunchConfig.render_height = gBBActiveProfile.render_height;
             gBBLaunchConfig.output_width = gBBActiveProfile.output_width;
             gBBLaunchConfig.output_height = gBBActiveProfile.output_height;
+            if (gBBActiveProfile.metalfx_fi && gBBActiveProfile.fps_limit >= 50) {
+                /* v0.7.0-fix1: pair 2x MetalFX FI with a 30 FPS native base (30 -> 60). */
+                gBBActiveProfile.fps_limit = 30;
+            }
             gBBLaunchConfig.fps_limit = (uint32_t)(gBBActiveProfile.fps_limit > 0 ? gBBActiveProfile.fps_limit : 30);
             MCStripBBPortFpsLimit(gBBDataDirBuf);
             setenv("BB_METALFX_FI", gBBActiveProfile.metalfx_fi ? "1" : "0", 0);
