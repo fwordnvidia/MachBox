@@ -226,5 +226,117 @@ class AutoResignTests(unittest.TestCase):
             self.assertTrue(os.path.exists(os.path.join(conf_dir, rel_src)), f"Missing Tauri bundled file: {rel_src}")
 
 
+class MachBoxDualAccountAutoResignTests(unittest.TestCase):
+    def setUp(self):
+        import machbox_auto_resign as mbar
+        self.mbar = mbar
+        self.config = mbar.load_json(os.path.join(HERE, "signing_targets.json"))
+
+    def test_reversed_dual_account_routing(self):
+        # Device-level defaults: ipad/appletv -> kurosaki (KJQFM9Q4R2); iphone -> iphone_new (HKB7798C37)
+        self.assertEqual(self.mbar.resolve_default_team_for_device("ipad", self.config)["team_id"], "KJQFM9Q4R2")
+        self.assertEqual(self.mbar.resolve_default_team_for_device("appletv", self.config)["team_id"], "KJQFM9Q4R2")
+        self.assertEqual(self.mbar.resolve_default_team_for_device("iphone", self.config)["team_id"], "HKB7798C37")
+
+        by_id = {t["id"]: t for t in self.config["targets"]}
+        self.assertEqual(by_id["ipad_machbox"]["team_id"], "KJQFM9Q4R2")
+        self.assertEqual(by_id["ipad_machbox"]["bundle_id"], "com.kurosaki.macprobe")
+        self.assertEqual(by_id["appletv_tvplayer"]["team_id"], "KJQFM9Q4R2")
+        self.assertEqual(by_id["appletv_tvplayer"]["bundle_id"], "com.yourname.tvplayer.KJQFM9Q4R2")
+        self.assertEqual(by_id["iphone_machbox"]["team_id"], "HKB7798C37")
+        self.assertEqual(by_id["iphone_machbox"]["bundle_id"], "com.kurosaki.macprobe.hkb7798c37")
+        self.assertEqual(by_id["iphone_s2arm"]["team_id"], "HKB7798C37")
+        self.assertEqual(by_id["iphone_s2arm"]["bundle_id"], "io.s2arm.games.hkb7798c37")
+
+    def test_cms_expiration_and_84h_renewal_window(self):
+        tmp = tempfile.mkdtemp(prefix="mc_dual_prov_")
+        try:
+            created = datetime(2026, 12, 22, 0, 0, 0, tzinfo=timezone.utc)
+            expires = created + timedelta(days=7)
+            pl = {
+                "Name": "iOS Team Provisioning Profile: com.kurosaki.macprobe",
+                "UUID": "aaaa-bbbb",
+                "TeamIdentifier": ["KJQFM9Q4R2"],
+                "CreationDate": created,
+                "ExpirationDate": expires,
+                "ProvisionedDevices": ["00008112-0016094934DA201E"],
+                "DeveloperCertificates": [b"dummy-cert-bytes"],
+                "Entitlements": {
+                    "application-identifier": "KJQFM9Q4R2.com.kurosaki.macprobe",
+                    "com.apple.developer.kernel.increased-memory-limit": True,
+                },
+            }
+            prof = os.path.join(tmp, "p.mobileprovision")
+            with open(prof, "wb") as f:
+                f.write(b"\x30\x82FAKE" + plistlib.dumps(pl) + b"SIG")
+
+            import hashlib
+            cert_sha1 = hashlib.sha1(b"dummy-cert-bytes").hexdigest().upper()
+            info_fresh = self.mbar.inspect_profile(prof, now_ts=(expires - timedelta(hours=100)).timestamp())
+            self.assertTrue(info_fresh["ok"])
+            self.assertIn(cert_sha1, info_fresh["cert_sha1s"])
+
+            tgt = {"id": "ipad_machbox", "team_id": "KJQFM9Q4R2", "process_match": "MacContainer", "runner_dylibs": ["a.dylib"]}
+            prev = {"last_cert_sha1": cert_sha1}
+            ev_fresh = self.mbar.evaluate_target_action(tgt, info_fresh, cert_sha1, prev, process_running=False)
+            self.assertEqual(ev_fresh["action"], "skip_fresh")
+            self.assertFalse(ev_fresh["need_dylib_resign"])
+
+            # <= 84h triggers renew without dylib re-upload when cert unchanged
+            info_due = self.mbar.inspect_profile(prof, now_ts=(expires - timedelta(hours=72)).timestamp())
+            ev_due = self.mbar.evaluate_target_action(tgt, info_due, cert_sha1, prev, process_running=False)
+            self.assertEqual(ev_due["action"], "renew")
+            self.assertFalse(ev_due["need_dylib_resign"])
+
+            # Active process defers when > 12h left, renews when <= 12h left or forced
+            ev_defer = self.mbar.evaluate_target_action(tgt, info_due, cert_sha1, prev, process_running=True)
+            self.assertEqual(ev_defer["action"], "defer_active")
+            info_urgent = self.mbar.inspect_profile(prof, now_ts=(expires - timedelta(hours=8)).timestamp())
+            ev_urgent = self.mbar.evaluate_target_action(tgt, info_urgent, cert_sha1, prev, process_running=True)
+            self.assertEqual(ev_urgent["action"], "renew")
+            ev_force = self.mbar.evaluate_target_action(tgt, info_due, cert_sha1, prev, process_running=True, force=True)
+            self.assertEqual(ev_force["action"], "renew")
+
+            # Cert rotation forces dylib resign
+            other_sha1 = "F" * 40
+            ev_rot = self.mbar.evaluate_target_action(tgt, info_fresh, other_sha1, prev, process_running=False)
+            self.assertEqual(ev_rot["action"], "renew")
+            self.assertTrue(ev_rot["need_dylib_resign"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_vpn_immune_physical_gateway_and_arp_parser(self):
+        ns = (
+            "Internet:\n"
+            "Destination        Gateway            Flags               Netif Expire\n"
+            "default            link#33            UCSg                utun8\n"
+            "default            192.168.50.1       UGScIg                en0\n"
+            "default            192.168.50.1       UGScIg                en1\n"
+            "default            link#30            UCSIg           bridge100\n"
+        )
+        gws = self.mbar.parse_physical_gateways(ns)
+        self.assertEqual(gws, [
+            {"interface": "en0", "gateway_ip": "192.168.50.1"},
+            {"interface": "en1", "gateway_ip": "192.168.50.1"},
+        ])
+        arp_out = "? (192.168.50.1) at 58:ea:1f:99:23:10 on en0 ifscope [ethernet]\n"
+        self.assertEqual(self.mbar.parse_arp_mac(arp_out, "192.168.50.1"), "58:ea:1f:99:23:10")
+        # Single-digit octet padding
+        arp_pad = "? (192.168.50.1) at 8:a:f:99:23:1 on en0 ifscope [ethernet]\n"
+        self.assertEqual(self.mbar.parse_arp_mac(arp_pad, "192.168.50.1"), "08:0a:0f:99:23:01")
+        # EUI-64 fallback when VPN hides arp entry
+        summary = "  Router : 192.168.50.1\n  RouterAdvertisement : from fe80::5aea:1fff:fe99:2310, length 104\n"
+        self.assertEqual(self.mbar.parse_eui64_mac_from_summary(summary, "192.168.50.1"), "58:ea:1f:99:23:10")
+
+    def test_make_profile_tvos_and_cache_isolation(self):
+        with open(os.path.join(HERE, "make_profile.sh"), encoding="utf-8") as f:
+            txt = f.read()
+        self.assertIn("PLATFORM", txt)
+        self.assertIn("SDKROOT: appletvos", txt)
+        self.assertIn('TARGETED_DEVICE_FAMILY: "3"', txt)
+        self.assertIn("${TEAM}_${UDID}_${BID}.mobileprovision", txt)
+        self.assertIn("EFF_NO_IML=1", txt)
+
+
 if __name__ == "__main__":
     unittest.main()
