@@ -1533,3 +1533,99 @@ pub unsafe extern "C" fn machbox_steam_workshop_download_json(request_json: *con
     })
 }
 
+/// Requests a Valve-signed `EncryptedAppTicket` via CM `EMsg 1030/1031` and writes raw bytes to `out_path`.
+/// Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn machbox_steam_request_encrypted_app_ticket_json(
+    app_id: u32,
+    userdata_b64: *const c_char,
+    session_json: *const c_char,
+    out_path: *const c_char,
+) -> *mut c_char {
+    ffi_guard_json(|| {
+        let sess_raw = read_required_str(session_json, "session_json").map_err(|(_, m)| m)?;
+        let out_p = read_required_str(out_path, "out_path").map_err(|(_, m)| m)?;
+        let session: SteamSession =
+            serde_json::from_str(&sess_raw).map_err(|e| format!("invalid session_json: {e}"))?;
+        let ud_b64 = if userdata_b64.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(userdata_b64).to_string_lossy().trim().to_string()
+        };
+        let userdata = if ud_b64.is_empty() {
+            Vec::new()
+        } else {
+            use base64::Engine as _;
+            base64::engine::general_purpose::STANDARD
+                .decode(&ud_b64)
+                .map_err(|e| format!("invalid userdata_b64: {e}"))?
+        };
+        let rt = steam::shared_runtime().map_err(|e| e.to_string())?;
+        let ticket = rt
+            .block_on(steam::cm::request_encrypted_app_ticket(
+                &session, app_id, &userdata,
+            ))
+            .map_err(|e| e.to_string())?;
+        let dst = Path::new(&out_p);
+        if let Some(parent) = dst.parent() {
+            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+        }
+        let tmp = dst.with_extension("bin.tmp");
+        std::fs::write(&tmp, &ticket).map_err(|e| e.to_string())?;
+        std::fs::rename(&tmp, dst).map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "app_id": app_id,
+            "ticket_len": ticket.len(),
+            "path": out_p,
+        }))
+    })
+}
+
+/// Derives a deterministic constant Windows hardware fingerprint for DenuvoCompat (5/24h quota safety).
+/// Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn machbox_denuvo_derive_hwfp_json(
+    device_salt: *const c_char,
+    app_id: *const c_char,
+) -> *mut c_char {
+    ffi_guard_json(|| {
+        let salt = read_required_str(device_salt, "device_salt").map_err(|(_, m)| m)?;
+        let aid = read_required_str(app_id, "app_id").map_err(|(_, m)| m)?;
+        let fp = save_vault::derive_windows_hw_fingerprint(&salt, &aid);
+        serde_json::to_value(fp).map_err(|e| e.to_string())
+    })
+}
+
+/// Backs up Denuvo offline activation tokens from a Wine prefix into `vault_token_dir`.
+/// Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn machbox_denuvo_vault_backup_json(
+    prefix_root: *const c_char,
+    vault_token_dir: *const c_char,
+) -> *mut c_char {
+    ffi_guard_json(|| {
+        let p = read_required_str(prefix_root, "prefix_root").map_err(|(_, m)| m)?;
+        let v = read_required_str(vault_token_dir, "vault_token_dir").map_err(|(_, m)| m)?;
+        let n = save_vault::backup_denuvo_tokens(Path::new(&p), Path::new(&v))
+            .map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({ "ok": true, "copied": n }))
+    })
+}
+
+/// Restores missing Denuvo offline activation tokens from `vault_token_dir` into a Wine prefix.
+/// Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn machbox_denuvo_vault_restore_json(
+    vault_token_dir: *const c_char,
+    prefix_root: *const c_char,
+) -> *mut c_char {
+    ffi_guard_json(|| {
+        let v = read_required_str(vault_token_dir, "vault_token_dir").map_err(|(_, m)| m)?;
+        let p = read_required_str(prefix_root, "prefix_root").map_err(|(_, m)| m)?;
+        let n = save_vault::restore_denuvo_tokens_if_missing(Path::new(&v), Path::new(&p))
+            .map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({ "ok": true, "restored": n }))
+    })
+}
+

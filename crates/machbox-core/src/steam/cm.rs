@@ -42,7 +42,10 @@ use super::proto::{
     EMSG_CLIENT_PERSONA_STATE, EMSG_CLIENT_PICS_ACCESS_TOKEN_REQ,
     EMSG_CLIENT_PICS_ACCESS_TOKEN_RESP, EMSG_CLIENT_PICS_PRODUCT_INFO_REQ,
     EMSG_CLIENT_PICS_PRODUCT_INFO_RESP, EMSG_CLIENT_REQUEST_FREE_LICENSE,
-    EMSG_CLIENT_REQUEST_FREE_LICENSE_RESP, EMSG_CLIENT_REQUEST_FRIEND_DATA, EMSG_MULTI,
+    EMSG_CLIENT_REQUEST_ENCRYPTED_APP_TICKET,
+    EMSG_CLIENT_REQUEST_ENCRYPTED_APP_TICKET_RESPONSE,
+    EMSG_CLIENT_REQUEST_FREE_LICENSE_RESP,
+    EMSG_CLIENT_REQUEST_FRIEND_DATA, EMSG_MULTI,
     EMSG_SERVICE_METHOD_CALL_FROM_CLIENT, EMSG_SERVICE_METHOD_RESPONSE,
 };
 use super::SteamError;
@@ -1669,6 +1672,35 @@ impl LiveSteamCmBackend {
         Ok(app_ids)
     }
 
+    /// Requests a Valve-signed EncryptedAppTicket via CM EMsg 1030 -> 1031.
+    pub async fn request_encrypted_app_ticket(
+        &self,
+        app_id: u32,
+        userdata: &[u8],
+    ) -> Result<Vec<u8>, SteamError> {
+        let body = super::proto::encode_request_encrypted_app_ticket_req(app_id, userdata);
+        let pkt = self
+            .rpc_packet(
+                EMSG_CLIENT_REQUEST_ENCRYPTED_APP_TICKET,
+                EMSG_CLIENT_REQUEST_ENCRYPTED_APP_TICKET_RESPONSE,
+                body,
+            )
+            .await?;
+        let (eresult, _resp_app, ticket) =
+            super::proto::decode_request_encrypted_app_ticket_resp(&pkt.body)?;
+        if eresult != 1 {
+            return Err(SteamError::AuthRequired(format!(
+                "ClientRequestEncryptedAppTicket rejected (EResult={eresult})"
+            )));
+        }
+        if ticket.is_empty() {
+            return Err(SteamError::Protocol(
+                "ClientRequestEncryptedAppTicket returned empty ticket".to_string(),
+            ));
+        }
+        Ok(ticket)
+    }
+
     /// Fetches PICS appinfo (name / `common.type` / VR flags) for a set of AppIDs.
     pub async fn fetch_app_meta_batch(
         &self,
@@ -1777,6 +1809,16 @@ pub async fn refresh_access_token_via_cm(
         updated.account_name = session.account_name.clone();
     }
     Ok(updated)
+}
+
+/// Requests a Valve-signed `EncryptedAppTicket` for a legally owned Steam app.
+pub async fn request_encrypted_app_ticket(
+    session: &SteamSession,
+    app_id: u32,
+    userdata: &[u8],
+) -> Result<Vec<u8>, SteamError> {
+    let backend = acquire_shared_cm_backend(session.clone())?;
+    backend.request_encrypted_app_ticket(app_id, userdata).await
 }
 
 /// Resolves the live owned-license union (ClientLicenseList -> PICS package -> AppID) and

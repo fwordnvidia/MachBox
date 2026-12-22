@@ -283,6 +283,8 @@ pub const EMSG_CLIENT_PICS_PRODUCT_INFO_RESP: u32 = 8904;
 pub const EMSG_CLIENT_GET_DEPOT_KEY: u32 = 5438;
 pub const EMSG_CLIENT_GET_DEPOT_KEY_RESP: u32 = 5439;
 pub const EMSG_CLIENT_LICENSE_LIST: u32 = 780;
+pub const EMSG_CLIENT_REQUEST_ENCRYPTED_APP_TICKET: u32 = 1030;
+pub const EMSG_CLIENT_REQUEST_ENCRYPTED_APP_TICKET_RESPONSE: u32 = 1031;
 pub const EMSG_SERVICE_METHOD_CALL_FROM_CLIENT: u32 = 151;
 pub const EMSG_SERVICE_METHOD_CALL_FROM_CLIENT_NON_AUTHED: u32 = 9804;
 pub const EMSG_SERVICE_METHOD_RESPONSE: u32 = 147;
@@ -1520,6 +1522,39 @@ pub fn decode_client_persona_state(data: &[u8]) -> Result<Vec<SteamFriendPersona
     Ok(out)
 }
 
+/// Encodes `CMsgClientRequestEncryptedAppTicket` (EMsg 1030).
+pub fn encode_request_encrypted_app_ticket_req(app_id: u32, userdata: &[u8]) -> Vec<u8> {
+    let mut w = ProtoWriter::new();
+    w.write_uint32_always(1, app_id);
+    if !userdata.is_empty() {
+        w.write_bytes(2, userdata);
+    }
+    w.into_bytes()
+}
+
+/// Decodes `CMsgClientRequestEncryptedAppTicketResponse` (EMsg 1031) -> `(eresult, app_id, ticket_bytes)`.
+pub fn decode_request_encrypted_app_ticket_resp(
+    data: &[u8],
+) -> Result<(i32, u32, Vec<u8>), SteamError> {
+    let mut app_id = 0u32;
+    let mut eresult = 0i32;
+    let mut ticket = Vec::new();
+    let mut r = ProtoReader::new(data);
+    while let Some((num, val)) = r.next_field()? {
+        match num {
+            1 => app_id = val.as_u64().unwrap_or(0) as u32,
+            2 => eresult = val.as_u64().unwrap_or(0) as i32,
+            3 => {
+                if let Some(b) = val.as_bytes() {
+                    ticket = b.to_vec();
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok((eresult, app_id, ticket))
+}
+
 #[cfg(test)]
 mod friends_proto_tests {
     use super::*;
@@ -1570,5 +1605,33 @@ mod friends_proto_tests {
         let personas2 = decode_client_persona_state(&ps2.into_bytes()).unwrap();
         assert_eq!(personas2[0].player_name, "Bob");
         assert_eq!(personas2[0].game_app_id, 2106840);
+    }
+
+    #[test]
+    fn test_encrypted_app_ticket_1030_1031_codec() {
+        let req = encode_request_encrypted_app_ticket_req(2106840, b"0123456789abcdef");
+        let mut r = ProtoReader::new(&req);
+        let mut app_id = 0u32;
+        let mut ud = Vec::new();
+        while let Some((num, val)) = r.next_field().unwrap() {
+            match num {
+                1 => app_id = val.as_u64().unwrap() as u32,
+                2 => ud = val.as_bytes().unwrap().to_vec(),
+                _ => {}
+            }
+        }
+        assert_eq!(app_id, 2106840);
+        assert_eq!(ud.as_slice(), b"0123456789abcdef");
+
+        let fake_ticket = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04];
+        let mut resp = ProtoWriter::new();
+        resp.write_uint32_always(1, 2106840);
+        resp.write_int32_always(2, 1);
+        resp.write_bytes(3, &fake_ticket);
+        let (er, out_app, out_bytes) =
+            decode_request_encrypted_app_ticket_resp(&resp.into_bytes()).unwrap();
+        assert_eq!(er, 1);
+        assert_eq!(out_app, 2106840);
+        assert_eq!(out_bytes, fake_ticket);
     }
 }

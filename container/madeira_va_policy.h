@@ -100,7 +100,7 @@ static inline uint64_t madeira_window_bytes_from_mb(const char* text) {
     }
     char* end = NULL;
     const long mb = strtol(text, &end, 10);
-    if (end == text || mb < 64 || mb > 1024) {
+    if (end == text || mb < 64 || mb > 1536) {
         return 0;
     }
     uint64_t bytes = madeira_va_align_up((uint64_t)mb << 20, MADEIRA_VA_WINDOW_ALIGN);
@@ -111,6 +111,22 @@ static inline uint64_t madeira_window_bytes_from_mb(const char* text) {
         bytes = MADEIRA_VA_MAX_WINDOW_BYTES;
     }
     return bytes;
+}
+
+/* Recommended MADEIRA_EXE_WINDOW_MB for large legitimate Denuvo PE64 executables.
+ * Caps safely against device available RAM (1536 MB on >= 10 GB devices, 768 MB on <= 8 GB). */
+static inline uint32_t madeira_denuvo_recommended_window_mb(uint32_t size_of_image_mb,
+                                                            uint64_t avail_mem_bytes) {
+    uint64_t padded = (uint64_t)size_of_image_mb + 256ULL;
+    uint64_t aligned = madeira_va_align_up(padded, 64ULL);
+    uint64_t cap = (avail_mem_bytes >= (10ULL << 30)) ? 1536ULL : 768ULL;
+    if (aligned < 256ULL) {
+        aligned = 256ULL;
+    }
+    if (aligned > cap) {
+        aligned = cap;
+    }
+    return (uint32_t)aligned;
 }
 
 #endif

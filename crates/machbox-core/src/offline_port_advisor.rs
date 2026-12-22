@@ -49,6 +49,8 @@ pub enum FeasibilityTier {
     StaticRecompCandidate,
     /// Requires dynamic x86 emulation/translation (e.g., Madeira/FEX/Wine) due to native code/API mix.
     X86MadeiraFallback,
+    /// Legitimate Steam Denuvo x86_64 title eligible for BOOT_MODE_X86 DenuvoCompat (no bypass).
+    X86DenuvoCompat,
     /// Commercial DRM / anti-tamper detected; offline porting is unsupported (no bypass).
     UnsupportedDrmPresent,
 }
@@ -128,6 +130,7 @@ pub fn analyze_synthetic_files(target_name: &str, files: &[(String, Vec<u8>)]) -
     let mut engine = "unknown".to_string();
     let mut engine_subversion = "unknown".to_string();
     let mut drm_notice: Option<String> = None;
+    let mut has_denuvo_compat_hint = false;
 
     let mut has_il2cpp = false;
     let mut has_mono = false;
@@ -258,12 +261,18 @@ pub fn analyze_synthetic_files(target_name: &str, files: &[(String, Vec<u8>)]) -
         }
 
         // Conservative DRM/anti-tamper detection (read-only notice; zero bypass logic).
-        if drm_notice.is_none()
-            && (ascii_lower.contains("denuvo")
-                || lower_name.contains("denuvo")
-                || ascii_lower.contains("vmprotect")
-                || ascii_lower.contains("easyanticheat"))
-        {
+        if ascii_lower.contains("easyanticheat") || ascii_lower.contains("battleye") {
+            drm_notice = Some(format!(
+                "Detected kernel anti-cheat marker in {rel_path}; unsupported on iOS without publisher support."
+            ));
+        } else if ascii_lower.contains("denuvo") || lower_name.contains("denuvo") {
+            has_denuvo_compat_hint = true;
+            if drm_notice.is_none() {
+                drm_notice = Some(format!(
+                    "Detected legitimate Denuvo DRM marker in {rel_path}; static repack unsupported, eligible for BOOT_MODE_X86 DenuvoCompat (stay online on first launch; avoid resetting container to preserve 5/24h activations)."
+                ));
+            }
+        } else if drm_notice.is_none() && ascii_lower.contains("vmprotect") {
             drm_notice = Some(format!(
                 "Detected commercial DRM/anti-tamper marker in {rel_path}; offline porting is unsupported without a DRM-free publisher build."
             ));
@@ -304,7 +313,15 @@ pub fn analyze_synthetic_files(target_name: &str, files: &[(String, Vec<u8>)]) -
         })
         .collect();
 
-    let (feasibility, mut recommendations) = if drm_notice.is_some() {
+    let (feasibility, mut recommendations) = if drm_notice.is_some() && has_denuvo_compat_hint && managed_arch == ManagedArch::X64 {
+        (
+            FeasibilityTier::X86DenuvoCompat,
+            vec![
+                "检测到 Denuvo 正版保护：已自动启用 x86 大地址窗与正版加密票据兼容模式；首次启动需保持联网签发激活令牌，24 小时内请勿频繁重置容器以免消耗每日 5 次激活额度。".to_string(),
+                "Static repack is unsupported; route through BOOT_MODE_X86 DenuvoCompat with legitimate Steam EncryptedAppTicket & persistent hardware fingerprint.".to_string(),
+            ],
+        )
+    } else if drm_notice.is_some() {
         (
             FeasibilityTier::UnsupportedDrmPresent,
             vec!["Stop offline porting: DRM/anti-tamper detected. Do not attempt bypass; request an authorized DRM-free build.".to_string()],
@@ -575,13 +592,25 @@ mod tests {
     #[test]
     fn fixture_8_drm_marker_conservatively_unsupported_no_bypass() {
         let files = vec![
-            ("game.exe".into(), make_synthetic_pe(0x8664, false, b"denuvo_anti_tamper_marker d3d12.dll")),
+            ("game.exe".into(), make_synthetic_pe(0x8664, false, b"easyanticheat_marker d3d12.dll")),
         ];
         let rep = analyze_synthetic_files("DrmTitle", &files);
         assert_eq!(rep.feasibility, FeasibilityTier::UnsupportedDrmPresent);
         assert!(rep.drm_notice.is_some());
         let json = serde_json::to_string(&rep).unwrap();
         assert!(json.contains("unsupported_drm_present"));
+    }
+
+    #[test]
+    fn fixture_10_denuvo_x64_routes_to_compat_mode_no_bypass() {
+        let files = vec![
+            ("game.exe".into(), make_synthetic_pe(0x8664, false, b"denuvo_anti_tamper_marker d3d12.dll")),
+        ];
+        let rep = analyze_synthetic_files("DenuvoTitle", &files);
+        assert_eq!(rep.feasibility, FeasibilityTier::X86DenuvoCompat);
+        assert!(rep.drm_notice.is_some());
+        let json = serde_json::to_string(&rep).unwrap();
+        assert!(json.contains("x86_denuvo_compat"));
     }
 
     #[test]

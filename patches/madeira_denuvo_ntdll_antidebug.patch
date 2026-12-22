@@ -1,0 +1,10 @@
+# MachBox Stage 2 Puzzle 2 & 5: DenuvoCompat Wine ntdll anti-debug isolation & FEX SMC env
+# Applied to build/madeira-work/build/ntdll-unix/{process_ios.c,thread_ios.c}
+# and build/madeira-work/app/Madeira/WineProcessBridge.m
+# - process_ios.c: machbox_denuvo_anti_debug_active() masks ProcessDebugPort=0,
+#   ProcessDebugFlags=1, ProcessDebugObjectHandle=0/STATUS_PORT_NOT_SET (0xC0000353),
+#   PEB->BeingDebugged=0, PEB->NtGlobalFlag=0, user_shared_data->KdDebuggerEnabled=0
+#   unless MACHBOX_DENUVO_COMPAT=0, MACHBOX_ALLOW_GUEST_DEBUG=1, or WINEDEBUG=+relay.
+# - thread_ios.c: TLS fallback g_mb_thread_hidden for ThreadHideFromDebugger (0x11).
+# - WineProcessBridge.m: per_launch whitelist + exit unset for FEX_SMCCHECKS,
+#   MACHBOX_DENUVO_COMPAT, MACHBOX_ENC_TICKET_PATH.

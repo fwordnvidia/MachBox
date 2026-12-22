@@ -269,6 +269,33 @@ char *machbox_steam_workshop_query_json(const char *request_json);
  */
 char *machbox_steam_workshop_download_json(const char *request_json);
 
+/**
+ * Requests a Valve-signed `EncryptedAppTicket` via CM `EMsg 1030/1031` and writes raw bytes to `out_path`.
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_steam_request_encrypted_app_ticket_json(uint32_t app_id,
+                                                      const char *userdata_b64,
+                                                      const char *session_json,
+                                                      const char *out_path);
+
+/**
+ * Derives a deterministic constant Windows hardware fingerprint for DenuvoCompat (5/24h quota safety).
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_denuvo_derive_hwfp_json(const char *device_salt, const char *app_id);
+
+/**
+ * Backs up Denuvo offline activation tokens from a Wine prefix into `vault_token_dir`.
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_denuvo_vault_backup_json(const char *prefix_root, const char *vault_token_dir);
+
+/**
+ * Restores missing Denuvo offline activation tokens from `vault_token_dir` into a Wine prefix.
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_denuvo_vault_restore_json(const char *vault_token_dir, const char *prefix_root);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus

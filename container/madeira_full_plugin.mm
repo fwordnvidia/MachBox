@@ -1933,6 +1933,75 @@ int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
             setenv("MADEIRA_EC_HOOK_TRACE", "0", 0);
             setenv("MADEIRA_X64_IMAGE_NOCOPY", "1", 0);
         }
+
+        // Stage 2 DenuvoCompat runtime setup (legitimate Steam EncryptedAppTicket, constant HW fingerprint,
+        // DenuvoTokenVault restore, strict FEX SMC tracking). Zero hard links via dlsym(RTLD_DEFAULT).
+        BOOL denuvoCompat = NO;
+        const char *dcEnv = getenv("MACHBOX_DENUVO_COMPAT");
+        if (dcEnv && strcmp(dcEnv, "1") == 0) {
+            denuvoCompat = YES;
+        } else if (!dcEnv || strcmp(dcEnv, "auto") == 0) {
+            NSString *mp = [workDir stringByAppendingPathComponent:@"game_manifest.json"];
+            NSData *md = [NSData dataWithContentsOfFile:mp];
+            if (md.length) {
+                id mo = [NSJSONSerialization JSONObjectWithData:md options:0 error:nil];
+                if ([mo isKindOfClass:NSDictionary.class] &&
+                    [[((NSDictionary *)mo)[@"drm_profile"] description] isEqualToString:@"denuvo_x64"]) {
+                    denuvoCompat = YES;
+                }
+            }
+        }
+        if (denuvoCompat) {
+            setenv("MACHBOX_DENUVO_COMPAT", "1", 1);
+            if (!getenv("FEX_SMCCHECKS")) {
+                setenv("FEX_SMCCHECKS", "mtrack", 0);
+            }
+            typedef void (*mb_free_fn_t)(char *);
+            typedef char *(*mb_2str_fn_t)(const char *, const char *);
+            mb_free_fn_t mbFree = (mb_free_fn_t)dlsym(RTLD_DEFAULT, "machbox_free_string");
+            mb_2str_fn_t mbRestore = (mb_2str_fn_t)dlsym(RTLD_DEFAULT, "machbox_denuvo_vault_restore_json");
+            mb_2str_fn_t mbHwfp = (mb_2str_fn_t)dlsym(RTLD_DEFAULT, "machbox_denuvo_derive_hwfp_json");
+            NSString *docsDir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: prefixDir;
+            NSString *vaultTokenDir = [[docsDir stringByAppendingPathComponent:@"SaveVault"]
+                                       stringByAppendingPathComponent:[NSString stringWithFormat:@"%s/denuvo_tokens", cfg->game_id ?: "x86"]];
+            if (mbRestore && mbFree) {
+                char *rr = mbRestore(vaultTokenDir.fileSystemRepresentation, prefixDir.fileSystemRepresentation);
+                if (rr) mbFree(rr);
+            }
+            if (mbHwfp && mbFree) {
+                NSString *salt = [[UIDevice currentDevice].identifierForVendor UUIDString] ?: @"machbox-ios";
+                NSString *aid = cfg->game_id && cfg->game_id[0] ? @(cfg->game_id) : @"denuvo";
+                char *hr = mbHwfp(salt.UTF8String, aid.UTF8String);
+                if (hr) {
+                    NSData *hd = [NSData dataWithBytes:hr length:strlen(hr)];
+                    mbFree(hr);
+                    id ho = [NSJSONSerialization JSONObjectWithData:hd options:0 error:nil];
+                    if ([ho isKindOfClass:NSDictionary.class]) {
+                        NSDictionary *fp = (NSDictionary *)ho;
+                        [hd writeToFile:[prefixDir stringByAppendingPathComponent:@".machbox_hw_fingerprint.json"] atomically:YES];
+                        NSString *volSer = [fp[@"volume_serial"] description] ?: @"1A2B3C4D";
+                        NSString *serialPath = [driveC stringByAppendingPathComponent:@".windows-serial"];
+                        [volSer writeToFile:serialPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                        // Ensure constant MachineGuid & ProductId in system.reg (idempotent).
+                        NSString *sysRegPath = [prefixDir stringByAppendingPathComponent:@"system.reg"];
+                        NSMutableString *regTxt = [NSMutableString stringWithContentsOfFile:sysRegPath encoding:NSUTF8StringEncoding error:nil];
+                        if (!regTxt) regTxt = [NSMutableString string];
+                        NSString *mg = [fp[@"machine_guid"] description] ?: @"";
+                        NSString *pid = [fp[@"product_id"] description] ?: @"";
+                        if (mg.length && ![regTxt containsString:@"\"MachineGuid\"="]) {
+                            [regTxt appendFormat:@"\n[Software\\\\Microsoft\\\\Cryptography]\n\"MachineGuid\"=\"%@\"\n", mg];
+                        }
+                        if (pid.length && ![regTxt containsString:@"\"ProductId\"="]) {
+                            [regTxt appendFormat:@"\n[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion]\n\"ProductId\"=\"%@\"\n\"CurrentBuildNumber\"=\"19045\"\n", pid];
+                        }
+                        [regTxt writeToFile:sysRegPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                    }
+                }
+            }
+            NSString *ticketOut = [workDir stringByAppendingPathComponent:
+                [NSString stringWithFormat:@".machbox_enc_ticket_%s.bin", cfg->game_id ?: "0"]];
+            setenv("MACHBOX_ENC_TICKET_PATH", ticketOut.fileSystemRepresentation, 1);
+        }
         NSString *exeDir = [exePath stringByDeletingLastPathComponent];
         if ([fm fileExistsAtPath:[exeDir stringByAppendingPathComponent:@"jre/bin/server/jvm.dll"]] ||
             [fm fileExistsAtPath:[exeDir stringByAppendingPathComponent:@"jre/bin/java.exe"]]) {

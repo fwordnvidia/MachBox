@@ -237,6 +237,103 @@ MB_EXPORT int mb_user_BeginAuthSession(void *self, const void *ticket, int cb, u
     (void)self; (void)ticket; (void)cb; (void)steamid;
     return 0; /* k_EBeginAuthSessionResultOK */
 }
+/* ---------------- EncryptedAppTicket & Callback Queue (DenuvoCompat) ---------------- */
+typedef struct {
+    int32_t m_hSteamUser;
+    int32_t m_iCallback;
+    uint8_t *m_pubParam;
+    int32_t m_cubParam;
+} MBCallbackMsg;
+
+typedef struct {
+    int32_t m_eResult;
+} MBEncryptedAppTicketResponse;
+
+static unsigned char g_enc_ticket[8192];
+static uint32_t g_enc_ticket_len = 0;
+static volatile LONG g_enc_ticket_cb_pending = 0;
+static int32_t g_enc_ticket_eresult = 2; /* k_EResultFail */
+static MBEncryptedAppTicketResponse g_enc_ticket_cb_payload;
+static uint64_t g_enc_ticket_call_id = 0x4D420001ULL;
+static volatile LONG g_enc_ticket_api_pending = 0;
+
+static int mb_load_encrypted_ticket_file(const char *path) {
+    FILE *f;
+    size_t n;
+    if (!path || !path[0]) return 0;
+    f = fopen(path, "rb");
+    if (!f) return 0;
+    n = fread(g_enc_ticket, 1, sizeof(g_enc_ticket), f);
+    fclose(f);
+    if (n == 0) return 0;
+    g_enc_ticket_len = (uint32_t)n;
+    return 1;
+}
+
+MB_EXPORT uint64_t mb_user_RequestEncryptedAppTicket(void *self, const void *userdata, int cb_userdata) {
+    char env_path[1024];
+    char fallback_path[1024];
+    char req_path[1024];
+    DWORD n;
+    int loaded = 0;
+    (void)self;
+    steam_init_once();
+
+    if (userdata && cb_userdata > 0 && cb_userdata <= 1024) {
+        const char *slash = strrchr(g_game_dir, '\\');
+        if (!slash) slash = strrchr(g_game_dir, '/');
+        if (g_game_dir[0]) {
+            snprintf(req_path, sizeof(req_path), "%s\\.machbox_enc_ticket_req.bin", g_game_dir);
+            FILE *rf = fopen(req_path, "wb");
+            if (rf) {
+                uint32_t hdr[2] = { g_appid, (uint32_t)cb_userdata };
+                fwrite(hdr, sizeof(uint32_t), 2, rf);
+                fwrite(userdata, 1, (size_t)cb_userdata, rf);
+                fclose(rf);
+            }
+        }
+        (void)slash;
+    }
+
+    env_path[0] = '\0';
+    n = GetEnvironmentVariableA("MACHBOX_ENC_TICKET_PATH", env_path, sizeof(env_path));
+    if (n > 0 && n < sizeof(env_path)) {
+        loaded = mb_load_encrypted_ticket_file(env_path);
+    }
+    if (!loaded && g_game_dir[0]) {
+        snprintf(fallback_path, sizeof(fallback_path), "%s\\.machbox_enc_ticket_%u_%llu.bin",
+                 g_game_dir, (unsigned)g_appid, (unsigned long long)g_steamid);
+        loaded = mb_load_encrypted_ticket_file(fallback_path);
+    }
+    if (!loaded && n > 0 && n < sizeof(env_path)) {
+        int wait_i;
+        for (wait_i = 0; wait_i < 25 && !loaded; wait_i++) {
+            Sleep(100);
+            loaded = mb_load_encrypted_ticket_file(env_path);
+        }
+    }
+
+    g_enc_ticket_eresult = loaded ? 1 /* k_EResultOK */ : 2 /* k_EResultFail */;
+    g_enc_ticket_cb_payload.m_eResult = g_enc_ticket_eresult;
+    InterlockedExchange(&g_enc_ticket_cb_pending, 1);
+    InterlockedExchange(&g_enc_ticket_api_pending, 1);
+    return g_enc_ticket_call_id;
+}
+
+MB_EXPORT int mb_user_GetEncryptedAppTicket(void *self, void *ticket, int cb_max, uint32_t *out_size) {
+    (void)self;
+    steam_init_once();
+    if (g_enc_ticket_len == 0) {
+        char env_path[1024];
+        DWORD n = GetEnvironmentVariableA("MACHBOX_ENC_TICKET_PATH", env_path, sizeof(env_path));
+        if (n > 0 && n < sizeof(env_path)) mb_load_encrypted_ticket_file(env_path);
+    }
+    if (out_size) *out_size = g_enc_ticket_len;
+    if (g_enc_ticket_len == 0 || !ticket || cb_max < (int)g_enc_ticket_len) return 0;
+    memcpy(ticket, g_enc_ticket, g_enc_ticket_len);
+    return 1;
+}
+
 MB_EXPORT int mb_user_UserHasLicenseForApp(void *self, uint64_t steamid, uint32_t appid) {
     (void)self; (void)steamid; (void)appid;
     return 0; /* k_EUserHasLicenseResultHasLicense */
@@ -806,6 +903,8 @@ static void init_vtables_once(void) {
     Vtbl_ISteamUser[IDX_ISteamUser_UserHasLicenseForApp] = (void *)mb_user_UserHasLicenseForApp;
     Vtbl_ISteamUser[IDX_ISteamUser_GetGameBadgeLevel] = (void *)mb_user_GetGameBadgeLevel;
     Vtbl_ISteamUser[IDX_ISteamUser_BIsBehindNAT] = (void *)mb_zero_bool;
+    Vtbl_ISteamUser[IDX_ISteamUser_RequestEncryptedAppTicket] = (void *)mb_user_RequestEncryptedAppTicket;
+    Vtbl_ISteamUser[IDX_ISteamUser_GetEncryptedAppTicket] = (void *)mb_user_GetEncryptedAppTicket;
     /* ISteamApps */
     Vtbl_ISteamApps[IDX_ISteamApps_BIsSubscribed] = (void *)mb_apps_BIsSubscribed;
     Vtbl_ISteamApps[IDX_ISteamApps_GetCurrentGameLanguage] = (void *)mb_apps_GetCurrentGameLanguage;
@@ -1052,12 +1151,27 @@ MB_EXPORT uint32_t Steam_ConnectToGlobalUser(uint32_t pipe) { (void)pipe; return
 MB_EXPORT void Steam_ReleaseUser(uint32_t pipe, uint32_t user) { (void)pipe; (void)user; }
 MB_EXPORT void Steam_ReleaseSteamPipe(uint32_t pipe) { (void)pipe; }
 MB_EXPORT int Steam_BGetCallback(uint32_t pipe, void *callback_msg) {
-    (void)pipe; (void)callback_msg;
+    (void)pipe;
+    if (callback_msg && InterlockedCompareExchange(&g_enc_ticket_cb_pending, 0, 1) == 1) {
+        MBCallbackMsg *m = (MBCallbackMsg *)callback_msg;
+        m->m_hSteamUser = 1;
+        m->m_iCallback = 154; /* EncryptedAppTicketResponse_t */
+        m->m_pubParam = (uint8_t *)&g_enc_ticket_cb_payload;
+        m->m_cubParam = (int32_t)sizeof(g_enc_ticket_cb_payload);
+        return 1;
+    }
     return 0;
 }
 MB_EXPORT void Steam_FreeLastCallback(uint32_t pipe) { (void)pipe; }
 MB_EXPORT int Steam_GetAPICallResult(uint32_t pipe, uint64_t call, void *cb, int cap, int expected, int *failed) {
-    (void)pipe; (void)call; (void)cb; (void)cap; (void)expected;
+    (void)pipe;
+    if (call == g_enc_ticket_call_id && (expected == 0 || expected == 154) && cb && cap >= (int)sizeof(MBEncryptedAppTicketResponse)) {
+        if (InterlockedCompareExchange(&g_enc_ticket_api_pending, 0, 1) == 1) {
+            memcpy(cb, &g_enc_ticket_cb_payload, sizeof(MBEncryptedAppTicketResponse));
+            if (failed) *failed = 0;
+            return 1;
+        }
+    }
     if (failed) *failed = 0;
     return 0;
 }
