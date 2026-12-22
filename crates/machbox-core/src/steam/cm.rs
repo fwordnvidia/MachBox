@@ -532,6 +532,7 @@ pub struct LiveSteamCmBackend {
     claimed_free_apps: StdMutex<HashSet<u32>>,
     cached_friends_list: StdMutex<Option<Vec<(u64, u32)>>>,
     cached_personas: StdMutex<HashMap<u64, super::proto::SteamFriendPersona>>,
+    cached_license_packages: StdMutex<Option<Vec<u32>>>,
 }
 
 impl LiveSteamCmBackend {
@@ -580,6 +581,7 @@ impl LiveSteamCmBackend {
             claimed_free_apps: StdMutex::new(HashSet::new()),
             cached_friends_list: StdMutex::new(None),
             cached_personas: StdMutex::new(HashMap::new()),
+            cached_license_packages: StdMutex::new(None),
         })
     }
 
@@ -599,6 +601,14 @@ impl LiveSteamCmBackend {
                 if let Ok(mut g) = self.cached_personas.lock() {
                     for p in personas {
                         g.insert(p.steam_id, p);
+                    }
+                }
+            }
+        } else if pkt.emsg == EMSG_CLIENT_LICENSE_LIST {
+            if let Ok((eresult, packages)) = decode_client_license_list_resp(&pkt.body) {
+                if eresult == 1 && !packages.is_empty() {
+                    if let Ok(mut g) = self.cached_license_packages.lock() {
+                        *g = Some(packages);
                     }
                 }
             }
@@ -651,6 +661,9 @@ impl LiveSteamCmBackend {
             false
         };
         if cm_token_changed {
+            if let Ok(mut g) = self.cached_license_packages.lock() {
+                *g = None;
+            }
             if let Ok(mut c) = self.conn.try_lock() {
                 *c = None;
             }
@@ -1196,6 +1209,9 @@ impl LiveSteamCmBackend {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        if let Ok(mut g) = self.cached_license_packages.lock() {
+            *g = None;
+        }
         let cur_sess = self.current_session();
         let plan = select_cm_logon_token(&cur_sess, now_unix)?;
 
@@ -1558,9 +1574,60 @@ pub struct LicenseUnion {
 }
 
 impl LiveSteamCmBackend {
-    /// Fetches the account's current owned package ids (always fresh; never cached across
-    /// refreshes, so a newly purchased package shows up on the next sync).
+    /// Fetches the account's current owned package ids, reusing the fresh
+    /// `EMSG_CLIENT_LICENSE_LIST (780)` push captured on the active CM connection
+    /// (and falling back to a short push-wait + request if none has arrived yet).
     pub async fn fetch_owned_package_ids(&self) -> Result<Vec<u32>, SteamError> {
+        {
+            let mut guard = self.conn.lock().await;
+            let state = self.ensure_connected(&mut guard).await?;
+            state.last_used = Instant::now();
+            if let Some(pkgs) = self
+                .cached_license_packages
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+            {
+                return Ok(pkgs);
+            }
+            // Steam CM pushes EMSG_CLIENT_LICENSE_LIST (780) immediately after ClientLogon;
+            // drain for a short window before sending an explicit fallback request.
+            let wait_res = tokio::time::timeout(
+                Duration::from_millis(1800),
+                Self::wait_for_emsg_counted_with_sink(
+                    &mut state.ws,
+                    &[EMSG_CLIENT_LICENSE_LIST],
+                    None,
+                    &mut 0,
+                    &mut 0,
+                    |other| self.capture_friends_packet(other),
+                ),
+            )
+            .await;
+            if let Ok(Ok(pkt)) = wait_res {
+                if let Ok((eresult, packages)) = decode_client_license_list_resp(&pkt.body) {
+                    if eresult == 1 {
+                        if !packages.is_empty() {
+                            if let Ok(mut g) = self.cached_license_packages.lock() {
+                                *g = Some(packages.clone());
+                            }
+                        }
+                        return Ok(packages);
+                    }
+                    return Err(SteamError::Protocol(format!(
+                        "ClientLicenseList eresult={eresult}"
+                    )));
+                }
+            }
+        }
+        if let Some(pkgs) = self
+            .cached_license_packages
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+        {
+            return Ok(pkgs);
+        }
         let pkt = self
             .rpc_packet(
                 EMSG_CLIENT_LICENSE_LIST,
@@ -1573,6 +1640,11 @@ impl LiveSteamCmBackend {
             return Err(SteamError::Protocol(format!(
                 "ClientLicenseList eresult={eresult}"
             )));
+        }
+        if !packages.is_empty() {
+            if let Ok(mut g) = self.cached_license_packages.lock() {
+                *g = Some(packages.clone());
+            }
         }
         Ok(packages)
     }
@@ -1617,6 +1689,94 @@ impl LiveSteamCmBackend {
         }
         Ok(out)
     }
+}
+
+/// Refreshes a short-lived Web `access_token` from `session.refresh_token` over the
+/// international Steam CM `Authentication.GenerateAccessTokenForApp#1` RPC channel.
+/// Attempts the authenticated shared CM connection first, then falls back to `CmAuthTransport`.
+pub async fn refresh_access_token_via_cm(
+    session: &SteamSession,
+) -> Result<SteamSession, SteamError> {
+    let trimmed = session.refresh_token.trim();
+    if trimmed.is_empty() {
+        return Err(SteamError::AuthRequired(
+            "empty refresh_token cannot refresh via CM".to_string(),
+        ));
+    }
+    let steam_id = resolve_session_steam_id(session);
+    let authed_err = if steam_id != 0 {
+        match acquire_shared_cm_backend(session.clone()) {
+            Ok(backend) => {
+                let req_bytes =
+                    super::proto::encode_generate_access_token_req(trimmed, steam_id);
+                match backend
+                    .call_service_method_checked(
+                        "Authentication.GenerateAccessTokenForApp#1",
+                        req_bytes,
+                    )
+                    .await
+                {
+                    Ok(resp_bytes) => {
+                        match super::proto::decode_generate_access_token_resp(&resp_bytes) {
+                            Ok((access_token, rotated_refresh)) if !access_token.is_empty() => {
+                                return Ok(SteamSession {
+                                    steam_id,
+                                    account_name: session.account_name.clone(),
+                                    refresh_token: if rotated_refresh.is_empty() {
+                                        trimmed.to_string()
+                                    } else {
+                                        rotated_refresh
+                                    },
+                                    access_token,
+                                    client_id: session.client_id,
+                                });
+                            }
+                            Ok(_) => Some(SteamError::AuthRequired(
+                                "CM GenerateAccessTokenForApp returned empty access_token"
+                                    .to_string(),
+                            )),
+                            Err(e) => Some(e),
+                        }
+                    }
+                    Err(e) => Some(e),
+                }
+            }
+            Err(e) => Some(e),
+        }
+    } else {
+        None
+    };
+
+    let cm_auth = CmAuthTransport::new()?;
+    let hint = if session.account_name.trim().is_empty() {
+        None
+    } else {
+        Some(session.account_name.as_str())
+    };
+    let mut updated =
+        match super::auth::restore_session_from_refresh_token(&cm_auth, trimmed, hint).await {
+            Ok(u) => u,
+            Err(fallback_err) => {
+                if let Some(ae) = authed_err {
+                    return Err(SteamError::AuthRequired(format!(
+                        "CM auth refresh failed (authed: {}; anon: {})",
+                        super::sanitize_error_msg(&ae.to_string(), &[&session.access_token, trimmed]),
+                        super::sanitize_error_msg(&fallback_err.to_string(), &[&session.access_token, trimmed]),
+                    )));
+                }
+                return Err(fallback_err);
+            }
+        };
+    if updated.steam_id == 0 {
+        updated.steam_id = session.steam_id;
+    }
+    if updated.client_id == 0 {
+        updated.client_id = session.client_id;
+    }
+    if updated.account_name.is_empty() {
+        updated.account_name = session.account_name.clone();
+    }
+    Ok(updated)
 }
 
 /// Resolves the live owned-license union (ClientLicenseList -> PICS package -> AppID) and

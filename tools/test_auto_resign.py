@@ -337,6 +337,258 @@ class MachBoxDualAccountAutoResignTests(unittest.TestCase):
         self.assertIn("${TEAM}_${UDID}_${BID}.mobileprovision", txt)
         self.assertIn("EFF_NO_IML=1", txt)
 
+    def test_build_launchd_plist_contains_required_env_vars(self):
+        pl = self.mbar.build_launchd_plist()
+        env = pl["EnvironmentVariables"]
+        for key in ("HOME", "USER", "LOGNAME", "DEVELOPER_DIR", "PATH"):
+            self.assertIn(key, env)
+            self.assertTrue(env[key], f"{key} should be non-empty")
+        self.assertEqual(env["DEVELOPER_DIR"], "/Applications/Xcode.app/Contents/Developer")
+
+    def test_sanitize_free_team_entitlements_strips_disallowed_keys(self):
+        raw = {
+            "application-identifier": "OLDTEAM.io.s2arm.games",
+            "com.apple.developer.team-identifier": "OLDTEAM",
+            "aps-environment": "development",
+            "com.apple.security.application-groups": ["group.io.s2arm.shared"],
+            "com.apple.developer.icloud-container-identifiers": ["iCloud.io.s2arm"],
+            "com.apple.developer.associated-domains": ["applinks:example.com"],
+            "com.apple.developer.kernel.increased-memory-limit": True,
+        }
+        out = self.mbar.sanitize_free_team_entitlements(raw, "HKB7798C37", "io.s2arm.games.hkb7798c37")
+        self.assertEqual(out["application-identifier"], "HKB7798C37.io.s2arm.games.hkb7798c37")
+        self.assertEqual(out["com.apple.developer.team-identifier"], "HKB7798C37")
+        self.assertTrue(out["get-task-allow"])
+        self.assertTrue(out["com.apple.developer.kernel.increased-memory-limit"])
+        for forbidden in (
+            "aps-environment",
+            "com.apple.security.application-groups",
+            "com.apple.developer.icloud-container-identifiers",
+            "com.apple.developer.associated-domains",
+        ):
+            self.assertNotIn(forbidden, out)
+
+    def test_resign_app_strips_plugins_and_signs_nested_dylibs_with_zero_entitlements(self):
+        tmp = tempfile.mkdtemp(prefix="mc_s2arm_resign_")
+        try:
+            app = os.path.join(tmp, "S2Arm.app")
+            os.makedirs(os.path.join(app, "PlugIns", "S2ArmWidget.appex"))
+            os.makedirs(os.path.join(app, "Frameworks", "Foo.framework"))
+            os.makedirs(os.path.join(app, "onphone", "s2a_py", "prebuilt", "dsx"))
+            os.makedirs(os.path.join(app, "onphone", "s2a_py", "prebuilt", "spvc"))
+            for rel in (
+                os.path.join("Frameworks", "Foo.framework", "Foo"),
+                os.path.join("onphone", "s2a_py", "prebuilt", "dsx", "libdsx.dylib"),
+                os.path.join("onphone", "s2a_py", "prebuilt", "spvc", "libspvc_cli.dylib"),
+                os.path.join("onphone", "s2a_py", "mod.so"),
+            ):
+                with open(os.path.join(app, rel), "wb") as f:
+                    f.write(b"\x00")
+            with open(os.path.join(app, "Info.plist"), "wb") as f:
+                f.write(plistlib.dumps({"CFBundleIdentifier": "io.s2arm.games.hkb7798c37"}))
+
+            prof_pl = {
+                "TeamIdentifier": ["HKB7798C37"],
+                "Entitlements": {
+                    "application-identifier": "HKB7798C37.io.s2arm.games.hkb7798c37",
+                    "com.apple.developer.team-identifier": "HKB7798C37",
+                    "aps-environment": "development",
+                    "com.apple.security.application-groups": ["group.bad"],
+                    "get-task-allow": True,
+                },
+            }
+            prof = os.path.join(tmp, "test.mobileprovision")
+            with open(prof, "wb") as f:
+                f.write(plistlib.dumps(prof_pl))
+
+            calls = []
+            saved_ent = {}
+
+            def fake_check_output(cmd, **kwargs):
+                if cmd[:2] == ["security", "cms"]:
+                    return plistlib.dumps(prof_pl)
+                raise AssertionError(f"unexpected check_output: {cmd}")
+
+            def fake_run(cmd, **kwargs):
+                calls.append(list(cmd))
+                if "--entitlements" in cmd:
+                    ent_file = cmd[cmd.index("--entitlements") + 1]
+                    with open(ent_file, "rb") as ef:
+                        saved_ent.update(plistlib.loads(ef.read()))
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            sha1 = "A44C1AD69700F29D211DAD4831C5D2F4410575CA"
+            with mock.patch("machbox_auto_resign.subprocess.check_output", side_effect=fake_check_output), \
+                 mock.patch("machbox_auto_resign.subprocess.run", side_effect=fake_run):
+                self.mbar._resign_app_bundle_in_place(
+                    self.mbar.Path(app),
+                    self.mbar.Path(prof),
+                    sha1,
+                    strip_plugins=True,
+                    bundle_id="io.s2arm.games.hkb7798c37",
+                    team_id="HKB7798C37",
+                )
+
+            self.assertFalse(os.path.exists(os.path.join(app, "PlugIns")))
+            self.assertTrue(os.path.isfile(os.path.join(app, "embedded.mobileprovision")))
+            nested_calls = [c for c in calls if c[0] == "codesign" and "--force" in c and c[-1] != app]
+            self.assertGreaterEqual(len(nested_calls), 4)
+            for nc in nested_calls:
+                self.assertIn(sha1, nc)
+                self.assertNotIn("--entitlements", nc)
+            nested_targets = [c[-1] for c in nested_calls]
+            self.assertTrue(any(t.endswith("libdsx.dylib") for t in nested_targets))
+            self.assertTrue(any(t.endswith("libspvc_cli.dylib") for t in nested_targets))
+            self.assertTrue(any(t.endswith("mod.so") for t in nested_targets))
+            self.assertTrue(any(t.endswith("Foo.framework") for t in nested_targets))
+            # Outer app signed with sanitized entitlements and verified --deep --strict
+            self.assertNotIn("aps-environment", saved_ent)
+            self.assertNotIn("com.apple.security.application-groups", saved_ent)
+            self.assertEqual(saved_ent["application-identifier"], "HKB7798C37.io.s2arm.games.hkb7798c37")
+            self.assertEqual(calls[-1], ["codesign", "--verify", "--deep", "--strict", app])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_three_slot_guard_swaps_only_sibling_and_refuses_unrelated_apps(self):
+        tmp = tempfile.mkdtemp(prefix="mc_slot_guard_")
+        try:
+            cmds = []
+
+            def fake_run(cmd, **kwargs):
+                cmds.append(list(cmd))
+                if "copy" in cmd and "from" in cmd:
+                    dst = cmd[cmd.index("--destination") + 1]
+                    os.makedirs(dst, exist_ok=True)
+                    with open(os.path.join(dst, "save.dat"), "wb") as f:
+                        f.write(b"ok")
+                return SimpleNamespace(returncode=0, stdout="", stderr="")
+
+            installed_with_old = [
+                {"bundleIdentifier": "com.kurosaki.macprobe"},
+                {"bundleIdentifier": "io.s2arm.games.kjqfm9q4r2"},
+                {"bundleIdentifier": "com.kurosaki.civ6dlc"},
+            ]
+            bdir = self.mbar.prepare_free_device_slot_for_install(
+                "00008150-000A3C960178401C",
+                "io.s2arm.games.hkb7798c37",
+                family_prefix="io.s2arm.games.",
+                installed_apps=installed_with_old,
+                backup_root=self.mbar.Path(tmp),
+                run_cmd=fake_run,
+            )
+            self.assertIsNotNone(bdir)
+            self.assertTrue(any("uninstall" in c and "io.s2arm.games.kjqfm9q4r2" in c for c in cmds))
+            self.assertFalse(any("com.kurosaki.macprobe" in c for c in cmds))
+            self.assertFalse(any("com.kurosaki.civ6dlc" in c for c in cmds))
+            for c in cmds:
+                self.assertNotIn("--remove-existing-content", c)
+
+            # Refuse when 3 unrelated apps occupy all slots
+            installed_unrelated = [
+                {"bundleIdentifier": "com.kurosaki.macprobe"},
+                {"bundleIdentifier": "com.example.other"},
+                {"bundleIdentifier": "com.kurosaki.civ6dlc"},
+            ]
+            with self.assertRaises(RuntimeError):
+                self.mbar.prepare_free_device_slot_for_install(
+                    "00008150-000A3C960178401C",
+                    "io.s2arm.games.hkb7798c37",
+                    family_prefix="io.s2arm.games.",
+                    installed_apps=installed_unrelated,
+                    backup_root=self.mbar.Path(tmp),
+                    run_cmd=fake_run,
+                )
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_renew_target_does_not_uninstall_old_s2arm_when_resign_fails(self):
+        tmp = tempfile.mkdtemp(prefix="mc_s2arm_fail_")
+        try:
+            fake_app = os.path.join(tmp, "S2Arm.app")
+            os.makedirs(fake_app)
+            with open(os.path.join(fake_app, "Info.plist"), "wb") as f:
+                f.write(plistlib.dumps({"CFBundleIdentifier": "io.s2arm.games"}))
+            tgt = {
+                "id": "iphone_s2arm",
+                "team_id": "HKB7798C37",
+                "udid": "00008150-000A3C960178401C",
+                "bundle_id": "io.s2arm.games.hkb7798c37",
+                "app_type": "s2arm",
+                "app_path": fake_app,
+                "ipa_path": "",
+                "platform": "ios",
+                "entitlements": [],
+            }
+            cert = {"sha1": "A" * 40, "presign_cn": "TEST"}
+            with mock.patch("machbox_auto_resign._refresh_profile", return_value=self.mbar.Path(tmp) / "p.mobileprovision"), \
+                 mock.patch("machbox_auto_resign.inspect_profile", return_value={"ok": True, "expiration": "", "hours_remaining": 168.0}), \
+                 mock.patch("machbox_auto_resign._resign_app_bundle_in_place", side_effect=RuntimeError("codesign failed")), \
+                 mock.patch("machbox_auto_resign.prepare_free_device_slot_for_install") as mock_slot, \
+                 mock.patch("machbox_auto_resign.subprocess.run", return_value=SimpleNamespace(returncode=0)):
+                with self.assertRaises(RuntimeError):
+                    self.mbar.renew_target(tgt, cert, need_dylib_resign=False)
+                mock_slot.assert_not_called()
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_xcode_reauth_error_detection_cooldown_and_status_banner(self):
+        self.assertTrue(self.mbar.is_xcode_reauth_error("DVTDeveloperAccountCredentialsError Code=0 missing Xcode-Username"))
+        self.assertFalse(self.mbar.is_xcode_reauth_error("network timeout"))
+        state = {}
+        with mock.patch("machbox_auto_resign.subprocess.run") as mock_run:
+            self.assertTrue(self.mbar.maybe_notify_reauth_needed("HKB7798C37", state, now_ts=1000.0))
+            self.assertFalse(self.mbar.maybe_notify_reauth_needed("HKB7798C37", state, now_ts=1000.0 + 3600.0))
+            self.assertTrue(self.mbar.maybe_notify_reauth_needed("HKB7798C37", state, now_ts=1000.0 + 7 * 3600.0))
+            self.assertEqual(mock_run.call_count, 2)
+
+        import io
+        from contextlib import redirect_stdout
+        buf = io.StringIO()
+        with mock.patch("machbox_auto_resign.detect_home_lan", return_value={"ok": True, "reason": "matched", "gateways": []}), \
+             mock.patch("machbox_auto_resign.discover_signing_identities", return_value={"by_team": {}, "valid_identities": [], "xcode_teams": {}}), \
+             mock.patch("machbox_auto_resign.list_online_devices", return_value={}), \
+             redirect_stdout(buf):
+            self.mbar.show_status(self.config, state)
+        self.assertIn("XCODE_ACCOUNT_REAUTH_NEEDED (HKB7798C37)", buf.getvalue())
+
+    def test_find_cached_profile_scans_multiple_dirs_and_matches_cert(self):
+        tmp = tempfile.mkdtemp(prefix="mc_prof_scan_")
+        try:
+            d1 = self.mbar.Path(tmp) / "d1"
+            d2 = self.mbar.Path(tmp) / "d2"
+            d1.mkdir()
+            d2.mkdir()
+            expires_old = datetime.now(timezone.utc) + timedelta(hours=24)
+            expires_new = datetime.now(timezone.utc) + timedelta(hours=150)
+            cert_bytes = b"matching-cert"
+            import hashlib
+            cert_sha1 = hashlib.sha1(cert_bytes).hexdigest().upper()
+
+            def write_prof(folder, name, exp, cert=cert_bytes, team="HKB7798C37", bid="io.s2arm.games.hkb7798c37"):
+                pl = {
+                    "TeamIdentifier": [team],
+                    "ProvisionedDevices": ["00008150-000A3C960178401C"],
+                    "DeveloperCertificates": [cert],
+                    "ExpirationDate": exp,
+                    "Entitlements": {"application-identifier": f"{team}.{bid}"},
+                }
+                p = folder / name
+                p.write_bytes(b"\x30\x82FAKE" + plistlib.dumps(pl) + b"SIG")
+                return p
+
+            write_prof(d1, "old.mobileprovision", expires_old)
+            write_prof(d1, "wrong_cert.mobileprovision", expires_new, cert=b"other")
+            expected = write_prof(d2, "best.mobileprovision", expires_new)
+            tgt = {
+                "team_id": "HKB7798C37",
+                "udid": "00008150-000A3C960178401C",
+                "bundle_id": "io.s2arm.games.hkb7798c37",
+            }
+            found = self.mbar.find_cached_profile(tgt, cert_sha1=cert_sha1, search_dirs=[d1, d2])
+            self.assertEqual(found, expected)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

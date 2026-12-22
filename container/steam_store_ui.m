@@ -34,6 +34,12 @@
 
 @property (nonatomic, copy) NSArray<NSDictionary *> *appResults;
 @property (nonatomic, copy) NSArray<NSDictionary *> *allOwnedApps;
+@property (nonatomic) BOOL ownedSessionRefreshed;
+@property (nonatomic) BOOL ownedLicenseSynced;
+@property (nonatomic) BOOL ownedSyncCompleted;
+@property (nonatomic, copy, nullable) NSString *ownedLastError;
+@property (nonatomic, copy) NSArray<NSString *> *ownedLastWarnings;
+@property (nonatomic, strong, nullable) UILabel *headerTitleLabel;
 @property (nonatomic, strong, nullable) NSDictionary *pendingPlan;
 @property (nonatomic, copy, nullable) NSString *pendingRawDir;
 @property (nonatomic, copy, nullable) NSString *pendingStagedDir;
@@ -482,7 +488,10 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     titleLbl.translatesAutoresizingMaskIntoConstraints = NO;
     titleLbl.font = [UIFont systemFontOfSize:19 weight:UIFontWeightBold];
     titleLbl.textColor = UIColor.whiteColor;
-    titleLbl.text = MCLoc(@"Steam 端侧直装 (v0.4.0)", @"On-Device Steam Installer (v0.4.0)");
+    NSString *appVer = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+    if (![appVer isKindOfClass:NSString.class] || !appVer.length) appVer = @"0.7.0-dev";
+    titleLbl.text = [NSString stringWithFormat:MCLoc(@"Steam 端侧直装 (v%@)", @"On-Device Steam Installer (v%@)"), appVer];
+    self.headerTitleLabel = titleLbl;
     [titleLbl setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
 
     UILabel *accLbl = [UILabel new];
@@ -884,12 +893,13 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     syncBar.layer.cornerRadius = 8;
     syncBar.backgroundColor = [UIColor colorWithRed:0.42 green:0.28 blue:0.05 alpha:0.95];
     syncBar.titleLabel.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
-    syncBar.titleLabel.numberOfLines = 0;
+    syncBar.titleLabel.numberOfLines = 2;
+    syncBar.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     if (@available(iOS 15.0, *)) {
         UIButtonConfiguration *scfg = [UIButtonConfiguration plainButtonConfiguration];
         scfg.contentInsets = NSDirectionalEdgeInsetsMake(4, 8, 4, 8);
         scfg.baseForegroundColor = [UIColor colorWithRed:1.0 green:0.82 blue:0.38 alpha:1.0];
-        scfg.titleLineBreakMode = NSLineBreakByWordWrapping;
+        scfg.titleLineBreakMode = NSLineBreakByTruncatingTail;
         scfg.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *incoming) {
             NSMutableDictionary<NSAttributedStringKey, id> *out = [incoming mutableCopy];
             out[NSFontAttributeName] = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
@@ -1128,8 +1138,8 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
                 NSString *acct = [merged[@"account_name"] description];
                 if (!acct.length) acct = [merged[@"steam_id"] description] ?: @"Steam User";
                 ss.accountStatusLabel.text = [NSString stringWithFormat:MCLoc(@"已登录: %@", @"Signed In: %@"), acct];
-                if (ss.allOwnedApps.count == 0) {
-                    [ss fetchOwnedApps];
+                if (ss.allOwnedApps.count == 0 && !ss.ownedSyncInFlight) {
+                    [ss fetchOwnedAppsForce:YES];
                 }
             }
         });
@@ -1574,13 +1584,36 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     }
 }
 
-- (NSString *)ownedAppsCachePath {
+- (NSString *)legacyOwnedAppsCachePath {
     return [[self effectiveAppSupportDir] stringByAppendingPathComponent:@"owned_apps_cache.json"];
+}
+
+- (NSString *)ownedAppsCachePath {
+    NSString *sidStr = @"";
+    id sidObj = self.activeSession[@"steam_id"];
+    if ([sidObj isKindOfClass:NSString.class]) {
+        sidStr = [(NSString *)sidObj stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    } else if ([sidObj isKindOfClass:NSNumber.class] && [sidObj unsignedLongLongValue] > 0) {
+        sidStr = [NSString stringWithFormat:@"%llu", [sidObj unsignedLongLongValue]];
+    }
+    if (sidStr.length > 0 && ![sidStr isEqualToString:@"0"]) {
+        NSString *safe = [[sidStr componentsSeparatedByCharactersInSet:[[NSCharacterSet decimalDigitCharacterSet] invertedSet]] componentsJoinedByString:@""];
+        if (safe.length > 0) {
+            return [[self effectiveAppSupportDir] stringByAppendingPathComponent:[NSString stringWithFormat:@"steam_owned_library_%@.json", safe]];
+        }
+    }
+    return [self legacyOwnedAppsCachePath];
 }
 
 - (void)loadOwnedAppsFromCacheIfEmpty {
     if (self.allOwnedApps.count > 0) return;
     NSData *d = [NSData dataWithContentsOfFile:[self ownedAppsCachePath]];
+    if (!d.length) {
+        NSString *legacy = [self legacyOwnedAppsCachePath];
+        if (![legacy isEqualToString:[self ownedAppsCachePath]]) {
+            d = [NSData dataWithContentsOfFile:legacy];
+        }
+    }
     if (!d.length) return;
     NSArray *arr = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
     if ([arr isKindOfClass:NSArray.class] && arr.count > 0) {
@@ -1605,7 +1638,7 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     if (!self.syncStatusButton || !self.syncStatusHeightConstraint) return;
     if (message.length) {
         self.syncStatusButton.hidden = NO;
-        self.syncStatusHeightConstraint.constant = 32.0;
+        self.syncStatusHeightConstraint.constant = 44.0;
         if (@available(iOS 15.0, *)) {
             UIButtonConfiguration *cfg = self.syncStatusButton.configuration;
             cfg.title = message;
@@ -1702,6 +1735,7 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
                 if (changed) ss.libraryDirty = YES;
 
                 if ([res[@"updated_session"] isKindOfClass:NSDictionary.class]) {
+                    ss.ownedSessionRefreshed = YES;
                     NSMutableDictionary *merged = [res[@"updated_session"] mutableCopy];
                     NSString *oldAcct = [ss.activeSession[@"account_name"] isKindOfClass:NSString.class] ? ss.activeSession[@"account_name"] : @"";
                     if (![merged[@"account_name"] isKindOfClass:NSString.class] || ![merged[@"account_name"] length]) {
@@ -1718,6 +1752,10 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
 
                 NSArray *warnings = [res[@"warnings"] isKindOfClass:NSArray.class] ? res[@"warnings"] : @[];
                 BOOL licenseSynced = [res[@"license_synced"] boolValue];
+                ss.ownedLicenseSynced = licenseSynced;
+                ss.ownedLastWarnings = warnings;
+                ss.ownedLastError = nil;
+                ss.ownedSyncCompleted = YES;
                 if (ss.allOwnedApps.count == 0) {
                     ss.planDetailsLabel.text = MCLoc(@"未读取到公开已购列表（Steam 个人资料可能为私密）。可直接在上方输入游戏名搜索商店。",
                                                      @"No owned games returned (profile may be private). Enter any game title above to search the Steam Store.");
@@ -1736,19 +1774,35 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
                 }
             } else {
                 NSString *err = [res[@"error"] isKindOfClass:NSString.class] ? res[@"error"] : @"Network error";
+                BOOL revoked = [err containsString:@"EResult=15"] || [err containsString:@"EResult=42"];
+                NSString *displayErr = revoked
+                    ? MCLoc(@"Steam 登录凭证已在服务端失效/吊销 (EResult=15)，请点右上角「切换账号」重新扫码登录",
+                            @"Steam session was revoked server-side (EResult=15); tap Switch Account to sign in again")
+                    : err;
+                ss.ownedLastError = err;
+                ss.ownedSyncCompleted = YES;
+                if (ss.allOwnedApps.count == 0) {
+                    [ss loadOwnedAppsFromCacheIfEmpty];
+                }
                 if (ss.allOwnedApps.count > 0) {
-                    [ss setOwnedSyncStatusMessage:MCLoc(@"⚠️ 同步最新 Steam 库失败（当前显示本地缓存），点击重试",
-                                                        @"⚠️ Failed to sync the latest Steam library (showing local cache). Tap to retry")];
+                    [ss setOwnedSyncStatusMessage:revoked
+                        ? displayErr
+                        : MCLoc(@"⚠️ 同步最新 Steam 库失败（当前显示本地缓存），点击重试",
+                                @"⚠️ Failed to sync the latest Steam library (showing local cache). Tap to retry")];
                     ss.planDetailsLabel.text = [NSString stringWithFormat:
                         MCLoc(@"已加载缓存库 %lu 款游戏（本次在线刷新失败：%@）。可直接选中预检或点击上方状态条重试。",
                               @"Using %lu cached owned games (online refresh failed: %@). Tap a game to inspect or the status bar to retry."),
-                        (unsigned long)ss.allOwnedApps.count, err];
+                        (unsigned long)ss.allOwnedApps.count, displayErr];
                 } else {
-                    [ss setOwnedSyncStatusMessage:[NSString stringWithFormat:
-                        MCLoc(@"⚠️ 同步最新 Steam 库失败，点击重试（%@）",
-                              @"⚠️ Failed to sync the latest Steam library. Tap to retry (%@)"), err]];
-                    ss.planDetailsLabel.text = [NSString stringWithFormat:MCLoc(@"已购库同步失败：%@\n可直接输入游戏名搜索商店。",
-                                                                                @"Failed to load owned library: %@\nType a game name above to search."), err];
+                    [ss setOwnedSyncStatusMessage:revoked
+                        ? [NSString stringWithFormat:@"⚠️ %@", displayErr]
+                        : [NSString stringWithFormat:
+                            MCLoc(@"⚠️ 同步最新 Steam 库失败，点击重试（%@）",
+                                  @"⚠️ Failed to sync the latest Steam library. Tap to retry (%@)"), displayErr]];
+                    ss.planDetailsLabel.text = revoked
+                        ? [NSString stringWithFormat:@"%@\n%@", displayErr, MCLoc(@"也可直接输入游戏名搜索商店。", @"You can still search the Steam Store above.")]
+                        : [NSString stringWithFormat:MCLoc(@"已购库同步失败：%@\n可直接输入游戏名搜索商店。",
+                                                           @"Failed to load owned library: %@\nType a game name above to search."), displayErr];
                 }
             }
         });

@@ -7,6 +7,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <dlfcn.h>
+#import <objc/message.h>
 #import <arpa/inet.h>
 #import <errno.h>
 #import <ifaddrs.h>
@@ -3283,6 +3284,130 @@ static dispatch_queue_t mc_library_scan_queue(void) {
     NSString *maskedSid = (sid > 0) ? [NSString stringWithFormat:@"%llu...%04llu",
                                        (unsigned long long)(sid / 10000ULL),
                                        (unsigned long long)(sid % 10000ULL)] : @"none";
+
+    if ([action isEqualToString:@"steam_library_verify"]) {
+        MCSteamStoreViewController *vc = [MCSteamStoreViewController new];
+        vc.appSupportDir = MCAppSupportDir();
+        vc.gamesDir = MCGamesDir();
+        if (self.selectedIndex < (NSInteger)self.games.count) {
+            vc.accentColor = self.games[(NSUInteger)self.selectedIndex].artwork.accentColor;
+        }
+        __weak typeof(self) weakSelf = self;
+        vc.onLibraryUpdated = ^{
+            [weakSelf reloadLibrary];
+        };
+        vc.modalPresentationStyle = UIModalPresentationOverFullScreen;
+        vc.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
+        [self presentViewController:vc animated:NO completion:^{
+            __block int ticks = 0;
+            [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) {
+                ticks++;
+                BOOL done = [[vc valueForKey:@"ownedSyncCompleted"] boolValue];
+                if (!done && ticks < 70) return;
+                [timer invalidate];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    NSArray *items = [vc valueForKey:@"allOwnedApps"];
+                    if (![items isKindOfClass:NSArray.class]) items = @[];
+                    BOOL has2106840 = NO;
+                    for (NSDictionary *it in items) {
+                        if ([it isKindOfClass:NSDictionary.class] && [it[@"app_id"] unsignedIntValue] == 2106840u) {
+                            has2106840 = YES;
+                            break;
+                        }
+                    }
+                    NSString *cachePath = @"";
+                    SEL cacheSel = NSSelectorFromString(@"ownedAppsCachePath");
+                    if ([vc respondsToSelector:cacheSel]) {
+                        id cp = ((id (*)(id, SEL))objc_msgSend)(vc, cacheSel);
+                        if ([cp isKindOfClass:NSString.class]) cachePath = cp;
+                    }
+                    UILabel *titleLbl = [vc valueForKey:@"headerTitleLabel"];
+                    UIButton *bannerBtn = [vc valueForKey:@"syncStatusButton"];
+                    NSString *bannerText = @"";
+                    if (bannerBtn) {
+                        if (@available(iOS 15.0, *)) {
+                            bannerText = bannerBtn.configuration.title ?: bannerBtn.currentTitle ?: @"";
+                        } else {
+                            bannerText = bannerBtn.currentTitle ?: @"";
+                        }
+                    }
+                    NSString *lastErr = [vc valueForKey:@"ownedLastError"];
+                    NSArray *warns = [vc valueForKey:@"ownedLastWarnings"];
+                    BOOL licSynced = [[vc valueForKey:@"ownedLicenseSynced"] boolValue];
+                    BOOL sessRefreshed = [[vc valueForKey:@"ownedSessionRefreshed"] boolValue];
+                    BOOL cacheExists = cachePath.length > 0 && [fm fileExistsAtPath:cachePath];
+                    NSString *cacheBase = cachePath.lastPathComponent ?: @"";
+                    BOOL ok = (items.count > 0) && !(lastErr.length > 0);
+                    NSDictionary *(^decodeJwtMeta)(NSString *) = ^NSDictionary *(NSString *jwt) {
+                        if (![jwt isKindOfClass:NSString.class] || !jwt.length) return @{};
+                        NSArray<NSString *> *parts = [jwt componentsSeparatedByString:@"."];
+                        if (parts.count < 2) return @{@"malformed": @YES};
+                        NSMutableString *b64 = [parts[1] mutableCopy];
+                        [b64 replaceOccurrencesOfString:@"-" withString:@"+" options:0 range:NSMakeRange(0, b64.length)];
+                        [b64 replaceOccurrencesOfString:@"_" withString:@"/" options:0 range:NSMakeRange(0, b64.length)];
+                        while (b64.length % 4 != 0) [b64 appendString:@"="];
+                        NSData *pd = [[NSData alloc] initWithBase64EncodedString:b64 options:0];
+                        if (!pd.length) return @{@"malformed": @YES};
+                        id obj = [NSJSONSerialization JSONObjectWithData:pd options:0 error:nil];
+                        if (![obj isKindOfClass:NSDictionary.class]) return @{@"malformed": @YES};
+                        NSDictionary *d = (NSDictionary *)obj;
+                        return @{
+                            @"exp": d[@"exp"] ?: @0,
+                            @"iat": d[@"iat"] ?: @0,
+                            @"aud": d[@"aud"] ?: @[],
+                            @"per": d[@"per"] ?: @0,
+                            @"rt_exp": d[@"rt_exp"] ?: @0,
+                        };
+                    };
+                    NSMutableDictionary *sessionDiag = [NSMutableDictionary dictionary];
+                    uint64_t nowUnix = (uint64_t)time(NULL);
+                    sessionDiag[@"now_unix"] = @(nowUnix);
+                    NSString *kcRaw = MCKeychainLoadSteamSessionJSON();
+                    if (kcRaw.length > 0) {
+                        id kcObj = [NSJSONSerialization JSONObjectWithData:[kcRaw dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+                        if ([kcObj isKindOfClass:NSDictionary.class]) {
+                            NSDictionary *kc = (NSDictionary *)kcObj;
+                            NSString *at = [kc[@"access_token"] isKindOfClass:NSString.class] ? kc[@"access_token"] : @"";
+                            NSString *rt = [kc[@"refresh_token"] isKindOfClass:NSString.class] ? kc[@"refresh_token"] : @"";
+                            NSString *an = [kc[@"account_name"] isKindOfClass:NSString.class] ? kc[@"account_name"] : @"";
+                            NSDictionary *am = decodeJwtMeta(at);
+                            NSDictionary *rm = decodeJwtMeta(rt);
+                            sessionDiag[@"has_access"] = @(at.length > 0);
+                            sessionDiag[@"has_refresh"] = @(rt.length > 0);
+                            sessionDiag[@"same_token"] = @(at.length > 0 && [at isEqualToString:rt]);
+                            sessionDiag[@"account_name_present"] = @(an.length > 0);
+                            sessionDiag[@"access_exp"] = am[@"exp"] ?: @0;
+                            sessionDiag[@"access_iat"] = am[@"iat"] ?: @0;
+                            sessionDiag[@"access_aud"] = am[@"aud"] ?: @[];
+                            sessionDiag[@"refresh_exp"] = rm[@"exp"] ?: @0;
+                            sessionDiag[@"refresh_iat"] = rm[@"iat"] ?: @0;
+                            sessionDiag[@"refresh_aud"] = rm[@"aud"] ?: @[];
+                            sessionDiag[@"refresh_per"] = rm[@"per"] ?: @0;
+                            sessionDiag[@"refresh_rt_exp"] = rm[@"rt_exp"] ?: @0;
+                        }
+                    }
+                    NSDictionary *report = @{
+                        @"ok": @(ok),
+                        @"owned_count": @(items.count),
+                        @"has_2106840": @(has2106840),
+                        @"license_synced": @(licSynced),
+                        @"session_refreshed": @(sessRefreshed),
+                        @"cache_file": cacheBase,
+                        @"cache_path_exists": @(cacheExists),
+                        @"title_text": titleLbl.text ?: @"",
+                        @"sync_banner_hidden": @(bannerBtn ? bannerBtn.hidden : YES),
+                        @"sync_banner_text": bannerText ?: @"",
+                        @"error": lastErr ?: @"",
+                        @"warnings": [warns isKindOfClass:NSArray.class] ? warns : @[],
+                        @"session_diag": sessionDiag,
+                    };
+                    writeJSON(@"e2e_steam_library_verify.json", report);
+                    captureWin(vc.view.window, @"01_iphone_steam_library_fixed.png");
+                });
+            }];
+        }];
+        return;
+    }
 
     if ([action isEqualToString:@"status"]) {
         dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{

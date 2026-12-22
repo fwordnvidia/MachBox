@@ -40,6 +40,91 @@ AGENT_LABEL = "com.kurosaki.machbox.autoresign"
 AGENT_PLIST = Path.home() / "Library" / "LaunchAgents" / f"{AGENT_LABEL}.plist"
 PROFILE_CACHE_DIR = Path("/tmp/machbox_autoresign_profiles")
 XCODEGEN_BIN = "/Volumes/2tb（游戏）/kurosaki/.local/xcodegen-pkg/xcodegen/bin"
+DEFAULT_DEVELOPER_DIR = "/Applications/Xcode.app/Contents/Developer"
+REAUTH_NOTIFY_COOLDOWN_SEC = 6 * 3600
+
+FREE_TEAM_ALLOWED_ENTITLEMENTS = frozenset({
+    "application-identifier",
+    "com.apple.developer.team-identifier",
+    "get-task-allow",
+    "com.apple.developer.kernel.increased-memory-limit",
+    "com.apple.developer.kernel.extended-virtual-addressing",
+})
+
+
+class XcodeReauthRequiredError(RuntimeError):
+    """Raised when Xcode / provisioning fails because the Apple ID session needs re-login."""
+
+    def __init__(self, team_id: str, message: str):
+        super().__init__(message)
+        self.team_id = team_id
+
+
+def is_xcode_reauth_error(text: str) -> bool:
+    if not text:
+        return False
+    low = text.lower()
+    markers = (
+        "dvtdeveloperaccountcredentialserror",
+        "missing xcode-username",
+        "authentication failed",
+        "your session has expired",
+        "failed to log in",
+        "no signing certificate",
+        "account credentials",
+    )
+    return any(m in low for m in markers)
+
+
+def maybe_notify_reauth_needed(team_id: str, state: dict[str, Any], now_ts: Optional[float] = None) -> bool:
+    """Rate-limited macOS notification (6h cooldown) when Xcode requires Apple ID re-auth."""
+    now = now_ts if now_ts is not None else datetime.datetime.now(datetime.timezone.utc).timestamp()
+    reauth_map = state.setdefault("reauth_needed", {})
+    rec = reauth_map.get(team_id) or {}
+    last_notified = float(rec.get("last_notified_ts") or 0.0)
+    if last_notified > 0.0 and (now - last_notified) < REAUTH_NOTIFY_COOLDOWN_SEC:
+        return False
+    rec["last_notified_ts"] = now
+    reauth_map[team_id] = rec
+    try:
+        msg = f"Team {team_id} 需要重新在 Xcode → Settings → Accounts 登录以继续自动续签"
+        subprocess.run(
+            [
+                "osascript",
+                "-e",
+                f'display notification "{msg}" with title "MachBox Auto-Resign"',
+            ],
+            capture_output=True,
+            timeout=5,
+        )
+    except Exception:
+        pass
+    return True
+
+
+def sanitize_free_team_entitlements(
+    raw_ent: dict[str, Any],
+    team_id: str,
+    bundle_id: str,
+) -> dict[str, Any]:
+    """Keep only free Personal Team-safe entitlements and normalize team/app identifiers."""
+    out: dict[str, Any] = {}
+    for k, v in (raw_ent or {}).items():
+        if k in FREE_TEAM_ALLOWED_ENTITLEMENTS:
+            if k in (
+                "com.apple.developer.kernel.increased-memory-limit",
+                "com.apple.developer.kernel.extended-virtual-addressing",
+            ) and not bool(v):
+                continue
+            out[k] = v
+    if team_id and bundle_id:
+        out["application-identifier"] = f"{team_id}.{bundle_id}"
+        out["com.apple.developer.team-identifier"] = team_id
+    elif "application-identifier" not in out and raw_ent.get("application-identifier"):
+        out["application-identifier"] = raw_ent["application-identifier"]
+    if "get-task-allow" not in out:
+        out["get-task-allow"] = True
+    return out
 
 
 def log(msg: str, log_path: Optional[Path] = DEFAULT_LOG) -> None:
@@ -430,24 +515,75 @@ def evaluate_target_action(
     }
 
 
-def find_cached_profile(target: dict[str, Any]) -> Optional[Path]:
+def find_cached_profile(
+    target: dict[str, Any],
+    cert_sha1: Optional[str] = None,
+    search_dirs: Optional[list[Path]] = None,
+) -> Optional[Path]:
     udid = target["udid"]
     team = target["team_id"]
     bid = target["bundle_id"]
-    candidates = [
+    exact_candidates = [
         PROFILE_CACHE_DIR / "profiles" / f"{team}_{udid}_{bid}.mobileprovision",
         Path(f"/tmp/machbox_ipad_profiles/profiles/{bid}.mobileprovision"),
         Path(f"/tmp/machbox_iphone_profiles_{team}/profiles/{team}_{udid}_{bid}.mobileprovision"),
     ]
-    for c in candidates:
-        if c.is_file():
-            return c
+    scan_dirs = search_dirs if search_dirs is not None else [
+        PROFILE_CACHE_DIR / "profiles",
+        Path.home() / "Library" / "Developer" / "Xcode" / "UserData" / "Provisioning Profiles",
+        Path.home() / "Library" / "MobileDevice" / "Provisioning Profiles",
+    ]
+    seen: set[Path] = set()
+    best: Optional[tuple[float, Path]] = None
+    want_exact_app_id = f"{team}.{bid}"
+    want_wildcard_app_id = f"{team}.*"
+
+    all_paths: list[Path] = []
+    for c in exact_candidates:
+        if search_dirs is None and c.is_file():
+            all_paths.append(c)
+    for d in scan_dirs:
+        if not d.is_dir():
+            continue
+        for p in sorted(d.glob("*.mobileprovision")):
+            all_paths.append(p)
+
+    for p in all_paths:
+        rp = p.resolve()
+        if rp in seen or not p.is_file():
+            continue
+        seen.add(rp)
+        info = inspect_profile(p)
+        if not info.get("ok"):
+            continue
+        if info.get("team_id") != team:
+            continue
+        if udid not in (info.get("provisioned_devices") or []):
+            continue
+        app_id = info.get("app_id") or ""
+        if app_id not in (want_exact_app_id, want_wildcard_app_id):
+            continue
+        if cert_sha1 and cert_sha1.upper() not in [c.upper() for c in (info.get("cert_sha1s") or [])]:
+            continue
+        hrs = float(info.get("hours_remaining", -1.0))
+        # Prefer exact app-id match slightly over wildcard when hours are comparable
+        score = hrs + (0.01 if app_id == want_exact_app_id else 0.0)
+        if best is None or score > best[0]:
+            best = (score, p)
+
+    if best is not None:
+        return best[1]
+    if search_dirs is None:
+        for c in exact_candidates:
+            if c.is_file():
+                return c
     return None
 
 
 def _env_with_xcodegen() -> dict[str, str]:
     env = os.environ.copy()
     env["PATH"] = f"{XCODEGEN_BIN}:{env.get('PATH', '')}"
+    env.setdefault("DEVELOPER_DIR", DEFAULT_DEVELOPER_DIR)
     return env
 
 
@@ -461,46 +597,174 @@ def _refresh_profile(team: str, udid: str, bid: str, platform: str, entitlements
     cmd = ["bash", str(HERE / "make_profile.sh"), bid, *entitlements]
     r = subprocess.run(cmd, env=env, capture_output=True, text=True, timeout=120)
     if r.returncode != 0:
-        raise RuntimeError(f"make_profile.sh failed for {bid}: {r.stdout}\n{r.stderr}")
+        combined = f"{r.stdout}\n{r.stderr}"
+        if is_xcode_reauth_error(combined):
+            raise XcodeReauthRequiredError(team, f"make_profile.sh auth required for {bid} ({team}): {combined.strip()}")
+        raise RuntimeError(f"make_profile.sh failed for {bid}: {combined}")
     out = PROFILE_CACHE_DIR / "profiles" / f"{team}_{udid}_{bid}.mobileprovision"
     if not out.is_file():
         raise RuntimeError(f"expected profile not produced: {out}")
     return out
 
 
-def _resign_app_bundle_in_place(app_path: Path, profile_path: Path, cert_sha1: str) -> None:
-    """Embed fresh .mobileprovision and re-sign nested frameworks/dylibs + outer .app."""
+def list_nested_signables(app_path: Path) -> list[Path]:
+    """Return all nested .dylib, .so, and .framework paths deepest-first (excluding symlinks)."""
+    items: list[Path] = []
+    for root, dirs, files in os.walk(app_path, followlinks=False):
+        root_p = Path(root)
+        # Skip .appex and _CodeSignature internals if any
+        for d in list(dirs):
+            dp = root_p / d
+            if dp.is_symlink():
+                dirs.remove(d)
+                continue
+            if dp.suffix == ".framework":
+                items.append(dp)
+        for fn in files:
+            fp = root_p / fn
+            if fp.is_symlink():
+                continue
+            if fp.suffix in (".dylib", ".so"):
+                items.append(fp)
+    # Sign deepest items first so enclosing .framework seals remain valid.
+    items.sort(key=lambda p: (-len(p.parts), str(p)))
+    return items
+
+
+def _resign_app_bundle_in_place(
+    app_path: Path,
+    profile_path: Path,
+    cert_sha1: str,
+    *,
+    strip_plugins: bool = False,
+    bundle_id: Optional[str] = None,
+    team_id: Optional[str] = None,
+) -> None:
+    """Embed fresh .mobileprovision, strip PlugIns if requested, recursively sign all
+    nested .dylib/.so/.framework with 0 entitlements, then sign outer .app with sanitized
+    free-team entitlements and verify --deep --strict."""
+    if strip_plugins:
+        plugins_dir = app_path / "PlugIns"
+        if plugins_dir.exists() or plugins_dir.is_symlink():
+            shutil.rmtree(plugins_dir)
     shutil.copy2(profile_path, app_path / "embedded.mobileprovision")
     raw = subprocess.check_output(["security", "cms", "-D", "-i", str(profile_path)], timeout=10)
     pl = plistlib.loads(raw)
-    ent_xml = plistlib.dumps(pl.get("Entitlements") or {})
+    eff_team = team_id or ((pl.get("TeamIdentifier") or [""])[0])
+    eff_bid = bundle_id or ""
+    if not eff_bid:
+        info_plist = app_path / "Info.plist"
+        if info_plist.is_file():
+            try:
+                eff_bid = str(plistlib.loads(info_plist.read_bytes()).get("CFBundleIdentifier") or "")
+            except Exception:
+                eff_bid = ""
+    sanitized_ent = sanitize_free_team_entitlements(pl.get("Entitlements") or {}, eff_team, eff_bid)
+    ent_xml = plistlib.dumps(sanitized_ent)
     with tempfile.NamedTemporaryFile(suffix=".plist", delete=False) as tf:
         tf.write(ent_xml)
         ent_path = Path(tf.name)
     try:
-        # Sign nested dylibs & frameworks first
-        for sub in ("Frameworks", "PlugIns"):
-            subdir = app_path / sub
-            if not subdir.is_dir():
-                continue
-            for item in sorted(subdir.iterdir()):
-                if item.suffix in (".dylib", ".framework"):
-                    subprocess.run(
-                        ["codesign", "--force", "--sign", cert_sha1, "--timestamp=none", str(item)],
-                        check=True,
-                        timeout=60,
-                    )
+        # Sign every nested .dylib/.so/.framework deepest-first with ZERO entitlements.
+        for item in list_nested_signables(app_path):
+            subprocess.run(
+                ["codesign", "--force", "--sign", cert_sha1, "--timestamp=none", str(item)],
+                check=True,
+                timeout=90,
+            )
         subprocess.run(
             [
                 "codesign", "--force", "--sign", cert_sha1, "--timestamp=none",
                 "--entitlements", str(ent_path), str(app_path),
             ],
             check=True,
-            timeout=60,
+            timeout=90,
         )
-        subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app_path)], check=True, timeout=60)
+        subprocess.run(["codesign", "--verify", "--deep", "--strict", str(app_path)], check=True, timeout=90)
     finally:
         ent_path.unlink(missing_ok=True)
+
+
+def list_installed_user_apps(udid: str, timeout: int = 20) -> list[dict[str, Any]]:
+    proc = subprocess.run(
+        ["xcrun", "devicectl", "device", "info", "apps", "--device", udid, "--json-output", "-", "--timeout", str(timeout)],
+        capture_output=True,
+        text=True,
+        timeout=timeout + 10,
+    )
+    if proc.returncode != 0:
+        raise RuntimeError(f"devicectl device info apps failed ({proc.returncode}): {proc.stderr.strip()}")
+    data = json.loads(proc.stdout)
+    apps = (data.get("result") or {}).get("apps") or []
+    out: list[dict[str, Any]] = []
+    for a in apps:
+        bid = a.get("bundleIdentifier") or ""
+        if not bid or bid.startswith("com.apple."):
+            continue
+        out.append(a)
+    return out
+
+
+def prepare_free_device_slot_for_install(
+    udid: str,
+    target_bundle_id: str,
+    *,
+    family_prefix: str = "io.s2arm.games.",
+    installed_apps: Optional[list[dict[str, Any]]] = None,
+    backup_root: Optional[Path] = None,
+    run_cmd=subprocess.run,
+) -> Optional[Path]:
+    """3-slot free-sideload guard (call ONLY AFTER new .app passes codesign --verify --deep --strict).
+    If target_bundle_id is not installed and 3 non-Apple apps occupy the free slots, backs up
+    an older same-family app's Documents/ and uninstalls ONLY that sibling. Never removes
+    unrelated user apps."""
+    apps = installed_apps if installed_apps is not None else list_installed_user_apps(udid)
+    installed_bids = [a.get("bundleIdentifier") or "" for a in apps if a.get("bundleIdentifier")]
+    if target_bundle_id in installed_bids:
+        return None
+    if len(installed_bids) < 3:
+        return None
+
+    old_sibling = next(
+        (b for b in installed_bids if family_prefix and b.startswith(family_prefix) and b != target_bundle_id),
+        None,
+    )
+    if not old_sibling:
+        raise RuntimeError(
+            f"All {len(installed_bids)} free sideload slots occupied ({installed_bids}); "
+            f"refusing to delete unrelated user app to install {target_bundle_id}"
+        )
+
+    broot = backup_root or Path(tempfile.mkdtemp(prefix="s2arm_docs_backup_"))
+    broot.mkdir(parents=True, exist_ok=True)
+    docs_dir = broot / "Documents"
+    log(f"[slot-guard] Backing up Documents/ from {old_sibling} -> {docs_dir}")
+    # NEVER use --remove-existing-content with devicectl!
+    run_cmd(
+        [
+            "xcrun", "devicectl", "device", "copy", "from",
+            "--device", udid, "--timeout", "60",
+            "--domain-type", "appDataContainer", "--domain-identifier", old_sibling,
+            "--source", "Documents",
+            "--destination", str(docs_dir),
+        ],
+        capture_output=True,
+        text=True,
+        timeout=90,
+    )
+    log(f"[slot-guard] Uninstalling older sibling {old_sibling} to free 1 of 3 slots for {target_bundle_id}")
+    res = run_cmd(
+        [
+            "xcrun", "devicectl", "device", "uninstall", "app",
+            "--device", udid, "--timeout", "30", old_sibling,
+        ],
+        capture_output=True,
+        text=True,
+        timeout=60,
+    )
+    if getattr(res, "returncode", 0) != 0:
+        raise RuntimeError(f"failed to uninstall older sibling {old_sibling}: {getattr(res, 'stderr', '')}")
+    return docs_dir if docs_dir.is_dir() and any(docs_dir.iterdir()) else None
 
 
 def renew_target(
@@ -530,6 +794,14 @@ def renew_target(
     prof_info = inspect_profile(prof)
 
     if app_type == "machbox":
+        if target.get("platform", "ios") == "ios":
+            installed_apps = list_installed_user_apps(udid)
+            installed_bids = [a.get("bundleIdentifier") or "" for a in installed_apps if a.get("bundleIdentifier")]
+            if bid not in installed_bids and len(installed_bids) >= 3:
+                raise RuntimeError(
+                    f"[{tid}] All {len(installed_bids)} free sideload slots occupied ({installed_bids}); "
+                    f"refusing to build/install {bid} or remove any unrelated app"
+                )
         helper_bid = target["helper_bundle_id"]
         helper_prof = _refresh_profile(
             team=team,
@@ -624,12 +896,40 @@ def renew_target(
                 raise RuntimeError(f"S2Arm app/ipa not found ({app_src}, {ipa})")
             info_plist = work_app / "Info.plist"
             subprocess.run(["plutil", "-replace", "CFBundleIdentifier", "-string", bid, str(info_plist)], check=True)
-            _resign_app_bundle_in_place(work_app, prof, sha1)
+            _resign_app_bundle_in_place(
+                work_app,
+                prof,
+                sha1,
+                strip_plugins=True,
+                bundle_id=bid,
+                team_id=team,
+            )
+            # Only swap out an older S2Arm sibling AFTER new S2Arm.app passed codesign --verify --deep --strict.
+            backup_docs = prepare_free_device_slot_for_install(
+                udid,
+                bid,
+                family_prefix="io.s2arm.games.",
+                backup_root=Path("/Volumes/2tb（游戏）/kurosaki/tmp_v070/s2arm_save_backup"),
+            )
             subprocess.run(
                 ["xcrun", "devicectl", "device", "install", "app", "--device", udid, "--timeout", "120", str(work_app)],
                 check=True,
                 timeout=150,
             )
+            if backup_docs and backup_docs.is_dir():
+                log(f"[{tid}] Restoring backed-up Documents/ into {bid}")
+                for child in sorted(backup_docs.iterdir()):
+                    subprocess.run(
+                        [
+                            "xcrun", "devicectl", "device", "copy", "to",
+                            "--device", udid, "--timeout", "60",
+                            "--domain-type", "appDataContainer", "--domain-identifier", bid,
+                            "--source", str(child),
+                            "--destination", f"Documents/{child.name}",
+                        ],
+                        check=False,
+                        timeout=90,
+                    )
     else:
         raise ValueError(f"unsupported app_type: {app_type}")
 
@@ -647,6 +947,9 @@ def renew_target(
 
 
 def build_launchd_plist(config_path: Path = DEFAULT_CONFIG, interval_sec: int = 1800) -> dict[str, Any]:
+    import getpass
+    home_dir = str(Path.home())
+    user_name = os.environ.get("USER") or getpass.getuser()
     return {
         "Label": AGENT_LABEL,
         "ProgramArguments": [
@@ -661,6 +964,10 @@ def build_launchd_plist(config_path: Path = DEFAULT_CONFIG, interval_sec: int = 
         "StandardOutPath": str(DEFAULT_LOG),
         "StandardErrorPath": str(DEFAULT_LOG),
         "EnvironmentVariables": {
+            "HOME": home_dir,
+            "USER": user_name,
+            "LOGNAME": user_name,
+            "DEVELOPER_DIR": DEFAULT_DEVELOPER_DIR,
             "PATH": f"{XCODEGEN_BIN}:/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin:/usr/sbin:/sbin",
         },
     }
@@ -702,12 +1009,14 @@ def show_status(config: dict[str, Any], state: dict[str, Any]) -> None:
 
     print(f"Home LAN: ok={lan['ok']} reason={lan['reason']} gateways={lan['gateways']}")
     print("Signing Teams:")
+    reauth_map = state.get("reauth_needed") or {}
     for tkey, tinfo in (config.get("teams") or {}).items():
         tid = tinfo["team_id"]
         cert = resolve_cert_for_team(tid, ids)
+        reauth_tag = f" XCODE_ACCOUNT_REAUTH_NEEDED ({tid})" if tid in reauth_map else ""
         print(
             f"  {tkey:10s} team={tid} defaults={tinfo.get('default_for_devices')} "
-            f"cert={cert['sha1'] if cert else 'MISSING (auto-issued on first build)'}"
+            f"cert={cert['sha1'] if cert else 'MISSING (auto-issued on first build)'}{reauth_tag}"
         )
     print(f"Targets (threshold={threshold}h, active_defer_min={defer_min}h):")
     for tgt in config.get("targets") or []:
@@ -718,7 +1027,7 @@ def show_status(config: dict[str, Any], state: dict[str, Any]) -> None:
         transport = dev.get("transport_type", "-") if dev else "offline"
         cert = resolve_cert_for_team(tgt["team_id"], ids)
         prev = (state.get("targets") or {}).get(tid) or {}
-        p_path = Path(prev["profile_path"]) if prev.get("profile_path") else find_cached_profile(tgt)
+        p_path = Path(prev["profile_path"]) if prev.get("profile_path") else find_cached_profile(tgt, cert["sha1"] if cert else None)
         p_info = inspect_profile(p_path) if p_path else None
         ev = evaluate_target_action(
             tgt, p_info, cert["sha1"] if cert else None, prev, False, False, threshold, defer_min
@@ -762,7 +1071,7 @@ def run_now(
             continue
         cert = resolve_cert_for_team(tgt["team_id"], ids)
         prev = state["targets"].get(tid) or {}
-        p_path = Path(prev["profile_path"]) if prev.get("profile_path") else find_cached_profile(tgt)
+        p_path = Path(prev["profile_path"]) if prev.get("profile_path") else find_cached_profile(tgt, cert["sha1"] if cert else None)
         p_info = inspect_profile(p_path) if p_path else None
         running = is_target_process_running(udid, tgt.get("process_match", ""))
         ev = evaluate_target_action(
@@ -781,7 +1090,22 @@ def run_now(
                     "expiration": res["expiration"],
                     "renewed_at": res["renewed_at"],
                 }
+                if isinstance(state.get("reauth_needed"), dict):
+                    state["reauth_needed"].pop(tgt["team_id"], None)
                 save_json(DEFAULT_STATE, state)
+        except XcodeReauthRequiredError as exc:
+            log(f"[{tid}] XCODE_ACCOUNT_REAUTH_NEEDED ({exc.team_id}): {exc}")
+            if not dry_run:
+                reauth_map = state.setdefault("reauth_needed", {})
+                prev_r = reauth_map.get(exc.team_id) or {}
+                reauth_map[exc.team_id] = {
+                    "detected_at": datetime.datetime.now(datetime.timezone.utc).astimezone().isoformat(timespec="seconds"),
+                    "last_notified_ts": prev_r.get("last_notified_ts", 0.0),
+                    "reason": str(exc)[:300],
+                }
+                maybe_notify_reauth_needed(exc.team_id, state)
+                save_json(DEFAULT_STATE, state)
+            rc = 1
         except Exception as exc:
             log(f"[{tid}] RENEW_ERROR: {exc}")
             rc = 1
