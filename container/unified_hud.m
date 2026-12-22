@@ -14,6 +14,9 @@
 #import "touch_mouse_controller.h"
 #import "touch_mouse_core.h"
 #import "bb_haptics.h"
+#import "steam_cloud_manager.h"
+#import "steam_workshop_ui.h"
+#import "steam_online_host.h"
 
 #import <GameController/GameController.h>
 #import <QuartzCore/QuartzCore.h>
@@ -1940,8 +1943,15 @@ typedef NS_ENUM(NSInteger, MCPerfOverlayMode) {
 @property (nonatomic, strong) UIButton *dockEdgeBtn;
 @property (nonatomic, strong) UIButton *hideHudBtn;
 @property (nonatomic, strong) UIButton *snapshotBtn;
+@property (nonatomic, strong) UIButton *workshopBtn;
 @property (nonatomic, strong) UIButton *exitBtn;
 @property (nonatomic, strong) UIButton *doctorBtn;
+@property (nonatomic, strong) UILabel *steamModeBadgeLabel;
+@property (nonatomic, strong) UIStackView *steamFriendsListStack;
+@property (nonatomic, strong) UILabel *steamFriendsStatusLabel;
+@property (nonatomic, strong) UITextField *steamChatReplyField;
+@property (nonatomic, copy, nullable) NSString *pendingInviteLobbyId;
+@property (nonatomic, copy, nullable) NSString *pendingInviteSender;
 @property (nonatomic, strong) MCBuiltinFloatingKeyboardView *builtinKbdView;
 @property (nonatomic, strong, nullable) MCX86VirtualPadView *x86VirtualPadView;
 @property (nonatomic, assign) uint64_t x86PrevFrames;
@@ -2207,6 +2217,10 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     [NSNotificationCenter.defaultCenter addObserver:self
                                            selector:@selector(onBuiltinKeyboardSetVisibleNotification:)
                                                name:MCBuiltinKeyboardSetVisibleNotification
+                                             object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self
+                                           selector:@selector(onSteamOnlineIncomingNotification:)
+                                               name:MCSteamOnlineIncomingNotification
                                              object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self
                                            selector:@selector(onGamepadBusChangedNotification:)
@@ -2497,8 +2511,8 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     NSArray<NSString *> *tabTitles = isBB
         ? @[MCLoc(@"画质与帧率", @"Graphics & FPS"), MCLoc(@"操控与触感", @"Controls & Haptics"), MCLoc(@"系统与特效", @"System & Effects")]
         : (isX86
-            ? @[MCLoc(@"显示与容器", @"Display & Container"), MCLoc(@"触控与键鼠", @"Touch & Input"), MCLoc(@"性能与会话", @"Performance & Session")]
-            : @[MCLoc(@"画质与插帧", @"Graphics & Frame Gen"), MCLoc(@"操控与触感", @"Controls & Haptics"), MCLoc(@"性能与会话", @"Performance & Session")]);
+            ? @[MCLoc(@"显示与容器", @"Display & Container"), MCLoc(@"触控与键鼠", @"Touch & Input"), MCLoc(@"性能与会话", @"Performance & Session"), MCLoc(@"👥 好友与联机", @"👥 Friends")]
+            : @[MCLoc(@"画质与插帧", @"Graphics & Frame Gen"), MCLoc(@"操控与触感", @"Controls & Haptics"), MCLoc(@"性能与会话", @"Performance & Session"), MCLoc(@"👥 好友与联机", @"👥 Friends")]);
     UISegmentedControl *tabSeg = [[UISegmentedControl alloc] initWithItems:tabTitles];
     [tabSeg.heightAnchor constraintEqualToConstant:32.0].active = YES;
     tabSeg.selectedSegmentIndex = 0;
@@ -2538,12 +2552,21 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     page2.axis = UILayoutConstraintAxisVertical;
     page2.spacing = 10;
     page2.hidden = YES;
-    NSArray<UIStackView *> *pages = @[page0, page1, page2];
+    NSMutableArray<UIStackView *> *pagesMut = [NSMutableArray arrayWithObjects:page0, page1, page2, nil];
+    UIStackView *page3 = nil;
     if (isBB) {
         [self buildBloodbornePageInto:page0];
         [self buildBloodborneControlsPageInto:page1];
         [self buildBloodborneSystemPageInto:page2];
+    } else {
+        page3 = [UIStackView new];
+        page3.axis = UILayoutConstraintAxisVertical;
+        page3.spacing = 10;
+        page3.hidden = YES;
+        [self buildSteamFriendsTabInto:page3];
+        [pagesMut addObject:page3];
     }
+    NSArray<UIStackView *> *pages = [pagesMut copy];
     self.hudTabPages = pages;
     for (UIStackView *tp in self.hudTabPages) {
         [rootStack addArrangedSubview:tp];
@@ -3105,6 +3128,27 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     [btnRow1 addArrangedSubview:doctorBtn];
     [tab3 addArrangedSubview:btnRow1];
 
+    // Steam Workshop entry + active runtime mode badge (zero CABackdropLayer).
+    UIButton *wsBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    wsBtn.backgroundColor = [UIColor colorWithRed:0.18 green:0.30 blue:0.46 alpha:1.0];
+    wsBtn.layer.cornerRadius = 12;
+    [wsBtn.heightAnchor constraintEqualToConstant:38].active = YES;
+    [wsBtn setTitle:MCLoc(@"🧩 创意工坊 (Workshop)", @"🧩 Steam Workshop") forState:UIControlStateNormal];
+    [wsBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    wsBtn.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+    [wsBtn addTarget:self action:@selector(onTapOpenWorkshop) forControlEvents:UIControlEventTouchUpInside];
+    self.workshopBtn = wsBtn;
+    [tab3 addArrangedSubview:wsBtn];
+
+    UILabel *modeBadge = [UILabel new];
+    modeBadge.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightMedium];
+    modeBadge.textColor = [UIColor colorWithRed:0.65 green:0.86 blue:0.95 alpha:0.92];
+    MCSteamRuntimeMode rtMode = [[MCSteamOnlineHostManager shared] runtimeModeForGameId:self.gameId ?: @"default"];
+    modeBadge.text = [NSString stringWithFormat:MCLoc(@"Steam 模式：%@", @"Steam Mode: %@"),
+                      [[MCSteamOnlineHostManager shared] displayNameForMode:rtMode]];
+    self.steamModeBadgeLabel = modeBadge;
+    [tab3 addArrangedSubview:modeBadge];
+
     UIButton *exitBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     exitBtn.backgroundColor = [UIColor colorWithRed:0.56 green:0.16 blue:0.18 alpha:1.0];
     exitBtn.layer.cornerRadius = 12;
@@ -3198,7 +3242,7 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
         focus1 = t0Focus;
         focus2 = [t3Focus arrayByAddingObjectsFromArray:t2Focus];
     }
-    self.tabFocusRows = @[focus0, focus1, focus2];
+    self.tabFocusRows = isBB ? @[focus0, focus1, focus2] : @[focus0, focus1, focus2, @[]];
     self.focusableRows = focus0;
     self.activeHudTab = 0;
     [self switchToTabIndex:self.activeHudTab];
@@ -5827,6 +5871,168 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
             self.snapshotBtn.enabled = YES;
             [self showToast:msg];
         });
+        if (self.workingDir.length > 0) {
+            NSDictionary *man = @{@"id": self.gameId ?: @"steam_game", @"execution_mode": self.modeStr ?: @""};
+            [[MCSteamCloudManager shared] pushSyncForGameDir:self.workingDir
+                                                    manifest:man
+                                                      reason:@"hud_quick_sync"
+                                                  completion:^(__unused BOOL ok, NSString *cloudMsg) {
+                if (cloudMsg.length) [self showToast:cloudMsg duration:2.2];
+            }];
+        }
+    });
+}
+
+- (void)buildSteamFriendsTabInto:(UIStackView *)page {
+    [page addArrangedSubview:[self makeSectionLabel:MCLoc(@"👥 Steam 好友与联机（无毛玻璃抽屉）", @"👥 Steam Friends & Online")]];
+
+    MCSteamRuntimeMode mode = [[MCSteamOnlineHostManager shared] runtimeModeForGameId:self.gameId ?: @"default"];
+    UILabel *st = [UILabel new];
+    st.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+    st.textColor = [UIColor colorWithRed:0.62 green:0.86 blue:0.98 alpha:1.0];
+    st.numberOfLines = 0;
+    st.text = [NSString stringWithFormat:MCLoc(@"当前：%@ · 已阻断 steamwebhelper.exe & Overlay\n点击下方按钮可接受 +connect_lobby 房间邀请或回复聊天。",
+                                               @"Mode: %@ · steamwebhelper.exe & Overlay blocked\nAccept +connect_lobby invites or reply to chat below."),
+               [[MCSteamOnlineHostManager shared] displayNameForMode:mode]];
+    self.steamFriendsStatusLabel = st;
+    [page addArrangedSubview:st];
+
+    UIStackView *list = [UIStackView new];
+    list.axis = UILayoutConstraintAxisVertical;
+    list.spacing = 6;
+    self.steamFriendsListStack = list;
+    [page addArrangedSubview:list];
+
+    UIStackView *btnRow = [UIStackView new];
+    btnRow.axis = UILayoutConstraintAxisHorizontal;
+    btnRow.spacing = 8;
+    btnRow.distribution = UIStackViewDistributionFillEqually;
+
+    UIButton *acceptBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    acceptBtn.backgroundColor = [UIColor colorWithRed:0.15 green:0.44 blue:0.32 alpha:1.0];
+    acceptBtn.layer.cornerRadius = 10;
+    [acceptBtn.heightAnchor constraintEqualToConstant:36].active = YES;
+    [acceptBtn setTitle:MCLoc(@"接受房间邀请", @"Join Lobby") forState:UIControlStateNormal];
+    [acceptBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    acceptBtn.titleLabel.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold];
+    [acceptBtn addTarget:self action:@selector(onTapAcceptLobbyInvite) forControlEvents:UIControlEventTouchUpInside];
+
+    UIButton *inviteBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    inviteBtn.backgroundColor = [UIColor colorWithRed:0.18 green:0.34 blue:0.56 alpha:1.0];
+    inviteBtn.layer.cornerRadius = 10;
+    [inviteBtn.heightAnchor constraintEqualToConstant:36].active = YES;
+    [inviteBtn setTitle:MCLoc(@"发送邀请", @"Send Invite") forState:UIControlStateNormal];
+    [inviteBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    inviteBtn.titleLabel.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold];
+    [inviteBtn addTarget:self action:@selector(onTapSendLobbyInvite) forControlEvents:UIControlEventTouchUpInside];
+
+    [btnRow addArrangedSubview:acceptBtn];
+    [btnRow addArrangedSubview:inviteBtn];
+    [page addArrangedSubview:btnRow];
+
+    UIButton *replyBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    replyBtn.backgroundColor = [UIColor colorWithRed:0.20 green:0.24 blue:0.34 alpha:1.0];
+    replyBtn.layer.cornerRadius = 10;
+    [replyBtn.heightAnchor constraintEqualToConstant:36].active = YES;
+    [replyBtn setTitle:MCLoc(@"⌨️ 快捷聊天回复（内置悬浮键盘）", @"⌨️ Quick Chat (Floating Keyboard)") forState:UIControlStateNormal];
+    [replyBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    replyBtn.titleLabel.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold];
+    [replyBtn addTarget:self action:@selector(onTapSteamChatKeyboard) forControlEvents:UIControlEventTouchUpInside];
+    [page addArrangedSubview:replyBtn];
+
+    [self reloadSteamFriendsListRows];
+}
+
+- (void)reloadSteamFriendsListRows {
+    if (!self.steamFriendsListStack) return;
+    for (UIView *v in [self.steamFriendsListStack.arrangedSubviews copy]) {
+        [self.steamFriendsListStack removeArrangedSubview:v];
+        [v removeFromSuperview];
+    }
+    NSArray<NSDictionary *> *friends = [[MCSteamOnlineHostManager shared] cachedFriends];
+    if (friends.count == 0) {
+        UILabel *empty = [UILabel new];
+        empty.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.06];
+        empty.layer.cornerRadius = 10;
+        empty.clipsToBounds = YES;
+        empty.font = [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];
+        empty.textColor = [UIColor colorWithWhite:0.78 alpha:1.0];
+        empty.textAlignment = NSTextAlignmentCenter;
+        empty.text = MCLoc(@"暂无在线好友 · 离线桥接 0 后台开销", @"No online friends · OfflineBridge 0 daemon overhead");
+        [empty.heightAnchor constraintEqualToConstant:40].active = YES;
+        [self.steamFriendsListStack addArrangedSubview:empty];
+        return;
+    }
+    for (NSDictionary *f in friends) {
+        UILabel *row = [UILabel new];
+        row.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.08];
+        row.layer.cornerRadius = 10;
+        row.clipsToBounds = YES;
+        row.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightMedium];
+        row.textColor = UIColor.whiteColor;
+        row.text = [NSString stringWithFormat:@"  ● %@  ·  %@", f[@"name"] ?: @"Friend", f[@"status"] ?: @"Online"];
+        [row.heightAnchor constraintEqualToConstant:36].active = YES;
+        [self.steamFriendsListStack addArrangedSubview:row];
+    }
+}
+
+- (void)onTapAcceptLobbyInvite {
+    NSString *lobby = self.pendingInviteLobbyId.length ? self.pendingInviteLobbyId : @"";
+    if (!lobby.length) {
+        [self showToast:MCLoc(@"当前无待处理房间邀请", @"No pending lobby invite")];
+        return;
+    }
+    [[MCSteamOnlineHostManager shared] acceptLobbyInvite:lobby forFriend:self.pendingInviteSender];
+    [self showToast:[NSString stringWithFormat:MCLoc(@"已投递 +connect_lobby %@", @"Dispatched +connect_lobby %@"), lobby] duration:2.5];
+    self.pendingInviteLobbyId = nil;
+}
+
+- (void)onTapSendLobbyInvite {
+    [[MCSteamOnlineHostManager shared] sendLobbyInviteToSteamId:@"0" lobbyId:@"local_lobby"];
+    [self showToast:MCLoc(@"已向好友发送联机邀请", @"Lobby invite queued") duration:2.0];
+}
+
+- (void)onTapSteamChatKeyboard {
+    if (!self.builtinKbdView) return;
+    self.builtinKbdView.hidden = NO;
+    self.builtinKbdView.alpha = 1.0;
+    self.builtinKbdView.transform = CGAffineTransformIdentity;
+    [self.view bringSubviewToFront:self.builtinKbdView];
+    [self.view bringSubviewToFront:self.panelView];
+    [self.view bringSubviewToFront:self.toastLabel];
+    [self positionBuiltinKeyboardAvoidingCapsule];
+    [self showToast:MCLoc(@"已唤起内置悬浮键盘进行聊天回复", @"Floating keyboard ready for chat reply") duration:2.0];
+}
+
+- (void)onTapOpenWorkshop {
+    MCHudPassthroughWindow *hudWin = [self.view.window isKindOfClass:MCHudPassthroughWindow.class]
+        ? (MCHudPassthroughWindow *)self.view.window
+        : nil;
+    hudWin.modalPresented = YES;
+    MCSteamWorkshopViewController *ws = [MCSteamWorkshopViewController new];
+    ws.appId = (uint32_t)strtoul((self.gameId ?: @"0").UTF8String, NULL, 10);
+    ws.gameTitle = self.gameTitle ?: @"Steam Game";
+    ws.gameDir = self.workingDir ?: NSTemporaryDirectory();
+    ws.modalPresentationStyle = UIModalPresentationFormSheet;
+    [self presentViewController:ws animated:YES completion:nil];
+}
+
+- (void)onSteamOnlineIncomingNotification:(NSNotification *)n {
+    NSDictionary *info = n.userInfo ?: @{};
+    NSString *type = [info[@"type"] description] ?: @"chat";
+    NSString *sender = [info[@"sender"] description] ?: @"Friend";
+    NSString *lobby = [info[@"lobby_id"] description] ?: @"";
+    NSString *msg = [info[@"message"] description] ?: @"";
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if ([type isEqualToString:@"invite"] && lobby.length) {
+            self.pendingInviteLobbyId = lobby;
+            self.pendingInviteSender = sender;
+            [self showToast:[NSString stringWithFormat:MCLoc(@"🎮 %@ 邀请加入房间 (+connect_lobby %@)", @"🎮 %@ invited you (+connect_lobby %@)"), sender, lobby]
+                   duration:3.5];
+        } else {
+            [self showToast:[NSString stringWithFormat:@"💬 %@: %@", sender, msg] duration:3.0];
+        }
+        [self reloadSteamFriendsListRows];
     });
 }
 
@@ -6938,7 +7144,16 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
     }
 }
 
+- (void)presentSteamFriendsTabForSelftest {
+    if (self.window) self.window.hidden = NO;
+    self.hudVC.expanded = YES;
+    if (self.hudVC.hudTabPages.count >= 4) {
+        [self.hudVC switchToTabIndex:3];
+    }
+}
+
 - (void)detachHUD {
+    MCSteamOnlineHostTerminateSync();
     dispatch_async(dispatch_get_main_queue(), ^{
         MachBoxGamepadState empty = {0};
         [[MCGamepadBus shared] setVirtualPadState:empty connected:NO];
@@ -7002,6 +7217,7 @@ void MCHardExitWithCleanFlush(BOOL clearBootTicket,
     if (atomic_exchange(&gMCHardExitInitiated, 1) != 0) {
         return;
     }
+    MCSteamOnlineHostTerminateSync();
 
     if (clearBootTicket) {
         MCSaveMarkGameSessionCleanExit(gameId);

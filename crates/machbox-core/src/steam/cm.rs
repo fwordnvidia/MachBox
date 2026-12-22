@@ -1267,6 +1267,16 @@ impl LiveSteamCmBackend {
         )
         .await
     }
+
+    /// Public ServiceMethod RPC helper for Steam Cloud / PublishedFile calls.
+    pub async fn call_service_method(
+        &self,
+        method_name: &str,
+        body: Vec<u8>,
+    ) -> Result<Vec<u8>, SteamError> {
+        let pkt = self.rpc_service_method(method_name, body).await?;
+        Ok(pkt.body)
+    }
 }
 
 /// Result of resolving the live CM `ClientLicenseList` -> PICS packages -> AppIDs union,

@@ -25,6 +25,7 @@
 #include <time.h>
 
 #include "steam_vtables.h"
+#include "steam_ugc_remote_core.h"
 
 #define MB_EXPORT __declspec(dllexport)
 #define STEAMID_PLAYER 0x0110000100000001ULL
@@ -37,8 +38,15 @@ static char g_language[48] = "schinese";
 static char g_persona[96] = "MachBox Player";
 static char g_game_dir[1024] = "";
 static char g_save_root[1024] = "";
+static char g_workshop_root[1024] = "";
+static char g_workshop_guest_content[1024] = "";
 static char g_name_buf[512];
 static volatile LONG g_init_state = 0; /* 0=not, 1=busy, 2=done */
+static MBWorkshopItemEntry g_ugc_items[MB_MAX_UGC_ITEMS];
+static int g_ugc_count = 0;
+static int g_ugc_loaded = 0;
+static MBAsyncCallSlot g_async_calls[MB_MAX_ASYNC_CALLS];
+static uint64_t g_next_apicall_id = 1001ULL;
 
 static void copy_out(char *dst, unsigned cap, const char *src) {
     size_t n;
@@ -136,7 +144,10 @@ static void steam_init_once(void) {
         DWORD m = GetCurrentDirectoryA(sizeof(g_game_dir), g_game_dir);
         if (!m) g_game_dir[0] = 0;
     }
-    n = GetEnvironmentVariableA("MACHBOX_STEAM_SAVE_ROOT", g_save_root, sizeof(g_save_root));
+    n = GetEnvironmentVariableA("MACHBOX_STEAM_REMOTE_STORAGE_ROOT", g_save_root, sizeof(g_save_root));
+    if (!n || g_save_root[0] == 0) {
+        n = GetEnvironmentVariableA("MACHBOX_STEAM_SAVE_ROOT", g_save_root, sizeof(g_save_root));
+    }
     if (!n || g_save_root[0] == 0) {
         snprintf(g_save_root, sizeof(g_save_root),
                  "C:\\users\\steamuser\\AppData\\Roaming\\MachBoxSteamSaves\\%u\\remote\\", g_appid);
@@ -148,6 +159,20 @@ static void steam_init_once(void) {
         }
     }
     ensure_dirs_a(g_save_root);
+    n = GetEnvironmentVariableA("MACHBOX_WORKSHOP_ROOT", g_workshop_root, sizeof(g_workshop_root));
+    if (!n || g_workshop_root[0] == 0) {
+        char spath[1024] = {0};
+        DWORD sn = GetEnvironmentVariableA("MACHBOX_STEAM_STEAM_PATH", spath, sizeof(spath));
+        if (!sn || spath[0] == 0) {
+            snprintf(g_workshop_root, sizeof(g_workshop_root),
+                     "C:\\Program Files (x86)\\Steam\\steamapps\\workshop");
+        } else {
+            snprintf(g_workshop_root, sizeof(g_workshop_root), "%s\\steamapps\\workshop", spath);
+        }
+    }
+    snprintf(g_workshop_guest_content, sizeof(g_workshop_guest_content),
+             "%.980s\\content\\%u", g_workshop_root, g_appid);
+    g_ugc_loaded = 0;
     InterlockedExchange(&g_init_state, 2);
 }
 
@@ -276,7 +301,86 @@ MB_EXPORT int mb_rs_FileWrite(void *self, const char *file, const void *data, in
     if (h == INVALID_HANDLE_VALUE) return 0;
     if (!WriteFile(h, data, (DWORD)size, &written, NULL)) written = 0;
     CloseHandle(h);
-    return written == (DWORD)size ? 1 : 0;
+    if (written == (DWORD)size) {
+        mb_rs_core_write_remotecache(g_save_root, g_appid);
+        return 1;
+    }
+    return 0;
+}
+static MBAsyncCallSlot *mb_alloc_async_slot(void) {
+    int i;
+    MBAsyncCallSlot *slot = &g_async_calls[g_next_apicall_id % MB_MAX_ASYNC_CALLS];
+    if (slot->buf) { free(slot->buf); slot->buf = NULL; }
+    memset(slot, 0, sizeof(*slot));
+    slot->call_id = g_next_apicall_id++;
+    for (i = 0; i < MB_MAX_ASYNC_CALLS; i++) {
+        if (&g_async_calls[i] != slot && g_async_calls[i].call_id == slot->call_id) {
+            g_async_calls[i].call_id = 0;
+        }
+    }
+    return slot;
+}
+static MBAsyncCallSlot *mb_find_async_slot(uint64_t call) {
+    int i;
+    if (!call) return NULL;
+    for (i = 0; i < MB_MAX_ASYNC_CALLS; i++) {
+        if (g_async_calls[i].call_id == call) return &g_async_calls[i];
+    }
+    return NULL;
+}
+MB_EXPORT uint64_t mb_rs_FileWriteAsync(void *self, const char *file, const void *data, uint32_t size) {
+    int ok = mb_rs_FileWrite(self, file, data, (int32_t)size);
+    MBAsyncCallSlot *slot = mb_alloc_async_slot();
+    slot->completed = 1;
+    slot->is_read = 0;
+    slot->eresult = ok ? 1 : 2; /* k_EResultOK / k_EResultFail */
+    return slot->call_id;
+}
+MB_EXPORT uint64_t mb_rs_FileReadAsync(void *self, const char *file, uint32_t offset, uint32_t to_read) {
+    char path[1024];
+    HANDLE h;
+    DWORD rd = 0;
+    MBAsyncCallSlot *slot;
+    (void)self;
+    steam_init_once();
+    slot = mb_alloc_async_slot();
+    slot->is_read = 1;
+    slot->offset = offset;
+    slot->completed = 1;
+    if (!save_path_for(file, path, sizeof(path))) {
+        slot->eresult = 2;
+        return slot->call_id;
+    }
+    h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        slot->eresult = 9; /* k_EResultFileNotFound */
+        return slot->call_id;
+    }
+    SetFilePointer(h, (LONG)offset, NULL, FILE_BEGIN);
+    slot->buf = (uint8_t *)malloc(to_read > 0 ? to_read : 1);
+    slot->buf_cap = to_read;
+    if (slot->buf && to_read > 0 && ReadFile(h, slot->buf, (DWORD)to_read, &rd, NULL)) {
+        slot->read_len = (uint32_t)rd;
+        slot->eresult = 1;
+    } else if (to_read == 0) {
+        slot->read_len = 0;
+        slot->eresult = 1;
+    } else {
+        slot->eresult = 2;
+    }
+    CloseHandle(h);
+    return slot->call_id;
+}
+MB_EXPORT int mb_rs_FileReadAsyncComplete(void *self, uint64_t call, void *buf, uint32_t to_read) {
+    MBAsyncCallSlot *slot = mb_find_async_slot(call);
+    uint32_t n;
+    (void)self;
+    if (!slot || !slot->is_read || slot->eresult != 1 || !buf) return 0;
+    n = slot->read_len < to_read ? slot->read_len : to_read;
+    if (n > 0 && slot->buf) memcpy(buf, slot->buf, n);
+    if (slot->buf) { free(slot->buf); slot->buf = NULL; }
+    slot->buf_cap = 0;
+    return 1;
 }
 MB_EXPORT int32_t mb_rs_FileRead(void *self, const char *file, void *data, int32_t size) {
     char path[1024];
@@ -304,7 +408,10 @@ MB_EXPORT int mb_rs_FileDelete(void *self, const char *file) {
     (void)self;
     steam_init_once();
     if (!save_path_for(file, path, sizeof(path))) return 0;
-    if (DeleteFileA(path)) return 1;
+    if (DeleteFileA(path)) {
+        mb_rs_core_write_remotecache(g_save_root, g_appid);
+        return 1;
+    }
     return GetLastError() == ERROR_FILE_NOT_FOUND ? 1 : 0;
 }
 MB_EXPORT int mb_rs_FileForget(void *self, const char *file) { return mb_rs_FileDelete(self, file); }
@@ -331,43 +438,33 @@ MB_EXPORT int64_t mb_rs_GetFileTimestamp(void *self, const char *file) {
 }
 MB_EXPORT int mb_rs_FilePersisted(void *self, const char *file) { return mb_rs_FileExists(self, file); }
 MB_EXPORT int32_t mb_rs_GetFileCount(void *self) {
-    char pat[1100];
-    WIN32_FIND_DATAA fd;
-    HANDLE h;
-    int32_t count = 0;
+    MBRsFileMeta *items;
+    int count = 0;
     (void)self;
     steam_init_once();
-    snprintf(pat, sizeof(pat), "%s*", g_save_root);
-    h = FindFirstFileA(pat, &fd);
-    if (h == INVALID_HANDLE_VALUE) return 0;
-    do {
-        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) count++;
-    } while (FindNextFileA(h, &fd));
-    FindClose(h);
-    return count;
+    items = (MBRsFileMeta *)calloc(MB_MAX_RS_FILES, sizeof(MBRsFileMeta));
+    if (!items) return 0;
+    mb_rs_collect_dir(g_save_root, items, &count, MB_MAX_RS_FILES);
+    free(items);
+    return (int32_t)count;
 }
 MB_EXPORT const char *mb_rs_GetFileNameAndSize(void *self, int index, int32_t *size) {
-    char pat[1100];
-    WIN32_FIND_DATAA fd;
-    HANDLE h;
-    int i = 0;
+    MBRsFileMeta *items;
+    int count = 0;
     (void)self;
     steam_init_once();
     if (size) *size = 0;
     if (index < 0) return "";
-    snprintf(pat, sizeof(pat), "%s*", g_save_root);
-    h = FindFirstFileA(pat, &fd);
-    if (h == INVALID_HANDLE_VALUE) return "";
-    do {
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        if (i++ == index) {
-            copy_out(g_name_buf, sizeof(g_name_buf), fd.cFileName);
-            if (size) *size = (int32_t)fd.nFileSizeLow;
-            FindClose(h);
-            return g_name_buf;
-        }
-    } while (FindNextFileA(h, &fd));
-    FindClose(h);
+    items = (MBRsFileMeta *)calloc(MB_MAX_RS_FILES, sizeof(MBRsFileMeta));
+    if (!items) return "";
+    mb_rs_collect_dir(g_save_root, items, &count, MB_MAX_RS_FILES);
+    if (index < count) {
+        copy_out(g_name_buf, sizeof(g_name_buf), items[index].name);
+        if (size) *size = (int32_t)items[index].size;
+        free(items);
+        return g_name_buf;
+    }
+    free(items);
     return "";
 }
 MB_EXPORT int mb_rs_GetQuota(void *self, uint64_t *total, uint64_t *avail) {
@@ -420,6 +517,58 @@ MB_EXPORT int mb_stats_IndicateAchievementProgress(void *self, const char *name,
     return 1;
 }
 
+/* ---------------- ISteamUGC (Local Workshop Enumeration) ---------------- */
+static void mb_ugc_ensure_loaded(void) {
+    steam_init_once();
+    if (!g_ugc_loaded) {
+        g_ugc_count = mb_ugc_core_load(g_workshop_root, g_workshop_guest_content,
+                                       g_appid, g_ugc_items, MB_MAX_UGC_ITEMS);
+        g_ugc_loaded = 1;
+    }
+}
+MB_EXPORT uint32_t mb_ugc_GetNumSubscribedItems(void *self) {
+    (void)self;
+    mb_ugc_ensure_loaded();
+    return (uint32_t)g_ugc_count;
+}
+MB_EXPORT uint32_t mb_ugc_GetSubscribedItems(void *self, uint64_t *ids, uint32_t max_entries) {
+    uint32_t n = 0, i;
+    (void)self;
+    mb_ugc_ensure_loaded();
+    if (!ids || max_entries == 0) return 0;
+    n = (uint32_t)g_ugc_count < max_entries ? (uint32_t)g_ugc_count : max_entries;
+    for (i = 0; i < n; i++) ids[i] = g_ugc_items[i].id;
+    return n;
+}
+MB_EXPORT uint32_t mb_ugc_GetItemState(void *self, uint64_t file_id) {
+    (void)self;
+    mb_ugc_ensure_loaded();
+    return mb_ugc_core_find(g_ugc_items, g_ugc_count, file_id) ? MB_EITEM_STATE_READY : MB_EITEM_STATE_NONE;
+}
+MB_EXPORT int mb_ugc_GetItemInstallInfo(void *self, uint64_t file_id, uint64_t *size_on_disk,
+                                        char *folder, uint32_t folder_cap, uint32_t *time_stamp) {
+    const MBWorkshopItemEntry *it;
+    (void)self;
+    mb_ugc_ensure_loaded();
+    it = mb_ugc_core_find(g_ugc_items, g_ugc_count, file_id);
+    if (!it) return 0;
+    if (size_on_disk) *size_on_disk = it->size_bytes;
+    if (folder && folder_cap > 0) copy_out(folder, folder_cap, it->guest_dir);
+    if (time_stamp) *time_stamp = it->time_updated;
+    return 1;
+}
+MB_EXPORT int mb_ugc_GetItemDownloadInfo(void *self, uint64_t file_id,
+                                         uint64_t *bytes_downloaded, uint64_t *bytes_total) {
+    const MBWorkshopItemEntry *it;
+    (void)self;
+    mb_ugc_ensure_loaded();
+    it = mb_ugc_core_find(g_ugc_items, g_ugc_count, file_id);
+    if (!it) return 0;
+    if (bytes_downloaded) *bytes_downloaded = it->size_bytes;
+    if (bytes_total) *bytes_total = it->size_bytes;
+    return 1;
+}
+
 /* ---------------- ISteamUtils ---------------- */
 MB_EXPORT uint32_t mb_utils_GetSecondsSinceAppActive(void *self) { (void)self; return 0; }
 MB_EXPORT uint32_t mb_utils_GetSecondsSinceComputerActive(void *self) { (void)self; return 1; }
@@ -437,7 +586,12 @@ MB_EXPORT int mb_utils_IsSteamInBigPictureMode(void *self) { (void)self; return 
 MB_EXPORT int mb_utils_IsSteamRunningOnSteamDeck(void *self) { (void)self; return 0; }
 MB_EXPORT int mb_utils_IsSteamChinaLauncher(void *self) { (void)self; return 0; }
 MB_EXPORT int mb_utils_IsAPICallCompleted(void *self, uint64_t call, int *failed) {
-    (void)self; (void)call;
+    MBAsyncCallSlot *slot = mb_find_async_slot(call);
+    (void)self;
+    if (slot) {
+        if (failed) *failed = (slot->eresult != 1) ? 1 : 0;
+        return slot->completed;
+    }
     if (failed) *failed = 1;
     return 0;
 }
@@ -446,7 +600,24 @@ MB_EXPORT uint32_t mb_utils_GetAPICallFailureReason(void *self, uint64_t call) {
     return 0xFFFFFFFFu; /* k_ESteamAPICallFailureNone = -1 */
 }
 MB_EXPORT int mb_utils_GetAPICallResult(void *self, uint64_t call, void *cb, int cap, int expected, int *failed) {
-    (void)self; (void)call; (void)cb; (void)cap; (void)expected;
+    MBAsyncCallSlot *slot = mb_find_async_slot(call);
+    (void)self; (void)expected;
+    if (slot && slot->completed) {
+        if (failed) *failed = (slot->eresult != 1) ? 1 : 0;
+        if (slot->is_read && cb && cap >= 24) {
+            uint8_t *out = (uint8_t *)cb;
+            memset(out, 0, (size_t)cap);
+            memcpy(out + 0, &slot->call_id, 8);
+            memcpy(out + 8, &slot->eresult, 4);
+            memcpy(out + 12, &slot->offset, 4);
+            memcpy(out + 16, &slot->read_len, 4);
+            return 1;
+        }
+        if (!slot->is_read && cb && cap >= 4) {
+            memcpy(cb, &slot->eresult, 4);
+            return 1;
+        }
+    }
     if (failed) *failed = 1;
     return 0;
 }
@@ -651,6 +822,9 @@ static void init_vtables_once(void) {
     /* ISteamRemoteStorage */
     Vtbl_ISteamRemoteStorage[IDX_ISteamRemoteStorage_FileWrite] = (void *)mb_rs_FileWrite;
     Vtbl_ISteamRemoteStorage[IDX_ISteamRemoteStorage_FileRead] = (void *)mb_rs_FileRead;
+    Vtbl_ISteamRemoteStorage[IDX_ISteamRemoteStorage_FileWriteAsync] = (void *)mb_rs_FileWriteAsync;
+    Vtbl_ISteamRemoteStorage[IDX_ISteamRemoteStorage_FileReadAsync] = (void *)mb_rs_FileReadAsync;
+    Vtbl_ISteamRemoteStorage[IDX_ISteamRemoteStorage_FileReadAsyncComplete] = (void *)mb_rs_FileReadAsyncComplete;
     Vtbl_ISteamRemoteStorage[IDX_ISteamRemoteStorage_FileForget] = (void *)mb_rs_FileForget;
     Vtbl_ISteamRemoteStorage[IDX_ISteamRemoteStorage_FileDelete] = (void *)mb_rs_FileDelete;
     Vtbl_ISteamRemoteStorage[IDX_ISteamRemoteStorage_FileExists] = (void *)mb_rs_FileExists;
@@ -665,6 +839,12 @@ static void init_vtables_once(void) {
     Vtbl_ISteamRemoteStorage[IDX_ISteamRemoteStorage_IsCloudEnabledForApp] = (void *)mb_rs_IsCloudEnabledForApp;
     Vtbl_ISteamRemoteStorage[IDX_ISteamRemoteStorage_BeginFileWriteBatch] = (void *)mb_rs_BeginFileWriteBatch;
     Vtbl_ISteamRemoteStorage[IDX_ISteamRemoteStorage_EndFileWriteBatch] = (void *)mb_rs_EndFileWriteBatch;
+    /* ISteamUGC */
+    Vtbl_ISteamUGC[IDX_ISteamUGC_GetNumSubscribedItems] = (void *)mb_ugc_GetNumSubscribedItems;
+    Vtbl_ISteamUGC[IDX_ISteamUGC_GetSubscribedItems] = (void *)mb_ugc_GetSubscribedItems;
+    Vtbl_ISteamUGC[IDX_ISteamUGC_GetItemState] = (void *)mb_ugc_GetItemState;
+    Vtbl_ISteamUGC[IDX_ISteamUGC_GetItemInstallInfo] = (void *)mb_ugc_GetItemInstallInfo;
+    Vtbl_ISteamUGC[IDX_ISteamUGC_GetItemDownloadInfo] = (void *)mb_ugc_GetItemDownloadInfo;
     /* ISteamUserStats */
     Vtbl_ISteamUserStats[IDX_ISteamUserStats_RequestCurrentStats] = (void *)mb_stats_RequestCurrentStats;
     Vtbl_ISteamUserStats[IDX_ISteamUserStats_GetStat] = (void *)mb_stats_GetStat;

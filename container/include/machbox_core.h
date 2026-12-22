@@ -222,6 +222,40 @@ int32_t machbox_core_render_local_wg_conf(const char *client_priv_b64,
                                           char *out_conf,
                                           size_t out_cap);
 
+/**
+ * Evaluates Steam Cloud UFS path mapping + 3-way sync plan (offline-capable, SaveVault-safe).
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_steam_cloud_plan_json(const char *request_json);
+
+/**
+ * Checks Steam Cloud file list via the authenticated CM session with hard timeout (`<= 3500 ms`).
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_steam_cloud_fetch_list_json(uint32_t app_id,
+                                          uint64_t synced_change_number,
+                                          const char *session_json,
+                                          uint64_t timeout_ms);
+
+/**
+ * Manages local Steam Workshop manifest & `appworkshop_<appid>.acf` state and ARM symlink.
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_steam_workshop_local_json(const char *request_json);
+
+/**
+ * Queries Steam Workshop (`PublishedFile` service) via CM session.
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_steam_workshop_query_json(const char *request_json);
+
+/**
+ * Downloads a Steam Workshop item (`hcontent_file` depot manifest or legacy `file_url` ZIP/file)
+ * and updates `machbox_workshop_manifest.json` + `appworkshop_<appid>.acf`.
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_steam_workshop_download_json(const char *request_json);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus

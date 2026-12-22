@@ -1903,6 +1903,27 @@ int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
                     [NSString stringWithFormat:@"drive_c/users/steamuser/AppData/Roaming/MachBoxSteamSaves/%@/remote", resolvedAppId]];
                 [fm createDirectoryAtPath:saveHost withIntermediateDirectories:YES attributes:nil error:nil];
 
+                NSString *remoteStoreHost = [[prefixDir stringByAppendingPathComponent:@"steam_remote_storage"]
+                                             stringByAppendingPathComponent:resolvedAppId];
+                NSString *remoteStoreWin = [NSString stringWithFormat:@"Z:%@",
+                                            [remoteStoreHost stringByReplacingOccurrencesOfString:@"/" withString:@"\\"]];
+                [fm createDirectoryAtPath:remoteStoreHost withIntermediateDirectories:YES attributes:nil error:nil];
+
+                // Mirror game's Workshop folder into Wine's Steam\steamapps\workshop for ISteamUGC direct-read.
+                NSString *gameWsDir = [[workDir stringByAppendingPathComponent:@"steamapps"]
+                                       stringByAppendingPathComponent:@"workshop"];
+                NSString *wineSteamApps = [steamHostDir stringByAppendingPathComponent:@"steamapps"];
+                [fm createDirectoryAtPath:wineSteamApps withIntermediateDirectories:YES attributes:nil error:nil];
+                NSString *wineWsLink = [wineSteamApps stringByAppendingPathComponent:@"workshop"];
+                if ([fm fileExistsAtPath:gameWsDir]) {
+                    [fm removeItemAtPath:wineWsLink error:nil];
+                    [fm createSymbolicLinkAtPath:wineWsLink withDestinationPath:gameWsDir error:nil];
+                }
+                setenv("MACHBOX_STEAM_REMOTE_STORAGE_ROOT", remoteStoreWin.UTF8String, 1);
+                setenv("MACHBOX_WORKSHOP_ROOT", "C:\\Program Files (x86)\\Steam\\steamapps\\workshop", 1);
+                setenv("MACHBOX_WORKSHOP_CONTENT_DIR",
+                       [[NSString stringWithFormat:@"C:\\Program Files (x86)\\Steam\\steamapps\\workshop\\content\\%@", resolvedAppId] UTF8String], 1);
+
                 NSMutableArray<NSString *> *apiDlls = [NSMutableArray array];
                 MCMadeiraCollectSteamApiDlls(workDir, apiDlls);
                 NSUInteger proxyCount = 0;

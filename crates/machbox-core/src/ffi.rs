@@ -1008,3 +1008,355 @@ pub unsafe extern "C" fn machbox_core_render_local_wg_conf(
     })
 }
 
+/// Evaluates Steam Cloud UFS path mapping + 3-way sync plan (offline-capable, SaveVault-safe).
+/// `request_json`: `{ app_id, steam_id, mode, game_dir, wine_prefix_dir?, sandbox_docs_dir?, sandbox_app_support_dir?, ufs?, cloud_files?, last_synced_manifest_sha?, baseline_shas?, policy? }`
+/// Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn machbox_steam_cloud_plan_json(request_json: *const c_char) -> *mut c_char {
+    ffi_guard_json(|| {
+        #[derive(Deserialize)]
+        struct Req {
+            app_id: u32,
+            #[serde(default)]
+            steam_id: u64,
+            #[serde(default)]
+            mode: String,
+            game_dir: String,
+            #[serde(default)]
+            wine_prefix_dir: Option<String>,
+            #[serde(default)]
+            sandbox_docs_dir: Option<String>,
+            #[serde(default)]
+            sandbox_app_support_dir: Option<String>,
+            #[serde(default)]
+            ufs: steam::manifest::PicsUfsInfo,
+            #[serde(default)]
+            cloud_files: Vec<steam::cloud::SteamCloudFileEntry>,
+            #[serde(default)]
+            last_synced_manifest_sha: Option<String>,
+            #[serde(default)]
+            baseline_shas: std::collections::BTreeMap<String, String>,
+            #[serde(default)]
+            policy: Option<String>,
+        }
+        let raw = read_required_str(request_json, "request_json").map_err(|e| e.1)?;
+        let req: Req = serde_json::from_str(&raw).map_err(|e| format!("bad cloud plan request: {e}"))?;
+        let ctx = steam::cloud::UfsPathContext {
+            app_id: req.app_id,
+            steam_id: req.steam_id,
+            mode: steam::cloud::BootArchMode::from_mode_str(&req.mode),
+            game_dir: PathBuf::from(&req.game_dir),
+            wine_prefix_dir: req.wine_prefix_dir.filter(|s| !s.is_empty()).map(PathBuf::from),
+            sandbox_docs_dir: req.sandbox_docs_dir.filter(|s| !s.is_empty()).map(PathBuf::from),
+            sandbox_app_support_dir: req.sandbox_app_support_dir.filter(|s| !s.is_empty()).map(PathBuf::from),
+            overrides: req.ufs.rootoverrides.clone(),
+        };
+        let local_files = steam::cloud::enumerate_ufs_local_saves(&ctx, &req.ufs);
+        let policy = match req.policy {
+            Some(ref s) if !s.trim().is_empty() => steam::cloud::CloudConflictPolicy::from_str_opt(Some(s)),
+            _ => steam::cloud::CloudConflictPolicy::from_env(),
+        };
+        let plan = steam::cloud::plan_cloud_sync(
+            &local_files,
+            &req.cloud_files,
+            req.last_synced_manifest_sha.as_deref(),
+            &req.baseline_shas,
+            policy,
+        );
+        Ok(serde_json::json!({
+            "ok": true,
+            "remote_storage_dir": ctx.remote_storage_dir(),
+            "local_file_count": local_files.len(),
+            "plan": plan,
+        }))
+    })
+}
+
+/// Checks Steam Cloud file list via the authenticated CM session with hard timeout (`<= 3500 ms`).
+/// Returns `{ ok, status: "ready"|"skipped_timeout"|"skipped_offline", change_number?, files? }`.
+/// Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn machbox_steam_cloud_fetch_list_json(
+    app_id: u32,
+    synced_change_number: u64,
+    session_json: *const c_char,
+    timeout_ms: u64,
+) -> *mut c_char {
+    ffi_guard_json(|| {
+        let sess_raw = read_required_str(session_json, "session_json").map_err(|e| e.1)?;
+        let session: SteamSession =
+            serde_json::from_str(&sess_raw).map_err(|e| format!("bad session_json: {e}"))?;
+        let rt = steam::shared_runtime().map_err(|e| e.to_string())?;
+        let res = rt.block_on(async move {
+            steam::cloud::run_with_prelaunch_timeout(timeout_ms, async move {
+                let backend = acquire_shared_cm_backend(session)?;
+                let body = steam::cloud::encode_get_app_file_changelist_req(app_id, synced_change_number);
+                let resp = backend
+                    .call_service_method("Cloud.GetAppFileChangelist#1", body)
+                    .await?;
+                steam::cloud::decode_get_app_file_changelist_resp(&resp)
+            })
+            .await
+        });
+        match res {
+            Ok(Some(list)) => Ok(serde_json::json!({
+                "ok": true,
+                "status": "ready",
+                "change_number": list.change_number,
+                "files": list.files,
+            })),
+            Ok(None) => Ok(serde_json::json!({
+                "ok": true,
+                "status": "skipped_timeout",
+                "change_number": synced_change_number,
+                "files": [],
+            })),
+            Err(e) => Ok(serde_json::json!({
+                "ok": true,
+                "status": "skipped_offline",
+                "error": e.to_string(),
+                "files": [],
+            })),
+        }
+    })
+}
+
+/// Manages local Steam Workshop manifest & `appworkshop_<appid>.acf` state and ARM symlink.
+/// `request_json`: `{ action: "list"|"set_enabled"|"delete"|"prepare_arm_link", workshop_root, app_id, game_dir?, item_id?, enabled? }`
+/// Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn machbox_steam_workshop_local_json(request_json: *const c_char) -> *mut c_char {
+    ffi_guard_json(|| {
+        #[derive(Deserialize)]
+        struct Req {
+            action: String,
+            workshop_root: String,
+            app_id: u32,
+            #[serde(default)]
+            game_dir: Option<String>,
+            #[serde(default)]
+            item_id: Option<u64>,
+            #[serde(default)]
+            enabled: Option<bool>,
+        }
+        let raw = read_required_str(request_json, "request_json").map_err(|e| e.1)?;
+        let req: Req = serde_json::from_str(&raw).map_err(|e| format!("bad workshop request: {e}"))?;
+        let ws_root = PathBuf::from(&req.workshop_root);
+        let mut manifest = steam::workshop::WorkshopManifest::load(&ws_root, req.app_id);
+
+        match req.action.as_str() {
+            "set_enabled" => {
+                let id = req.item_id.ok_or_else(|| "missing item_id".to_string())?;
+                let en = req.enabled.unwrap_or(true);
+                let found = manifest.set_enabled(id, en);
+                if found {
+                    manifest.save_and_sync_acf(&ws_root).map_err(|e| e.to_string())?;
+                }
+                Ok(serde_json::json!({
+                    "ok": found,
+                    "items": manifest.items,
+                    "enabled_ids": manifest.enabled_installed_ids(&ws_root),
+                }))
+            }
+            "delete" => {
+                let id = req.item_id.ok_or_else(|| "missing item_id".to_string())?;
+                manifest.delete_item(&ws_root, id).map_err(|e| e.to_string())?;
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "items": manifest.items,
+                    "enabled_ids": manifest.enabled_installed_ids(&ws_root),
+                }))
+            }
+            "prepare_arm_link" => {
+                let gdir = req.game_dir.ok_or_else(|| "missing game_dir".to_string())?;
+                let content_dir = steam::workshop::prepare_arm_workshop_symlink(
+                    &ws_root,
+                    req.app_id,
+                    Path::new(&gdir),
+                )
+                .map_err(|e| e.to_string())?;
+                Ok(serde_json::json!({
+                    "ok": true,
+                    "content_dir": content_dir,
+                }))
+            }
+            _ => Ok(serde_json::json!({
+                "ok": true,
+                "items": manifest.items,
+                "enabled_ids": manifest.enabled_installed_ids(&ws_root),
+            })),
+        }
+    })
+}
+
+/// Queries Steam Workshop (`PublishedFile` service) via CM session.
+/// `request_json`: `{ action: "subscribed"|"browse"|"details"|"subscribe"|"unsubscribe", app_id, session_json, order?, query?, page?, item_id?, ids? }`
+/// Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn machbox_steam_workshop_query_json(request_json: *const c_char) -> *mut c_char {
+    ffi_guard_json(|| {
+        #[derive(Deserialize)]
+        struct Req {
+            action: String,
+            app_id: u32,
+            session_json: String,
+            #[serde(default)]
+            order: Option<String>,
+            #[serde(default)]
+            query: Option<String>,
+            #[serde(default)]
+            page: Option<u32>,
+            #[serde(default)]
+            item_id: Option<u64>,
+            #[serde(default)]
+            ids: Option<Vec<u64>>,
+        }
+        let raw = read_required_str(request_json, "request_json").map_err(|e| e.1)?;
+        let req: Req = serde_json::from_str(&raw).map_err(|e| format!("bad workshop query: {e}"))?;
+        let session: SteamSession =
+            serde_json::from_str(&req.session_json).map_err(|e| format!("bad session_json: {e}"))?;
+        let steam_id = auth::resolve_session_steam_id(&session);
+        let rt = steam::shared_runtime().map_err(|e| e.to_string())?;
+        let page_num = req.page.unwrap_or(1).max(1);
+
+        let val = rt
+            .block_on(async move {
+                let backend = acquire_shared_cm_backend(session)?;
+                match req.action.as_str() {
+                    "subscribed" => {
+                        let body = steam::workshop::encode_get_user_files_req(steam_id, req.app_id, page_num);
+                        let resp = backend.call_service_method("PublishedFile.GetUserFiles#1", body).await?;
+                        let page = steam::workshop::decode_workshop_page(&resp, 3, Some(1))?;
+                        Ok::<_, steam::SteamError>(serde_json::json!({ "ok": true, "total": page.total, "items": page.items }))
+                    }
+                    "details" => {
+                        let ids = req.ids.unwrap_or_else(|| req.item_id.into_iter().collect());
+                        let body = steam::workshop::encode_get_details_req(req.app_id, &ids);
+                        let resp = backend.call_service_method("PublishedFile.GetDetails#1", body).await?;
+                        let page = steam::workshop::decode_workshop_page(&resp, 1, None)?;
+                        Ok(serde_json::json!({ "ok": true, "total": page.items.len(), "items": page.items }))
+                    }
+                    "subscribe" => {
+                        let id = req.item_id.ok_or_else(|| steam::SteamError::InvalidInput("missing item_id".to_string()))?;
+                        let body = steam::workshop::encode_subscription_req(id, req.app_id);
+                        let _ = backend.call_service_method("PublishedFile.Subscribe#1", body).await?;
+                        Ok(serde_json::json!({ "ok": true, "item_id": id }))
+                    }
+                    "unsubscribe" => {
+                        let id = req.item_id.ok_or_else(|| steam::SteamError::InvalidInput("missing item_id".to_string()))?;
+                        let body = steam::workshop::encode_subscription_req(id, req.app_id);
+                        let _ = backend.call_service_method("PublishedFile.Unsubscribe#1", body).await?;
+                        Ok(serde_json::json!({ "ok": true, "item_id": id }))
+                    }
+                    _ => {
+                        let ord = steam::workshop::WorkshopQueryOrder::from_str_lossy(
+                            req.order.as_deref().unwrap_or("trend"),
+                        );
+                        let body = steam::workshop::encode_query_files_req(
+                            req.app_id,
+                            ord,
+                            req.query.as_deref().unwrap_or(""),
+                            page_num,
+                        );
+                        let resp = backend.call_service_method("PublishedFile.QueryFiles#1", body).await?;
+                        let page = steam::workshop::decode_workshop_page(&resp, 2, Some(1))?;
+                        Ok(serde_json::json!({ "ok": true, "total": page.total, "items": page.items }))
+                    }
+                }
+            })
+            .map_err(|e| e.to_string())?;
+        Ok(val)
+    })
+}
+
+/// Downloads a Steam Workshop item using either:
+/// - Depot Manifest backend (`hcontent_file != 0`, reusing `download_depot_manifest_with_backend`)
+/// - Legacy direct URL backend (`file_url`, HTTPS stream + `extract_zip_utf8_nfc` for `.zip`)
+/// and updates `machbox_workshop_manifest.json` + `appworkshop_<appid>.acf`.
+/// `request_json`: `{ workshop_root, item: WorkshopItem, session_json? }`
+/// Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn machbox_steam_workshop_download_json(request_json: *const c_char) -> *mut c_char {
+    ffi_guard_json(|| {
+        #[derive(Deserialize)]
+        struct Req {
+            workshop_root: String,
+            item: steam::workshop::WorkshopItem,
+            #[serde(default)]
+            session_json: Option<String>,
+        }
+        let raw = read_required_str(request_json, "request_json").map_err(|e| e.1)?;
+        let req: Req = serde_json::from_str(&raw).map_err(|e| format!("bad workshop download request: {e}"))?;
+        let ws_root = PathBuf::from(&req.workshop_root);
+        let item = req.item;
+        let app_id = item.app_id;
+        let rt = steam::shared_runtime().map_err(|e| e.to_string())?;
+
+        let (item_dir, size_bytes) = if item.hcontent_file != 0 {
+            let sess_raw = req
+                .session_json
+                .filter(|s| !s.trim().is_empty())
+                .ok_or_else(|| "session_json required for depot-manifest Workshop download".to_string())?;
+            let session: SteamSession =
+                serde_json::from_str(&sess_raw).map_err(|e| format!("bad session_json: {e}"))?;
+            let out_dir = steam::workshop::WorkshopAcfRecord::item_dir(&ws_root, app_id, item.id);
+            let manifest_id = item.hcontent_file;
+            rt.block_on(async move {
+                let backend = acquire_shared_cm_backend(session)?;
+                let depot_key = backend.fetch_depot_key(app_id, app_id).await?;
+                let manifest = backend
+                    .fetch_depot_manifest(app_id, app_id, manifest_id, Some(&depot_key))
+                    .await?;
+                let servers = backend.fetch_cdn_servers().await?;
+                let cdn: Arc<dyn crate::steam::cm::CdnTransport> = Arc::new(HttpCdnTransport::new()?);
+                let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+                let receipt = download_depot_manifest_with_backend(
+                    app_id,
+                    &manifest,
+                    &depot_key,
+                    &servers,
+                    cdn,
+                    Some(backend),
+                    &out_dir,
+                    cancel,
+                    DownloadConfig::default(),
+                    |_, _| {},
+                )
+                .await?;
+                Ok::<_, steam::SteamError>((out_dir, receipt.bytes_written))
+            })
+            .map_err(|e| e.to_string())?
+        } else {
+            let client = steam::build_steam_http_client(60, false, steam::has_env_proxy())
+                .map_err(|e| e.to_string())?;
+            rt.block_on(steam::workshop::download_legacy_workshop_item(&client, &ws_root, &item))
+                .map_err(|e| e.to_string())?
+        };
+
+        let mut manifest = steam::workshop::WorkshopManifest::load(&ws_root, app_id);
+        let entry = steam::workshop::WorkshopManifestItem {
+            id: item.id,
+            title: item.title,
+            enabled: true,
+            installed: true,
+            size_bytes,
+            time_updated: item.time_updated,
+            manifest_id: item.hcontent_file,
+        };
+        if let Some(existing) = manifest.items.iter_mut().find(|i| i.id == item.id) {
+            *existing = entry;
+        } else {
+            manifest.items.push(entry);
+        }
+        manifest.save_and_sync_acf(&ws_root).map_err(|e| e.to_string())?;
+
+        Ok(serde_json::json!({
+            "ok": true,
+            "item_id": item.id,
+            "app_id": app_id,
+            "item_dir": item_dir,
+            "size_bytes": size_bytes,
+        }))
+    })
+}
+

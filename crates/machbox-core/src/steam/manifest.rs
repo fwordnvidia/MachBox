@@ -294,6 +294,54 @@ pub struct PicsLaunchEntry {
     pub launch_type: String,
 }
 
+/// One `ufs.savefiles.<n>` entry from PICS `appinfo`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UfsSaveFileRule {
+    pub root: String,
+    pub path: String,
+    #[serde(default)]
+    pub pattern: String,
+    #[serde(default)]
+    pub recursive: bool,
+    #[serde(default)]
+    pub platforms: Vec<String>,
+}
+
+/// One `ufs.rootoverrides.<n>.pathtransforms.<m>` rule.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UfsPathTransform {
+    pub find: String,
+    pub replace: String,
+}
+
+/// One `ufs.rootoverrides.<n>` entry from PICS `appinfo`.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct UfsRootOverride {
+    pub root: String,
+    pub os: String,
+    #[serde(default)]
+    pub oscompare: String,
+    #[serde(default)]
+    pub useinstead: String,
+    #[serde(default)]
+    pub addpath: String,
+    #[serde(default)]
+    pub pathtransforms: Vec<UfsPathTransform>,
+}
+
+/// Structured PICS `ufs` metadata for Steam Cloud save path mapping.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PicsUfsInfo {
+    #[serde(default)]
+    pub quota: u64,
+    #[serde(default)]
+    pub maxnumfiles: u32,
+    #[serde(default)]
+    pub savefiles: Vec<UfsSaveFileRule>,
+    #[serde(default)]
+    pub rootoverrides: Vec<UfsRootOverride>,
+}
+
 /// Structured PICS `appinfo` subset required for install planning.
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PicsAppInfo {
@@ -305,6 +353,12 @@ pub struct PicsAppInfo {
     /// True for VR titles (`openvrsupport` / `vrhmd_only` / `vrhmd` / `openxr` / `openvr`).
     #[serde(default)]
     pub is_vr: bool,
+    /// True when `common.workshop_visible` is enabled.
+    #[serde(default)]
+    pub workshop_visible: bool,
+    /// Parsed `ufs` Auto-Cloud rules and root overrides.
+    #[serde(default)]
+    pub ufs: PicsUfsInfo,
     pub depots: Vec<PicsDepotInfo>,
     pub launches: Vec<PicsLaunchEntry>,
 }
@@ -471,11 +525,140 @@ pub fn parse_pics_appinfo_vdf(app_id: u32, vdf_text: &str) -> PicsAppInfo {
     }
     depots.sort_by_key(|d| d.depot_id);
 
+    let workshop_visible = common_map
+        .and_then(|m| find_key_ci(m, "workshop_visible"))
+        .map(vdf_flag)
+        .unwrap_or(false);
+
+    let mut ufs = PicsUfsInfo::default();
+    if let Some(ufs_map) = find_key_ci(root, "ufs").and_then(|v| v.as_map()) {
+        ufs.quota = find_key_ci(ufs_map, "quota")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(0);
+        ufs.maxnumfiles = find_key_ci(ufs_map, "maxnumfiles")
+            .and_then(|v| v.as_str())
+            .and_then(|s| s.trim().parse::<u32>().ok())
+            .unwrap_or(0);
+        if let Some(sf_map) = find_key_ci(ufs_map, "savefiles").and_then(|v| v.as_map()) {
+            let mut keys: Vec<_> = sf_map.keys().collect();
+            keys.sort_by_key(|k| (k.parse::<u32>().unwrap_or(u32::MAX), (*k).clone()));
+            for k in keys {
+                if let Some(entry) = sf_map.get(k).and_then(|v| v.as_map()) {
+                    let sf_root = find_key_ci(entry, "root")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let sf_path = find_key_ci(entry, "path")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    if sf_root.is_empty() && sf_path.is_empty() {
+                        continue;
+                    }
+                    let pattern = find_key_ci(entry, "pattern")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let recursive = find_key_ci(entry, "recursive")
+                        .map(vdf_flag)
+                        .unwrap_or(false);
+                    let mut platforms = Vec::new();
+                    if let Some(pm) = find_key_ci(entry, "platforms").and_then(|v| v.as_map()) {
+                        for pv in pm.values() {
+                            if let Some(ps) = pv.as_str() {
+                                let t = ps.trim().to_ascii_lowercase();
+                                if !t.is_empty() {
+                                    platforms.push(t);
+                                }
+                            }
+                        }
+                    }
+                    ufs.savefiles.push(UfsSaveFileRule {
+                        root: sf_root,
+                        path: sf_path,
+                        pattern,
+                        recursive,
+                        platforms,
+                    });
+                }
+            }
+        }
+        if let Some(ro_map) = find_key_ci(ufs_map, "rootoverrides").and_then(|v| v.as_map()) {
+            let mut keys: Vec<_> = ro_map.keys().collect();
+            keys.sort_by_key(|k| (k.parse::<u32>().unwrap_or(u32::MAX), (*k).clone()));
+            for k in keys {
+                if let Some(entry) = ro_map.get(k).and_then(|v| v.as_map()) {
+                    let ro_root = find_key_ci(entry, "root")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let os = find_key_ci(entry, "os")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let oscompare = find_key_ci(entry, "oscompare")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("=")
+                        .trim()
+                        .to_string();
+                    let useinstead = find_key_ci(entry, "useinstead")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let addpath = find_key_ci(entry, "addpath")
+                        .and_then(|v| v.as_str())
+                        .unwrap_or("")
+                        .trim()
+                        .to_string();
+                    let mut pathtransforms = Vec::new();
+                    if let Some(pt_map) = find_key_ci(entry, "pathtransforms").and_then(|v| v.as_map()) {
+                        let mut pkeys: Vec<_> = pt_map.keys().collect();
+                        pkeys.sort_by_key(|pk| (pk.parse::<u32>().unwrap_or(u32::MAX), (*pk).clone()));
+                        for pk in pkeys {
+                            if let Some(pt) = pt_map.get(pk).and_then(|v| v.as_map()) {
+                                let find = find_key_ci(pt, "find")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                let replace = find_key_ci(pt, "replace")
+                                    .and_then(|v| v.as_str())
+                                    .unwrap_or("")
+                                    .to_string();
+                                if !find.is_empty() {
+                                    pathtransforms.push(UfsPathTransform { find, replace });
+                                }
+                            }
+                        }
+                    }
+                    if !ro_root.is_empty() && !os.is_empty() {
+                        ufs.rootoverrides.push(UfsRootOverride {
+                            root: ro_root,
+                            os,
+                            oscompare,
+                            useinstead,
+                            addpath,
+                            pathtransforms,
+                        });
+                    }
+                }
+            }
+        }
+    }
+
     PicsAppInfo {
         app_id,
         name,
         app_type,
         is_vr,
+        workshop_visible,
+        ufs,
         depots,
         launches,
     }

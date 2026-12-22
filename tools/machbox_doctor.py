@@ -685,7 +685,7 @@ def check_desktop_ipc_and_isolation(repo_root: str) -> List[CheckResult]:
                 continue
             fpath = os.path.join(root, fn)
             txt = read_text(fpath)
-            if re.search(r"upstream/madeira|libMadeiraEngine", txt):
+            if re.search(r"upstream/madeira|libMadeiraEngine|steam_bridge|madeira-dock", txt):
                 desktop_leaks.append(os.path.relpath(fpath, repo_root))
 
     if not desktop_leaks:
@@ -693,7 +693,7 @@ def check_desktop_ipc_and_isolation(repo_root: str) -> List[CheckResult]:
             id="desktop_mit_isolation",
             title="Desktop MIT license isolation from Madeira GPL runtime",
             status="OK",
-            detail="0 references to upstream/madeira or libMadeiraEngine in desktop/",
+            detail="0 references to upstream/madeira, libMadeiraEngine, steam_bridge, or madeira-dock in desktop/",
         ))
     else:
         results.append(CheckResult(

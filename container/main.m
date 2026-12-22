@@ -55,6 +55,9 @@
 #import "builtin_jit.h"
 #import "shim_loader.h"
 #import "steam_store_ui.h"
+#import "steam_cloud_manager.h"
+#import "steam_workshop_ui.h"
+#import "steam_online_host.h"
 #import "storage_manager.h"
 #import "aot_optimizer.h"
 #import "builtin_soft_kbd.h"
@@ -976,6 +979,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
 @property (nonatomic, strong) MCGlassButton *toolsTopBtn;
 @property (nonatomic, strong) MCGlassButton *doctorTopBtn;
 @property (nonatomic, strong) MCGlassButton *steamTopBtn;
+@property (nonatomic, strong) MCGlassButton *friendsTopBtn;
 @property (nonatomic, strong) MCGlassButton *importTopBtn;
 
 // Hero Spotlight Stage (Carousel Mode)
@@ -1361,17 +1365,23 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     [steamBtn addTarget:self action:@selector(openSteamStore) forControlEvents:UIControlEventTouchUpInside];
     self.steamTopBtn = steamBtn;
 
+    MCGlassButton *friendsBtn = [MCGlassButton buttonWithTitle:(compactPhone ? MCLoc(@"好友", @"Friends") : MCLoc(@"👥 好友", @"👥 Friends"))
+                                                     symbolName:nil
+                                                          style:MCGlassButtonStyleGlass];
+    [friendsBtn addTarget:self action:@selector(openSteamFriends) forControlEvents:UIControlEventTouchUpInside];
+    self.friendsTopBtn = friendsBtn;
+
     MCGlassButton *impBtn = [MCGlassButton buttonWithTitle:(compactPhone ? MCLoc(@"导入", @"Import") : MCLoc(@"导入游戏", @"Import"))
                                                 symbolName:@"plus"
                                                      style:MCGlassButtonStyleGlass];
     [impBtn addTarget:self action:@selector(pickGame) forControlEvents:UIControlEventTouchUpInside];
     self.importTopBtn = impBtn;
 
-    for (UIView *tb in @[jitBtn, gfxBtn, toolsBtn, doctorBtn, steamBtn, impBtn]) {
+    for (UIView *tb in @[jitBtn, gfxBtn, toolsBtn, doctorBtn, steamBtn, friendsBtn, impBtn]) {
         [tb setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     }
 
-    UIStackView *rightGroup = [[UIStackView alloc] initWithArrangedSubviews:@[modePill, jitBtn, gfxBtn, toolsBtn, doctorBtn, steamBtn, impBtn]];
+    UIStackView *rightGroup = [[UIStackView alloc] initWithArrangedSubviews:@[modePill, jitBtn, gfxBtn, toolsBtn, doctorBtn, steamBtn, friendsBtn, impBtn]];
     rightGroup.axis = UILayoutConstraintAxisHorizontal;
     rightGroup.alignment = UIStackViewAlignmentCenter;
     rightGroup.spacing = compactPhone ? 4 : 6;
@@ -1392,6 +1402,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
         [toolsBtn.heightAnchor constraintEqualToConstant:34],
         [doctorBtn.heightAnchor constraintEqualToConstant:34],
         [steamBtn.heightAnchor constraintEqualToConstant:34],
+        [friendsBtn.heightAnchor constraintEqualToConstant:34],
         [impBtn.heightAnchor constraintEqualToConstant:34],
     ]];
 }
@@ -1996,6 +2007,14 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
         }
     }
 
+    static BOOL steamSuiteSelftestRan;
+    if (!steamSuiteSelftestRan && getenv("MC_STEAM_SUITE_SELFTEST")) {
+        steamSuiteSelftestRan = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self runSteamSuiteSelftestAndShots];
+        });
+    }
+
     static BOOL autoLanStarted;
     const char *lanEnv = getenv("MC_AUTO_START_LAN");
     if (lanEnv && strcmp(lanEnv, "1") == 0 && !autoLanStarted) {
@@ -2596,7 +2615,8 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     [self.toolsTopBtn setKeyboardFocused:(inTop && self.topBarFocusIndex == 3) accentColor:accent];
     [self.doctorTopBtn setKeyboardFocused:(inTop && self.topBarFocusIndex == 4) accentColor:accent];
     [self.steamTopBtn setKeyboardFocused:(inTop && self.topBarFocusIndex == 5) accentColor:accent];
-    [self.importTopBtn setKeyboardFocused:(inTop && self.topBarFocusIndex == 6) accentColor:accent];
+    [self.friendsTopBtn setKeyboardFocused:(inTop && self.topBarFocusIndex == 6) accentColor:accent];
+    [self.importTopBtn setKeyboardFocused:(inTop && self.topBarFocusIndex == 7) accentColor:accent];
 
     // Zone 1: Hero Actions
     BOOL inHero = hw && (self.focusZone == MCFocusZoneHeroActions) && !self.heroStage.hidden;
@@ -2921,6 +2941,8 @@ static dispatch_queue_t mc_library_scan_queue(void) {
     } else if (idx == 5) {
         [self openSteamStore];
     } else if (idx == 6) {
+        [self openSteamFriends];
+    } else if (idx == 7) {
         [self pickGame];
     }
 }
@@ -2972,7 +2994,7 @@ static dispatch_queue_t mc_library_scan_queue(void) {
             MCHapticSelection();
             [self refreshAllFocusRingsAnimated:YES];
         } else if (action == MCGamepadActionRight) {
-            self.topBarFocusIndex = MIN(6, self.topBarFocusIndex + 1);
+            self.topBarFocusIndex = MIN(7, self.topBarFocusIndex + 1);
             MCHapticSelection();
             [self refreshAllFocusRingsAnimated:YES];
         } else if (action == MCGamepadActionDown) {
@@ -3191,6 +3213,176 @@ static dispatch_queue_t mc_library_scan_queue(void) {
     };
     vc.modalPresentationStyle = UIModalPresentationFormSheet;
     [self presentViewController:vc animated:YES completion:nil];
+}
+
+- (void)openSteamFriends {
+    MCSteamFriendsViewController *vc = [MCSteamFriendsViewController new];
+    if (self.selectedIndex < (NSInteger)self.games.count) {
+        vc.activeGameId = self.games[(NSUInteger)self.selectedIndex].gameId;
+    }
+    vc.modalPresentationStyle = UIModalPresentationFormSheet;
+    [self presentViewController:vc animated:YES completion:nil];
+}
+
+- (void)openWorkshopForEntry:(MCGameEntry *)g {
+    NSString *appIdStr = [[MCSteamCloudManager shared] steamAppIdFromManifest:g.manifest];
+    MCSteamWorkshopViewController *vc = [MCSteamWorkshopViewController new];
+    vc.appId = (uint32_t)strtoul((appIdStr ?: @"0").UTF8String, NULL, 10);
+    vc.gameTitle = g.manifest[@"name"] ?: g.gameId;
+    vc.gameDir = g.dirPath;
+    vc.modalPresentationStyle = UIModalPresentationFormSheet;
+    [self presentViewController:vc animated:YES completion:nil];
+}
+
+- (void)runSteamSuiteSelftestAndShots {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: NSTemporaryDirectory();
+    NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:@"mc_steam_suite_selftest"];
+    [fm removeItemAtPath:tmp error:nil];
+    [fm createDirectoryAtPath:tmp withIntermediateDirectories:YES attributes:nil error:nil];
+
+    // Module 1: UFS plan + 0-byte push block + conflict policies + pre_steam_cloud_pull snapshot
+    NSString *gameDir = [tmp stringByAppendingPathComponent:@"game_2106840"];
+    NSString *remDir = [[gameDir stringByAppendingPathComponent:@"steam_remote_storage"] stringByAppendingPathComponent:@"2106840"];
+    [fm createDirectoryAtPath:remDir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSDictionary *manifest = @{@"id": @"steam_2106840", @"steam_app_id": @"2106840", @"execution_mode": @"arm_native", @"name": @"Steam Suite Demo"};
+    NSArray *cloudOnly = @[@{@"path": @"slot1.sav", @"sha1_hex": @"a9993e364706816aba3e25717850c26c9cd0d89d", @"timestamp": @200, @"size": @3, @"persist_state": @0}];
+    NSDictionary *emptyPlan = [[MCSteamCloudManager shared] evaluateLocalPlanForGameDir:gameDir manifest:manifest cloudFiles:cloudOnly lastSyncedManifestSha:nil policy:MCSteamCloudResolutionPreferLocal];
+    BOOL zeroByteBlocked = [emptyPlan[@"plan"][@"push_blocked_empty_local"] boolValue];
+    [@"local-save-bytes" writeToFile:[remDir stringByAppendingPathComponent:@"slot1.sav"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    NSDictionary *snapMeta = nil;
+    BOOL snapOk = [[MCSteamCloudManager shared] createPrePullSnapshotForGameId:@"steam_suite_selftest" saveDir:remDir outMeta:&snapMeta];
+    NSDictionary *skipPlan = [[MCSteamCloudManager shared] evaluateLocalPlanForGameDir:gameDir manifest:manifest cloudFiles:cloudOnly lastSyncedManifestSha:nil policy:MCSteamCloudResolutionSkip];
+    BOOL conflictSkipOk = [[skipPlan[@"plan"][@"status"] description] isEqualToString:@"skipped"];
+
+    // Module 2: 4 synthetic mods (3 enabled / 1 disabled) + appworkshop_<appid>.acf + ARM symlink
+    NSString *wsBase = [gameDir stringByAppendingPathComponent:@"steamapps/workshop"];
+    NSString *contentBase = [wsBase stringByAppendingPathComponent:@"content/2106840"];
+    NSMutableArray *items = [NSMutableArray array];
+    for (int i = 0; i < 4; i++) {
+        uint64_t mid = 1001 + (uint64_t)i;
+        NSString *mdir = [contentBase stringByAppendingPathComponent:[NSString stringWithFormat:@"%llu", (unsigned long long)mid]];
+        [fm createDirectoryAtPath:mdir withIntermediateDirectories:YES attributes:nil error:nil];
+        [@"mod" writeToFile:[mdir stringByAppendingPathComponent:@"mod.dat"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        [items addObject:@{
+            @"id": @(mid),
+            @"title": [NSString stringWithFormat:@"Workshop Mod %d (%@)", i + 1, i < 3 ? @"Enabled" : @"Disabled"],
+            @"enabled": (i < 3 ? @YES : @NO),
+            @"installed": @YES,
+            @"size_bytes": @1024,
+            @"time_updated": @(1700000000 + i),
+            @"manifest_id": @(9000 + i),
+        }];
+    }
+    NSData *mData = [NSJSONSerialization dataWithJSONObject:@{@"app_id": @2106840, @"items": items} options:NSJSONWritingPrettyPrinted error:nil];
+    [mData writeToFile:[wsBase stringByAppendingPathComponent:@"machbox_workshop_manifest.json"] atomically:YES];
+    NSArray *loadedMods = [[MCSteamWorkshopManager shared] loadLocalItemsForAppId:2106840 workshopRoot:gameDir];
+    NSInteger enabledMods = 0;
+    for (NSDictionary *lm in loadedMods) {
+        if ([lm[@"enabled"] boolValue]) enabledMods++;
+    }
+    NSString *armLink = [[MCSteamWorkshopManager shared] prepareArmWorkshopSymlinkForAppId:2106840 workshopRoot:gameDir gameDir:gameDir];
+    BOOL wsOk = (loadedMods.count == 4) && (enabledMods == 3) && (armLink.length > 0);
+
+    // Module 3: OfflineBridge default + steamwebhelper blocker + +connect_lobby IPC + terminate sync
+    NSString *prefixDir = [tmp stringByAppendingPathComponent:@"prefix"];
+    MCSteamRuntimeMode defMode = [[MCSteamOnlineHostManager shared] runtimeModeForGameId:@"__selftest_default__"];
+    BOOL blockerOk = [[MCSteamOnlineHostManager shared] applySteamWebHelperBlockerToPrefix:prefixDir];
+    BOOL lobbyOk = [[MCSteamOnlineHostManager shared] acceptLobbyInvite:@"109775240001" forFriend:@"Alice"];
+    MCSteamOnlineHostTerminateSync();
+    BOOL onlineOk = (defMode == MCSteamRuntimeModeOfflineBridge) && blockerOk && lobbyOk;
+
+    BOOL allPass = zeroByteBlocked && snapOk && conflictSkipOk && wsOk && onlineOk;
+    NSDictionary *report = @{
+        @"ok": @(allPass),
+        @"zero_byte_blocked": @(zeroByteBlocked),
+        @"pre_pull_snapshot_ok": @(snapOk),
+        @"conflict_skip_ok": @(conflictSkipOk),
+        @"workshop_count": @(loadedMods.count),
+        @"workshop_enabled_count": @(enabledMods),
+        @"arm_workshop_link_ok": @(armLink.length > 0),
+        @"default_offline_bridge": @(defMode == MCSteamRuntimeModeOfflineBridge),
+        @"steamwebhelper_blocker_ok": @(blockerOk),
+        @"lobby_ipc_ok": @(lobbyOk),
+    };
+    NSData *repData = [NSJSONSerialization dataWithJSONObject:report options:NSJSONWritingPrettyPrinted error:nil];
+    [repData writeToFile:[docs stringByAppendingPathComponent:@"steam_suite_selftest.json"] atomically:YES];
+    fprintf(stderr, "[MC_STEAM_SUITE_SELFTEST] %s zero_byte=%d snap=%d skip=%d ws=%d online=%d\n",
+            allPass ? "PASS" : "FAIL", zeroByteBlocked, snapOk, conflictSkipOk, wsOk, onlineOk);
+    fflush(stderr);
+
+    const char *shotEnv = getenv("MC_STEAM_SUITE_UI_SHOT");
+    if (!shotEnv || strcmp(shotEnv, "all") != 0) return;
+
+    NSString *shotDir = [docs stringByAppendingPathComponent:@"steam_suite_shots"];
+    [fm createDirectoryAtPath:shotDir withIntermediateDirectories:YES attributes:nil error:nil];
+    void (^captureTargetWindow)(UIWindow *, NSString *) = ^(UIWindow *w, NSString *name) {
+        if (!w) return;
+        UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithBounds:w.bounds];
+        UIImage *img = [r imageWithActions:^(__unused UIGraphicsImageRendererContext *ctx) {
+            [w drawViewHierarchyInRect:w.bounds afterScreenUpdates:YES];
+        }];
+        NSData *png = UIImagePNGRepresentation(img);
+        if (png) [png writeToFile:[shotDir stringByAppendingPathComponent:name] atomically:YES];
+    };
+    UIWindow *hostWindow = self.view.window;
+
+    // Shot 1: Game Detail menu with Steam Cloud / Workshop / Runtime Mode
+    MCGameEntry *demo = [MCGameEntry new];
+    demo.gameId = @"steam_2106840";
+    demo.dirPath = gameDir;
+    demo.manifest = @{@"id": @"steam_2106840", @"steam_app_id": @"2106840", @"name": @"Steam Suite Demo", @"execution_mode": @"x86_madeira"};
+    [self presentGameMenuForEntry:demo];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        captureTargetWindow(hostWindow, @"detail.png");
+        [self dismissViewControllerAnimated:NO completion:^{
+            // Shot 2: Workshop VC populated with the 4 synthetic mods
+            MCSteamWorkshopViewController *wsVC = [MCSteamWorkshopViewController new];
+            wsVC.appId = 2106840;
+            wsVC.gameTitle = @"Steam Suite Demo";
+            wsVC.gameDir = gameDir;
+            wsVC.modalPresentationStyle = UIModalPresentationOverFullScreen;
+            [self presentViewController:wsVC animated:NO completion:^{
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    captureTargetWindow(wsVC.view.window ?: hostWindow, @"workshop.png");
+                    [self dismissViewControllerAnimated:NO completion:^{
+                        // Shot 3: MCUnifiedHUD expanded on 👥 Friends & Online tab
+                        UIWindowScene *ws = hostWindow.windowScene;
+                        if (ws) {
+                            [[MCUnifiedHUDController shared] attachToWindowScene:ws
+                                                                      engineKind:MB_ENGINE_X86_MADEIRA
+                                                                          gameId:@"2106840"
+                                                                       gameTitle:@"Steam Suite Demo"
+                                                                      workingDir:gameDir
+                                                                         modeStr:@"x86_madeira"];
+                            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                                [[MCUnifiedHUDController shared] presentSteamFriendsTabForSelftest];
+                                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                                    UIWindow *hudWin = nil;
+                                    for (UIWindow *cand in ws.windows) {
+                                        if (cand.windowLevel > hostWindow.windowLevel && !cand.hidden) {
+                                            hudWin = cand;
+                                        }
+                                    }
+                                    UIWindow *target = hudWin ?: hostWindow;
+                                    UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithBounds:target.bounds];
+                                    UIImage *img = [r imageWithActions:^(__unused UIGraphicsImageRendererContext *ctx) {
+                                        [hostWindow drawViewHierarchyInRect:hostWindow.bounds afterScreenUpdates:YES];
+                                        if (hudWin) [hudWin drawViewHierarchyInRect:hudWin.bounds afterScreenUpdates:YES];
+                                    }];
+                                    NSData *png = UIImagePNGRepresentation(img);
+                                    if (png) [png writeToFile:[shotDir stringByAppendingPathComponent:@"hud_friends.png"] atomically:YES];
+                                    fprintf(stderr, "[MC_STEAM_SUITE_UI_SHOT] DONE\n");
+                                    fflush(stderr);
+                                    [[MCUnifiedHUDController shared] detachHUD];
+                                });
+                            });
+                        }
+                    }];
+                });
+            }];
+        }];
+    });
 }
 
 - (void)openSteamStore {
@@ -3454,6 +3646,64 @@ static dispatch_queue_t mc_library_scan_queue(void) {
                 [weakSelf updateStatusUI];
                 [weakSelf showAlert:(ok ? MCLoc(@"上传完成", @"Upload Complete") : MCLoc(@"上传失败", @"Upload Failed")) message:sum];
             });
+        }]];
+    }
+    NSString *menuSteamAppId = [[MCSteamCloudManager shared] steamAppIdFromManifest:g.manifest];
+    if (menuSteamAppId.length > 0) {
+        BOOL scOn = [[MCSteamCloudManager shared] isCloudEnabledForGameId:g.gameId];
+        [items addObject:[MCActionMenuItem itemWithTitle:(scOn ? MCLoc(@"Steam 云存档：已开启（点此关闭）", @"Steam Cloud: ON (Tap to Disable)")
+                                                               : MCLoc(@"Steam 云存档：已关闭（点此开启）", @"Steam Cloud: OFF (Tap to Enable)"))
+                                                subtitle:MCLoc(@"启动前 <=3.5s 检查，覆写前自动 SaveVault 快照", @"<=3.5s pre-launch check; SaveVault snapshot before PULL")
+                                              symbolName:@"cloud.fill"
+                                             destructive:NO
+                                                 handler:^{
+            [[MCSteamCloudManager shared] setCloudEnabled:!scOn forGameId:g.gameId];
+            [weakSelf presentGameMenuForEntry:g];
+        }]];
+        [items addObject:[MCActionMenuItem itemWithTitle:MCLoc(@"立即云同步 (Steam Cloud)", @"Sync Steam Cloud Now")
+                                                subtitle:MCLoc(@"零 steam.exe 开销 · 空目录防误推保护", @"Zero steam.exe overhead · empty-dir push guard")
+                                              symbolName:@"arrow.triangle.2.circlepath.icloud"
+                                             destructive:NO
+                                                 handler:^{
+            [[MCSteamCloudManager shared] preLaunchSyncForGameDir:g.dirPath manifest:g.manifest hostVC:weakSelf completion:^(__unused BOOL ok, __unused NSString *status, NSString *summary) {
+                [weakSelf showAlert:MCLoc(@"Steam 云同步", @"Steam Cloud Sync") message:summary];
+            }];
+        }]];
+        [items addObject:[MCActionMenuItem itemWithTitle:MCLoc(@"🧩 创意工坊 (Workshop)", @"🧩 Steam Workshop")
+                                                subtitle:[NSString stringWithFormat:@"AppID %@", menuSteamAppId]
+                                              symbolName:@"puzzlepiece.extension.fill"
+                                             destructive:NO
+                                                 handler:^{
+            [weakSelf openWorkshopForEntry:g];
+        }]];
+    }
+    NSString *menuExecMode = [[g.manifest[@"execution_mode"] description] lowercaseString] ?: @"";
+    if ([menuExecMode isEqualToString:@"x86_madeira"]) {
+        MCSteamRuntimeMode curRt = [[MCSteamOnlineHostManager shared] runtimeModeForGameId:g.gameId];
+        MCSteamRuntimeMode nextRt = (curRt == MCSteamRuntimeModeOfflineBridge)
+            ? MCSteamRuntimeModeOnlineMadeiraDock
+            : MCSteamRuntimeModeOfflineBridge;
+        [items addObject:[MCActionMenuItem itemWithTitle:[NSString stringWithFormat:MCLoc(@"Steam 运行时：%@", @"Steam Runtime: %@"),
+                                                          [[MCSteamOnlineHostManager shared] displayNameForMode:curRt]]
+                                                subtitle:MCLoc(@"默认轻量离线桥接 (0 额外进程)；按需切换正版联机宿主", @"Default OfflineBridge (0 daemons); opt-in OnlineMadeiraDock")
+                                              symbolName:@"person.2.wave.2.fill"
+                                             destructive:NO
+                                                 handler:^{
+            if (nextRt == MCSteamRuntimeModeOnlineMadeiraDock && [[MCSteamOnlineHostManager shared] requiresLowMemoryWarning]) {
+                UIAlertController *warn = [UIAlertController alertControllerWithTitle:MCLoc(@"8 GB 内存提示", @"8 GB Memory Notice")
+                                                                              message:MCLoc(@"开启「正版联机宿主 (Madeira Dock)」会加载官方网络堆栈。已自动阻断 steamwebhelper.exe 与 Overlay，并在退出时强制回收子进程。确认开启？",
+                                                                                            @"Online Host (Madeira Dock) loads the official networking stack. steamwebhelper.exe & Overlay are blocked and processes are cleaned on exit. Enable?")
+                                                                       preferredStyle:UIAlertControllerStyleAlert];
+                [warn addAction:[UIAlertAction actionWithTitle:MCLoc(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+                [warn addAction:[UIAlertAction actionWithTitle:MCLoc(@"确认开启", @"Enable") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction * _Nonnull a) {
+                    [[MCSteamOnlineHostManager shared] setRuntimeMode:nextRt forGameId:g.gameId];
+                    [weakSelf presentGameMenuForEntry:g];
+                }]];
+                [weakSelf presentViewController:warn animated:YES completion:nil];
+            } else {
+                [[MCSteamOnlineHostManager shared] setRuntimeMode:nextRt forGameId:g.gameId];
+                [weakSelf presentGameMenuForEntry:g];
+            }
         }]];
     }
     NSString *engLower = [[g.manifest[@"engine"] description] lowercaseString] ?: @"";
@@ -3938,6 +4188,13 @@ static void MCPopulateBootTicketInMemory(MCGameEntry *g,
                          bypassMemGuard:(BOOL)bypassMemGuard {
     MCPopulateBootTicketInMemory(g, @"x86_madeira", YES, entryPath, runnerDylib, bypassMemGuard);
     MCCloudRegisterActiveGame(g.dirPath, g.manifest);
+    NSString *x86AppId = [[MCSteamCloudManager shared] steamAppIdFromManifest:g.manifest];
+    MCSteamRuntimeMode rtMode = [[MCSteamOnlineHostManager shared] runtimeModeForGameId:g.gameId];
+    [[MCSteamOnlineHostManager shared] prepareRuntimeForGameId:g.gameId
+                                                         appId:x86AppId
+                                                     prefixDir:[g.dirPath stringByAppendingPathComponent:@"wine_prefix"]
+                                                          mode:rtMode
+                                                         error:nil];
     [[NSUserDefaults standardUserDefaults] synchronize];
 
     __weak typeof(self) weakSelf = self;
@@ -4097,6 +4354,17 @@ static void MCPopulateBootTicketInMemory(MCGameEntry *g,
 
     MCPopulateBootTicketInMemory(g, modeStr, NO, entryPath, runnerDylib, bypassMemGuard);
     MCCloudRegisterActiveGame(g.dirPath, g.manifest);
+    NSString *armAppId = [[MCSteamCloudManager shared] steamAppIdFromManifest:g.manifest];
+    if (armAppId.length > 0) {
+        uint32_t aid = (uint32_t)strtoul(armAppId.UTF8String, NULL, 10);
+        NSString *wsRoot = [[MCSteamWorkshopManager shared] workshopRootForGameDir:g.dirPath];
+        NSString *contentDir = [[MCSteamWorkshopManager shared] prepareArmWorkshopSymlinkForAppId:aid
+                                                                                     workshopRoot:wsRoot
+                                                                                          gameDir:g.dirPath];
+        if (contentDir.length > 0) {
+            setenv("MACHBOX_WORKSHOP_CONTENT_DIR", contentDir.UTF8String, 1);
+        }
+    }
     [[NSUserDefaults standardUserDefaults] synchronize];
 
     MCReleaseHostEarlyVA();
@@ -4355,15 +4623,28 @@ static void MCPopulateBootTicketInMemory(MCGameEntry *g,
     };
 
     void (^syncThenLaunch)(void) = ^{
-        if (!MCCloudIsConfigured()) {
-            launchNow();
-            return;
+        void (^afterSteamCloud)(void) = ^{
+            if (!MCCloudIsConfigured()) {
+                launchNow();
+                return;
+            }
+            MCCloudSyncGame(g.dirPath, g.manifest, YES, ^(BOOL ok, MCCloudSyncStats stats, NSString *summary) {
+                (void)ok; (void)stats;
+                NSLog(@"MC pre-launch cloud pull: %@", summary);
+                launchNow();
+            });
+        };
+        if ([[MCSteamCloudManager shared] steamAppIdFromManifest:g.manifest].length > 0) {
+            [[MCSteamCloudManager shared] preLaunchSyncForGameDir:g.dirPath
+                                                         manifest:g.manifest
+                                                           hostVC:self
+                                                       completion:^(__unused BOOL ok, __unused NSString *status, NSString *summary) {
+                NSLog(@"MC pre-launch Steam Cloud: %@", summary);
+                afterSteamCloud();
+            }];
+        } else {
+            afterSteamCloud();
         }
-        MCCloudSyncGame(g.dirPath, g.manifest, YES, ^(BOOL ok, MCCloudSyncStats stats, NSString *summary) {
-            (void)ok; (void)stats;
-            NSLog(@"MC pre-launch cloud pull: %@", summary);
-            launchNow();
-        });
     };
 
     if ([[g.manifest[@"execution_mode"] description] isEqualToString:@"bb_native"]) {
