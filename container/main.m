@@ -50,6 +50,7 @@
 #import "ui_components.h"
 #import "mc_i18n.h"
 #import "keychain_vault.h"
+#import "usermode_auditor.h"
 #import "ondevice_packager.h"
 #import "preflight_guard.h"
 #import "p2p_jit.h"
@@ -465,7 +466,11 @@ static MCGuestMainFn MCLoadAndResolveGuest(NSString *gameDir, NSDictionary *mani
     }
     NSDictionary *redirects = [manifest[@"redirects"] isKindOfClass:NSDictionary.class] ? manifest[@"redirects"] : @{};
     NSString *parentRedirect = [manifest[@"app_parent_redirect"] isKindOfClass:NSString.class] ? manifest[@"app_parent_redirect"] : nil;
-    BOOL blockNet = manifest[@"block_network"] ? [manifest[@"block_network"] boolValue] : YES;
+    BOOL isDenuvoCompat = [[manifest[@"drm_profile"] description] isEqualToString:@"denuvo_x64"];
+    const char *dcModeEnv = getenv("MACHBOX_DENUVO_COMPAT");
+    if (dcModeEnv && strcmp(dcModeEnv, "1") == 0) isDenuvoCompat = YES;
+    if (dcModeEnv && strcmp(dcModeEnv, "0") == 0) isDenuvoCompat = NO;
+    BOOL blockNet = isDenuvoCompat ? NO : (manifest[@"block_network"] ? [manifest[@"block_network"] boolValue] : YES);
 
     ShimLibSystemConfigureGame(macRoot.fileSystemRepresentation, exeName.UTF8String,
                                redirects, parentRedirect ? parentRedirect.UTF8String : NULL);
@@ -1596,6 +1601,8 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     titleLbl.font = [UIFont systemFontOfSize:32 weight:UIFontWeightBold];
     titleLbl.textColor = UIColor.whiteColor;
     titleLbl.numberOfLines = 1;
+    titleLbl.adjustsFontSizeToFitWidth = YES;
+    titleLbl.minimumScaleFactor = 0.68;
     titleLbl.lineBreakMode = NSLineBreakByTruncatingTail;
     titleLbl.layer.shadowColor = UIColor.blackColor.CGColor;
     titleLbl.layer.shadowOpacity = 0.72;
@@ -1853,7 +1860,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     self.heroTitleLabel.font = [UIFont systemFontOfSize:(phoneLandscape ? 24.0 : (compactH ? 28.0 : 36.0)) weight:UIFontWeightBold];
     self.heroInfoStack.spacing = phoneLandscape ? 6.0 : 10.0;
     self.heroLeftWrap.spacing = phoneLandscape ? 12.0 : 16.0;
-    self.heroEnhancerChip.hidden = (safeSz.width < 740.0);
+    self.heroEnhancerChip.hidden = (safeSz.width < 880.0);
 
     CGFloat btnH = phoneLandscape ? 34.0 : 40.0;
     for (NSLayoutConstraint *hc in self.heroBtnHeightConstraints) {
@@ -2024,6 +2031,16 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
         NSString *action = @(liveE2EEnv);
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [self runLiveE2EAction:action];
+        });
+    }
+
+    static BOOL umAuditRan;
+    const char *umAuditEnv = getenv("MC_USERMODE_AUDIT_SCENARIO");
+    if (!umAuditRan && umAuditEnv && umAuditEnv[0]) {
+        umAuditRan = YES;
+        NSString *scenario = @(umAuditEnv);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [MCUserModeAuditor runScenario:scenario onLauncher:self];
         });
     }
 
@@ -2498,8 +2515,8 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     self.engHudValue.text = [NSString stringWithFormat:@"%@ · %@", kHapShort[hm], ns2];
 
     NSString *bbChipText = wgReady
-        ? [NSString stringWithFormat:@"MetalFX · %@ · 🟢 JIT", prof.metalfx_fi ? @"60 FI" : @"Native"]
-        : [NSString stringWithFormat:@"MetalFX · %@", prof.cpu_mode == BBProfileCpuModePureStatic ? @"Static" : @"AutoJIT"];
+        ? [NSString stringWithFormat:@"%@ · JIT", prof.metalfx_fi ? @"60 FI" : @"Native"]
+        : (prof.cpu_mode == BBProfileCpuModePureStatic ? @"Static AOT" : @"AutoJIT");
     [self.heroEnhancerChip updateWithDotColor:nil symbolName:@"sparkles" text:bbChipText textColor:[UIColor colorWithWhite:0.88 alpha:1.0]];
 }
 
@@ -2560,7 +2577,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     NSString *statusText = g.needsResign
         ? [NSString stringWithFormat:MCLoc(@"需签名 (%@)", @"Needs Sign (%@)"), g.signedTeam.length ? g.signedTeam : MCLoc(@"未签", @"Unsigned")]
         : (isBBNative
-           ? MCLoc(@"PS4 原生就绪 (Bloodborne)", @"PS4 Native Ready (Bloodborne)")
+           ? MCLoc(@"PS4 原生就绪", @"PS4 Native Ready")
            : (isX86Madeira
               ? MCLoc(@"x86 动态模式 (L4 · 需 JIT)", @"x86 Dynamic (L4 · JIT)")
               : MCLoc(@"ARM64 原生就绪", @"ARM64 Native Ready")));
@@ -2889,7 +2906,7 @@ static dispatch_queue_t mc_library_scan_queue(void) {
         NSString *badge = g.needsResign
             ? MCLoc(@"待签", @"Sign")
             : (isBBCell
-               ? (bbCompat == BB_EBOOT_OK_109 ? @"PS4 · Native" : MCLoc(@"需 1.09 eboot", @"Need 1.09 eboot"))
+               ? (bbCompat == BB_EBOOT_OK_109 ? @"PS4" : MCLoc(@"需 1.09", @"Need 1.09"))
                : (isX86Cell
                   ? @"x86 · JIT"
                   : (g.artwork.versionString.length ? [NSString stringWithFormat:@"v%@", g.artwork.versionString] : @"ARM64")));
@@ -8079,13 +8096,20 @@ int main(int argc, char *argv[]) {
                 snprintf(exeAbs, sizeof(exeAbs), "%s/%s", home, gBootTicket.entry_path);
             }
             const uint64_t need = madeira_pe_required_window_bytes(exeAbs);
-            if (need > MADEIRA_VA_MIN_WINDOW_BYTES) {
+            uint32_t recMb = (uint32_t)(need >> 20);
+            const char *dcEnv = getenv("MACHBOX_DENUVO_COMPAT");
+            if (dcEnv && strcmp(dcEnv, "1") == 0 && recMb < 512u) {
+                uint64_t avail = os_proc_available_memory();
+                uint32_t dm = madeira_denuvo_recommended_window_mb(recMb > 0 ? recMb : 384u, avail);
+                if (dm > recMb) recMb = dm;
+            }
+            if (recMb > (uint32_t)(MADEIRA_VA_MIN_WINDOW_BYTES >> 20)) {
                 char mb[32];
-                snprintf(mb, sizeof(mb), "%llu", (unsigned long long)(need >> 20));
+                snprintf(mb, sizeof(mb), "%u", recMb);
                 setenv("MADEIRA_EXE_WINDOW_MB", mb, 1);
                 machbox_diag_log(MB_DIAG_INFO, "BOOT",
-                                 "fixed-base PE window requested=%lluMB exe=%s",
-                                 (unsigned long long)(need >> 20), gBootTicket.entry_path);
+                                 "fixed-base PE window requested=%uMB exe=%s",
+                                 recMb, gBootTicket.entry_path);
             }
         }
         char madeiraPath[2048];

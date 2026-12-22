@@ -789,7 +789,9 @@ void MCAttachKeyboardDismissAccessory(UITextField *textField) {
         titleLbl.translatesAutoresizingMaskIntoConstraints = NO;
         titleLbl.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightBold];
         titleLbl.textColor = UIColor.whiteColor;
-        titleLbl.numberOfLines = 1;
+        titleLbl.numberOfLines = 2;
+        titleLbl.adjustsFontSizeToFitWidth = YES;
+        titleLbl.minimumScaleFactor = 0.72;
         titleLbl.lineBreakMode = NSLineBreakByTruncatingTail;
         titleLbl.layer.shadowColor = UIColor.blackColor.CGColor;
         titleLbl.layer.shadowOpacity = 0.85;

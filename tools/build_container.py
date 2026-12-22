@@ -598,6 +598,7 @@ def main():
         os.path.join(CONTAINER_DIR, "bb_haptics.m"),
         os.path.join(CONTAINER_DIR, "builtin_soft_kbd.m"),
         os.path.join(CONTAINER_DIR, "runtime_doctor.m"),
+        os.path.join(CONTAINER_DIR, "usermode_auditor.m"),
         os.path.join(CONTAINER_DIR, "touch_mouse_controller.m"),
         os.path.join(CONTAINER_DIR, "moonlight_absolute_touch_handler.m"),
         os.path.join(CONTAINER_DIR, "moonlight_relative_touch_handler.m"),
