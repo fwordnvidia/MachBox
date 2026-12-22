@@ -2,6 +2,7 @@
 #import "steam_online_host.h"
 #import "steam_cloud_manager.h"
 #import "mc_i18n.h"
+#include "include/machbox_core.h"
 #include <signal.h>
 #include <stdatomic.h>
 #include <stdlib.h>
@@ -122,12 +123,46 @@ void MCSteamOnlineHostTerminateSync(void) {
     return (pid_t)atomic_load(&gTrackedDockPid);
 }
 
+- (BOOL)hasOnlineDockPayloadForPrefix:(NSString *)prefixDir
+                        missingReason:(NSString * _Nullable * _Nullable)outReason {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *appSup = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/MacContainer"];
+    NSArray<NSString *> *dockCandidates = @[
+        [NSBundle.mainBundle.bundlePath stringByAppendingPathComponent:@"madeira-dock"],
+        [appSup stringByAppendingPathComponent:@"madeira-dock"],
+        prefixDir.length ? [prefixDir stringByAppendingPathComponent:@"drive_c/Program Files (x86)/Steam/madeira-dock.exe"] : @"",
+    ];
+    BOOL foundDock = NO;
+    for (NSString *c in dockCandidates) {
+        if (c.length && [fm fileExistsAtPath:c]) {
+            foundDock = YES;
+            break;
+        }
+    }
+    BOOL foundOfficialClient = NO;
+    if (prefixDir.length) {
+        NSString *officialDll = [prefixDir stringByAppendingPathComponent:@"drive_c/Program Files (x86)/Steam/steamclient64_official.dll"];
+        if ([fm fileExistsAtPath:officialDll]) {
+            NSDictionary *attrs = [fm attributesOfItemAtPath:officialDll error:nil];
+            if ([attrs fileSize] > (2ULL * 1024ULL * 1024ULL)) {
+                foundOfficialClient = YES;
+            }
+        }
+    }
+    if (foundDock && foundOfficialClient) return YES;
+    if (outReason) {
+        *outReason = MCLoc(@"未检测到原版 Steam 客户端联机载荷（madeira-dock / steamclient64_official.dll），已保持轻量离线桥接防崩溃；放入载荷后方可启用 P2P 联机。",
+                           @"Official Steam Online Host payload (madeira-dock / steamclient64_official.dll) not found; staying on OfflineBridge to prevent launch crashes.");
+    }
+    return NO;
+}
+
 - (BOOL)prepareRuntimeForGameId:(NSString *)gameId
                           appId:(NSString * _Nullable)appId
                       prefixDir:(NSString *)prefixDir
                            mode:(MCSteamRuntimeMode)mode
                           error:(NSError * _Nullable * _Nullable)error {
-    (void)gameId; (void)error;
+    (void)gameId;
     if (mode == MCSteamRuntimeModeOfflineBridge) {
         // Default lightweight path: zero extra daemons, offline steam_bridge active.
         unsetenv("MACHBOX_STEAM_BRIDGE_DISABLE");
@@ -136,7 +171,22 @@ void MCSteamOnlineHostTerminateSync(void) {
         return YES;
     }
 
-    // Opt-in OnlineMadeiraDock: disable offline bridge, block steamwebhelper.exe & Overlay.
+    NSString *missingReason = nil;
+    if (![self hasOnlineDockPayloadForPrefix:prefixDir missingReason:&missingReason]) {
+        // Safety rail: NEVER disable the offline bridge when real Online Host payload is missing.
+        unsetenv("MACHBOX_STEAM_BRIDGE_DISABLE");
+        unsetenv("MADEIRA_DOCK_HEADLESS");
+        fprintf(stderr, "[MCSteamOnlineHost] OnlineMadeiraDock payload missing; falling back to OfflineBridge safely\n");
+        fflush(stderr);
+        if (error) {
+            *error = [NSError errorWithDomain:@"MCSteamOnlineHost"
+                                         code:404
+                                     userInfo:@{NSLocalizedDescriptionKey: missingReason ?: @"Online Host payload missing"}];
+        }
+        return NO;
+    }
+
+    // Opt-in OnlineMadeiraDock (only when authentic payload exists): disable offline bridge, block steamwebhelper.exe & Overlay.
     setenv("MACHBOX_STEAM_BRIDGE_DISABLE", "1", 1);
     setenv("MADEIRA_DOCK_HEADLESS", "1", 1);
     if (appId.length) {
@@ -165,15 +215,40 @@ void MCSteamOnlineHostTerminateSync(void) {
 
 - (void)refreshFriendsWithCompletion:(void (^)(NSArray<NSDictionary *> *friends))completion {
     NSString *sess = [[MCSteamCloudManager shared] activeSteamSessionJSON];
-    if (!sess.length && self.friendsCache.count == 0) {
-        // Empty offline state — real list populates once signed in & Dock connected.
+    if (!sess.length) {
         self.friendsCache = [NSMutableArray array];
+        fprintf(stderr, "[MCSteamFriends] skipped (not signed in)\n");
+        fflush(stderr);
+        if (completion) {
+            dispatch_async(dispatch_get_main_queue(), ^{
+                completion(@[]);
+            });
+        }
+        return;
     }
-    if (completion) {
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        char *raw = machbox_steam_friends_list_json(sess.UTF8String, 6000);
+        NSDictionary *res = @{@"ok": @NO, @"cm_responded": @NO, @"friends_count": @0, @"friends": @[]};
+        if (raw) {
+            NSData *data = [NSData dataWithBytes:raw length:strlen(raw)];
+            machbox_free_string(raw);
+            id obj = [NSJSONSerialization JSONObjectWithData:data options:0 error:nil];
+            if ([obj isKindOfClass:NSDictionary.class]) res = obj;
+        }
+        BOOL ok = [res[@"ok"] boolValue];
+        BOOL responded = [res[@"cm_responded"] boolValue];
+        NSArray *list = [res[@"friends"] isKindOfClass:NSArray.class] ? res[@"friends"] : @[];
+        fprintf(stderr, "[MCSteamFriends] ok=%d cm_responded=%d friends_count=%lu err=%s\n",
+                ok ? 1 : 0,
+                responded ? 1 : 0,
+                (unsigned long)list.count,
+                [res[@"error"] isKindOfClass:NSString.class] ? [(NSString *)res[@"error"] UTF8String] : "");
+        fflush(stderr);
         dispatch_async(dispatch_get_main_queue(), ^{
-            completion([self.friendsCache copy]);
+            self.friendsCache = [list mutableCopy];
+            if (completion) completion([self.friendsCache copy]);
         });
-    }
+    });
 }
 
 - (void)flushIpcQueueIfActive {

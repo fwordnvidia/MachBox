@@ -238,6 +238,19 @@ char *machbox_steam_cloud_fetch_list_json(uint32_t app_id,
                                           uint64_t timeout_ms);
 
 /**
+ * Executes real byte-level Steam Cloud PULL / PUSH with PICS ufs caching, SaveVault snapshot,
+ * SHA-1 verification, and remotecache.vdf persistence.
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_steam_cloud_sync_execute_json(const char *request_json);
+
+/**
+ * Fetches real Steam friends list & persona presence via authenticated CM WebSocket.
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_steam_friends_list_json(const char *session_json, uint64_t timeout_ms);
+
+/**
  * Manages local Steam Workshop manifest & `appworkshop_<appid>.acf` state and ARM symlink.
  * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
  */

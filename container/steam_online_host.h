@@ -33,6 +33,10 @@ FOUNDATION_EXPORT void MCSteamOnlineHostTerminateSync(void);
 /// Applies Wine IFEO + env vars blocking `steamwebhelper.exe` and Steam Overlay injection.
 - (BOOL)applySteamWebHelperBlockerToPrefix:(NSString *)prefixDir;
 
+/// Checks whether authentic `madeira-dock` + official Windows `steamclient64.dll` payload exist.
+- (BOOL)hasOnlineDockPayloadForPrefix:(NSString *)prefixDir
+                        missingReason:(NSString * _Nullable * _Nullable)outReason;
+
 /// Prepares runtime mode for an x86 launch. In default `OfflineBridge` mode, guarantees 0 daemon spawns.
 - (BOOL)prepareRuntimeForGameId:(NSString *)gameId
                           appId:(NSString * _Nullable)appId

@@ -25,9 +25,12 @@ FOUNDATION_EXPORT NSString *const MCSteamCloudDidSyncNotification;
 
 - (NSString *)remoteStorageDirForGameDir:(NSString *)gameDir
                                 manifest:(NSDictionary *)manifest;
+- (NSString *)winePrefixDirForGameDir:(NSString *)gameDir
+                             manifest:(NSDictionary *)manifest;
 
 - (NSString * _Nullable)steamAppIdFromManifest:(NSDictionary *)manifest;
 - (NSString * _Nullable)activeSteamSessionJSON;
+- (uint64_t)activeSteamId64;
 
 /// Reads `MC_STEAM_CLOUD_CONFLICT_POLICY=prefer_cloud|prefer_local|skip`.
 - (MCSteamCloudResolution)envConflictPolicy;
@@ -38,6 +41,12 @@ FOUNDATION_EXPORT NSString *const MCSteamCloudDidSyncNotification;
                                    cloudFiles:(NSArray<NSDictionary *> *)cloudFiles
                          lastSyncedManifestSha:(NSString * _Nullable)lastSha
                                        policy:(MCSteamCloudResolution)policy;
+
+/// Executes real byte-level Steam Cloud sync (`auto` | `pull` | `push`) via Rust CM/HTTPS.
+- (NSDictionary *)executeSyncForGameDir:(NSString *)gameDir
+                               manifest:(NSDictionary *)manifest
+                              direction:(NSString *)direction
+                                 policy:(MCSteamCloudResolution)policy;
 
 /// Creates mandatory `pre_steam_cloud_pull` SaveVault SHA-256 snapshot before overwriting local saves.
 - (BOOL)createPrePullSnapshotForGameId:(NSString *)gameId

@@ -608,19 +608,20 @@ void MCAttachKeyboardDismissAccessory(UITextField *textField) {
         lbl.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
         lbl.textColor = [UIColor colorWithWhite:0.93 alpha:1.0];
         lbl.lineBreakMode = NSLineBreakByTruncatingMiddle;
+        [lbl setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
         _label = lbl;
 
         UIStackView *st = [[UIStackView alloc] initWithArrangedSubviews:@[dot, iv, lbl]];
         st.axis = UILayoutConstraintAxisHorizontal;
         st.alignment = UIStackViewAlignmentCenter;
-        st.spacing = 6;
+        st.spacing = 5;
         st.translatesAutoresizingMaskIntoConstraints = NO;
         [self addSubview:st];
         [NSLayoutConstraint activateConstraints:@[
             [st.topAnchor constraintEqualToAnchor:self.topAnchor constant:5.0],
             [self.bottomAnchor constraintEqualToAnchor:st.bottomAnchor constant:5.0],
-            [st.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:11],
-            [self.trailingAnchor constraintEqualToAnchor:st.trailingAnchor constant:11],
+            [st.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:9],
+            [self.trailingAnchor constraintEqualToAnchor:st.trailingAnchor constant:9],
         ]];
         [self updateWithDotColor:dotColor symbolName:symbol text:text textColor:nil];
     }

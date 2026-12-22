@@ -1041,17 +1041,39 @@ pub unsafe extern "C" fn machbox_steam_cloud_plan_json(request_json: *const c_ch
         }
         let raw = read_required_str(request_json, "request_json").map_err(|e| e.1)?;
         let req: Req = serde_json::from_str(&raw).map_err(|e| format!("bad cloud plan request: {e}"))?;
+        let game_dir_path = PathBuf::from(&req.game_dir);
+        let ufs = if !req.ufs.savefiles.is_empty() || !req.ufs.rootoverrides.is_empty() {
+            req.ufs
+        } else {
+            steam::cloud::load_cached_ufs(&game_dir_path, req.app_id).unwrap_or_default()
+        };
+        let persisted_state = steam::cloud::load_cloud_sync_state(&game_dir_path, req.app_id);
+        let last_sha = req
+            .last_synced_manifest_sha
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| {
+                if persisted_state.last_synced_manifest_sha.is_empty() {
+                    None
+                } else {
+                    Some(persisted_state.last_synced_manifest_sha)
+                }
+            });
+        let baseline_shas = if !req.baseline_shas.is_empty() {
+            req.baseline_shas
+        } else {
+            persisted_state.baseline_shas
+        };
         let ctx = steam::cloud::UfsPathContext {
             app_id: req.app_id,
             steam_id: req.steam_id,
             mode: steam::cloud::BootArchMode::from_mode_str(&req.mode),
-            game_dir: PathBuf::from(&req.game_dir),
+            game_dir: game_dir_path,
             wine_prefix_dir: req.wine_prefix_dir.filter(|s| !s.is_empty()).map(PathBuf::from),
             sandbox_docs_dir: req.sandbox_docs_dir.filter(|s| !s.is_empty()).map(PathBuf::from),
             sandbox_app_support_dir: req.sandbox_app_support_dir.filter(|s| !s.is_empty()).map(PathBuf::from),
-            overrides: req.ufs.rootoverrides.clone(),
+            overrides: ufs.rootoverrides.clone(),
         };
-        let local_files = steam::cloud::enumerate_ufs_local_saves(&ctx, &req.ufs);
+        let local_files = steam::cloud::enumerate_ufs_local_saves(&ctx, &ufs);
         let policy = match req.policy {
             Some(ref s) if !s.trim().is_empty() => steam::cloud::CloudConflictPolicy::from_str_opt(Some(s)),
             _ => steam::cloud::CloudConflictPolicy::from_env(),
@@ -1059,14 +1081,16 @@ pub unsafe extern "C" fn machbox_steam_cloud_plan_json(request_json: *const c_ch
         let plan = steam::cloud::plan_cloud_sync(
             &local_files,
             &req.cloud_files,
-            req.last_synced_manifest_sha.as_deref(),
-            &req.baseline_shas,
+            last_sha.as_deref(),
+            &baseline_shas,
             policy,
         );
         Ok(serde_json::json!({
             "ok": true,
             "remote_storage_dir": ctx.remote_storage_dir(),
             "local_file_count": local_files.len(),
+            "ufs_rule_count": ufs.savefiles.len(),
+            "last_synced_manifest_sha": last_sha,
             "plan": plan,
         }))
     })
@@ -1116,6 +1140,155 @@ pub unsafe extern "C" fn machbox_steam_cloud_fetch_list_json(
                 "status": "skipped_offline",
                 "error": e.to_string(),
                 "files": [],
+            })),
+        }
+    })
+}
+
+/// Executes real byte-level Steam Cloud `PULL` / `PUSH` with PICS `ufs` rule resolution & caching,
+/// mandatory `pre_steam_cloud_pull` SaveVault snapshot, SHA-1 integrity verification, and
+/// `remotecache.vdf` + `.machbox_cloud_state_<appid>.json` persistence.
+/// Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn machbox_steam_cloud_sync_execute_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    ffi_guard_json(|| {
+        #[derive(Deserialize)]
+        struct Req {
+            app_id: u32,
+            session_json: String,
+            #[serde(default)]
+            mode: String,
+            game_id: String,
+            game_dir: String,
+            vault_root: String,
+            #[serde(default)]
+            source_device: Option<String>,
+            #[serde(default)]
+            wine_prefix_dir: Option<String>,
+            #[serde(default)]
+            sandbox_docs_dir: Option<String>,
+            #[serde(default)]
+            sandbox_app_support_dir: Option<String>,
+            #[serde(default)]
+            direction: Option<String>,
+            #[serde(default)]
+            policy: Option<String>,
+            #[serde(default)]
+            ufs: Option<steam::manifest::PicsUfsInfo>,
+        }
+        let raw = read_required_str(request_json, "request_json").map_err(|e| e.1)?;
+        let req: Req =
+            serde_json::from_str(&raw).map_err(|e| format!("bad cloud sync execute req: {e}"))?;
+        let session: SteamSession =
+            serde_json::from_str(&req.session_json).map_err(|e| format!("bad session_json: {e}"))?;
+        let steam_id = auth::resolve_session_steam_id(&session);
+        if steam_id == 0 {
+            return Err("SteamSession missing valid 64-bit steam_id".to_string());
+        }
+        let ctx = steam::cloud::UfsPathContext {
+            app_id: req.app_id,
+            steam_id,
+            mode: steam::cloud::BootArchMode::from_mode_str(&req.mode),
+            game_dir: PathBuf::from(&req.game_dir),
+            wine_prefix_dir: req.wine_prefix_dir.filter(|s| !s.is_empty()).map(PathBuf::from),
+            sandbox_docs_dir: req.sandbox_docs_dir.filter(|s| !s.is_empty()).map(PathBuf::from),
+            sandbox_app_support_dir: req
+                .sandbox_app_support_dir
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
+            overrides: req
+                .ufs
+                .as_ref()
+                .map(|u| u.rootoverrides.clone())
+                .unwrap_or_default(),
+        };
+        let policy = match req.policy {
+            Some(ref s) if !s.trim().is_empty() => {
+                steam::cloud::CloudConflictPolicy::from_str_opt(Some(s))
+            }
+            _ => steam::cloud::CloudConflictPolicy::from_env(),
+        };
+        let direction = req.direction.unwrap_or_else(|| "auto".to_string());
+        let source_dev = req.source_device.unwrap_or_else(|| "ios-iphone".to_string());
+        let vault_root = PathBuf::from(&req.vault_root);
+        let rt = steam::shared_runtime().map_err(|e| e.to_string())?;
+        let report = rt.block_on(async move {
+            let backend = match acquire_shared_cm_backend(session) {
+                Ok(b) => b,
+                Err(e) => {
+                    return steam::cloud::CloudExecutionReport {
+                        ok: false,
+                        status: "error".to_string(),
+                        direction,
+                        app_id: ctx.app_id,
+                        steam_id,
+                        error: Some(format!("CM backend init failed: {e}")),
+                        ..Default::default()
+                    };
+                }
+            };
+            let client = match steam::build_steam_http_client(60, false, steam::has_env_proxy()) {
+                Ok(c) => c,
+                Err(e) => {
+                    return steam::cloud::CloudExecutionReport {
+                        ok: false,
+                        status: "error".to_string(),
+                        direction,
+                        app_id: ctx.app_id,
+                        steam_id,
+                        error: Some(format!("HTTP client init failed: {e}")),
+                        ..Default::default()
+                    };
+                }
+            };
+            steam::cloud::execute_cloud_sync_with_cm(
+                &ctx,
+                req.ufs,
+                &vault_root,
+                &req.game_id,
+                &source_dev,
+                &direction,
+                policy,
+                &backend,
+                &client,
+            )
+            .await
+        });
+        serde_json::to_value(report).map_err(|e| format!("serialize report: {e}"))
+    })
+}
+
+/// Fetches real Steam friends list & persona presence via authenticated CM WebSocket.
+/// Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn machbox_steam_friends_list_json(
+    session_json: *const c_char,
+    timeout_ms: u64,
+) -> *mut c_char {
+    ffi_guard_json(|| {
+        let sess_raw = read_required_str(session_json, "session_json").map_err(|e| e.1)?;
+        let session: SteamSession =
+            serde_json::from_str(&sess_raw).map_err(|e| format!("bad session_json: {e}"))?;
+        let rt = steam::shared_runtime().map_err(|e| e.to_string())?;
+        let res = rt.block_on(async move {
+            let backend = acquire_shared_cm_backend(session)?;
+            backend.fetch_friends_list(timeout_ms).await
+        });
+        match res {
+            Ok((cm_responded, friends)) => Ok(serde_json::json!({
+                "ok": true,
+                "cm_responded": cm_responded,
+                "friends_count": friends.len(),
+                "friends": friends,
+            })),
+            Err(e) => Ok(serde_json::json!({
+                "ok": false,
+                "cm_responded": false,
+                "friends_count": 0,
+                "friends": [],
+                "error": e.to_string(),
             })),
         }
     })

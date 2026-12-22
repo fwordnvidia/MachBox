@@ -4459,6 +4459,12 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
         self.panelScrollView.contentOffset = CGPointZero;
     }
     [self highlightFocusRow];
+    if (clamped == 3 && !self.steamFriendsListStack.hidden) {
+        __weak typeof(self) weakSelf = self;
+        [[MCSteamOnlineHostManager shared] refreshFriendsWithCompletion:^(__unused NSArray<NSDictionary *> *friends) {
+            [weakSelf reloadSteamFriendsListRows];
+        }];
+    }
 }
 
 - (void)onHudTabChanged:(UISegmentedControl *)seg {
@@ -5872,12 +5878,17 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
             [self showToast:msg];
         });
         if (self.workingDir.length > 0) {
-            NSDictionary *man = @{@"id": self.gameId ?: @"steam_game", @"execution_mode": self.modeStr ?: @""};
+            NSMutableDictionary *man = [@{@"id": self.gameId ?: @"steam_game", @"execution_mode": self.modeStr ?: @""} mutableCopy];
+            NSData *md = [NSData dataWithContentsOfFile:[self.workingDir stringByAppendingPathComponent:@"game_manifest.json"]];
+            if (md) {
+                id obj = [NSJSONSerialization JSONObjectWithData:md options:0 error:nil];
+                if ([obj isKindOfClass:NSDictionary.class]) [man addEntriesFromDictionary:obj];
+            }
             [[MCSteamCloudManager shared] pushSyncForGameDir:self.workingDir
                                                     manifest:man
                                                       reason:@"hud_quick_sync"
                                                   completion:^(__unused BOOL ok, NSString *cloudMsg) {
-                if (cloudMsg.length) [self showToast:cloudMsg duration:2.2];
+                if (cloudMsg.length) [self showToast:cloudMsg duration:2.5];
             }];
         }
     });
@@ -6010,7 +6021,18 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
         : nil;
     hudWin.modalPresented = YES;
     MCSteamWorkshopViewController *ws = [MCSteamWorkshopViewController new];
-    ws.appId = (uint32_t)strtoul((self.gameId ?: @"0").UTF8String, NULL, 10);
+    uint32_t wsAppId = (uint32_t)strtoul((self.gameId ?: @"0").UTF8String, NULL, 10);
+    if (self.workingDir.length > 0) {
+        NSData *md = [NSData dataWithContentsOfFile:[self.workingDir stringByAppendingPathComponent:@"game_manifest.json"]];
+        if (md) {
+            id obj = [NSJSONSerialization JSONObjectWithData:md options:0 error:nil];
+            if ([obj isKindOfClass:NSDictionary.class]) {
+                NSString *sid = [[MCSteamCloudManager shared] steamAppIdFromManifest:obj];
+                if (sid.length) wsAppId = (uint32_t)strtoul(sid.UTF8String, NULL, 10);
+            }
+        }
+    }
+    ws.appId = wsAppId;
     ws.gameTitle = self.gameTitle ?: @"Steam Game";
     ws.gameDir = self.workingDir ?: NSTemporaryDirectory();
     ws.modalPresentationStyle = UIModalPresentationFormSheet;

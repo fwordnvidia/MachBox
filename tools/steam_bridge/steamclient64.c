@@ -134,6 +134,11 @@ static void steam_init_once(void) {
         }
     }
     if (!g_appid) g_appid = 0;
+    n = GetEnvironmentVariableA("MACHBOX_STEAM_ID", buf, sizeof(buf));
+    if (n && buf[0]) {
+        uint64_t sid = (uint64_t)_strtoui64(buf, NULL, 10);
+        if (sid != 0) g_steamid = sid;
+    }
     n = GetEnvironmentVariableA("MACHBOX_STEAM_LANG", buf, sizeof(buf));
     if (n && n < sizeof(g_language)) copy_out(g_language, sizeof(g_language), buf);
     n = GetEnvironmentVariableA("MACHBOX_STEAM_NAME", buf, sizeof(buf));

@@ -1372,6 +1372,128 @@ static BOOL MCX86IsSrgbFormat(MTLPixelFormat f) {
            f == MTLPixelFormatBGR10_XR_sRGB;
 }
 
+static void MCX86MaybeCaptureFrameAndReplayTaps(id<MTLCommandBuffer> cmd, id<MTLTexture> src) {
+    static int s_init = 0;
+    static BOOL s_active = NO;
+    static double s_first_ts = 0.0;
+    static NSMutableArray<NSDictionary *> *s_captures = nil;
+    static NSMutableArray<NSDictionary *> *s_taps = nil;
+    if (!s_init) {
+        s_init = 1;
+        const char *capPath = getenv("MC_MADEIRA_CAPTURE_PATH");
+        const char *capSched = getenv("MC_MADEIRA_CAPTURE_SCHEDULE");
+        const char *tapSeq = getenv("MC_MADEIRA_TAP_SEQ");
+        if (capSched && capSched[0]) {
+            s_captures = [NSMutableArray array];
+            for (NSString *part in [@(capSched) componentsSeparatedByString:@","]) {
+                NSRange col = [part rangeOfString:@":"];
+                if (col.location == NSNotFound) continue;
+                double sec = [[part substringToIndex:col.location] doubleValue];
+                NSString *p = [part substringFromIndex:col.location + 1];
+                if (p.length) [s_captures addObject:[@{@"sec": @(sec), @"path": p, @"done": @NO} mutableCopy]];
+            }
+        } else if (capPath && capPath[0]) {
+            const char *delayEnv = getenv("MC_MADEIRA_CAPTURE_DELAY_SEC");
+            double sec = (delayEnv && delayEnv[0]) ? atof(delayEnv) : 15.0;
+            s_captures = [NSMutableArray arrayWithObject:[@{@"sec": @(sec), @"path": @(capPath), @"done": @NO} mutableCopy]];
+        }
+        if (tapSeq && tapSeq[0]) {
+            s_taps = [NSMutableArray array];
+            for (NSString *part in [@(tapSeq) componentsSeparatedByString:@","]) {
+                NSArray<NSString *> *toks = [part componentsSeparatedByString:@":"];
+                if (toks.count == 3) {
+                    [s_taps addObject:[@{
+                        @"sec": @([toks[0] doubleValue]),
+                        @"rx": @([toks[1] doubleValue]),
+                        @"ry": @([toks[2] doubleValue]),
+                        @"done": @NO,
+                    } mutableCopy]];
+                }
+            }
+        }
+        s_active = (s_captures.count > 0 || s_taps.count > 0);
+    }
+    if (!s_active || !cmd || !src) return;
+    double now = CACurrentMediaTime();
+    if (s_first_ts == 0.0) {
+        s_first_ts = now;
+        fprintf(stderr, "[MC_MADEIRA_CAPTURE] armed first_frame=%lux%lu fmt=%lu\n",
+                (unsigned long)src.width, (unsigned long)src.height, (unsigned long)src.pixelFormat);
+        fflush(stderr);
+    }
+    double elapsed = now - s_first_ts;
+
+    for (NSMutableDictionary *t in s_taps) {
+        if (![t[@"done"] boolValue] && elapsed >= [t[@"sec"] doubleValue]) {
+            t[@"done"] = @YES;
+            int32_t xn = (int32_t)lround([t[@"rx"] doubleValue] * 65535.0);
+            int32_t yn = (int32_t)lround([t[@"ry"] doubleValue] * 65535.0);
+            fprintf(stderr, "[MC_MADEIRA_TAP] t=%.1fs norm=(%d,%d)\n", elapsed, xn, yn);
+            fflush(stderr);
+            machbox_madeira_inject_mouse_event(MACHBOX_MOUSE_EV_MOVE_ABS, xn, yn, 0);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(80 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                machbox_madeira_inject_mouse_event(MACHBOX_MOUSE_EV_LEFT_DOWN, xn, yn, 0);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(120 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                    machbox_madeira_inject_mouse_event(MACHBOX_MOUSE_EV_LEFT_UP, xn, yn, 0);
+                });
+            });
+        }
+    }
+
+    for (NSMutableDictionary *c in s_captures) {
+        if ([c[@"done"] boolValue] || elapsed < [c[@"sec"] doubleValue]) continue;
+        c[@"done"] = @YES;
+        NSString *outPath = c[@"path"];
+        MTLPixelFormat fmt = src.pixelFormat;
+        BOOL isBgra = (fmt == MTLPixelFormatBGRA8Unorm || fmt == MTLPixelFormatBGRA8Unorm_sRGB);
+        BOOL isRgba = (fmt == MTLPixelFormatRGBA8Unorm || fmt == MTLPixelFormatRGBA8Unorm_sRGB);
+        if (!isBgra && !isRgba) {
+            fprintf(stderr, "[MC_MADEIRA_CAPTURE] unsupported fmt=%lu for %s\n", (unsigned long)fmt, outPath.UTF8String);
+            fflush(stderr);
+            continue;
+        }
+        NSUInteger w = src.width, h = src.height;
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
+        td.storageMode = MTLStorageModeShared;
+        td.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> cpuTex = [src.device newTextureWithDescriptor:td];
+        if (!cpuTex) continue;
+        id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+        [blit copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                  sourceSize:MTLSizeMake(w, h, 1) toTexture:cpuTex destinationSlice:0 destinationLevel:0
+           destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit endEncoding];
+        double capElapsed = elapsed;
+        [cmd addCompletedHandler:^(__unused id<MTLCommandBuffer> cb) {
+            NSUInteger bpr = w * 4;
+            NSMutableData *buf = [NSMutableData dataWithLength:bpr * h];
+            [cpuTex getBytes:buf.mutableBytes bytesPerRow:bpr fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+            CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+            CGBitmapInfo bi = isBgra
+                ? (kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst)
+                : (kCGBitmapByteOrder32Big | kCGImageAlphaNoneSkipLast);
+            CGDataProviderRef dp = CGDataProviderCreateWithData(NULL, buf.bytes, buf.length, NULL);
+            CGImageRef cg = CGImageCreate(w, h, 8, 32, bpr, cs, bi, dp, NULL, false, kCGRenderingIntentDefault);
+            if (cg) {
+                UIImage *ui = [UIImage imageWithCGImage:cg];
+                NSData *png = UIImagePNGRepresentation(ui);
+                if (png) {
+                    [NSFileManager.defaultManager createDirectoryAtPath:[outPath stringByDeletingLastPathComponent]
+                                            withIntermediateDirectories:YES attributes:nil error:nil];
+                    [png writeToFile:outPath atomically:YES];
+                    fprintf(stderr, "[MC_MADEIRA_CAPTURE] saved %s %lux%lu t=%.1fs bytes=%lu\n",
+                            outPath.UTF8String, (unsigned long)w, (unsigned long)h, capElapsed, (unsigned long)png.length);
+                    fflush(stderr);
+                }
+                CGImageRelease(cg);
+            }
+            CGDataProviderRelease(dp);
+            CGColorSpaceRelease(cs);
+        }];
+        break;
+    }
+}
+
 extern "C" int machbox_madeira_present_postprocess(
     void *cmdbuf, void *src_tex, void *drawable_obj, void *fence,
     double src_w, double src_h, double dst_w, double dst_h) {
@@ -1380,6 +1502,7 @@ extern "C" int machbox_madeira_present_postprocess(
     const int rcas = atomic_load_explicit(&g_mc_x86_rcas, memory_order_relaxed);
     const int want_hdr = atomic_load_explicit(&g_mc_x86_hdr, memory_order_relaxed);
     if (!cmdbuf || !src_tex || !drawable_obj) return 0;
+    MCX86MaybeCaptureFrameAndReplayTaps((__bridge id<MTLCommandBuffer>)cmdbuf, (__bridge id<MTLTexture>)src_tex);
     if (!up && rcas == 0 && !want_hdr) return 0;
 
     id<MTLCommandBuffer> cmd = (__bridge id<MTLCommandBuffer>)cmdbuf;
@@ -1901,24 +2024,41 @@ int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
                     @"C:\\users\\steamuser\\AppData\\Roaming\\MachBoxSteamSaves\\%@\\remote\\", resolvedAppId];
                 NSString *saveHost = [prefixDir stringByAppendingPathComponent:
                     [NSString stringWithFormat:@"drive_c/users/steamuser/AppData/Roaming/MachBoxSteamSaves/%@/remote", resolvedAppId]];
-                [fm createDirectoryAtPath:saveHost withIntermediateDirectories:YES attributes:nil error:nil];
-
                 NSString *remoteStoreHost = [[prefixDir stringByAppendingPathComponent:@"steam_remote_storage"]
                                              stringByAppendingPathComponent:resolvedAppId];
                 NSString *remoteStoreWin = [NSString stringWithFormat:@"Z:%@",
                                             [remoteStoreHost stringByReplacingOccurrencesOfString:@"/" withString:@"\\"]];
                 [fm createDirectoryAtPath:remoteStoreHost withIntermediateDirectories:YES attributes:nil error:nil];
 
+                // Unify legacy MachBoxSteamSaves/<appid>/remote with steam_remote_storage/<appid> via symlink.
+                NSDictionary *saveAttrs = [fm attributesOfItemAtPath:saveHost error:nil];
+                if (![saveAttrs.fileType isEqualToString:NSFileTypeSymbolicLink]) {
+                    if ([saveAttrs.fileType isEqualToString:NSFileTypeDirectory]) {
+                        NSArray<NSString *> *legacyItems = [fm contentsOfDirectoryAtPath:saveHost error:nil];
+                        for (NSString *item in legacyItems) {
+                            NSString *srcItem = [saveHost stringByAppendingPathComponent:item];
+                            NSString *dstItem = [remoteStoreHost stringByAppendingPathComponent:item];
+                            if (![fm fileExistsAtPath:dstItem]) {
+                                [fm moveItemAtPath:srcItem toPath:dstItem error:nil];
+                            }
+                        }
+                        [fm removeItemAtPath:saveHost error:nil];
+                    } else {
+                        [fm createDirectoryAtPath:[saveHost stringByDeletingLastPathComponent]
+                      withIntermediateDirectories:YES attributes:nil error:nil];
+                    }
+                    [fm createSymbolicLinkAtPath:saveHost withDestinationPath:remoteStoreHost error:nil];
+                }
+
                 // Mirror game's Workshop folder into Wine's Steam\steamapps\workshop for ISteamUGC direct-read.
                 NSString *gameWsDir = [[workDir stringByAppendingPathComponent:@"steamapps"]
                                        stringByAppendingPathComponent:@"workshop"];
+                [fm createDirectoryAtPath:gameWsDir withIntermediateDirectories:YES attributes:nil error:nil];
                 NSString *wineSteamApps = [steamHostDir stringByAppendingPathComponent:@"steamapps"];
                 [fm createDirectoryAtPath:wineSteamApps withIntermediateDirectories:YES attributes:nil error:nil];
                 NSString *wineWsLink = [wineSteamApps stringByAppendingPathComponent:@"workshop"];
-                if ([fm fileExistsAtPath:gameWsDir]) {
-                    [fm removeItemAtPath:wineWsLink error:nil];
-                    [fm createSymbolicLinkAtPath:wineWsLink withDestinationPath:gameWsDir error:nil];
-                }
+                [fm removeItemAtPath:wineWsLink error:nil];
+                [fm createSymbolicLinkAtPath:wineWsLink withDestinationPath:gameWsDir error:nil];
                 setenv("MACHBOX_STEAM_REMOTE_STORAGE_ROOT", remoteStoreWin.UTF8String, 1);
                 setenv("MACHBOX_WORKSHOP_ROOT", "C:\\Program Files (x86)\\Steam\\steamapps\\workshop", 1);
                 setenv("MACHBOX_WORKSHOP_CONTENT_DIR",

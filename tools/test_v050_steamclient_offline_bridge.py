@@ -95,7 +95,12 @@ class SteamClientOfflineBridgeTests(unittest.TestCase):
         body = out[start:end if end != -1 else len(out)]
         # MS x64: hidden return buffer arrives in RDX, is written, and returned in RAX.
         self.assertIn("%rdx, %rbx", body)
-        self.assertIn("movabsq\t$0x110000100000001, %rax", body)
+        # Loads g_steamid (populated from MACHBOX_STEAM_ID or default 0x110000100000001).
+        self.assertTrue(
+            "<g_steamid>" in body or "movabsq\t$0x110000100000001, %rax" in body,
+            f"unexpected GetSteamID body:\n{body}",
+        )
+        self.assertIn("MACHBOX_STEAM_ID", (SRC / "steamclient64.c").read_text())
         self.assertIn("movq\t%rax, (%rbx)", body)
         self.assertIn("movq\t%rbx, %rax", body)
         self.assertIn("retq", body)

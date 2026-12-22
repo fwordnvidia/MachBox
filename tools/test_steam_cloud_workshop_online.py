@@ -125,23 +125,45 @@ int main(void) {{
         main = MAIN_M.read_text(encoding="utf-8")
         madeira = MADEIRA_MM.read_text(encoding="utf-8")
 
-        # Module 1: SaveVault pre-pull snapshot, 3.5s timeout, conflict policy
+        # Module 1: SaveVault pre-pull snapshot, 3.5s timeout, conflict policy, real byte-level execute FFI
         self.assertIn("pre_steam_cloud_pull", cloud)
         self.assertIn("MC_STEAM_CLOUD_CONFLICT_POLICY", cloud)
         self.assertIn("3500", cloud)
         self.assertIn("machbox_steam_cloud_plan_json", cloud)
         self.assertIn("machbox_steam_cloud_fetch_list_json", cloud)
+        self.assertIn("machbox_steam_cloud_sync_execute_json", cloud)
+        self.assertIn("activeSteamId64", cloud)
+        self.assertIn("winePrefixDirForGameDir", cloud)
+        self.assertNotIn('@"steam_id": @(0)', cloud)
 
-        # Module 2: Workshop dual entry points + ARM/x86 env injection
+        cloud_rs = (ROOT / "crates" / "machbox-core" / "src" / "steam" / "cloud.rs").read_text(encoding="utf-8")
+        for sym in (
+            "download_cloud_file_bytes",
+            "upload_cloud_file_blocks",
+            "execute_cloud_pull_with_snapshot",
+            ".machbox_ufs_",
+            "test_mock_http_cloud_upload_download_zip_and_snapshot_roundtrip",
+        ):
+            self.assertIn(sym, cloud_rs)
+
+        # Module 2: Workshop dual entry points + ARM/x86 env injection + subscribed online merge
         self.assertIn("machbox_steam_workshop_local_json", ws)
         self.assertIn("machbox_steam_workshop_download_json", ws)
+        self.assertIn("fetchSubscribedAndMerge", ws)
         self.assertIn("MACHBOX_WORKSHOP_CONTENT_DIR", main)
         self.assertIn("MACHBOX_WORKSHOP_ROOT", madeira)
         self.assertIn("MACHBOX_STEAM_REMOTE_STORAGE_ROOT", madeira)
         self.assertIn("onTapOpenWorkshop", hud)
+        self.assertIn("MACHBOX_STEAM_ID", (ROOT / "tools" / "steam_bridge" / "steamclient64.c").read_text(encoding="utf-8"))
 
-        # Module 3: OfflineBridge default, steamwebhelper blocker, teardown in MCHardExitWithCleanFlush
+        # Module 3: OfflineBridge default, payload safety guard, steamwebhelper blocker, real CM friends
         self.assertIn("MCSteamRuntimeModeOfflineBridge = 0", (ROOT / "container" / "steam_online_host.h").read_text(encoding="utf-8"))
+        self.assertIn("hasOnlineDockPayloadForPrefix", online)
+        self.assertIn("machbox_steam_friends_list_json", online)
+        # Ensure OnlineMadeiraDock NEVER sets MACHBOX_STEAM_BRIDGE_DISABLE before checking payload!
+        payload_idx = online.find("hasOnlineDockPayloadForPrefix:prefixDir")
+        disable_idx = online.find('setenv("MACHBOX_STEAM_BRIDGE_DISABLE", "1"')
+        self.assertTrue(0 < payload_idx < disable_idx, "must guard OnlineMadeiraDock payload before disabling offline bridge")
         self.assertIn("steamwebhelper.exe", online)
         self.assertIn("GameOverlayRenderer64=disabled", online)
         self.assertIn("MADEIRA_BLOCK_STEAMWEBHELPER", online)

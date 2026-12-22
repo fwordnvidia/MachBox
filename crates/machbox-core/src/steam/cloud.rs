@@ -192,6 +192,28 @@ impl CloudDownloadInfo {
         };
         Some(format!("https://{}{}", self.url_host, path))
     }
+
+    pub fn effective_url(&self) -> Option<String> {
+        if self.url_host.is_empty()
+            || self.url_host.contains('/')
+            || self.url_host.contains('@')
+        {
+            return None;
+        }
+        let is_loopback = self.url_host.starts_with("127.0.0.1")
+            || self.url_host.starts_with("localhost");
+        let scheme = if !self.use_https && is_loopback {
+            "http"
+        } else {
+            "https"
+        };
+        let path = if self.url_path.starts_with('/') {
+            self.url_path.clone()
+        } else {
+            format!("/{}", self.url_path)
+        };
+        Some(format!("{scheme}://{}{}", self.url_host, path))
+    }
 }
 
 /// Upload block descriptor returned by `Cloud.ClientBeginFileUpload#1`.
@@ -221,6 +243,28 @@ impl CloudUploadBlock {
             format!("/{}", self.url_path)
         };
         Some(format!("https://{}{}", self.url_host, path))
+    }
+
+    pub fn effective_url(&self) -> Option<String> {
+        if self.url_host.is_empty()
+            || self.url_host.contains('/')
+            || self.url_host.contains('@')
+        {
+            return None;
+        }
+        let is_loopback = self.url_host.starts_with("127.0.0.1")
+            || self.url_host.starts_with("localhost");
+        let scheme = if !self.use_https && is_loopback {
+            "http"
+        } else {
+            "https"
+        };
+        let path = if self.url_path.starts_with('/') {
+            self.url_path.clone()
+        } else {
+            format!("/{}", self.url_path)
+        };
+        Some(format!("{scheme}://{}{}", self.url_host, path))
     }
 }
 
@@ -321,12 +365,12 @@ pub fn decode_client_file_download_resp(data: &[u8]) -> Result<CloudDownloadInfo
     };
     while let Some((field, val)) = r.next_field()? {
         match field {
-            2 => info.raw_size = val.as_u64().unwrap_or(0),
-            3 => info.file_size = val.as_u64().unwrap_or(0),
-            5 => info.url_host = val.as_str().unwrap_or_default(),
-            6 => info.url_path = val.as_str().unwrap_or_default(),
-            7 => info.use_https = val.as_bool().unwrap_or(true),
-            8 => {
+            2 => info.file_size = val.as_u64().unwrap_or(0),
+            3 => info.raw_size = val.as_u64().unwrap_or(0),
+            7 => info.url_host = val.as_str().unwrap_or_default(),
+            8 => info.url_path = val.as_str().unwrap_or_default(),
+            9 => info.use_https = val.as_bool().unwrap_or(true),
+            10 => {
                 if let Some(hb) = val.as_bytes() {
                     let mut hr = ProtoReader::new(hb);
                     let mut k = String::new();
@@ -343,7 +387,7 @@ pub fn decode_client_file_download_resp(data: &[u8]) -> Result<CloudDownloadInfo
                     }
                 }
             }
-            9 => info.encrypted = val.as_bool().unwrap_or(false),
+            11 => info.encrypted = val.as_bool().unwrap_or(false),
             _ => {}
         }
     }
@@ -356,6 +400,7 @@ pub fn encode_client_begin_file_upload_req(
     raw_size: u64,
     sha1: &[u8; 20],
     timestamp: u64,
+    cell_id: u32,
     upload_batch_id: u64,
 ) -> Vec<u8> {
     let mut w = ProtoWriter::new();
@@ -366,7 +411,8 @@ pub fn encode_client_begin_file_upload_req(
     w.write_uint64(5, timestamp);
     w.write_string(6, filename);
     w.write_uint32(7, 0xFFFF_FFFF);
-    w.write_uint64(9, upload_batch_id);
+    w.write_uint32(9, cell_id);
+    w.write_uint64(13, upload_batch_id);
     w.into_bytes()
 }
 
@@ -448,9 +494,11 @@ pub fn encode_client_commit_file_upload_req(
 pub fn encode_begin_app_upload_batch_req(app_id: u32, files: &[String]) -> Vec<u8> {
     let mut w = ProtoWriter::new();
     w.write_uint32_always(1, app_id);
+    w.write_string(2, "MachBox-iOS");
     for f in files {
-        w.write_string(4, f);
+        w.write_string(3, f);
     }
+    w.write_uint64(5, 0x4D61_6368_426F_7801);
     w.into_bytes()
 }
 
@@ -562,9 +610,17 @@ impl UfsPathContext {
     }
 }
 
-/// Detects the Windows profile folder name from Wine `system.reg`, falling back to `steamuser`.
+/// Detects the Windows profile folder name from Wine `system.reg` / prefix layout.
+/// Prefers `mobile` (iOS Madeira's active runtime profile) over placeholder `madeira`/`mythic`
+/// entries when `drive_c/users/mobile` has live user folders.
 pub fn detect_wine_profile_user(prefix: &Path) -> String {
+    let users_dir = prefix.join("drive_c").join("users");
+    let mobile_dir = users_dir.join("mobile");
+    let mobile_has_saves = mobile_dir.join("Documents").is_dir()
+        || mobile_dir.join("AppData").join("LocalLow").is_dir();
+
     let reg_path = prefix.join("system.reg");
+    let mut reg_match: Option<String> = None;
     if let Ok(text) = fs::read_to_string(&reg_path) {
         let mut in_profile = false;
         for line in text.lines() {
@@ -591,25 +647,37 @@ pub fn detect_wine_profile_user(prefix: &Path) -> String {
                             && *name != "."
                             && *name != ".."
                         {
-                            return (*name).to_string();
+                            reg_match = Some((*name).to_string());
+                            break;
                         }
                     }
                 }
             }
         }
     }
-    let users_dir = prefix.join("drive_c").join("users");
+    if let Some(name) = reg_match {
+        let is_placeholder = name.eq_ignore_ascii_case("madeira")
+            || name.eq_ignore_ascii_case("mythic");
+        if !(is_placeholder && mobile_has_saves) && users_dir.join(&name).is_dir() {
+            return name;
+        }
+    }
+    if mobile_dir.is_dir() {
+        return "mobile".to_string();
+    }
     if users_dir.join("steamuser").is_dir() {
         return "steamuser".to_string();
     }
     if let Ok(entries) = fs::read_dir(&users_dir) {
-        for e in entries.flatten() {
-            if e.file_type().map(|t| t.is_dir()).unwrap_or(false) {
-                let n = e.file_name().to_string_lossy().into_owned();
-                if !n.starts_with('.') && !n.eq_ignore_ascii_case("Public") {
-                    return n;
-                }
-            }
+        let mut names: Vec<String> = entries
+            .flatten()
+            .filter(|e| e.file_type().map(|t| t.is_dir()).unwrap_or(false))
+            .map(|e| e.file_name().to_string_lossy().into_owned())
+            .filter(|n| !n.starts_with('.') && !n.eq_ignore_ascii_case("Public"))
+            .collect();
+        names.sort();
+        if let Some(first) = names.into_iter().next() {
+            return first;
         }
     }
     "steamuser".to_string()
@@ -626,6 +694,24 @@ pub fn split_cloud_root(cloud_path: &str) -> (Option<String>, String) {
         }
     }
     (None, cloud_path.to_string())
+}
+
+fn canonical_ufs_root(root: &str) -> &str {
+    for cand in [
+        "GameInstall",
+        "WinMyDocuments",
+        "WinAppDataLocal",
+        "WinAppDataLocalLow",
+        "WinAppDataRoaming",
+        "WinSavedGames",
+        "MacAppSupport",
+        "MacDocuments",
+    ] {
+        if cand.eq_ignore_ascii_case(root) {
+            return cand;
+        }
+    }
+    root
 }
 
 fn expand_steam_tokens(raw: &str, steam_id: u64) -> String {
@@ -913,9 +999,11 @@ pub fn enumerate_ufs_local_saves(
             continue;
         }
         let prefix = if rule.path.is_empty() {
-            format!("%{}%", rule.root)
+            format!("%{}%", canonical_ufs_root(&rule.root))
         } else {
-            format!("%{}%{}", rule.root, rule.path.replace('\\', "/").trim_matches('/'))
+            let expanded = expand_steam_tokens(&rule.path, ctx.steam_id);
+            let clean = expanded.replace('\\', "/").trim_matches('/').to_string();
+            format!("%{}%{}", canonical_ufs_root(&rule.root), clean)
         };
         collect_files_recursive(&dir, &dir, &rule.pattern, rule.recursive, &prefix, &mut map);
     }
@@ -1300,11 +1388,28 @@ pub fn execute_cloud_pull_with_snapshot(
     }
 
     // Mandatory Guardrail 1: SaveVault snapshot before PULL overwrite.
-    let snapshot = if local_snapshot_dir.is_dir() {
+    let mut snapshot_dir_cand = if local_snapshot_dir.is_dir() {
+        Some(local_snapshot_dir.to_path_buf())
+    } else {
+        None
+    };
+    if snapshot_dir_cand.as_ref().map(|d| dir_has_regular_files(d)).unwrap_or(false) == false {
+        for (dst, _, _) in &validated {
+            if dst.is_file() {
+                if let Some(parent) = dst.parent() {
+                    if parent.is_dir() && dir_has_regular_files(parent) {
+                        snapshot_dir_cand = Some(parent.to_path_buf());
+                        break;
+                    }
+                }
+            }
+        }
+    }
+    let snapshot = if let Some(ref snap_dir) = snapshot_dir_cand {
         match create_snapshot_in_vault(
             vault_root,
             game_id,
-            local_snapshot_dir,
+            snap_dir,
             "pre_steam_cloud_pull",
             source_device,
             Some(false),
@@ -1325,8 +1430,15 @@ pub fn execute_cloud_pull_with_snapshot(
         None
     };
 
+    let legacy_dir = if ctx.mode == BootArchMode::X86Madeira {
+        ctx.legacy_bridge_save_dir()
+    } else {
+        None
+    };
+    let remote_dir = ctx.remote_storage_dir();
+
     let mut written = 0usize;
-    for (dst, _entry, bytes) in validated {
+    for (dst, entry, bytes) in validated {
         if let Some(parent) = dst.parent() {
             fs::create_dir_all(parent)?;
         }
@@ -1334,9 +1446,623 @@ pub fn execute_cloud_pull_with_snapshot(
         fs::write(&tmp, bytes)?;
         fs::rename(&tmp, &dst)?;
         written += 1;
+
+        // Keep legacy MachBoxSteamSaves/<appid>/remote aligned for root-less remote storage files.
+        if let Some(ref leg) = legacy_dir {
+            if split_cloud_root(&entry.path).0.is_none() && leg != &remote_dir {
+                let is_same = fs::canonicalize(leg).ok().is_some()
+                    && fs::canonicalize(leg).ok() == fs::canonicalize(&remote_dir).ok();
+                if !is_same {
+                    if let Ok(rel) = dst.strip_prefix(&remote_dir) {
+                        let mirror = leg.join(rel);
+                        if let Some(mp) = mirror.parent() {
+                            let _ = fs::create_dir_all(mp);
+                        }
+                        let mtmp = mirror.with_extension("mc_cloud_tmp");
+                        if fs::write(&mtmp, bytes).is_ok() {
+                            let _ = fs::rename(&mtmp, &mirror);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     Ok((snapshot, written))
+}
+
+fn dir_has_regular_files(dir: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for ent in entries.flatten() {
+        let p = ent.path();
+        let name = ent.file_name().to_string_lossy().into_owned();
+        if name.starts_with('.') || name.eq_ignore_ascii_case("remotecache.vdf") {
+            continue;
+        }
+        if let Ok(meta) = ent.metadata() {
+            if meta.is_file() && meta.len() > 0 {
+                return true;
+            }
+            if meta.is_dir() && dir_has_regular_files(&p) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Persisted PICS `ufs` rule cache path (`<game_dir>/.machbox_ufs_<appid>.json`).
+pub fn ufs_cache_path(game_dir: &Path, app_id: u32) -> PathBuf {
+    game_dir.join(format!(".machbox_ufs_{app_id}.json"))
+}
+
+pub fn load_cached_ufs(game_dir: &Path, app_id: u32) -> Option<PicsUfsInfo> {
+    let raw = fs::read_to_string(ufs_cache_path(game_dir, app_id)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+pub fn save_cached_ufs(game_dir: &Path, app_id: u32, ufs: &PicsUfsInfo) -> Result<PathBuf, SteamError> {
+    fs::create_dir_all(game_dir)?;
+    let path = ufs_cache_path(game_dir, app_id);
+    let tmp = path.with_extension("json.tmp");
+    let data = serde_json::to_vec_pretty(ufs)
+        .map_err(|e| SteamError::Protocol(format!("serialize ufs cache: {e}")))?;
+    fs::write(&tmp, data)?;
+    fs::rename(&tmp, &path)?;
+    Ok(path)
+}
+
+/// Persisted Steam Cloud sync state (`<game_dir>/.machbox_cloud_state_<appid>.json`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudSyncState {
+    pub app_id: u32,
+    #[serde(default)]
+    pub steam_id: u64,
+    #[serde(default)]
+    pub change_number: u64,
+    #[serde(default)]
+    pub last_synced_manifest_sha: String,
+    #[serde(default)]
+    pub baseline_shas: BTreeMap<String, String>,
+    #[serde(default)]
+    pub updated_at: u64,
+}
+
+pub fn cloud_state_path(game_dir: &Path, app_id: u32) -> PathBuf {
+    game_dir.join(format!(".machbox_cloud_state_{app_id}.json"))
+}
+
+pub fn load_cloud_sync_state(game_dir: &Path, app_id: u32) -> CloudSyncState {
+    fs::read_to_string(cloud_state_path(game_dir, app_id))
+        .ok()
+        .and_then(|s| serde_json::from_str(&s).ok())
+        .unwrap_or(CloudSyncState {
+            app_id,
+            ..Default::default()
+        })
+}
+
+pub fn save_cloud_sync_state(game_dir: &Path, state: &CloudSyncState) -> Result<PathBuf, SteamError> {
+    fs::create_dir_all(game_dir)?;
+    let path = cloud_state_path(game_dir, state.app_id);
+    let tmp = path.with_extension("json.tmp");
+    let data = serde_json::to_vec_pretty(state)
+        .map_err(|e| SteamError::Protocol(format!("serialize cloud state: {e}")))?;
+    fs::write(&tmp, data)?;
+    fs::rename(&tmp, &path)?;
+    Ok(path)
+}
+
+/// Result returned by end-to-end Steam Cloud sync execution (`PULL` / `PUSH`).
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudFileDigest {
+    pub path: String,
+    pub bytes: u64,
+    pub sha1_hex: String,
+    pub host: String,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CloudExecutionReport {
+    pub ok: bool,
+    pub status: String,
+    pub direction: String,
+    pub app_id: u32,
+    pub steam_id: u64,
+    pub change_number: u64,
+    pub ufs_source: String,
+    pub ufs_rule_count: usize,
+    pub downloaded_count: usize,
+    pub downloaded_bytes: u64,
+    pub uploaded_count: usize,
+    pub uploaded_bytes: u64,
+    pub download_hosts: Vec<String>,
+    pub upload_hosts: Vec<String>,
+    pub file_digests: Vec<CloudFileDigest>,
+    pub snapshot_id: Option<String>,
+    pub snapshot_reason: Option<String>,
+    pub last_synced_manifest_sha: Option<String>,
+    pub error: Option<String>,
+    pub plan: CloudSyncPlan,
+}
+
+fn update_remotecache_after_sync(
+    remote_dir: &Path,
+    app_id: u32,
+    change_number: u64,
+    entries: &[LocalCloudFileEntry],
+) {
+    let mut files = Vec::new();
+    let now = now_unix_secs();
+    for e in entries {
+        if split_cloud_root(&e.cloud_path).0.is_none() {
+            files.push(RemoteCacheFileEntry {
+                name: e.cloud_path.clone(),
+                root: 0,
+                size: e.size,
+                localtime: if e.timestamp > 0 { e.timestamp } else { now },
+                time: if e.timestamp > 0 { e.timestamp } else { now },
+                remotetime: if e.timestamp > 0 { e.timestamp } else { now },
+                sha: e.sha1_hex.clone(),
+                syncstate: 1,
+                persiststate: 0,
+                platformstosync2: -1,
+            });
+        }
+    }
+    if !files.is_empty() || remote_dir.is_dir() {
+        let rc = RemoteCacheVdf {
+            app_id,
+            change_number,
+            os_type: 0,
+            files,
+        };
+        let _ = write_remotecache_vdf(remote_dir, &rc);
+    }
+}
+
+/// Executes a real end-to-end Steam Cloud sync over an authenticated CM backend + HTTPS client.
+/// Never fakes success with a local snapshot — real errors propagate with `ok: false`.
+pub async fn execute_cloud_sync_with_cm(
+    ctx_in: &UfsPathContext,
+    ufs_override: Option<PicsUfsInfo>,
+    vault_root: &Path,
+    game_id: &str,
+    source_device: &str,
+    direction: &str,
+    policy: CloudConflictPolicy,
+    backend: &super::cm::LiveSteamCmBackend,
+    http_client: &reqwest::Client,
+) -> CloudExecutionReport {
+    use super::cm::SteamBackend as _;
+
+    let dir_norm = direction.trim().to_ascii_lowercase();
+    let mut report = CloudExecutionReport {
+        ok: false,
+        status: "error".to_string(),
+        direction: dir_norm.clone(),
+        app_id: ctx_in.app_id,
+        steam_id: ctx_in.steam_id,
+        ..Default::default()
+    };
+
+    // 1. Resolve PICS ufs rules (prefer live PICS, fall back to cache on disk).
+    let (ufs, ufs_source) = if let Some(u) = ufs_override.filter(|u| !u.savefiles.is_empty() || !u.rootoverrides.is_empty()) {
+        let _ = save_cached_ufs(&ctx_in.game_dir, ctx_in.app_id, &u);
+        (u, "request".to_string())
+    } else {
+        match tokio::time::timeout(
+            Duration::from_secs(6),
+            backend.fetch_pics_appinfo(ctx_in.app_id),
+        )
+        .await
+        {
+            Ok(Ok(info)) => {
+                let _ = save_cached_ufs(&ctx_in.game_dir, ctx_in.app_id, &info.ufs);
+                (info.ufs, "pics_live".to_string())
+            }
+            _ => match load_cached_ufs(&ctx_in.game_dir, ctx_in.app_id) {
+                Some(cached) => (cached, "cache".to_string()),
+                None => (PicsUfsInfo::default(), "none".to_string()),
+            },
+        }
+    };
+    report.ufs_source = ufs_source;
+    report.ufs_rule_count = ufs.savefiles.len();
+
+    let mut ctx = ctx_in.clone();
+    if ctx.overrides.is_empty() && !ufs.rootoverrides.is_empty() {
+        ctx.overrides = ufs.rootoverrides.clone();
+    }
+
+    // 2. Load previous sync state & fetch live Cloud changelist.
+    let mut state = load_cloud_sync_state(&ctx.game_dir, ctx.app_id);
+    let cl_req = encode_get_app_file_changelist_req(ctx.app_id, 0);
+    let cl_resp_bytes = match backend
+        .call_service_method_checked("Cloud.GetAppFileChangelist#1", cl_req)
+        .await
+    {
+        Ok(b) => b,
+        Err(e) => {
+            report.status = "error".to_string();
+            report.error = Some(format!("GetAppFileChangelist failed: {e}"));
+            return report;
+        }
+    };
+    let cloud_list = match decode_get_app_file_changelist_resp(&cl_resp_bytes) {
+        Ok(l) => l,
+        Err(e) => {
+            report.status = "error".to_string();
+            report.error = Some(format!("decode GetAppFileChangelist failed: {e}"));
+            return report;
+        }
+    };
+    report.change_number = cloud_list.change_number;
+
+    // 3. Enumerate local saves across UFS rules + remote_storage + legacy bridge dir.
+    let local_files = enumerate_ufs_local_saves(&ctx, &ufs);
+    let last_sha_opt = if state.last_synced_manifest_sha.is_empty() {
+        None
+    } else {
+        Some(state.last_synced_manifest_sha.as_str())
+    };
+    let plan = plan_cloud_sync(
+        &local_files,
+        &cloud_list.files,
+        last_sha_opt,
+        &state.baseline_shas,
+        policy,
+    );
+    report.plan = plan.clone();
+
+    // Decide actual pull/push sets.
+    let do_pull = match dir_norm.as_str() {
+        "pull" => true,
+        "push" => false,
+        _ => plan.status == "pull" || plan.status == "both",
+    };
+    let do_push = match dir_norm.as_str() {
+        "push" => true,
+        "pull" => false,
+        _ => plan.status == "push" || plan.status == "both",
+    };
+
+    if dir_norm == "auto" && plan.status == "conflict" {
+        report.ok = true;
+        report.status = "conflict".to_string();
+        return report;
+    }
+    if dir_norm == "auto" && plan.status == "skipped" {
+        report.ok = true;
+        report.status = "skipped".to_string();
+        return report;
+    }
+
+    // 4. Real PULL via Cloud.ClientFileDownload#1 + HTTPS GET + ZIP unpack + SHA-1 + SaveVault snapshot.
+    if do_pull {
+        let targets: Vec<SteamCloudFileEntry> = if dir_norm == "pull" {
+            if !plan.to_download.is_empty() {
+                cloud_list
+                    .files
+                    .iter()
+                    .filter(|f| f.persist_state == 0 && plan.to_download.iter().any(|p| p.eq_ignore_ascii_case(&f.path)))
+                    .cloned()
+                    .collect()
+            } else {
+                cloud_list
+                    .files
+                    .iter()
+                    .filter(|f| f.persist_state == 0)
+                    .cloned()
+                    .collect()
+            }
+        } else {
+            cloud_list
+                .files
+                .iter()
+                .filter(|f| f.persist_state == 0 && plan.to_download.iter().any(|p| p.eq_ignore_ascii_case(&f.path)))
+                .cloned()
+                .collect()
+        };
+
+        if !targets.is_empty() {
+            let mut incoming: Vec<(SteamCloudFileEntry, Vec<u8>)> = Vec::with_capacity(targets.len());
+            for entry in &targets {
+                let dl_req = encode_client_file_download_req(ctx.app_id, &entry.path);
+                let dl_resp = match backend
+                    .call_service_method_checked("Cloud.ClientFileDownload#1", dl_req)
+                    .await
+                {
+                    Ok(b) => b,
+                    Err(e) => {
+                        report.status = "error".to_string();
+                        report.error = Some(format!("ClientFileDownload({}) failed: {e}", entry.path));
+                        return report;
+                    }
+                };
+                let dl_info = match decode_client_file_download_resp(&dl_resp) {
+                    Ok(i) => i,
+                    Err(e) => {
+                        report.status = "error".to_string();
+                        report.error = Some(format!("decode ClientFileDownload({}) failed: {e}", entry.path));
+                        return report;
+                    }
+                };
+                if dl_info.url_host.is_empty() {
+                    report.status = "error".to_string();
+                    report.error = Some(format!("Cloud.ClientFileDownload({}) returned empty url_host", entry.path));
+                    return report;
+                }
+                let bytes = match download_cloud_file_bytes(http_client, &dl_info, &entry.sha1_hex).await {
+                    Ok(b) => b,
+                    Err(e) => {
+                        report.status = "error".to_string();
+                        report.error = Some(format!("download {} from {} failed: {e}", entry.path, dl_info.url_host));
+                        return report;
+                    }
+                };
+                let digest = sha1_hex(&bytes);
+                if !report.download_hosts.contains(&dl_info.url_host) {
+                    report.download_hosts.push(dl_info.url_host.clone());
+                }
+                report.downloaded_bytes += bytes.len() as u64;
+                report.file_digests.push(CloudFileDigest {
+                    path: entry.path.clone(),
+                    bytes: bytes.len() as u64,
+                    sha1_hex: digest,
+                    host: dl_info.url_host.clone(),
+                });
+                incoming.push((entry.clone(), bytes));
+            }
+
+            let remote_dir = ctx.remote_storage_dir();
+            match execute_cloud_pull_with_snapshot(
+                &ctx,
+                vault_root,
+                game_id,
+                &remote_dir,
+                source_device,
+                &incoming,
+            ) {
+                Ok((snap_opt, written)) => {
+                    report.downloaded_count = written;
+                    if let Some(meta) = snap_opt {
+                        report.snapshot_id = Some(meta.id);
+                        report.snapshot_reason = Some(meta.reason);
+                    }
+                }
+                Err(e) => {
+                    report.status = "error".to_string();
+                    report.error = Some(format!("apply cloud pull failed: {e}"));
+                    return report;
+                }
+            }
+
+            let refreshed = enumerate_ufs_local_saves(&ctx, &ufs);
+            update_remotecache_after_sync(&remote_dir, ctx.app_id, cloud_list.change_number, &refreshed);
+            let mut next_baseline = state.baseline_shas.clone();
+            for (e, b) in &incoming {
+                next_baseline.insert(e.path.to_ascii_lowercase(), sha1_hex(b));
+            }
+            let new_sha = compute_manifest_sha256(
+                &refreshed
+                    .iter()
+                    .map(|f| (f.cloud_path.clone(), f.sha1_hex.clone(), f.size))
+                    .collect::<Vec<_>>(),
+            );
+            state.steam_id = ctx.steam_id;
+            state.change_number = cloud_list.change_number;
+            state.last_synced_manifest_sha = new_sha.clone();
+            state.baseline_shas = next_baseline;
+            state.updated_at = now_unix_secs();
+            let _ = save_cloud_sync_state(&ctx.game_dir, &state);
+            report.last_synced_manifest_sha = Some(new_sha);
+        }
+    }
+
+    // 5. Real PUSH via BeginAppUploadBatch -> ClientBeginFileUpload -> HTTPS PUT/POST -> Commit -> Complete.
+    if do_push {
+        if plan.total_local_bytes == 0 {
+            report.ok = false;
+            report.status = "blocked_empty_local".to_string();
+            report.error = Some("Empty local save directory (0 B); PUSH blocked to protect Steam Cloud saves".to_string());
+            return report;
+        }
+        let upload_entries: Vec<LocalCloudFileEntry> = if !plan.to_upload.is_empty() {
+            local_files
+                .iter()
+                .filter(|l| plan.to_upload.iter().any(|p| p.eq_ignore_ascii_case(&l.cloud_path)))
+                .cloned()
+                .collect()
+        } else if dir_norm == "push" {
+            // Explicit push with prefer_local: push all local saves whose SHA differs from cloud.
+            local_files
+                .iter()
+                .filter(|l| {
+                    !cloud_list.files.iter().any(|c| {
+                        c.persist_state == 0
+                            && c.path.eq_ignore_ascii_case(&l.cloud_path)
+                            && c.sha1_hex.eq_ignore_ascii_case(&l.sha1_hex)
+                    })
+                })
+                .cloned()
+                .collect()
+        } else {
+            Vec::new()
+        };
+
+        if !upload_entries.is_empty() {
+            let names: Vec<String> = upload_entries.iter().map(|e| e.cloud_path.clone()).collect();
+            let batch_resp = match backend
+                .call_service_method_checked(
+                    "Cloud.BeginAppUploadBatch#1",
+                    encode_begin_app_upload_batch_req(ctx.app_id, &names),
+                )
+                .await
+            {
+                Ok(b) => b,
+                Err(e) => {
+                    report.status = "error".to_string();
+                    report.error = Some(format!("BeginAppUploadBatch failed: {e}"));
+                    return report;
+                }
+            };
+            let batch_id = decode_begin_app_upload_batch_resp(&batch_resp).unwrap_or(0);
+            let mut batch_ok = true;
+            let mut first_err: Option<String> = None;
+
+            for entry in &upload_entries {
+                let bytes = match fs::read(&entry.local_path) {
+                    Ok(b) => b,
+                    Err(e) => {
+                        batch_ok = false;
+                        first_err = Some(format!("read local save {} failed: {e}", entry.cloud_path));
+                        break;
+                    }
+                };
+                let sha = sha1_digest(&bytes);
+                let sha_hex = hex::encode(sha);
+                let begin_req = encode_client_begin_file_upload_req(
+                    ctx.app_id,
+                    &entry.cloud_path,
+                    bytes.len() as u64,
+                    &sha,
+                    if entry.timestamp > 0 { entry.timestamp } else { now_unix_secs() },
+                    backend.cell_id(),
+                    batch_id,
+                );
+                let begin_resp = match backend
+                    .call_service_method_checked("Cloud.ClientBeginFileUpload#1", begin_req)
+                    .await
+                {
+                    Ok(b) => b,
+                    Err(e) => {
+                        batch_ok = false;
+                        first_err = Some(format!("ClientBeginFileUpload({}) failed: {e}", entry.cloud_path));
+                        break;
+                    }
+                };
+                let (encrypt, blocks) = match decode_client_begin_file_upload_resp(&begin_resp) {
+                    Ok(v) => v,
+                    Err(e) => {
+                        batch_ok = false;
+                        first_err = Some(format!("decode ClientBeginFileUpload({}) failed: {e}", entry.cloud_path));
+                        break;
+                    }
+                };
+                if encrypt {
+                    batch_ok = false;
+                    first_err = Some(format!("Cloud upload requires unsupported encryption for {}", entry.cloud_path));
+                    break;
+                }
+                if !blocks.is_empty() {
+                    for blk in &blocks {
+                        if !blk.url_host.is_empty() && !report.upload_hosts.contains(&blk.url_host) {
+                            report.upload_hosts.push(blk.url_host.clone());
+                        }
+                    }
+                    if let Err(e) = upload_cloud_file_blocks(http_client, &bytes, &blocks).await {
+                        let _ = backend
+                            .call_service_method(
+                                "Cloud.ClientCommitFileUpload#1",
+                                encode_client_commit_file_upload_req(ctx.app_id, &entry.cloud_path, &sha, false),
+                            )
+                            .await;
+                        batch_ok = false;
+                        first_err = Some(format!("upload {} failed: {e}", entry.cloud_path));
+                        break;
+                    }
+                }
+                match backend
+                    .call_service_method_checked(
+                        "Cloud.ClientCommitFileUpload#1",
+                        encode_client_commit_file_upload_req(ctx.app_id, &entry.cloud_path, &sha, true),
+                    )
+                    .await
+                {
+                    Ok(commit_resp) => {
+                        let mut cr = ProtoReader::new(&commit_resp);
+                        let mut committed = false;
+                        while let Ok(Some((cf, cv))) = cr.next_field() {
+                            if cf == 1 {
+                                committed = cv.as_bool().unwrap_or(false);
+                            }
+                        }
+                        if !committed {
+                            batch_ok = false;
+                            first_err = Some(format!("ClientCommitFileUpload({}) returned file_committed=false", entry.cloud_path));
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        batch_ok = false;
+                        first_err = Some(format!("ClientCommitFileUpload({}) failed: {e}", entry.cloud_path));
+                        break;
+                    }
+                }
+                report.uploaded_count += 1;
+                report.uploaded_bytes += bytes.len() as u64;
+                let host = blocks
+                    .first()
+                    .map(|b| b.url_host.clone())
+                    .unwrap_or_else(|| "steam-cloud-dedup".to_string());
+                report.file_digests.push(CloudFileDigest {
+                    path: entry.cloud_path.clone(),
+                    bytes: bytes.len() as u64,
+                    sha1_hex: sha_hex.clone(),
+                    host,
+                });
+                state.baseline_shas.insert(entry.cloud_path.to_ascii_lowercase(), sha_hex);
+            }
+
+            let complete_eresult = if batch_ok { 1 } else { 2 };
+            let complete_res = backend
+                .call_service_method_checked(
+                    "Cloud.CompleteAppUploadBatchBlocking#1",
+                    encode_complete_app_upload_batch_req(ctx.app_id, batch_id, complete_eresult),
+                )
+                .await;
+            if !batch_ok {
+                report.status = "error".to_string();
+                report.error = first_err;
+                return report;
+            }
+            if let Err(e) = complete_res {
+                report.status = "error".to_string();
+                report.error = Some(format!("CompleteAppUploadBatchBlocking failed: {e}"));
+                return report;
+            }
+
+            let remote_dir = ctx.remote_storage_dir();
+            update_remotecache_after_sync(&remote_dir, ctx.app_id, cloud_list.change_number + 1, &local_files);
+            let new_sha = compute_manifest_sha256(
+                &local_files
+                    .iter()
+                    .map(|f| (f.cloud_path.clone(), f.sha1_hex.clone(), f.size))
+                    .collect::<Vec<_>>(),
+            );
+            state.steam_id = ctx.steam_id;
+            state.change_number = cloud_list.change_number + 1;
+            state.last_synced_manifest_sha = new_sha.clone();
+            state.updated_at = now_unix_secs();
+            let _ = save_cloud_sync_state(&ctx.game_dir, &state);
+            report.last_synced_manifest_sha = Some(new_sha);
+        }
+    }
+
+    report.ok = true;
+    report.status = if report.downloaded_count > 0 && report.uploaded_count > 0 {
+        "both_synced".to_string()
+    } else if report.downloaded_count > 0 {
+        "pulled".to_string()
+    } else if report.uploaded_count > 0 {
+        "pushed".to_string()
+    } else {
+        "in_sync".to_string()
+    };
+    report
 }
 
 /// Downloads a Steam Cloud file body (auto-unpacking ZIP if compressed) and checks SHA-1.
@@ -1356,7 +2082,7 @@ pub async fn download_cloud_file_bytes(
         ));
     }
     let url = info
-        .https_url()
+        .effective_url()
         .ok_or_else(|| SteamError::InvalidInput("invalid Steam Cloud download URL".to_string()))?;
     let mut req = client.get(&url);
     for (k, v) in &info.headers {
@@ -1412,7 +2138,7 @@ pub async fn upload_cloud_file_blocks(
     let mut statuses = Vec::with_capacity(blocks.len());
     for blk in blocks {
         let url = blk
-            .https_url()
+            .effective_url()
             .ok_or_else(|| SteamError::InvalidInput("invalid Steam Cloud upload URL".to_string()))?;
         let payload = if !blk.explicit_body.is_empty() {
             blk.explicit_body.clone()
@@ -1686,5 +2412,176 @@ mod tests {
         .unwrap();
         assert!(res.is_none());
         assert!(start.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn test_detect_wine_profile_prefers_mobile_over_placeholder() {
+        let tmp = std::env::temp_dir().join(format!("mb_wine_prof_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("drive_c/users/madeira/Documents")).unwrap();
+        fs::create_dir_all(tmp.join("drive_c/users/mobile/Documents/My Games")).unwrap();
+        fs::create_dir_all(tmp.join("drive_c/users/mythic")).unwrap();
+        fs::write(
+            tmp.join("system.reg"),
+            "[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\ProfileList\\\\S-1-5-21-1]\n\"ProfileImagePath\"=\"C:\\\\users\\\\madeira\"\n",
+        )
+        .unwrap();
+        assert_eq!(detect_wine_profile_user(&tmp), "mobile");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[tokio::test]
+    async fn test_mock_http_cloud_upload_download_zip_and_snapshot_roundtrip() {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        use tokio::net::TcpListener;
+        use std::io::Write;
+        use std::sync::{Arc, Mutex};
+
+        let store: Arc<Mutex<Vec<u8>>> = Arc::new(Mutex::new(Vec::new()));
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = listener.local_addr().unwrap();
+        let store_srv = Arc::clone(&store);
+
+        let srv = tokio::spawn(async move {
+            for _ in 0..3 {
+                let Ok((mut sock, _)) = listener.accept().await else {
+                    break;
+                };
+                let mut buf = vec![0u8; 65536];
+                let mut total = 0usize;
+                loop {
+                    let n = sock.read(&mut buf[total..]).await.unwrap_or(0);
+                    if n == 0 {
+                        break;
+                    }
+                    total += n;
+                    if let Some(hdr_end) = buf[..total].windows(4).position(|w| w == b"\r\n\r\n") {
+                        let hdr = String::from_utf8_lossy(&buf[..hdr_end]);
+                        let cl = hdr
+                            .lines()
+                            .find(|l| l.to_ascii_lowercase().starts_with("content-length:"))
+                            .and_then(|l| l.split_once(':'))
+                            .and_then(|(_, v)| v.trim().parse::<usize>().ok())
+                            .unwrap_or(0);
+                        if total >= hdr_end + 4 + cl {
+                            break;
+                        }
+                    }
+                }
+                let hdr_end = buf[..total].windows(4).position(|w| w == b"\r\n\r\n").unwrap();
+                let hdr = String::from_utf8_lossy(&buf[..hdr_end]).to_string();
+                let body = buf[hdr_end + 4..total].to_vec();
+                let first = hdr.lines().next().unwrap_or("");
+                if first.starts_with("PUT ") {
+                    *store_srv.lock().unwrap() = body;
+                    sock.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n")
+                        .await
+                        .unwrap();
+                } else if first.starts_with("GET /raw") {
+                    let data = store_srv.lock().unwrap().clone();
+                    let resp_hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        data.len()
+                    );
+                    sock.write_all(resp_hdr.as_bytes()).await.unwrap();
+                    sock.write_all(&data).await.unwrap();
+                } else if first.starts_with("GET /zip") {
+                    let data = store_srv.lock().unwrap().clone();
+                    let mut zbuf = Vec::new();
+                    {
+                        let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut zbuf));
+                        zw.start_file("save.bytes", zip::write::SimpleFileOptions::default()).unwrap();
+                        zw.write_all(&data).unwrap();
+                        zw.finish().unwrap();
+                    }
+                    let resp_hdr = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                        zbuf.len()
+                    );
+                    sock.write_all(resp_hdr.as_bytes()).await.unwrap();
+                    sock.write_all(&zbuf).await.unwrap();
+                }
+            }
+        });
+
+        let payload = b"MACHBOX-REAL-SAVE-BYTES-V1-0123456789ABCDEF".to_vec();
+        let expected_sha = sha1_hex(&payload);
+        let client = reqwest::Client::new();
+        let blk = CloudUploadBlock {
+            url_host: addr.to_string(),
+            url_path: "/upload/save.bytes".to_string(),
+            use_https: false,
+            http_method: 2, // PUT
+            headers: vec![],
+            offset: 0,
+            length: payload.len() as u64,
+            explicit_body: vec![],
+        };
+        let codes = upload_cloud_file_blocks(&client, &payload, &[blk]).await.unwrap();
+        assert_eq!(codes, vec![200]);
+
+        let raw_info = CloudDownloadInfo {
+            url_host: addr.to_string(),
+            url_path: "/raw".to_string(),
+            use_https: false,
+            headers: vec![],
+            file_size: payload.len() as u64,
+            raw_size: payload.len() as u64,
+            encrypted: false,
+        };
+        let got_raw = download_cloud_file_bytes(&client, &raw_info, &expected_sha).await.unwrap();
+        assert_eq!(got_raw, payload);
+
+        let zip_info = CloudDownloadInfo {
+            url_host: addr.to_string(),
+            url_path: "/zip".to_string(),
+            use_https: false,
+            headers: vec![],
+            file_size: payload.len() as u64 + 100,
+            raw_size: payload.len() as u64,
+            encrypted: false,
+        };
+        let got_zip = download_cloud_file_bytes(&client, &zip_info, &expected_sha).await.unwrap();
+        assert_eq!(got_zip, payload);
+
+        let tmp = std::env::temp_dir().join(format!("mb_cloud_e2e_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let prefix = tmp.join("prefix");
+        let ufs_dir = prefix.join("drive_c/users/mobile/Documents/My Games/PARANORMASIGHT/Steam/76561198000000001");
+        fs::create_dir_all(&ufs_dir).unwrap();
+        fs::write(ufs_dir.join("save.bytes"), b"old-save-before-pull").unwrap();
+        let vault = tmp.join("vault");
+        let ctx = UfsPathContext {
+            app_id: 2106840,
+            steam_id: 76561198000000001,
+            mode: BootArchMode::X86Madeira,
+            game_dir: tmp.join("game"),
+            wine_prefix_dir: Some(prefix),
+            sandbox_docs_dir: None,
+            sandbox_app_support_dir: None,
+            overrides: vec![],
+        };
+        let entry = SteamCloudFileEntry {
+            path: "%WinMyDocuments%My Games/PARANORMASIGHT/Steam/{64BitSteamID}/save.bytes".to_string(),
+            sha1_hex: expected_sha,
+            timestamp: 1700000000,
+            size: got_zip.len() as u64,
+            persist_state: 0,
+        };
+        let (snap, written) = execute_cloud_pull_with_snapshot(
+            &ctx,
+            &vault,
+            "steam_2106840",
+            &ctx.remote_storage_dir(),
+            "iphone-mock-test",
+            &[(entry, got_zip.clone())],
+        )
+        .unwrap();
+        assert_eq!(written, 1);
+        assert_eq!(snap.unwrap().reason, "pre_steam_cloud_pull");
+        assert_eq!(fs::read(ufs_dir.join("save.bytes")).unwrap(), payload);
+
+        srv.abort();
+        let _ = fs::remove_dir_all(&tmp);
     }
 }

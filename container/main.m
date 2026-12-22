@@ -1295,13 +1295,15 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     MCStatusChipView *padChip = [[MCStatusChipView alloc] initWithDotColor:[UIColor systemGrayColor]
                                                                 symbolName:@"gamecontroller"
                                                                       text:MCLoc(@"触控模式", @"Touch Mode")];
+    [padChip setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     [padChip addTapTarget:self action:@selector(openHapticsSettingsTab)];
     self.padTopChip = padChip;
 
+    BOOL compactPhone = (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone);
     UIStackView *leftGroup = [[UIStackView alloc] initWithArrangedSubviews:@[brandPill, padChip]];
     leftGroup.axis = UILayoutConstraintAxisHorizontal;
     leftGroup.alignment = UIStackViewAlignmentCenter;
-    leftGroup.spacing = 8;
+    leftGroup.spacing = compactPhone ? 5 : 8;
     leftGroup.translatesAutoresizingMaskIntoConstraints = NO;
 
     // Right detached spatial-glass pills: ViewMode segmented capsule, Control Center, Tools, + Import
@@ -1327,13 +1329,12 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
                        forState:UIControlStateSelected];
     [seg addTarget:self action:@selector(viewModeChanged:) forControlEvents:UIControlEventValueChanged];
     [modePill.contentContainer addSubview:seg];
-    BOOL compactPhone = (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone);
     [NSLayoutConstraint activateConstraints:@[
         [seg.topAnchor constraintEqualToAnchor:modePill.contentContainer.topAnchor constant:3],
         [seg.bottomAnchor constraintEqualToAnchor:modePill.contentContainer.bottomAnchor constant:-3],
         [seg.leadingAnchor constraintEqualToAnchor:modePill.contentContainer.leadingAnchor constant:3],
         [seg.trailingAnchor constraintEqualToAnchor:modePill.contentContainer.trailingAnchor constant:-3],
-        [seg.widthAnchor constraintGreaterThanOrEqualToConstant:compactPhone ? 88 : 104],
+        [seg.widthAnchor constraintGreaterThanOrEqualToConstant:compactPhone ? 78 : 104],
     ]];
     self.viewModeSeg = seg;
 
@@ -2012,6 +2013,16 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
         steamSuiteSelftestRan = YES;
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             [self runSteamSuiteSelftestAndShots];
+        });
+    }
+
+    static BOOL liveE2ERan;
+    const char *liveE2EEnv = getenv("MC_LIVE_E2E_ACTION");
+    if (!liveE2ERan && liveE2EEnv && liveE2EEnv[0]) {
+        liveE2ERan = YES;
+        NSString *action = @(liveE2EEnv);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self runLiveE2EAction:action];
         });
     }
 
@@ -3234,6 +3245,333 @@ static dispatch_queue_t mc_library_scan_queue(void) {
     [self presentViewController:vc animated:YES completion:nil];
 }
 
+- (void)runLiveE2EAction:(NSString *)action {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: NSTemporaryDirectory();
+    NSString *shotDir = [docs stringByAppendingPathComponent:@"e2e_shots"];
+    [fm createDirectoryAtPath:shotDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+    void (^writeJSON)(NSString *, NSDictionary *) = ^(NSString *name, NSDictionary *obj) {
+        NSData *d = [NSJSONSerialization dataWithJSONObject:obj ?: @{} options:NSJSONWritingPrettyPrinted error:nil];
+        if (d) [d writeToFile:[docs stringByAppendingPathComponent:name] atomically:YES];
+        fprintf(stderr, "[MC_LIVE_E2E] wrote %s\n", name.UTF8String);
+        fflush(stderr);
+    };
+    void (^captureWin)(UIWindow *, NSString *) = ^(UIWindow *w, NSString *name) {
+        if (!w) return;
+        UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithBounds:w.bounds];
+        UIImage *img = [r imageWithActions:^(__unused UIGraphicsImageRendererContext *ctx) {
+            [w drawViewHierarchyInRect:w.bounds afterScreenUpdates:YES];
+        }];
+        NSData *png = UIImagePNGRepresentation(img);
+        if (png) {
+            [png writeToFile:[shotDir stringByAppendingPathComponent:name] atomically:YES];
+            fprintf(stderr, "[MC_LIVE_E2E] captured %s (%lu B)\n", name.UTF8String, (unsigned long)png.length);
+            fflush(stderr);
+        }
+    };
+
+    NSString *paraDir = [MCGamesDir() stringByAppendingPathComponent:@"steam_2106840"];
+    NSMutableDictionary *paraMan = [NSMutableDictionary dictionary];
+    NSData *pmd = [NSData dataWithContentsOfFile:[paraDir stringByAppendingPathComponent:@"game_manifest.json"]];
+    if (pmd) {
+        id o = [NSJSONSerialization JSONObjectWithData:pmd options:0 error:nil];
+        if ([o isKindOfClass:NSDictionary.class]) [paraMan addEntriesFromDictionary:o];
+    }
+    uint64_t sid = [[MCSteamCloudManager shared] activeSteamId64];
+    NSString *sessJSON = [[MCSteamCloudManager shared] activeSteamSessionJSON];
+    NSString *maskedSid = (sid > 0) ? [NSString stringWithFormat:@"%llu...%04llu",
+                                       (unsigned long long)(sid / 10000ULL),
+                                       (unsigned long long)(sid % 10000ULL)] : @"none";
+
+    if ([action isEqualToString:@"status"]) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSString *prefix = [[MCSteamCloudManager shared] winePrefixDirForGameDir:paraDir manifest:paraMan];
+            NSString *missingReason = nil;
+            BOOL hasDock = [[MCSteamOnlineHostManager shared] hasOnlineDockPayloadForPrefix:prefix missingReason:&missingReason];
+            NSDictionary *cloudList = @{@"ok": @NO, @"status": @"not_signed_in"};
+            NSDictionary *friendsRes = @{@"ok": @NO, @"cm_responded": @NO, @"friends_count": @0};
+            if (sessJSON.length > 0) {
+                char *cr = machbox_steam_cloud_fetch_list_json(2106840, 0, sessJSON.UTF8String, 6000);
+                if (cr) {
+                    NSData *cd = [NSData dataWithBytes:cr length:strlen(cr)];
+                    machbox_free_string(cr);
+                    id co = [NSJSONSerialization JSONObjectWithData:cd options:0 error:nil];
+                    if ([co isKindOfClass:NSDictionary.class]) cloudList = co;
+                }
+                char *fr = machbox_steam_friends_list_json(sessJSON.UTF8String, 6000);
+                if (fr) {
+                    NSData *fd = [NSData dataWithBytes:fr length:strlen(fr)];
+                    machbox_free_string(fr);
+                    id fo = [NSJSONSerialization JSONObjectWithData:fd options:0 error:nil];
+                    if ([fo isKindOfClass:NSDictionary.class]) friendsRes = fo;
+                }
+            }
+            const char *wsEnv = getenv("MC_LIVE_E2E_WS_APPID");
+            uint32_t wsApp = (wsEnv && wsEnv[0]) ? (uint32_t)strtoul(wsEnv, NULL, 10) : 646570u;
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            __block NSDictionary *wsSummary = @{@"ok": @NO};
+            [[MCSteamWorkshopManager shared] queryWorkshopAction:@"browse" appId:wsApp order:@"trend" query:@"" itemId:0
+                                                      completion:^(BOOL ok, NSArray<NSDictionary *> *items, NSString *msg) {
+                NSMutableArray *top = [NSMutableArray array];
+                for (NSUInteger i = 0; i < MIN((NSUInteger)5, items.count); i++) {
+                    NSDictionary *it = items[i];
+                    [top addObject:@{
+                        @"id": it[@"id"] ?: @0,
+                        @"title": it[@"title"] ?: @"",
+                        @"size_bytes": it[@"size_bytes"] ?: @0,
+                        @"hcontent_file": it[@"hcontent_file"] ?: @0,
+                        @"has_file_url": @([[it[@"file_url"] description] length] > 0),
+                    }];
+                }
+                wsSummary = @{@"ok": @(ok), @"app_id": @(wsApp), @"count": @(items.count), @"message": msg ?: @"", @"top": top};
+                dispatch_semaphore_signal(sem);
+            }];
+            dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_SEC)));
+
+            NSDictionary *out = @{
+                @"signed_in": @(sessJSON.length > 0),
+                @"steam_id_masked": maskedSid,
+                @"steam_id_exact_nonzero": @(sid > 0),
+                @"para_prefix": prefix ?: @"",
+                @"has_online_dock_payload": @(hasDock),
+                @"online_dock_missing_reason": missingReason ?: @"",
+                @"cloud_2106840": cloudList,
+                @"friends": friendsRes,
+                @"workshop_probe": wsSummary,
+            };
+            writeJSON(@"e2e_live_status.json", out);
+        });
+        return;
+    }
+
+    if ([action isEqualToString:@"cloud_push"] || [action isEqualToString:@"cloud_pull"]) {
+        NSString *dir = [action isEqualToString:@"cloud_push"] ? @"push" : @"pull";
+        MCSteamCloudResolution pol = [dir isEqualToString:@"push"] ? MCSteamCloudResolutionPreferLocal : MCSteamCloudResolutionPreferCloud;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSDictionary *res = [[MCSteamCloudManager shared] executeSyncForGameDir:paraDir manifest:paraMan direction:dir policy:pol];
+            writeJSON(@"e2e_cloud_result.json", res);
+        });
+        return;
+    }
+
+    if ([action isEqualToString:@"online_guard"]) {
+        NSString *prefix = [[MCSteamCloudManager shared] winePrefixDirForGameDir:paraDir manifest:paraMan];
+        NSError *err = nil;
+        BOOL ok = [[MCSteamOnlineHostManager shared] prepareRuntimeForGameId:@"paranormasight_the_seven_mysteries_of_honjo"
+                                                                       appId:@"2106840"
+                                                                   prefixDir:prefix
+                                                                        mode:MCSteamRuntimeModeOnlineMadeiraDock
+                                                                       error:&err];
+        const char *disEnv = getenv("MACHBOX_STEAM_BRIDGE_DISABLE");
+        BOOL bridgeDisabled = (disEnv && disEnv[0] && strcmp(disEnv, "0") != 0);
+        writeJSON(@"e2e_online_guard.json", @{
+            @"prepare_returned_ok": @(ok),
+            @"bridge_disabled_env_set": @(bridgeDisabled),
+            @"error_reason": err.localizedDescription ?: @"",
+            @"fallback_safe": @(!ok && !bridgeDisabled),
+        });
+        return;
+    }
+
+    if ([action isEqualToString:@"workshop_live"]) {
+        const char *wsEnv = getenv("MC_LIVE_E2E_WS_APPID");
+        uint32_t wsApp = (wsEnv && wsEnv[0]) ? (uint32_t)strtoul(wsEnv, NULL, 10) : 646570u;
+        const char *dlEnv = getenv("MC_LIVE_E2E_WS_DOWNLOAD");
+        BOOL doDownload = (dlEnv && strcmp(dlEnv, "1") == 0);
+        NSString *wsGameDir = [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"e2e_ws_test_%u", wsApp]];
+        [fm createDirectoryAtPath:wsGameDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+        MCSteamWorkshopViewController *wsVC = [MCSteamWorkshopViewController new];
+        wsVC.appId = wsApp;
+        wsVC.gameTitle = [NSString stringWithFormat:@"Workshop %u", wsApp];
+        wsVC.gameDir = wsGameDir;
+        wsVC.modalPresentationStyle = UIModalPresentationOverFullScreen;
+        UIWindow *hostWin = self.view.window;
+        [self presentViewController:wsVC animated:NO completion:^{
+            UISegmentedControl *seg = [wsVC valueForKey:@"modeSeg"];
+            if ([seg isKindOfClass:UISegmentedControl.class]) {
+                seg.selectedSegmentIndex = 1;
+                [seg sendActionsForControlEvents:UIControlEventValueChanged];
+            }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                captureWin(wsVC.view.window ?: hostWin, @"04_workshop_live_list.png");
+                NSArray *items = [wsVC valueForKey:@"displayedItems"];
+                NSMutableDictionary *report = [@{
+                    @"app_id": @(wsApp),
+                    @"fetched_count": @(items.count),
+                    @"first_title": items.count ? ([items[0][@"title"] description] ?: @"") : @"",
+                } mutableCopy];
+                if (!doDownload || items.count == 0) {
+                    writeJSON(@"e2e_workshop_result.json", report);
+                    return;
+                }
+                NSDictionary *pick = nil;
+                for (NSDictionary *it in items) {
+                    uint64_t sz = [it[@"size_bytes"] unsignedLongLongValue];
+                    if (sz > 0 && sz <= (15ULL * 1024ULL * 1024ULL)) {
+                        pick = it;
+                        break;
+                    }
+                }
+                if (!pick) pick = items[0];
+                report[@"picked_id"] = pick[@"id"] ?: @0;
+                report[@"picked_title"] = pick[@"title"] ?: @"";
+                report[@"picked_size"] = pick[@"size_bytes"] ?: @0;
+                [[MCSteamWorkshopManager shared] downloadWorkshopItem:pick workshopRoot:wsGameDir completion:^(BOOL ok, NSString *msg) {
+                    report[@"download_ok"] = @(ok);
+                    report[@"download_message"] = msg ?: @"";
+                    if (ok) {
+                        uint64_t mid = [pick[@"id"] unsignedLongLongValue];
+                        BOOL disOk = [[MCSteamWorkshopManager shared] setItemId:mid enabled:NO forAppId:wsApp workshopRoot:wsGameDir];
+                        NSArray *afterDis = [[MCSteamWorkshopManager shared] loadLocalItemsForAppId:wsApp workshopRoot:wsGameDir];
+                        BOOL enOk = [[MCSteamWorkshopManager shared] setItemId:mid enabled:YES forAppId:wsApp workshopRoot:wsGameDir];
+                        NSString *itemDir = [wsGameDir stringByAppendingPathComponent:[NSString stringWithFormat:@"steamapps/workshop/content/%u/%llu", wsApp, (unsigned long long)mid]];
+                        NSString *acfPath = [wsGameDir stringByAppendingPathComponent:[NSString stringWithFormat:@"steamapps/workshop/appworkshop_%u.acf", wsApp]];
+                        report[@"disable_ok"] = @(disOk);
+                        report[@"enable_ok"] = @(enOk);
+                        report[@"local_count_while_disabled"] = @(afterDis.count);
+                        report[@"item_dir_exists"] = @([fm fileExistsAtPath:itemDir]);
+                        report[@"acf_exists"] = @([fm fileExistsAtPath:acfPath]);
+                    }
+                    writeJSON(@"e2e_workshop_result.json", report);
+                }];
+            });
+        }];
+        return;
+    }
+
+    if ([action isEqualToString:@"friends_live"]) {
+        UIWindow *hostWin = self.view.window;
+        __weak typeof(self) weakSelf = self;
+        [[MCSteamOnlineHostManager shared] refreshFriendsWithCompletion:^(NSArray<NSDictionary *> *friends) {
+            UIWindowScene *ws = hostWin.windowScene;
+            if (ws) {
+                [[MCUnifiedHUDController shared] attachToWindowScene:ws
+                                                          engineKind:MB_ENGINE_X86_MADEIRA
+                                                              gameId:@"2106840"
+                                                           gameTitle:@"PARANORMASIGHT"
+                                                          workingDir:paraDir
+                                                             modeStr:@"x86_madeira"];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    [[MCUnifiedHUDController shared] presentSteamFriendsTabForSelftest];
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        UIWindow *hudWin = nil;
+                        for (UIWindow *cand in ws.windows) {
+                            if (cand.windowLevel > hostWin.windowLevel && !cand.hidden) hudWin = cand;
+                        }
+                        UIWindow *target = hudWin ?: hostWin;
+                        UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithBounds:target.bounds];
+                        UIImage *img = [r imageWithActions:^(__unused UIGraphicsImageRendererContext *ctx) {
+                            [hostWin drawViewHierarchyInRect:hostWin.bounds afterScreenUpdates:YES];
+                            if (hudWin) [hudWin drawViewHierarchyInRect:hudWin.bounds afterScreenUpdates:YES];
+                        }];
+                        NSData *png = UIImagePNGRepresentation(img);
+                        if (png) [png writeToFile:[shotDir stringByAppendingPathComponent:@"06_iphone_live_friends.png"] atomically:YES];
+                        writeJSON(@"e2e_friends_result.json", @{
+                            @"friends_count": @(friends.count),
+                            @"friends": friends ?: @[],
+                            @"top_bar_shot": @"06_iphone_live_friends.png",
+                        });
+                        [[MCUnifiedHUDController shared] detachHUD];
+                        (void)weakSelf;
+                    });
+                });
+            }
+        }];
+        return;
+    }
+
+    if ([action isEqualToString:@"clear_para_save"]) {
+        NSString *prefix = [[MCSteamCloudManager shared] winePrefixDirForGameDir:paraDir manifest:paraMan];
+        NSString *steamSavesDir = [prefix stringByAppendingPathComponent:@"drive_c/users/mobile/Documents/My Games/PARANORMASIGHT/Steam"];
+        NSArray<NSString *> *subs = [fm contentsOfDirectoryAtPath:steamSavesDir error:nil] ?: @[];
+        NSMutableArray *removed = [NSMutableArray array];
+        for (NSString *sub in subs) {
+            NSString *sf = [[steamSavesDir stringByAppendingPathComponent:sub] stringByAppendingPathComponent:@"save.bytes"];
+            if ([fm fileExistsAtPath:sf]) {
+                [fm removeItemAtPath:sf error:nil];
+                [removed addObject:sub];
+            }
+        }
+        writeJSON(@"e2e_clear_para_save.json", @{@"removed_steam_ids": removed, @"steam_saves_dir": steamSavesDir ?: @""});
+        return;
+    }
+
+    if ([action isEqualToString:@"bb_savevault_restore"]) {
+        NSString *bbDir = [MCGamesDir() stringByAppendingPathComponent:@"Bloodborne"];
+        NSMutableDictionary *bbMan = [@{@"id": @"Bloodborne", @"name": @"Bloodborne", @"engine": @"bloodborne", @"save_rel": @"Documents/Games/Bloodborne/user/savedata"} mutableCopy];
+        NSData *bmd = [NSData dataWithContentsOfFile:[bbDir stringByAppendingPathComponent:@"game_manifest.json"]];
+        if (bmd) {
+            id o = [NSJSONSerialization JSONObjectWithData:bmd options:0 error:nil];
+            if ([o isKindOfClass:NSDictionary.class]) [bbMan addEntriesFromDictionary:o];
+        }
+        NSError *snapErr = nil;
+        NSDictionary *snapMeta = MCSaveCreateSnapshot(bbDir, bbMan, @"e2e_bb_verify", NO, &snapErr);
+        NSString *snapId = [snapMeta[@"snapshot_id"] description] ?: [snapMeta[@"id"] description] ?: @"";
+        BOOL snapOk = (snapMeta != nil && snapId.length > 0);
+        NSDictionary *preBackup = nil;
+        NSError *restErr = nil;
+        BOOL restOk = NO;
+        if (snapOk) {
+            restOk = MCSaveRollbackToSnapshot(bbDir, bbMan, snapId, &preBackup, &restErr);
+        }
+        writeJSON(@"e2e_bb_savevault.json", @{
+            @"snapshot_ok": @(snapOk),
+            @"snapshot_id": snapId,
+            @"snapshot_error": snapErr.localizedDescription ?: @"",
+            @"restore_ok": @(restOk),
+            @"restore_error": restErr.localizedDescription ?: @"",
+            @"pre_backup_id": [preBackup[@"snapshot_id"] description] ?: [preBackup[@"id"] description] ?: @"",
+        });
+        return;
+    }
+
+    if ([action isEqualToString:@"bb_clear_save"]) {
+        NSString *bbSaveDir = [MCGamesDir() stringByAppendingPathComponent:@"Bloodborne/user/savedata"];
+        NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:bbSaveDir error:nil] ?: @[];
+        NSMutableArray<NSString *> *removed = [NSMutableArray array];
+        for (NSString *item in items) {
+            NSString *full = [bbSaveDir stringByAppendingPathComponent:item];
+            if ([fm removeItemAtPath:full error:nil]) {
+                [removed addObject:item];
+            }
+        }
+        NSArray<NSString *> *after = [fm contentsOfDirectoryAtPath:bbSaveDir error:nil] ?: @[];
+        writeJSON(@"e2e_bb_clear_save.json", @{
+            @"save_dir": bbSaveDir ?: @"",
+            @"removed_items": removed,
+            @"remaining_count": @(after.count),
+        });
+        return;
+    }
+
+    if ([action isEqualToString:@"bb_restore_snapshot"]) {
+        NSString *bbDir = [MCGamesDir() stringByAppendingPathComponent:@"Bloodborne"];
+        NSMutableDictionary *bbMan = [@{@"id": @"Bloodborne", @"name": @"Bloodborne", @"engine": @"bloodborne", @"save_rel": @"Documents/Games/Bloodborne/user/savedata"} mutableCopy];
+        NSData *bmd = [NSData dataWithContentsOfFile:[bbDir stringByAppendingPathComponent:@"game_manifest.json"]];
+        if (bmd) {
+            id o = [NSJSONSerialization JSONObjectWithData:bmd options:0 error:nil];
+            if ([o isKindOfClass:NSDictionary.class]) [bbMan addEntriesFromDictionary:o];
+        }
+        const char *sidEnv = getenv("MC_LIVE_E2E_SNAP_ID");
+        NSString *snapId = (sidEnv && sidEnv[0]) ? @(sidEnv) : @"";
+        NSDictionary *preBackup = nil;
+        NSError *restErr = nil;
+        BOOL restOk = NO;
+        if (snapId.length > 0) {
+            restOk = MCSaveRollbackToSnapshot(bbDir, bbMan, snapId, &preBackup, &restErr);
+        }
+        writeJSON(@"e2e_bb_restore_snapshot.json", @{
+            @"snapshot_id": snapId,
+            @"restore_ok": @(restOk),
+            @"restore_error": restErr.localizedDescription ?: @"",
+            @"pre_backup_id": [preBackup[@"snapshot_id"] description] ?: [preBackup[@"id"] description] ?: @"",
+        });
+        return;
+    }
+}
+
 - (void)runSteamSuiteSelftestAndShots {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: NSTemporaryDirectory();
@@ -3689,6 +4027,16 @@ static dispatch_queue_t mc_library_scan_queue(void) {
                                               symbolName:@"person.2.wave.2.fill"
                                              destructive:NO
                                                  handler:^{
+            NSString *rtPrefix = [[MCSteamCloudManager shared] winePrefixDirForGameDir:g.dirPath manifest:g.manifest];
+            if (nextRt == MCSteamRuntimeModeOnlineMadeiraDock) {
+                NSString *missingReason = nil;
+                if (![[MCSteamOnlineHostManager shared] hasOnlineDockPayloadForPrefix:rtPrefix missingReason:&missingReason]) {
+                    [[MCSteamOnlineHostManager shared] setRuntimeMode:MCSteamRuntimeModeOfflineBridge forGameId:g.gameId];
+                    [weakSelf showAlert:MCLoc(@"未检测到联机载荷", @"Online Host Payload Missing")
+                                message:missingReason ?: MCLoc(@"已保持离线桥接防崩溃。", @"Keeping OfflineBridge safely.")];
+                    return;
+                }
+            }
             if (nextRt == MCSteamRuntimeModeOnlineMadeiraDock && [[MCSteamOnlineHostManager shared] requiresLowMemoryWarning]) {
                 UIAlertController *warn = [UIAlertController alertControllerWithTitle:MCLoc(@"8 GB 内存提示", @"8 GB Memory Notice")
                                                                               message:MCLoc(@"开启「正版联机宿主 (Madeira Dock)」会加载官方网络堆栈。已自动阻断 steamwebhelper.exe 与 Overlay，并在退出时强制回收子进程。确认开启？",
@@ -4189,10 +4537,11 @@ static void MCPopulateBootTicketInMemory(MCGameEntry *g,
     MCPopulateBootTicketInMemory(g, @"x86_madeira", YES, entryPath, runnerDylib, bypassMemGuard);
     MCCloudRegisterActiveGame(g.dirPath, g.manifest);
     NSString *x86AppId = [[MCSteamCloudManager shared] steamAppIdFromManifest:g.manifest];
+    NSString *x86Prefix = [[MCSteamCloudManager shared] winePrefixDirForGameDir:g.dirPath manifest:g.manifest];
     MCSteamRuntimeMode rtMode = [[MCSteamOnlineHostManager shared] runtimeModeForGameId:g.gameId];
     [[MCSteamOnlineHostManager shared] prepareRuntimeForGameId:g.gameId
                                                          appId:x86AppId
-                                                     prefixDir:[g.dirPath stringByAppendingPathComponent:@"wine_prefix"]
+                                                     prefixDir:x86Prefix
                                                           mode:rtMode
                                                          error:nil];
     [[NSUserDefaults standardUserDefaults] synchronize];
@@ -5349,6 +5698,11 @@ static int32_t MCExecuteMadeiraLaunchWithCurrentTicket(const MCPreflightMemorySt
         }
     }
     cfg.shift_jis_locale = useShiftJIS ? true : false;
+    uint64_t activeSid = [[MCSteamCloudManager shared] activeSteamId64];
+    if (activeSid > 0) {
+        NSString *sidStr = [NSString stringWithFormat:@"%llu", (unsigned long long)activeSid];
+        setenv("MACHBOX_STEAM_ID", sidStr.UTF8String, 1);
+    }
     MCSanitizeWinePrefixProxyRegistry(prefixDir);
     MCRotateOversizedLogsIfNeeded(MCDefaultLogMaxBytes());
 
@@ -6675,6 +7029,34 @@ static void MCSimDiagLatchStatic(void) {
                                    &gBootTicket, 0, 0, false,
                                    "bb_machbox_start_game failed");
         return;
+    }
+    const char *bbBtnSeqEnv = getenv("MC_BB_BTN_SEQ");
+    if (bbBtnSeqEnv && bbBtnSeqEnv[0]) {
+        NSString *seqStr = @(bbBtnSeqEnv);
+        for (NSString *part in [seqStr componentsSeparatedByString:@","]) {
+            NSArray<NSString *> *toks = [part componentsSeparatedByString:@":"];
+            if (toks.count < 2) continue;
+            double delaySec = toks[0].doubleValue;
+            unsigned int maskVal = 0;
+            [[NSScanner scannerWithString:toks[1]] scanHexInt:&maskVal];
+            double holdMs = (toks.count >= 3) ? toks[2].doubleValue : 250.0;
+            if (delaySec < 0 || maskVal == 0) continue;
+            uint16_t mask = (uint16_t)maskVal;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySec * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                MachBoxGamepadState st = {0};
+                st.buttons = mask;
+                st.connected = 1;
+                fprintf(stderr, "[MC_BB_BTN_SEQ] press t=%.1fs mask=0x%04x hold=%.0fms\n", delaySec, (unsigned)mask, holdMs);
+                fflush(stderr);
+                [[MCGamepadBus shared] setVirtualPadState:st connected:YES];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(holdMs * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                    MachBoxGamepadState rel = {0};
+                    [[MCGamepadBus shared] setVirtualPadState:rel connected:NO];
+                    fprintf(stderr, "[MC_BB_BTN_SEQ] release mask=0x%04x\n", (unsigned)mask);
+                    fflush(stderr);
+                });
+            });
+        }
     }
     if (!ws) return;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{

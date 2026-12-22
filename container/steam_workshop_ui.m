@@ -290,6 +290,63 @@ static NSString *mc_ws_call_local(NSDictionary *req) {
     ]];
 
     [self reloadLocalItems];
+    if (self.displayedItems.count == 0 && [[MCSteamCloudManager shared] activeSteamSessionJSON].length > 0 && self.appId > 0) {
+        [self fetchSubscribedAndMerge];
+    }
+}
+
+- (void)fetchSubscribedAndMerge {
+    NSString *wsRoot = [[MCSteamWorkshopManager shared] workshopRootForGameDir:self.gameDir];
+    NSArray<NSDictionary *> *localItems = [[MCSteamWorkshopManager shared] loadLocalItemsForAppId:self.appId workshopRoot:wsRoot];
+    NSMutableDictionary<NSString *, NSDictionary *> *localById = [NSMutableDictionary dictionary];
+    for (NSDictionary *loc in localItems) {
+        NSString *key = [loc[@"id"] description];
+        if (key.length) localById[key] = loc;
+    }
+
+    self.statusLabel.text = MCLoc(@"正在从 Steam 同步已订阅列表...", @"Fetching subscribed Workshop items...");
+    __weak typeof(self) weakSelf = self;
+    [[MCSteamWorkshopManager shared] queryWorkshopAction:@"subscribed"
+                                                   appId:self.appId
+                                                   order:nil
+                                                   query:nil
+                                                  itemId:0
+                                              completion:^(BOOL ok, NSArray<NSDictionary *> *remoteItems, NSString *message) {
+        if (!weakSelf) return;
+        NSMutableArray<NSDictionary *> *merged = [NSMutableArray array];
+        NSMutableSet<NSString *> *seen = [NSMutableSet set];
+        for (NSDictionary *loc in localItems) {
+            NSMutableDictionary *m = [loc mutableCopy];
+            m[@"installed"] = @YES;
+            NSString *k = [m[@"id"] description];
+            if (k.length) [seen addObject:k];
+            [merged addObject:m];
+        }
+        NSUInteger remoteOnly = 0;
+        if (ok) {
+            for (NSDictionary *rem in remoteItems) {
+                NSString *k = [rem[@"id"] description];
+                if (k.length && [seen containsObject:k]) continue;
+                NSMutableDictionary *m = [rem mutableCopy];
+                m[@"installed"] = @NO;
+                m[@"enabled"] = @NO;
+                if (k.length) [seen addObject:k];
+                [merged addObject:m];
+                remoteOnly++;
+            }
+        }
+        weakSelf.displayedItems = merged;
+        if (ok) {
+            weakSelf.statusLabel.text = [NSString stringWithFormat:
+                MCLoc(@"已同步：本地已安装 %lu · 线上未下载 %lu", @"Synced: %lu installed · %lu cloud-subscribed"),
+                (unsigned long)localItems.count, (unsigned long)remoteOnly];
+        } else {
+            weakSelf.statusLabel.text = [NSString stringWithFormat:
+                MCLoc(@"本地 %lu 个（线上同步失败：%@）", @"%lu local (remote failed: %@)"),
+                (unsigned long)localItems.count, message ?: @"error"];
+        }
+        [weakSelf.tableView reloadData];
+    }];
 }
 
 - (void)reloadLocalItems {
@@ -316,7 +373,7 @@ static NSString *mc_ws_call_local(NSDictionary *req) {
 - (void)onFetchTapped {
     NSInteger idx = self.modeSeg.selectedSegmentIndex;
     if (idx == 0) {
-        [self reloadLocalItems];
+        [self fetchSubscribedAndMerge];
         return;
     }
     __weak typeof(self) weakSelf = self;
@@ -382,26 +439,56 @@ static NSString *mc_ws_call_local(NSDictionary *req) {
     NSDictionary *item = self.displayedItems[(NSUInteger)indexPath.row];
     cell.textLabel.text = [item[@"title"] description] ?: [NSString stringWithFormat:@"Mod %@", item[@"id"]];
     BOOL enabled = [item[@"enabled"] boolValue];
+    BOOL installed = (self.modeSeg.selectedSegmentIndex == 0)
+        ? (item[@"installed"] == nil || [item[@"installed"] boolValue])
+        : NO;
     uint64_t sz = [item[@"size_bytes"] unsignedLongLongValue];
+    NSString *stateTxt = nil;
+    if (self.modeSeg.selectedSegmentIndex == 0) {
+        if (!installed) {
+            stateTxt = MCLoc(@"未下载 · 点击安装", @"Not downloaded · Tap to install");
+        } else {
+            stateTxt = enabled ? MCLoc(@"已启用", @"Enabled") : MCLoc(@"已停用（保留文件）", @"Disabled (kept)");
+        }
+    } else {
+        stateTxt = MCLoc(@"点击下载安装", @"Tap to download");
+    }
     cell.detailTextLabel.text = [NSString stringWithFormat:@"ID %@  ·  %llu B  ·  %@",
-                                 item[@"id"], (unsigned long long)sz,
-                                 self.modeSeg.selectedSegmentIndex == 0
-                                    ? (enabled ? MCLoc(@"已启用", @"Enabled") : MCLoc(@"已停用（保留文件）", @"Disabled (kept)"))
-                                    : MCLoc(@"可订阅安装", @"Available")];
+                                 item[@"id"], (unsigned long long)sz, stateTxt];
     UISwitch *sw = (UISwitch *)cell.accessoryView;
     sw.tag = indexPath.row;
-    sw.hidden = (self.modeSeg.selectedSegmentIndex != 0);
+    sw.hidden = !(self.modeSeg.selectedSegmentIndex == 0 && installed);
     sw.on = enabled;
     cell.layer.borderWidth = (indexPath.row == self.focusedRow) ? 1.5 : 0.0;
     cell.layer.borderColor = [UIColor colorWithRed:0.35 green:0.78 blue:1.0 alpha:0.85].CGColor;
     return cell;
 }
 
+- (BOOL)tableView:(UITableView *)tableView canEditRowAtIndexPath:(NSIndexPath *)indexPath {
+    (void)tableView;
+    if (self.modeSeg.selectedSegmentIndex != 0) return NO;
+    if (indexPath.row < 0 || indexPath.row >= (NSInteger)self.displayedItems.count) return NO;
+    NSDictionary *item = self.displayedItems[(NSUInteger)indexPath.row];
+    return (item[@"installed"] == nil || [item[@"installed"] boolValue]);
+}
+
+- (void)tableView:(UITableView *)tableView commitEditingStyle:(UITableViewCellEditingStyle)editingStyle forRowAtIndexPath:(NSIndexPath *)indexPath {
+    (void)tableView;
+    if (editingStyle != UITableViewCellEditingStyleDelete) return;
+    if (indexPath.row < 0 || indexPath.row >= (NSInteger)self.displayedItems.count) return;
+    NSDictionary *item = self.displayedItems[(NSUInteger)indexPath.row];
+    uint64_t modId = [item[@"id"] unsignedLongLongValue];
+    NSString *wsRoot = [[MCSteamWorkshopManager shared] workshopRootForGameDir:self.gameDir];
+    [[MCSteamWorkshopManager shared] deleteItemId:modId forAppId:self.appId workshopRoot:wsRoot];
+    [self reloadLocalItems];
+}
+
 - (void)tableView:(UITableView *)tableView didSelectRowAtIndexPath:(NSIndexPath *)indexPath {
     [tableView deselectRowAtIndexPath:indexPath animated:YES];
     if (indexPath.row < 0 || indexPath.row >= (NSInteger)self.displayedItems.count) return;
-    if (self.modeSeg.selectedSegmentIndex == 0) return;
     NSDictionary *item = self.displayedItems[(NSUInteger)indexPath.row];
+    BOOL installed = (item[@"installed"] == nil || [item[@"installed"] boolValue]);
+    if (self.modeSeg.selectedSegmentIndex == 0 && installed) return;
     NSString *wsRoot = [[MCSteamWorkshopManager shared] workshopRootForGameDir:self.gameDir];
     self.statusLabel.text = [NSString stringWithFormat:MCLoc(@"正在下载 %@...", @"Downloading %@..."), item[@"title"] ?: item[@"id"]];
     __weak typeof(self) weakSelf = self;
