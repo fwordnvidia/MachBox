@@ -133,6 +133,14 @@ def log(msg: str, log_path: Optional[Path] = DEFAULT_LOG) -> None:
     print(line, flush=True)
     if log_path is not None:
         try:
+            if log_path.exists():
+                try:
+                    st_out = os.fstat(sys.stdout.fileno())
+                    st_log = log_path.stat()
+                    if st_out.st_dev == st_log.st_dev and st_out.st_ino == st_log.st_ino:
+                        return
+                except Exception:
+                    pass
             log_path.parent.mkdir(parents=True, exist_ok=True)
             with log_path.open("a", encoding="utf-8") as f:
                 f.write(line + "\n")
@@ -479,7 +487,7 @@ def evaluate_target_action(
         return {
             "action": "renew",
             "reason": "forced",
-            "need_dylib_resign": bool(target.get("runner_dylibs")) and (prev_sha1 != "" and prev_sha1 != cert_sha1),
+            "need_dylib_resign": bool(target.get("runner_dylibs")) and (prev_sha1 != cert_sha1),
         }
 
     if not profile_info or not profile_info.get("ok"):
@@ -1027,7 +1035,8 @@ def show_status(config: dict[str, Any], state: dict[str, Any]) -> None:
         transport = dev.get("transport_type", "-") if dev else "offline"
         cert = resolve_cert_for_team(tgt["team_id"], ids)
         prev = (state.get("targets") or {}).get(tid) or {}
-        p_path = Path(prev["profile_path"]) if prev.get("profile_path") else find_cached_profile(tgt, cert["sha1"] if cert else None)
+        prev_prof = Path(prev["profile_path"]) if prev.get("profile_path") else None
+        p_path = prev_prof if (prev_prof and prev_prof.is_file()) else find_cached_profile(tgt, cert["sha1"] if cert else None)
         p_info = inspect_profile(p_path) if p_path else None
         ev = evaluate_target_action(
             tgt, p_info, cert["sha1"] if cert else None, prev, False, False, threshold, defer_min
@@ -1071,7 +1080,8 @@ def run_now(
             continue
         cert = resolve_cert_for_team(tgt["team_id"], ids)
         prev = state["targets"].get(tid) or {}
-        p_path = Path(prev["profile_path"]) if prev.get("profile_path") else find_cached_profile(tgt, cert["sha1"] if cert else None)
+        prev_prof = Path(prev["profile_path"]) if prev.get("profile_path") else None
+        p_path = prev_prof if (prev_prof and prev_prof.is_file()) else find_cached_profile(tgt, cert["sha1"] if cert else None)
         p_info = inspect_profile(p_path) if p_path else None
         running = is_target_process_running(udid, tgt.get("process_match", ""))
         ev = evaluate_target_action(

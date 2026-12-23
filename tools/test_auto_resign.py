@@ -589,6 +589,82 @@ class MachBoxDualAccountAutoResignTests(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_force_first_install_resigns_dylibs_and_unchanged_cert_skips(self):
+        tgt = {
+            "id": "iphone_machbox",
+            "team_id": "HKB7798C37",
+            "process_match": "MacContainer",
+            "runner_dylibs": ["libBloodborneEngine.dylib"],
+        }
+        sha1 = "A" * 40
+        ev_first = self.mbar.evaluate_target_action(tgt, None, sha1, prev_state={}, process_running=False, force=True)
+        self.assertEqual(ev_first["action"], "renew")
+        self.assertTrue(ev_first["need_dylib_resign"])
+
+        ev_same = self.mbar.evaluate_target_action(
+            tgt, None, sha1, prev_state={"last_cert_sha1": sha1}, process_running=False, force=True
+        )
+        self.assertEqual(ev_same["action"], "renew")
+        self.assertFalse(ev_same["need_dylib_resign"])
+
+    def test_status_falls_back_when_prev_tmp_profile_missing(self):
+        import io
+        from contextlib import redirect_stdout
+        tmp = tempfile.mkdtemp(prefix="mc_missing_tmp_prof_")
+        try:
+            expires = datetime.now(timezone.utc) + timedelta(hours=150)
+            cert_bytes = b"fallback-cert"
+            import hashlib
+            cert_sha1 = hashlib.sha1(cert_bytes).hexdigest().upper()
+            pl = {
+                "TeamIdentifier": ["HKB7798C37"],
+                "ProvisionedDevices": ["00008150-000A3C960178401C"],
+                "DeveloperCertificates": [cert_bytes],
+                "ExpirationDate": expires,
+                "Entitlements": {"application-identifier": "HKB7798C37.io.s2arm.games.hkb7798c37"},
+            }
+            cached = self.mbar.Path(tmp) / "cached.mobileprovision"
+            cached.write_bytes(b"\x30\x82FAKE" + plistlib.dumps(pl) + b"SIG")
+
+            state = {
+                "targets": {
+                    "iphone_s2arm": {
+                        "last_cert_sha1": cert_sha1,
+                        "profile_path": os.path.join(tmp, "does_not_exist.mobileprovision"),
+                    }
+                }
+            }
+            buf = io.StringIO()
+            with mock.patch("machbox_auto_resign.detect_home_lan", return_value={"ok": True, "reason": "matched", "gateways": []}), \
+                 mock.patch("machbox_auto_resign.discover_signing_identities", return_value={"by_team": {"HKB7798C37": [{"sha1": cert_sha1, "presign_cn": "T"}]}, "valid_identities": [], "xcode_teams": {}}), \
+                 mock.patch("machbox_auto_resign.list_online_devices", return_value={"00008150-000A3C960178401C": {"reachable": True, "transport_type": "localNetwork"}}), \
+                 mock.patch("machbox_auto_resign.find_cached_profile", return_value=cached) as mock_find, \
+                 redirect_stdout(buf):
+                self.mbar.show_status(self.config, state)
+            self.assertTrue(mock_find.called)
+            out = buf.getvalue()
+            self.assertIn("iphone_s2arm", out)
+            self.assertIn("skip_fresh", out)
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_log_deduplicates_when_stdout_is_same_file_as_log_path(self):
+        tmp = tempfile.mkdtemp(prefix="mc_log_dedup_")
+        try:
+            log_file = self.mbar.Path(tmp) / "auto_resign.log"
+            with open(log_file, "w+", encoding="utf-8") as f:
+                orig_stdout = sys.stdout
+                try:
+                    sys.stdout = f
+                    self.mbar.log("hello-once", log_path=log_file)
+                finally:
+                    sys.stdout = orig_stdout
+            lines = log_file.read_text(encoding="utf-8").splitlines()
+            self.assertEqual(len(lines), 1)
+            self.assertIn("hello-once", lines[0])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()
