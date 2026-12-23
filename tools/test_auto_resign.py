@@ -247,6 +247,7 @@ class MachBoxDualAccountAutoResignTests(unittest.TestCase):
         self.assertEqual(by_id["iphone_machbox"]["bundle_id"], "com.kurosaki.macprobe.hkb7798c37")
         self.assertEqual(by_id["iphone_s2arm"]["team_id"], "HKB7798C37")
         self.assertEqual(by_id["iphone_s2arm"]["bundle_id"], "io.s2arm.games.hkb7798c37")
+        self.assertIn("com.apple.developer.kernel.increased-memory-limit", by_id["iphone_s2arm"]["entitlements"])
 
     def test_cms_expiration_and_84h_renewal_window(self):
         tmp = tempfile.mkdtemp(prefix="mc_dual_prov_")
@@ -662,6 +663,33 @@ class MachBoxDualAccountAutoResignTests(unittest.TestCase):
             lines = log_file.read_text(encoding="utf-8").splitlines()
             self.assertEqual(len(lines), 1)
             self.assertIn("hello-once", lines[0])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_resolve_latest_s2arm_source_prefers_newest_container_or_ipa(self):
+        tmp = tempfile.mkdtemp(prefix="mc_s2arm_latest_")
+        try:
+            lib = self.mbar.Path(tmp)
+            old_app = lib / ".container-old" / "S2Arm.app"
+            new_app = lib / ".container-new" / "S2Arm.app"
+            ipa = lib / "S2Arm.ipa"
+            for app, ts in ((old_app, 1000.0), (new_app, 2000.0)):
+                app.mkdir(parents=True)
+                info = app / "Info.plist"
+                info.write_bytes(plistlib.dumps({"CFBundleIdentifier": "io.s2arm.games"}))
+                os.utime(info, (ts, ts))
+                os.utime(app, (ts, ts))
+            ipa.write_bytes(b"PK\x03\x04")
+            os.utime(ipa, (1500.0, 1500.0))
+
+            picked_app, picked_ipa = self.mbar._resolve_latest_s2arm_source(old_app, ipa)
+            self.assertEqual(picked_app, new_app)
+            self.assertIsNone(picked_ipa)
+
+            os.utime(ipa, (3000.0, 3000.0))
+            picked_app2, picked_ipa2 = self.mbar._resolve_latest_s2arm_source(old_app, ipa)
+            self.assertIsNone(picked_app2)
+            self.assertEqual(picked_ipa2, ipa)
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 

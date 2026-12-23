@@ -95,7 +95,7 @@
       "team_key": "iphone_new",
       "team_id": "HKB7798C37",
       "bundle_id": "io.s2arm.games.hkb7798c37",
-      "entitlements": [],
+      "entitlements": ["com.apple.developer.kernel.increased-memory-limit"],
       "process_match": "S2Arm"
     }
   ]

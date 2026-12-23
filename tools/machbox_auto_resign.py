@@ -775,6 +775,52 @@ def prepare_free_device_slot_for_install(
     return docs_dir if docs_dir.is_dir() and any(docs_dir.iterdir()) else None
 
 
+def _resolve_latest_s2arm_source(app_src: Path, ipa: Path) -> tuple[Optional[Path], Optional[Path]]:
+    """Select the newest valid S2Arm.app or S2Arm.ipa across app_src, ipa, and sibling .container-*/S2Arm.app dirs."""
+    best_app: Optional[tuple[float, Path]] = None
+    best_ipa: Optional[tuple[float, Path]] = None
+
+    app_candidates: list[Path] = []
+    if str(app_src) and app_src.is_dir():
+        app_candidates.append(app_src)
+    if str(ipa) and ipa.parent.is_dir():
+        for cand in sorted(ipa.parent.glob(".container-*/S2Arm.app")):
+            if cand.is_dir():
+                app_candidates.append(cand)
+
+    seen_apps: set[Path] = set()
+    for cand in app_candidates:
+        rc = cand.resolve()
+        if rc in seen_apps:
+            continue
+        seen_apps.add(rc)
+        info = cand / "Info.plist"
+        if not info.is_file():
+            continue
+        try:
+            mt = max(cand.stat().st_mtime, info.stat().st_mtime)
+        except OSError:
+            continue
+        if best_app is None or mt > best_app[0]:
+            best_app = (mt, cand)
+
+    if str(ipa) and ipa.is_file():
+        try:
+            best_ipa = (ipa.stat().st_mtime, ipa)
+        except OSError:
+            pass
+
+    if best_app and best_ipa:
+        if best_app[0] >= best_ipa[0]:
+            return best_app[1], None
+        return None, best_ipa[1]
+    if best_app:
+        return best_app[1], None
+    if best_ipa:
+        return None, best_ipa[1]
+    return None, None
+
+
 def renew_target(
     target: dict[str, Any],
     cert_rec: dict[str, str],
@@ -887,21 +933,24 @@ def renew_target(
             subprocess.run(["bash", str(fp_root / "scripts" / "install-tvos.sh")], check=True, env=env, timeout=600)
 
     elif app_type == "s2arm":
-        ipa = Path(target.get("ipa_path", ""))
-        app_src = Path(target.get("app_path", ""))
+        ipa_cfg = Path(target.get("ipa_path", ""))
+        app_cfg = Path(target.get("app_path", ""))
+        app_src, ipa = _resolve_latest_s2arm_source(app_cfg, ipa_cfg)
         with tempfile.TemporaryDirectory(prefix="s2arm_resign_") as td:
             work_app: Optional[Path] = None
-            if app_src.is_dir():
+            if app_src and app_src.is_dir():
+                log(f"[{tid}] using newest S2Arm.app source: {app_src}")
                 work_app = Path(td) / app_src.name
                 shutil.copytree(app_src, work_app, symlinks=True)
-            elif ipa.is_file():
+            elif ipa and ipa.is_file():
+                log(f"[{tid}] using newest S2Arm.ipa source: {ipa}")
                 with zipfile.ZipFile(ipa, "r") as zf:
                     zf.extractall(td)
                 apps = list((Path(td) / "Payload").glob("*.app"))
                 if apps:
                     work_app = apps[0]
             if not work_app:
-                raise RuntimeError(f"S2Arm app/ipa not found ({app_src}, {ipa})")
+                raise RuntimeError(f"S2Arm app/ipa not found ({app_cfg}, {ipa_cfg})")
             info_plist = work_app / "Info.plist"
             subprocess.run(["plutil", "-replace", "CFBundleIdentifier", "-string", bid, str(info_plist)], check=True)
             _resign_app_bundle_in_place(
