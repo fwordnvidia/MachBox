@@ -693,6 +693,41 @@ class MachBoxDualAccountAutoResignTests(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_build_s2arm_program_catalogues_schema_and_team(self):
+        tmp = tempfile.mkdtemp(prefix="mc_s2arm_cat_")
+        try:
+            signed_dir = self.mbar.Path(tmp)
+            game_dir = signed_dir / "Games" / "01001F5010DFA000"
+            game_dir.mkdir(parents=True)
+            (game_dir / "icon.jpg").write_bytes(b"ico")
+            (game_dir / "banner.jpg").write_bytes(b"ban")
+            meta = {
+                "name": "宝可梦传说 阿尔宙斯",
+                "display_version": "1.1.1",
+                "host_abi": 1,
+                "chain": "0be3f28548fd",
+                "rewriter_id": "d92fc78a8c5913b3",
+                "packed_by_version": "v0.8.3",
+                "packed_by_build": "a5b58e457",
+            }
+            new_sha = "abcd1234ef567890" * 4
+            mac_cat, dev_cat, vdir = self.mbar._build_s2arm_program_catalogues(
+                "01001f5010dfa000", meta, signed_dir, new_sha, "HKB7798C37"
+            )
+            self.assertEqual(vdir, "v-abcd1234ef567890-s2arm")
+            self.assertNotIn("dir", mac_cat)
+            self.assertEqual(mac_cat["title_id"], "01001F5010DFA000")
+            self.assertEqual(mac_cat["team"], "HKB7798C37")
+            self.assertEqual(mac_cat["image"], "S2AImages-01001F5010DFA000.dylib")
+            self.assertEqual(mac_cat["image_sha256"], new_sha)
+            self.assertEqual(mac_cat["icon"], "Games/01001F5010DFA000/icon.jpg")
+            self.assertEqual(mac_cat["banner"], "Games/01001F5010DFA000/banner.jpg")
+            self.assertEqual(dev_cat["dir"], vdir)
+            self.assertEqual(list(dev_cat.keys())[0], "dir")
+            self.assertEqual(dev_cat["team"], "HKB7798C37")
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
 
 if __name__ == "__main__":
     unittest.main()

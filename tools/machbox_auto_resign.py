@@ -821,6 +821,232 @@ def _resolve_latest_s2arm_source(app_src: Path, ipa: Path) -> tuple[Optional[Pat
     return None, None
 
 
+def _cert_der_sha256_16(cert_sha1: str) -> str:
+    """Compute first 16 hex chars of SHA-256 over the leaf certificate DER matching cert_sha1."""
+    try:
+        pem_out = subprocess.check_output(
+            ["security", "find-certificate", "-a", "-Z", "-p"], text=True, timeout=10
+        )
+        want = cert_sha1.strip().upper()
+        for blk in re.split(r"(?=SHA-1 hash: )", pem_out):
+            m_sha = re.search(r"SHA-1 hash:\s*([0-9A-F]{40})", blk)
+            m_pem = re.search(r"(-----BEGIN CERTIFICATE-----.*?-----END CERTIFICATE-----)", blk, re.S)
+            if m_sha and m_pem and m_sha.group(1) == want:
+                der = subprocess.check_output(
+                    ["openssl", "x509", "-outform", "DER"],
+                    input=m_pem.group(1).encode("utf-8"),
+                    timeout=5,
+                )
+                return hashlib.sha256(der).hexdigest()[:16]
+    except Exception:
+        pass
+    return cert_sha1.strip().lower()[:16]
+
+
+def _sha256_file(path: Path) -> str:
+    h = hashlib.sha256()
+    with path.open("rb") as f:
+        for chunk in iter(lambda: f.read(1 << 20), b""):
+            h.update(chunk)
+    return h.hexdigest()
+
+
+def _build_s2arm_program_catalogues(
+    gid: str,
+    meta: dict[str, Any],
+    signed_dir: Path,
+    new_sha: str,
+    team: str,
+) -> tuple[dict[str, Any], dict[str, Any], str]:
+    """Return (mac_catalogue, device_catalogue, vdir) matching S2Arm's exact schema."""
+    gid_u = gid.upper()
+    vdir = f"v-{new_sha[:16]}-s2arm"
+    mac_cat: dict[str, Any] = {
+        "schema": 1,
+        "title_id": gid_u,
+        "name": meta.get("name", ""),
+        "display_version": meta.get("display_version", ""),
+        "host_abi": meta.get("host_abi", 1),
+        "chain": meta.get("chain", ""),
+        "rewriter_id": meta.get("rewriter_id", ""),
+        "image": f"S2AImages-{gid_u}.dylib",
+        "image_sha256": new_sha,
+        "team": team,
+    }
+    for k in ("packed_by_version", "packed_by_build"):
+        if meta.get(k):
+            mac_cat[k] = meta[k]
+    if (signed_dir / "Games" / gid_u / "icon.jpg").is_file():
+        mac_cat["icon"] = f"Games/{gid_u}/icon.jpg"
+    if (signed_dir / "Games" / gid_u / "banner.jpg").is_file():
+        mac_cat["banner"] = f"Games/{gid_u}/banner.jpg"
+    device_cat: dict[str, Any] = {"dir": vdir, **mac_cat}
+    return mac_cat, device_cat, vdir
+
+
+def _device_s2arm_catalogue_team(udid: str, bid: str, gid: str) -> Optional[str]:
+    """Pull Library/Application Support/S2Arm/games/<gid>/program/catalogue.json and return its team."""
+    with tempfile.NamedTemporaryFile(suffix=".json", delete=False) as tf:
+        tmp = Path(tf.name)
+    try:
+        r = subprocess.run(
+            [
+                "xcrun", "devicectl", "device", "copy", "from",
+                "--device", udid, "--timeout", "20",
+                "--domain-type", "appDataContainer", "--domain-identifier", bid,
+                "--source", f"Library/Application Support/S2Arm/games/{gid}/program/catalogue.json",
+                "--destination", str(tmp),
+            ],
+            capture_output=True,
+            text=True,
+            timeout=30,
+        )
+        if r.returncode != 0 or not tmp.is_file() or tmp.stat().st_size == 0:
+            return None
+        data = json.loads(tmp.read_text(encoding="utf-8"))
+        return data.get("team")
+    except Exception:
+        return None
+    finally:
+        tmp.unlink(missing_ok=True)
+
+
+def resign_s2arm_game_programs(
+    target: dict[str, Any],
+    cert_rec: dict[str, str],
+    *,
+    s2arm_library_root: Path = Path("/Volumes/2tb（游戏）/S2Arm/library"),
+    force_games: bool = False,
+    cert_rotated: bool = False,
+    game_ids: Optional[list[str]] = None,
+) -> list[dict[str, Any]]:
+    """Sign cached S2Arm game program dylibs with the target free team via presign_bb_runner.sh,
+    inject them into S2Arm's Mac-side signed cache + devices/<udid>.json, and push to iPhone."""
+    tid = target["id"]
+    team = target["team_id"]
+    udid = target["udid"]
+    bid = target["bundle_id"]
+    sha1 = cert_rec["sha1"]
+    presign_id = cert_rec["presign_cn"]
+
+    dev_json_path = s2arm_library_root / "devices" / f"{udid}.json"
+    dev_rec = load_json(dev_json_path, default=None)
+    if not isinstance(dev_rec, dict):
+        log(f"[{tid}] S2Arm device record missing ({dev_json_path}); skipping game dylib resign")
+        return []
+
+    programs_cache = s2arm_library_root / "tool-cache" / "cache" / "programs"
+    games_map = dev_rec.setdefault("games", {})
+    candidates = [g.upper() for g in (game_ids or sorted(games_map.keys()))]
+    cert_tag = _cert_der_sha256_16(sha1)
+    results: list[dict[str, Any]] = []
+    dev_changed = False
+
+    for gid in candidates:
+        entry = games_map.get(gid) or {}
+        prog = entry.get("program") or {}
+        pkg_dir = programs_cache / gid / "package"
+        dylib_name = f"S2AImages-{gid}.dylib"
+        src_dylib = pkg_dir / dylib_name
+        meta_path = pkg_dir / "meta.json"
+        if not src_dylib.is_file() or not meta_path.is_file():
+            continue
+
+        cur_team_on_rec = prog.get("team")
+        need_sign = force_games or cert_rotated or (cur_team_on_rec != team)
+        if not need_sign:
+            dev_team = _device_s2arm_catalogue_team(udid, bid, gid)
+            if dev_team is not None and dev_team != team:
+                need_sign = True
+        if not need_sign:
+            continue
+
+        meta = load_json(meta_path, default={}) or {}
+        pkg_key = (pkg_dir / ".key").read_text(encoding="utf-8").strip() if (pkg_dir / ".key").is_file() else ""
+        signed_parent = programs_cache / gid / "signed"
+        signed_dir = signed_parent / team
+        signed_parent.mkdir(parents=True, exist_ok=True)
+        stage_dir = Path(tempfile.mkdtemp(prefix=f".signed-{gid}-", dir=str(signed_parent)))
+        try:
+            shutil.copytree(pkg_dir / "Games", stage_dir / "Games", symlinks=True) if (pkg_dir / "Games").is_dir() else None
+            dst_dylib = stage_dir / dylib_name
+            shutil.copy2(src_dylib, dst_dylib)
+            env = _env_with_xcodegen()
+            env["IDENTITY"] = presign_id
+            env["TEAM"] = team
+            env["APPID"] = f"{team}.{bid}"
+            log(f"[{tid}] signing game dylib {gid}/{dylib_name} with {team} ({presign_id})")
+            subprocess.run(["bash", str(HERE / "presign_bb_runner.sh"), str(dst_dylib)], check=True, env=env, timeout=180)
+            subprocess.run(["codesign", "--verify", "-vv", str(dst_dylib)], check=True, timeout=60)
+            new_sha = _sha256_file(dst_dylib)
+            mac_cat, dev_cat, vdir = _build_s2arm_program_catalogues(gid, meta, stage_dir, new_sha, team)
+            (stage_dir / "catalogue.json").write_text(json.dumps(mac_cat, ensure_ascii=False, indent=1), encoding="utf-8")
+            (stage_dir / ".key").write_text(f"{pkg_key}\t{team}\t{bid}\tselfsign:{cert_tag}", encoding="utf-8")
+            if signed_dir.exists():
+                shutil.rmtree(signed_dir)
+            stage_dir.replace(signed_dir)
+        except Exception:
+            shutil.rmtree(stage_dir, ignore_errors=True)
+            raise
+
+        # Push signed dylib, Games/, and catalogue.json to iPhone Air (never use --remove-existing-content!)
+        remote_prog_base = f"Library/Application Support/S2Arm/games/{gid}/program"
+        subprocess.run(
+            [
+                "xcrun", "devicectl", "device", "copy", "to",
+                "--device", udid, "--timeout", "180",
+                "--domain-type", "appDataContainer", "--domain-identifier", bid,
+                "--source", str(signed_dir / dylib_name),
+                "--destination", f"{remote_prog_base}/{vdir}/{dylib_name}",
+            ],
+            check=True,
+            timeout=210,
+        )
+        if (signed_dir / "Games").is_dir():
+            subprocess.run(
+                [
+                    "xcrun", "devicectl", "device", "copy", "to",
+                    "--device", udid, "--timeout", "120",
+                    "--domain-type", "appDataContainer", "--domain-identifier", bid,
+                    "--source", str(signed_dir / "Games"),
+                    "--destination", f"{remote_prog_base}/{vdir}/Games",
+                ],
+                check=True,
+                timeout=150,
+            )
+        with tempfile.NamedTemporaryFile(mode="w", suffix=".json", delete=False, encoding="utf-8") as tf:
+            json.dump(dev_cat, tf, ensure_ascii=False, indent=1)
+            tmp_cat = Path(tf.name)
+        try:
+            subprocess.run(
+                [
+                    "xcrun", "devicectl", "device", "copy", "to",
+                    "--device", udid, "--timeout", "60",
+                    "--domain-type", "appDataContainer", "--domain-identifier", bid,
+                    "--source", str(tmp_cat),
+                    "--destination", f"{remote_prog_base}/catalogue.json",
+                ],
+                check=True,
+                timeout=90,
+            )
+        finally:
+            tmp_cat.unlink(missing_ok=True)
+
+        old_dir = prog.get("dir")
+        prog["sha"] = new_sha
+        prog["team"] = team
+        prog["dir"] = vdir
+        entry["program"] = prog
+        games_map[gid] = entry
+        dev_changed = True
+        results.append({"game_id": gid, "team": team, "sha256": new_sha, "dir": vdir, "old_dir": old_dir, "signed_dir": str(signed_dir)})
+        log(f"[{tid}] SIGNED_GAME_OK {gid} team={team} dir={vdir} sha256={new_sha[:16]}")
+
+    if dev_changed:
+        save_json(dev_json_path, dev_rec)
+    return results
+
+
 def renew_target(
     target: dict[str, Any],
     cert_rec: dict[str, str],
@@ -987,6 +1213,10 @@ def renew_target(
                         check=False,
                         timeout=90,
                     )
+            try:
+                resign_s2arm_game_programs(target, cert_rec)
+            except Exception as exc:
+                log(f"[{tid}] WARN: resign_s2arm_game_programs failed: {exc}")
     else:
         raise ValueError(f"unsupported app_type: {app_type}")
 
