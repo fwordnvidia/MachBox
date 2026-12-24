@@ -787,11 +787,11 @@ void MCAttachKeyboardDismissAccessory(UITextField *textField) {
 
         UILabel *titleLbl = [UILabel new];
         titleLbl.translatesAutoresizingMaskIntoConstraints = NO;
-        titleLbl.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightBold];
+        titleLbl.font = [UIFont systemFontOfSize:10.5 weight:UIFontWeightBold];
         titleLbl.textColor = UIColor.whiteColor;
-        titleLbl.numberOfLines = 2;
+        titleLbl.numberOfLines = 3;
         titleLbl.adjustsFontSizeToFitWidth = YES;
-        titleLbl.minimumScaleFactor = 0.72;
+        titleLbl.minimumScaleFactor = 0.68;
         titleLbl.lineBreakMode = NSLineBreakByTruncatingTail;
         titleLbl.layer.shadowColor = UIColor.blackColor.CGColor;
         titleLbl.layer.shadowOpacity = 0.85;
@@ -861,8 +861,8 @@ void MCAttachKeyboardDismissAccessory(UITextField *textField) {
             [pill.bottomAnchor constraintEqualToAnchor:box.bottomAnchor constant:-7],
             [pill.trailingAnchor constraintLessThanOrEqualToAnchor:box.trailingAnchor constant:-7],
 
-            [titleLbl.leadingAnchor constraintEqualToAnchor:box.leadingAnchor constant:8],
-            [titleLbl.trailingAnchor constraintEqualToAnchor:box.trailingAnchor constant:-8],
+            [titleLbl.leadingAnchor constraintEqualToAnchor:box.leadingAnchor constant:6],
+            [titleLbl.trailingAnchor constraintEqualToAnchor:box.trailingAnchor constant:-6],
             [titleLbl.bottomAnchor constraintEqualToAnchor:pill.topAnchor constant:-4],
 
             [impSt.centerXAnchor constraintEqualToAnchor:box.centerXAnchor],
@@ -937,7 +937,7 @@ void MCAttachKeyboardDismissAccessory(UITextField *textField) {
     }
 
     self.titleLabel.text = title ?: @"Untitled";
-    self.titleLabel.font = [UIFont systemFontOfSize:(self.compactGridMode ? 12.5 : 11.0) weight:UIFontWeightBold];
+    self.titleLabel.font = [UIFont systemFontOfSize:(self.compactGridMode ? 11.5 : 10.5) weight:UIFontWeightBold];
     self.titleLabel.hidden = fullBleed && !self.compactGridMode;
 
     NSString *tag = badgeText.length ? badgeText : (needsResign ? MCLoc(@"待签", @"Sign") : @"ARM64");
@@ -1750,7 +1750,7 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
         MCLoc(@"画质帧率", @"Graphics"),
         MCLoc(@"显示音频", @"Display"),
         MCLoc(@"震动系统", @"System"),
-        MCLoc(@"🩸 血源引擎与补丁", @"🩸 Bloodborne"),
+        MCLoc(@"🩸 血源与补丁", @"🩸 Bloodborne"),
     ]];
     tSeg.translatesAutoresizingMaskIntoConstraints = NO;
     tSeg.selectedSegmentTintColor = [self effectiveAccent];
@@ -4395,6 +4395,7 @@ static NSString *MCSaveFormatByteCount(unsigned long long bytes) {
     hdrTitle.textColor = UIColor.whiteColor;
     hdrTitle.adjustsFontSizeToFitWidth = YES;
     hdrTitle.minimumScaleFactor = 0.78;
+    [hdrTitle setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     [sc addSubview:hdrTitle];
 
     NSString *gDisplay = self.gameName.length ? self.gameName : (self.gameId.length ? self.gameId : @"MachBox");
@@ -4436,13 +4437,15 @@ static NSString *MCSaveFormatByteCount(unsigned long long bytes) {
 
         [hdrTitle.topAnchor constraintEqualToAnchor:sc.topAnchor constant:14],
         [hdrTitle.leadingAnchor constraintEqualToAnchor:sc.leadingAnchor constant:16],
-        [gChip.centerYAnchor constraintEqualToAnchor:hdrTitle.centerYAnchor],
-        [gChip.leadingAnchor constraintEqualToAnchor:hdrTitle.trailingAnchor constant:8],
-        [gChip.trailingAnchor constraintLessThanOrEqualToAnchor:doneBtn.leadingAnchor constant:-8],
+        [hdrTitle.trailingAnchor constraintLessThanOrEqualToAnchor:doneBtn.leadingAnchor constant:-10],
         [doneBtn.centerYAnchor constraintEqualToAnchor:hdrTitle.centerYAnchor],
         [doneBtn.trailingAnchor constraintEqualToAnchor:sc.trailingAnchor constant:-16],
 
-        [scroll.topAnchor constraintEqualToAnchor:hdrTitle.bottomAnchor constant:10],
+        [gChip.topAnchor constraintEqualToAnchor:hdrTitle.bottomAnchor constant:6],
+        [gChip.leadingAnchor constraintEqualToAnchor:sc.leadingAnchor constant:16],
+        [gChip.trailingAnchor constraintLessThanOrEqualToAnchor:sc.trailingAnchor constant:-16],
+
+        [scroll.topAnchor constraintEqualToAnchor:gChip.bottomAnchor constant:8],
         [scroll.leadingAnchor constraintEqualToAnchor:sc.leadingAnchor],
         [scroll.trailingAnchor constraintEqualToAnchor:sc.trailingAnchor],
         [scroll.bottomAnchor constraintEqualToAnchor:sc.bottomAnchor constant:-6],

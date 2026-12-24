@@ -13,6 +13,7 @@ class UserModeAuditorAndDenuvoCompatTests(unittest.TestCase):
         h = (ROOT / "container" / "usermode_auditor.h").read_text(encoding="utf-8")
         m = (ROOT / "container" / "usermode_auditor.m").read_text(encoding="utf-8")
         main_m = (ROOT / "container" / "main.m").read_text(encoding="utf-8")
+        bh = (ROOT / "tools" / "machbox_usermode_bughunt.py").read_text(encoding="utf-8")
         self.assertIn("MC_USERMODE_AUDIT_SCENARIO", main_m)
         for token in (
             "scanLayoutAndClippingInWindow:",
@@ -22,7 +23,8 @@ class UserModeAuditorAndDenuvoCompatTests(unittest.TestCase):
             "DEAD_TAP",
             "CLIPPED_TEXT",
             "DEAD_JUMP_BUTTON",
-            "KEYBOARD_OCCLUSION",
+            "REAL_KEYBOARD_USERNAME",
+            "becomeFirstResponder",
             "REAL_CONTROL_PERSISTENCE",
             "real_control_persistence_reopen",
             "journey_a",
@@ -32,7 +34,7 @@ class UserModeAuditorAndDenuvoCompatTests(unittest.TestCase):
             "journey_e",
             "journey_f",
         ):
-            self.assertIn(token, h + m)
+            self.assertIn(token, h + m + bh)
 
     def test_denuvo_pe_detector_and_dynamic_va_window_policy(self) -> None:
         va = (ROOT / "container" / "madeira_va_policy.h").read_text(encoding="utf-8")
@@ -81,6 +83,64 @@ class UserModeAuditorAndDenuvoCompatTests(unittest.TestCase):
             txt = p.read_text(encoding="utf-8", errors="ignore")
             for f in forbidden:
                 self.assertNotIn(f, txt, f"{p} contains forbidden GPL reference {f}")
+
+    def test_launch_with_usb_jit_parsers_and_script_builder(self) -> None:
+        import sys
+        sys.path.insert(0, str(ROOT / "tools"))
+        import launch_with_usb_jit as uj
+
+        self.assertEqual(
+            uj.parse_pid_from_devicectl_json('{"result":{"process":{"processIdentifier":4242}}}'),
+            4242,
+        )
+        self.assertIsNone(uj.parse_pid_from_devicectl_json("{bad json"))
+        self.assertEqual(
+            uj.parse_pid_from_launch_text("Launched application com.example with pid 9876"),
+            9876,
+        )
+        self.assertEqual(
+            uj.parse_running_pid_from_processes("34650 /var/app/MacContainer.app/MacContainer\n", "MacContainer"),
+            34650,
+        )
+        script = uj.build_lldb_attach_detach_script("UDID-1", 1234, "cold-boot")
+        self.assertIn("device select UDID-1", script)
+        self.assertIn("device process attach --pid 1234", script)
+        self.assertIn("proc.Continue()", script)
+        self.assertIn("proc.Detach()", script)
+        self.assertIn("0xF00D", script)
+        self.assertIn("AllocateMemory", script)
+        self.assertIn("WriteMemory", script)
+        self.assertIn("prepare_memory_region", script)
+        self.assertIn("process plugin packet send _M", script)
+
+    def test_stage3_five_ui_and_auditor_bug_fixes(self) -> None:
+        steam_ui = (ROOT / "container" / "steam_store_ui.m").read_text(encoding="utf-8")
+        ui_comp = (ROOT / "container" / "ui_components.m").read_text(encoding="utf-8")
+        cloud = (ROOT / "container" / "cloud_saves.m").read_text(encoding="utf-8")
+        hud = (ROOT / "container" / "unified_hud.m").read_text(encoding="utf-8")
+        aud = (ROOT / "container" / "usermode_auditor.m").read_text(encoding="utf-8")
+
+        # Bug 1: Journey A targets ControlCenter tabSeg and persisted temporalPassthroughSwitch
+        self.assertIn('[modal valueForKey:@"tabSeg"]', aud)
+        self.assertIn('[modal valueForKey:@"temporalPassthroughSwitch"]', aud)
+
+        # Bug 2: Steam login scrolls active first responder above real keyboard
+        self.assertIn("scrollActiveAuthFieldIntoView", steam_ui)
+        self.assertIn("onAuthFieldEditingDidBegin:", steam_ui)
+
+        # Bug 3: SaveVault header compression resistance + gChip sub-row + Bloodborne user/savedata fallback
+        self.assertIn("UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal", ui_comp)
+        self.assertIn("[gChip.topAnchor constraintEqualToAnchor:hdrTitle.bottomAnchor", ui_comp)
+        self.assertIn('@"user/savedata"', cloud)
+
+        # Bug 4: Workshop manifest includes required serde fields & per-app + canonical filenames
+        self.assertIn("machbox_workshop_manifest_999480.json", aud)
+        self.assertIn('"time_updated"', aud)
+        self.assertIn('"manifest_id"', aud)
+
+        # Bug 5: HUD metricsLabel shrinks cleanly + scroll-contained buttons not false SAFE_AREA_CLIP
+        self.assertIn("metLbl.adjustsFontSizeToFitWidth = YES;", hud)
+        self.assertIn("clippedInsideSafeScroll", aud)
 
 
 if __name__ == "__main__":

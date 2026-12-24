@@ -1,6 +1,6 @@
 --- a/app/Madeira/WineProcessBridge.m
 +++ b/app/Madeira/WineProcessBridge.m
-@@ -1941,6 +1941,13 @@
+@@ -1941,6 +1941,14 @@
                      "MADEIRA_DESKTOP",          /* the game's Directly / In the Wine desktop choice */
                      "MADEIRA_FASTSYNC", "MADEIRA_FASTSYNC_SEM", "MADEIRA_CPU_COUNT", "DXMT_D9_ANISO_LIMIT",
                      "FEX_X87REDUCEDPRECISION",   /* ml1184: the game's "Reduced-precision x87" */
@@ -9,12 +9,13 @@
 +                    "MACHBOX_DENUVO_PROBE_LOOPBACK", /* DenuvoCompat synthetic probe loopback ticket */
 +                    "MACHBOX_TICKET_BRIDGE_LOOPBACK_TEST", /* DenuvoCompat Rust FFI loopback ticket */
 +                    "MACHBOX_PROBE_OUT",         /* DenuvoCompat probe JSON output path */
++                    "MACHBOX_PROBE_HOLD_SECS",   /* DenuvoCompat probe Win32 hold duration */
 +                    "MACHBOX_ENC_TICKET_PATH",   /* DenuvoCompat staged EncryptedAppTicket */
 +                    "MADEIRA_IMAGE_MAP_GUARD",   /* DenuvoCompat image mapping guard */
                      "MADEIRA_DINPUT_PAD",        /* ml1240: the game's "XInput and DirectInput" */
                      "MADEIRA_FEX_AVX",           /* ml1184: the game's "AVX and AVX2" */
                      "MADEIRA_FRAMEGEN",          /* ml1184: the game's "Frame generation" */
-@@ -2757,6 +2764,13 @@
+@@ -2757,6 +2765,14 @@
          unsetenv("MADEIRA_FASTSYNC"); unsetenv("MADEIRA_FASTSYNC_SEM");
          unsetenv("MADEIRA_CPU_COUNT"); unsetenv("DXMT_D9_ANISO_LIMIT");
          unsetenv("FEX_X87REDUCEDPRECISION");   /* ml1184 */
@@ -23,6 +24,7 @@
 +        unsetenv("MACHBOX_DENUVO_PROBE_LOOPBACK");
 +        unsetenv("MACHBOX_TICKET_BRIDGE_LOOPBACK_TEST");
 +        unsetenv("MACHBOX_PROBE_OUT");
++        unsetenv("MACHBOX_PROBE_HOLD_SECS");
 +        unsetenv("MACHBOX_ENC_TICKET_PATH");
 +        unsetenv("MADEIRA_IMAGE_MAP_GUARD");
          unsetenv("MADEIRA_DINPUT_PAD");        /* ml1240 */
@@ -48,21 +50,22 @@
  NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class, void *info,
                                             ULONG size, ULONG *ret_len )
  {
-@@ -4261,6 +4272,13 @@
+@@ -4260,6 +4271,14 @@
+                         }
                      }
                      SERVER_END_REQ;
- 
++
 +                    if (ret == STATUS_SUCCESS && machbox_denuvo_anti_debug_active() && pbi.PebBaseAddress == peb)
 +                    {
 +                        peb->BeingDebugged = 0;
 +                        peb->NtGlobalFlag = 0;
-+                        if (user_shared_data) user_shared_data->KdDebuggerEnabled = 0;
++                        if (user_shared_data && user_shared_data->KdDebuggerEnabled)
++                            user_shared_data->KdDebuggerEnabled = 0;
 +                    }
-+
+ 
                      memcpy( info, &pbi, sizeof(PROCESS_BASIC_INFORMATION) );
                      len = sizeof(PROCESS_BASIC_INFORMATION);
-                 }
-@@ -4394,6 +4412,11 @@
+@@ -4394,6 +4413,11 @@
          len = sizeof(DWORD_PTR);
          if (size != len) return STATUS_INFO_LENGTH_MISMATCH;
          if (!info) ret = STATUS_ACCESS_VIOLATION;
@@ -74,7 +77,7 @@
          else
          {
              HANDLE debug;
-@@ -4441,6 +4464,11 @@
+@@ -4441,6 +4465,11 @@
          if (size == len)
          {
              if (!info) ret = STATUS_ACCESS_VIOLATION;
@@ -86,7 +89,7 @@
              else
              {
                  HANDLE debug;
-@@ -4473,6 +4501,13 @@
+@@ -4473,6 +4502,13 @@
           * not going to be written. */
          if (ret_len) *(volatile ULONG *)ret_len |= 0;
          if (size != len) return STATUS_INFO_LENGTH_MISMATCH;

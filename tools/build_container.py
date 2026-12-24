@@ -628,7 +628,7 @@ def main():
         "-lz",
         "-lSystem",
         "-lresolv",
-        "-framework", "Foundation", "-framework", "UIKit", "-framework", "CoreGraphics", "-framework", "Security", "-framework", "CFNetwork",
+        "-framework", "Foundation", "-framework", "UIKit", "-framework", "CoreGraphics", "-framework", "CoreText", "-framework", "Security", "-framework", "CFNetwork",
         "-framework", "UniformTypeIdentifiers", "-framework", "QuartzCore",
         "-framework", "AVFoundation", "-framework", "CoreImage",
         "-framework", "UserNotifications", "-framework", "BackgroundTasks", "-framework", "Network",

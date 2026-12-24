@@ -2706,9 +2706,9 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     UILabel *hapHwLbl = [UILabel new];
     hapHwLbl.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
     hapHwLbl.textColor = [UIColor colorWithRed:0.65 green:0.92 blue:0.86 alpha:0.95];
-    hapHwLbl.numberOfLines = 1;
+    hapHwLbl.numberOfLines = 2;
     hapHwLbl.adjustsFontSizeToFitWidth = YES;
-    hapHwLbl.minimumScaleFactor = 0.78;
+    hapHwLbl.minimumScaleFactor = 0.72;
     [hapHwLbl setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
     self.hapticsHwLabel = hapHwLbl;
     UIButton *hapTestBtn = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -3055,8 +3055,11 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     miniSw.hidden = YES;
 
     UILabel *metLbl = [UILabel new];
-    metLbl.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightMedium];
+    metLbl.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightMedium];
     metLbl.textColor = [UIColor colorWithWhite:0.86 alpha:1.0];
+    metLbl.adjustsFontSizeToFitWidth = YES;
+    metLbl.minimumScaleFactor = 0.78;
+    metLbl.lineBreakMode = NSLineBreakByTruncatingTail;
     metLbl.text = @"FPS: -- · Mem: -- MB";
     self.metricsLabel = metLbl;
     [tab3 addArrangedSubview:metLbl];

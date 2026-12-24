@@ -776,6 +776,7 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     userTf.autocorrectionType = UITextAutocorrectionTypeNo;
     userTf.autocapitalizationType = UITextAutocapitalizationTypeNone;
     userTf.returnKeyType = UIReturnKeyNext;
+    [userTf addTarget:self action:@selector(onAuthFieldEditingDidBegin:) forControlEvents:UIControlEventEditingDidBegin];
     [userTf.heightAnchor constraintEqualToConstant:38].active = YES;
     self.userField = userTf;
 
@@ -786,6 +787,7 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     passTf.autocorrectionType = UITextAutocorrectionTypeNo;
     passTf.autocapitalizationType = UITextAutocapitalizationTypeNone;
     passTf.returnKeyType = UIReturnKeyGo;
+    [passTf addTarget:self action:@selector(onAuthFieldEditingDidBegin:) forControlEvents:UIControlEventEditingDidBegin];
     [passTf.heightAnchor constraintEqualToConstant:38].active = YES;
 
     UIButton *eyeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -859,6 +861,7 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     guardTf.font = [UIFont monospacedSystemFontOfSize:18 weight:UIFontWeightBold];
     guardTf.textAlignment = NSTextAlignmentCenter;
     guardTf.returnKeyType = UIReturnKeyGo;
+    [guardTf addTarget:self action:@selector(onAuthFieldEditingDidBegin:) forControlEvents:UIControlEventEditingDidBegin];
     [guardTf addTarget:self action:@selector(guardCodeTextChanged:) forControlEvents:UIControlEventEditingChanged];
     [guardTf.heightAnchor constraintEqualToConstant:42].active = YES;
     self.guardField = guardTf;
@@ -1548,6 +1551,34 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     [self.passEyeBtn setImage:[UIImage systemImageNamed:sym] forState:UIControlStateNormal];
 }
 
+- (void)scrollActiveAuthFieldIntoView {
+    if (!self.authScrollView || self.authContainer.hidden) return;
+    UIView *active = nil;
+    if (self.userField.isFirstResponder) active = self.userField;
+    else if (self.passField.isFirstResponder) active = self.passField;
+    else if (self.guardField.isFirstResponder) active = self.guardField;
+    UIView *target = active ?: (self.loginSubmitBtn.hidden ? self.guardVerifyBtn : self.loginSubmitBtn);
+    if (!target || target.hidden || !target.window) return;
+    [self.authScrollView.superview layoutIfNeeded];
+    [self.authScrollView layoutIfNeeded];
+    CGRect r = [target convertRect:target.bounds toView:self.authScrollView];
+    CGFloat bottomInset = self.authScrollView.contentInset.bottom;
+    CGFloat visibleH = MAX(56.0, self.authScrollView.bounds.size.height - bottomInset);
+    CGFloat maxOffY = MAX(0.0, self.authScrollView.contentSize.height + bottomInset - self.authScrollView.bounds.size.height);
+    CGFloat desiredY = active
+        ? (CGRectGetMinY(r) - MAX(8.0, (visibleH - r.size.height) * 0.25))
+        : (CGRectGetMaxY(r) - visibleH + 10.0);
+    CGFloat clampedY = MIN(maxOffY, MAX(0.0, desiredY));
+    [self.authScrollView setContentOffset:CGPointMake(self.authScrollView.contentOffset.x, clampedY) animated:NO];
+}
+
+- (void)onAuthFieldEditingDidBegin:(UITextField *)sender {
+    (void)sender;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self scrollActiveAuthFieldIntoView];
+    });
+}
+
 - (void)onKeyboardWillChangeFrame:(NSNotification *)n {
     if (!self.authScrollView || self.authContainer.hidden) return;
     CGRect kbEnd = [n.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
@@ -1558,11 +1589,7 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     ins.bottom = bottomInset;
     self.authScrollView.contentInset = ins;
     self.authScrollView.scrollIndicatorInsets = ins;
-    UIView *target = self.loginSubmitBtn.hidden ? self.guardVerifyBtn : self.loginSubmitBtn;
-    if (target && !target.hidden && target.window) {
-        CGRect r = [target convertRect:target.bounds toView:self.authScrollView];
-        [self.authScrollView scrollRectToVisible:CGRectInset(r, 0, -10) animated:YES];
-    }
+    [self scrollActiveAuthFieldIntoView];
 }
 
 - (void)onKeyboardWillHide:(NSNotification *)n {

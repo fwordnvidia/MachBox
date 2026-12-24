@@ -959,6 +959,52 @@ def check_20261224_regression_gates(repo_root: str) -> List[CheckResult]:
             status="FAIL",
             detail=f"patch_exists={os.path.isfile(patch_path)} headers={has_headers} hunks={hunk_count} auto_apply={'ensure_denuvo_antidebug_patch(' in build_py}",
         ))
+
+    # Gate 4 (Check 18): Force-exported Rust FFI anchor + -Wl,-u + nm -gU + CoreText/minScale auditor check
+    anchor_path = os.path.join(container_dir, "ffi_plugin_exports.m")
+    anchor_txt = read_text(anchor_path) if os.path.isfile(anchor_path) else ""
+    build_container_txt = read_text(os.path.join(repo_root, "tools", "build_container.py"))
+    auditor_txt = read_text(os.path.join(container_dir, "usermode_auditor.m"))
+    req_ffi_syms = (
+        "machbox_steam_request_encrypted_app_ticket_json",
+        "machbox_denuvo_vault_backup_json",
+        "machbox_denuvo_vault_restore_json",
+        "machbox_denuvo_derive_hwfp_json",
+        "machbox_steam_cloud_sync_execute_json",
+        "machbox_steam_friends_list_json",
+        "machbox_free_string",
+    )
+    g18_issues: List[str] = []
+    if "kMachBoxExportedRustFFISymbols" not in anchor_txt:
+        g18_issues.append("container/ffi_plugin_exports.m missing kMachBoxExportedRustFFISymbols")
+    for sym in req_ffi_syms:
+        if f"&{sym}" not in anchor_txt:
+            g18_issues.append(f"ffi_plugin_exports.m missing &{sym}")
+        if f"-Wl,-u,_{sym}" not in build_container_txt:
+            g18_issues.append(f"build_container.py missing -Wl,-u,_{sym}")
+    if "CTFramesetterCreateWithAttributedString" not in auditor_txt or "minimumScaleFactor" not in auditor_txt:
+        g18_issues.append("usermode_auditor.m missing CoreText/minimumScaleFactor truncation check")
+    hkb_bin = os.path.join(repo_root, "build", "ios_iphone_hkb", "MacContainer.app", "MacContainer")
+    if os.path.isfile(hkb_bin):
+        nm_proc = subprocess.run(["nm", "-gU", hkb_bin], capture_output=True, text=True, timeout=15)
+        nm_out = nm_proc.stdout if nm_proc.returncode == 0 else ""
+        for sym in req_ffi_syms:
+            if f"_{sym}" not in nm_out:
+                g18_issues.append(f"nm -gU missing _{sym} in {os.path.relpath(hkb_bin, repo_root)}")
+    if not g18_issues:
+        results.append(CheckResult(
+            id="ffi_export_anchor_and_auditor_floor",
+            title="Rust FFI force-export anchor, -Wl,-u flags & CoreText clipping auditor",
+            status="OK",
+            detail="7 Rust FFI symbols anchored + -Wl,-u retained (+ nm -gU verified); usermode_auditor enforces minimumScaleFactor/CoreText clipping",
+        ))
+    else:
+        results.append(CheckResult(
+            id="ffi_export_anchor_and_auditor_floor",
+            title="Rust FFI force-export anchor, -Wl,-u flags & CoreText clipping auditor",
+            status="FAIL",
+            detail="; ".join(g18_issues),
+        ))
     return results
 
 

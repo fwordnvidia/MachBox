@@ -135,7 +135,7 @@ class PerfTuningTests(unittest.TestCase):
         # v0.6.0 Phase 4 factory defaults: phone 24 FPS / low_1080, pad 30 FPS / bal_1080,
         # full model geometry so the hunter's hat is not clipped.
         self.assertIn("const BOOL isPad = (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad);", bb)
-        self.assertIn("outProfile->fps_limit = isPad ? 30 : 24;", bb)
+        self.assertIn("outProfile->fps_limit = 30;", bb)
         self.assertIn("outProfile->touch_controls = isPad ? 0 : 1;", bb)
         # The one-click "high FPS" preset must keep LOD 0 as well.
         preset = self.hud[self.hud.index("case 0: /* high FPS"):self.hud.index("case 1: /* balanced")]

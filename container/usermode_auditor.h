@@ -7,6 +7,7 @@ NS_ASSUME_NONNULL_BEGIN
 @interface MCUserModeAuditor : NSObject
 
 + (void)runScenario:(NSString *)scenario onLauncher:(UIViewController *)launcher;
++ (void)runJourneyEIfRequestedOnScene:(UIWindowScene *)scene;
 
 /// Helper scanners exposed for unit tests and scenario checks.
 + (NSArray<NSDictionary *> *)scanLayoutAndClippingInWindow:(UIWindow *)window;

@@ -225,7 +225,7 @@ class Phase4Contract(unittest.TestCase):
 
     def test_ipad_golden_defaults_and_boot_profiler(self) -> None:
         bb = read(ROOT / "container" / "bb_hud_overlay.m")
-        self.assertIn("outProfile->fps_limit = isPad ? 30 : 24;", bb)
+        self.assertIn("outProfile->fps_limit = 30;", bb)
         self.assertIn("outProfile->touch_controls = isPad ? 0 : 1;", bb)
         self.assertIn("isPad ? BBProfilePresetBal1080 : BBProfilePresetLow1080", bb)
         self.assertIn("outProfile->metalfx_fi = 0;", bb)

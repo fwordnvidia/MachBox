@@ -166,12 +166,21 @@ NSArray<NSString *> *MCCloudResolveSaveRelPaths(NSString *gameDir, NSDictionary 
         addPath(@"Library/Application Support");
         addPath(@"Documents/Saves");
         if (gameDir.length) {
-            NSString *gameSaves = [gameDir stringByAppendingPathComponent:@"Saves"];
-            BOOL isDir = NO;
-            if ([NSFileManager.defaultManager fileExistsAtPath:gameSaves isDirectory:&isDir] && isDir) {
-                NSString *home = MCCloudContainerHome();
-                if ([gameSaves hasPrefix:home]) {
-                    addPath([gameSaves substringFromIndex:home.length]);
+            NSString *homeStd = [MCCloudContainerHome() stringByStandardizingPath];
+            if ([homeStd hasPrefix:@"/private/"]) homeStd = [homeStd substringFromIndex:8];
+            for (NSString *sub in @[@"Saves", @"user/savedata", @"savedata"]) {
+                NSString *gameSaves = [[gameDir stringByAppendingPathComponent:sub] stringByStandardizingPath];
+                if ([gameSaves hasPrefix:@"/private/"]) gameSaves = [gameSaves substringFromIndex:8];
+                BOOL isDir = NO;
+                if ([NSFileManager.defaultManager fileExistsAtPath:gameSaves isDirectory:&isDir] && isDir) {
+                    if ([gameSaves hasPrefix:homeStd]) {
+                        addPath([gameSaves substringFromIndex:homeStd.length]);
+                    } else {
+                        NSRange docRange = [gameSaves rangeOfString:@"/Documents/"];
+                        if (docRange.location != NSNotFound) {
+                            addPath([gameSaves substringFromIndex:docRange.location + 1]);
+                        }
+                    }
                 }
             }
         }

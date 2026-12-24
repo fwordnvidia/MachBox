@@ -1905,6 +1905,9 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
             cardH = compactH ? 168.0 : 196.0;
         }
         CGFloat cardW = floor(cardH * 0.69); // true Steam 2:3 cinema poster proportion
+        if (phoneLandscape && cardW < 124.0) {
+            cardW = 124.0;
+        }
         self.carouselHeightConstraint.constant = cardH + 2.0 * insetV;
         self.flowLayout.scrollDirection = UICollectionViewScrollDirectionHorizontal;
         self.flowLayout.itemSize = CGSizeMake(cardW, cardH);
@@ -4194,6 +4197,27 @@ static dispatch_queue_t mc_library_scan_queue(void) {
                 [[MCSteamOnlineHostManager shared] setRuntimeMode:nextRt forGameId:g.gameId];
                 [weakSelf presentGameMenuForEntry:g];
             }
+        }]];
+        NSString *curDrm = [[g.manifest[@"drm_profile"] description] lowercaseString] ?: @"";
+        BOOL denuvoOn = [curDrm isEqualToString:@"denuvo_x64"];
+        [items addObject:[MCActionMenuItem itemWithTitle:(denuvoOn ? MCLoc(@"🛡 D加密正版兼容模式：已开启（点此关闭）", @"🛡 Denuvo Compat Mode: ON (Tap to Disable)")
+                                                                   : MCLoc(@"🛡 D加密正版兼容模式：已关闭（点此开启）", @"🛡 Denuvo Compat Mode: OFF (Tap to Enable)"))
+                                                subtitle:MCLoc(@"固定 Windows 硬件指纹 · TokenVault 备份 · 反调试隐身 · SMC 追踪", @"Constant HW fingerprint · TokenVault backup · anti-debug · SMC track")
+                                              symbolName:@"shield.checkered"
+                                             destructive:NO
+                                                 handler:^{
+            NSString *mp = [g.dirPath stringByAppendingPathComponent:@"game_manifest.json"];
+            NSData *md = [NSData dataWithContentsOfFile:mp];
+            NSMutableDictionary *mut = [NSMutableDictionary dictionary];
+            if (md.length) {
+                id obj = [NSJSONSerialization JSONObjectWithData:md options:NSJSONReadingMutableContainers error:nil];
+                if ([obj isKindOfClass:NSMutableDictionary.class]) mut = (NSMutableDictionary *)obj;
+            }
+            mut[@"drm_profile"] = denuvoOn ? @"none" : @"denuvo_x64";
+            NSData *out = [NSJSONSerialization dataWithJSONObject:mut options:NSJSONWritingPrettyPrinted error:nil];
+            if (out.length) [out writeToFile:mp atomically:YES];
+            [weakSelf reloadLibrary];
+            [weakSelf presentGameMenuForEntry:g];
         }]];
         [items addObject:[MCActionMenuItem itemWithTitle:MCLoc(@"下载/校验官方 Steam 客户端组件 (~73 MB)", @"Download/Verify Official Steam Client Components (~73 MB)")
                                                 subtitle:MCLoc(@"从 Valve 官方 CDN 拉取并 SHA-256 校验，按需部署至本游戏 Wine 前缀", @"Fetch from Valve CDN with SHA-256 verify & install into prefix")
@@ -6779,6 +6803,7 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
                                                    gameTitle:@(gBootTicket.game_title)
                                                   workingDir:x86Work
                                                      modeStr:@(gBootTicket.mode_str)];
+        [MCUserModeAuditor runJourneyEIfRequestedOnScene:ws];
     }
 
     if (gMadeiraHandle) {

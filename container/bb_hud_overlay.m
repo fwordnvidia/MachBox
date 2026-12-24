@@ -479,8 +479,8 @@ void BBMachBoxLoadProfile(NSString *dataDir, BOOL highMemoryAvailable, BBMachBox
     /* Full model geometry by default: 360p + LOD 1 clipped the hunter's near-camera
        triangle hat brim into the head wrap on device; keeping LOD 0 preserves the hat. */
     outProfile->model_lod = 0;
-    /* Phone: 24 FPS (120 Hz / 5 = 41.67 ms). iPad: 30 FPS eliminates the 85.3C thermal cliff. */
-    outProfile->fps_limit = isPad ? 30 : 24;
+    /* v0.7.0 golden default: unified 30 FPS on both iPhone and iPad. */
+    outProfile->fps_limit = 30;
     outProfile->show_debug_imgui_btn = 0;
     outProfile->show_fps_bar = 1;
     outProfile->low_physics = 1;

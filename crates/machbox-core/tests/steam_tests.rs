@@ -3416,7 +3416,7 @@ fn encrypted_app_ticket_ffi_loopback_and_fast_auth_required() {
     use machbox_core::ffi::machbox_steam_request_encrypted_app_ticket_json;
 
     let td = TempDir::new("enc_ticket_ffi");
-    let out_path = td.path().join("ticket.bin");
+    let out_path = td.path.join("ticket.bin");
     let out_c = CString::new(out_path.to_str().unwrap()).unwrap();
     let ud = b"MACHBOX_DENUVO16";
     let ud_b64 = CString::new(base64::engine::general_purpose::STANDARD.encode(ud)).unwrap();

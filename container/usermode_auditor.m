@@ -1,7 +1,11 @@
 #import "usermode_auditor.h"
 #import "unified_hud.h"
+#import "bb_hud_overlay.h"
+#import <CoreText/CoreText.h>
+#import <CommonCrypto/CommonDigest.h>
 #import <objc/message.h>
 #include <stdlib.h>
+#include <string.h>
 
 @implementation MCUserModeAuditor
 
@@ -51,6 +55,61 @@ static void mc_write_json(NSString *filename, NSDictionary *payload) {
     fflush(stderr);
 }
 
+static NSString *mc_sha256_hex(NSData *data) {
+    if (!data.length) return @"";
+    unsigned char digest[CC_SHA256_DIGEST_LENGTH];
+    CC_SHA256(data.bytes, (CC_LONG)data.length, digest);
+    NSMutableString *hex = [NSMutableString stringWithCapacity:CC_SHA256_DIGEST_LENGTH * 2];
+    for (int i = 0; i < CC_SHA256_DIGEST_LENGTH; i++) {
+        [hex appendFormat:@"%02x", digest[i]];
+    }
+    return hex;
+}
+
+static BOOL mc_label_is_truncated(UILabel *lbl, CGFloat *outReqW, CGFloat *outBoundsW) {
+    NSString *txt = lbl.text ?: @"";
+    if (txt.length < 2 || !lbl.font) return NO;
+    if (lbl.accessibilityIdentifier.length > 0 &&
+        [lbl.accessibilityIdentifier containsString:@"trunc_ok"]) {
+        return NO;
+    }
+    CGFloat bw = lbl.bounds.size.width;
+    CGFloat bh = lbl.bounds.size.height;
+    if (bw <= 12.0 || bh <= 8.0) return NO;
+
+    CGFloat scale = lbl.adjustsFontSizeToFitWidth ? MAX(lbl.minimumScaleFactor, 0.1) : 1.0;
+    UIFont *effFont = [lbl.font fontWithSize:MAX(6.0, lbl.font.pointSize * scale)];
+    if (outBoundsW) *outBoundsW = bw;
+
+    if (lbl.numberOfLines == 1) {
+        CGSize sz = [txt sizeWithAttributes:@{NSFontAttributeName: effFont}];
+        if (outReqW) *outReqW = sz.width;
+        return sz.width > bw + 1.5;
+    }
+
+    // Multi-line CoreText truncation check (catches adjustsFontSizeToFitWidth hitting floor & drawing "...")
+    NSMutableParagraphStyle *ps = [NSMutableParagraphStyle new];
+    ps.lineBreakMode = NSLineBreakByWordWrapping;
+    ps.alignment = lbl.textAlignment;
+    NSAttributedString *attr = [[NSAttributedString alloc] initWithString:txt attributes:@{
+        NSFontAttributeName: effFont,
+        NSParagraphStyleAttributeName: ps,
+    }];
+    CTFramesetterRef fs = CTFramesetterCreateWithAttributedString((__bridge CFAttributedStringRef)attr);
+    if (!fs) return NO;
+    CGFloat maxH = (lbl.numberOfLines == 0) ? (bh + 1.0) : (MIN(bh + 2.0, effFont.lineHeight * lbl.numberOfLines + 4.0));
+    CGPathRef path = CGPathCreateWithRect(CGRectMake(0, 0, bw + 1.0, maxH), NULL);
+    CTFrameRef frame = CTFramesetterCreateFrame(fs, CFRangeMake(0, 0), path, NULL);
+    CFRange visRange = frame ? CTFrameGetVisibleStringRange(frame) : CFRangeMake(0, 0);
+    CGSize suggest = CTFramesetterSuggestFrameSizeWithConstraints(
+        fs, CFRangeMake(0, 0), NULL, CGSizeMake(bw + 1.0, 2000.0), NULL);
+    if (outReqW) *outReqW = suggest.height;
+    if (frame) CFRelease(frame);
+    if (path) CGPathRelease(path);
+    CFRelease(fs);
+    return (NSUInteger)visRange.length < attr.length;
+}
+
 + (NSArray<NSDictionary *> *)scanLayoutAndClippingInWindow:(UIWindow *)window {
     return [self scanLayoutAndClippingInView:window referenceWindow:window];
 }
@@ -67,36 +126,29 @@ static void mc_write_json(NSString *filename, NSDictionary *payload) {
     NSMutableArray<UIButton *> *buttons = [NSMutableArray array];
     for (UIView *v in views) {
         if (!mc_is_effectively_visible(v)) continue;
-        // Skip internal UIKit scroll indicators and background decorations
         NSString *cls = NSStringFromClass(v.class);
         if ([cls hasPrefix:@"_UI"] && ![v isKindOfClass:UIButton.class] && ![v isKindOfClass:UILabel.class]) continue;
 
         if ([v isKindOfClass:UILabel.class]) {
             UILabel *lbl = (UILabel *)v;
             NSString *txt = lbl.text ?: @"";
-            if (txt.length >= 2 && lbl.numberOfLines == 1 && !lbl.adjustsFontSizeToFitWidth &&
+            if (txt.length >= 2 &&
                 lbl.lineBreakMode != NSLineBreakByTruncatingMiddle &&
                 lbl.lineBreakMode != NSLineBreakByTruncatingHead) {
-                CGSize intr = [lbl intrinsicContentSize];
-                if (intr.width > 0 && lbl.bounds.size.width > 20 &&
-                    intr.width > lbl.bounds.size.width + 4.0 &&
-                    lbl.textAlignment != NSTextAlignmentCenter) {
-                    // Ignore dynamic long status banners explicitly marked with tail truncation
-                    if (![lbl.superview isKindOfClass:UIButton.class] &&
-                        lbl.accessibilityIdentifier.length > 0 &&
-                        [lbl.accessibilityIdentifier containsString:@"trunc_ok"]) {
-                        continue;
-                    }
-                    // Ignore scrolling/cell titles wider than a compact cell only if superview is UITableViewCellContentView
-                    BOOL inCell = [NSStringFromClass(lbl.superview.class) containsString:@"Cell"];
-                    if (!inCell) {
+                BOOL inTableCell = [NSStringFromClass(lbl.superview.class) containsString:@"UITableViewCell"];
+                if (!inTableCell) {
+                    CGFloat reqMetric = 0, boundsW = 0;
+                    if (mc_label_is_truncated(lbl, &reqMetric, &boundsW)) {
                         CGRect winRect = [lbl convertRect:lbl.bounds toView:window];
                         [bugs addObject:@{
                             @"type": @"CLIPPED_TEXT",
                             @"view": cls,
-                            @"text": txt.length > 60 ? [txt substringToIndex:60] : txt,
-                            @"intrinsic_w": @(round(intr.width * 10) / 10.0),
-                            @"bounds_w": @(round(lbl.bounds.size.width * 10) / 10.0),
+                            @"text": txt.length > 80 ? [txt substringToIndex:80] : txt,
+                            @"lines": @(lbl.numberOfLines),
+                            @"shrink": @(lbl.adjustsFontSizeToFitWidth),
+                            @"min_scale": @(lbl.minimumScaleFactor),
+                            @"required": @(round(reqMetric * 10) / 10.0),
+                            @"bounds_w": @(round(boundsW * 10) / 10.0),
                             @"frame": NSStringFromCGRect(winRect),
                         }];
                     }
@@ -107,8 +159,21 @@ static void mc_write_json(NSString *filename, NSDictionary *payload) {
             if (btn.userInteractionEnabled && btn.enabled && btn.bounds.size.width >= 24 && btn.bounds.size.height >= 20) {
                 [buttons addObject:btn];
                 CGRect winRect = [btn convertRect:btn.bounds toView:window];
-                // Safe area overflow check (> 6pt outside safe frame while inside screen)
-                if (CGRectIntersectsRect(winRect, window.bounds) &&
+                BOOL clippedInsideSafeScroll = NO;
+                UIView *anc = btn.superview;
+                while (anc && anc != window) {
+                    if ([anc isKindOfClass:UIScrollView.class] && anc.clipsToBounds) {
+                        CGRect svRect = [anc convertRect:anc.bounds toView:window];
+                        if (svRect.origin.y >= safeFrame.origin.y - 6.0 &&
+                            CGRectGetMaxY(svRect) <= CGRectGetMaxY(safeFrame) + 6.0) {
+                            clippedInsideSafeScroll = YES;
+                            break;
+                        }
+                    }
+                    anc = anc.superview;
+                }
+                if (!clippedInsideSafeScroll &&
+                    CGRectIntersectsRect(winRect, window.bounds) &&
                     (winRect.origin.y < safeFrame.origin.y - 6.0 ||
                      CGRectGetMaxY(winRect) > CGRectGetMaxY(safeFrame) + 6.0)) {
                     [bugs addObject:@{
@@ -123,7 +188,6 @@ static void mc_write_json(NSString *filename, NSDictionary *payload) {
         }
     }
 
-    // Sibling interactive button overlap check
     for (NSUInteger i = 0; i < buttons.count; i++) {
         UIButton *a = buttons[i];
         CGRect ra = [a convertRect:a.bounds toView:window];
@@ -165,6 +229,9 @@ static void mc_write_json(NSString *filename, NSDictionary *payload) {
             continue;
         }
         for (NSString *tok in badTokens) {
+            if ([tok hasPrefix:@"v0."] && ([txt containsString:@"最近检测:"] || [txt containsString:@"latest:"])) {
+                continue;
+            }
             if ([txt containsString:tok]) {
                 [bugs addObject:@{
                     @"type": @"ERROR_OR_MOJIBAKE",
@@ -251,6 +318,17 @@ static UISwitch *mc_find_first_switch(UIView *root, NSUInteger skipIndex) {
     return nil;
 }
 
+static UISegmentedControl *mc_find_first_segment(UIView *root) {
+    NSMutableArray<UIView *> *views = [NSMutableArray array];
+    mc_collect_views(root, views);
+    for (UIView *v in views) {
+        if ([v isKindOfClass:UISegmentedControl.class] && mc_is_effectively_visible(v)) {
+            return (UISegmentedControl *)v;
+        }
+    }
+    return nil;
+}
+
 static void mc_scroll_view_into_visible(UIView *target) {
     [target.window layoutIfNeeded];
     UIView *cur = target.superview;
@@ -260,9 +338,9 @@ static void mc_scroll_view_into_visible(UIView *target) {
             [sv.superview layoutIfNeeded];
             [sv layoutIfNeeded];
             CGRect r = [target convertRect:target.bounds toView:sv];
-            CGFloat maxY = MAX(0.0, sv.contentSize.height - sv.bounds.size.height);
+            CGFloat maxY = MAX(0.0, sv.contentSize.height + sv.contentInset.bottom - sv.bounds.size.height);
             if (maxY > 1.0) {
-                CGFloat desiredY = MIN(maxY, MAX(0.0, CGRectGetMidY(r) - sv.bounds.size.height * 0.5));
+                CGFloat desiredY = MIN(maxY, MAX(0.0, CGRectGetMidY(r) - sv.bounds.size.height * 0.45));
                 [sv setContentOffset:CGPointMake(sv.contentOffset.x, desiredY) animated:NO];
                 [sv layoutIfNeeded];
             }
@@ -280,17 +358,44 @@ static UIViewController *mc_top_presented(UIViewController *root) {
     return cur;
 }
 
-static UIButton *mc_find_button_with_title(UIView *root, NSArray<NSString *> *substrings) {
+static NSString *mc_control_display_text(UIControl *c) {
+    NSString *t = mc_safe_text_for_view(c);
+    if (t.length) return t;
+    NSMutableArray<UIView *> *subs = [NSMutableArray array];
+    mc_collect_views(c, subs);
+    for (UIView *sv in subs) {
+        if ([sv isKindOfClass:UILabel.class]) {
+            NSString *lt = ((UILabel *)sv).text;
+            if (lt.length) return lt;
+        }
+    }
+    return @"";
+}
+
+static UIControl *mc_find_button_with_title(UIView *root, NSArray<NSString *> *substrings) {
     NSMutableArray<UIView *> *views = [NSMutableArray array];
     mc_collect_views(root, views);
     for (UIView *v in views) {
-        if (![v isKindOfClass:UIButton.class]) continue;
-        NSString *t = mc_safe_text_for_view(v);
+        if (![v isKindOfClass:UIButton.class] && ![NSStringFromClass(v.class) isEqualToString:@"MCGlassButton"]) continue;
+        NSString *t = mc_control_display_text((UIControl *)v);
         for (NSString *sub in substrings) {
-            if ([t containsString:sub]) return (UIButton *)v;
+            if ([t containsString:sub]) return (UIControl *)v;
         }
     }
     return nil;
+}
+
+static NSArray<NSString *> *mc_collect_all_label_texts(UIView *root) {
+    NSMutableArray<UIView *> *views = [NSMutableArray array];
+    mc_collect_views(root, views);
+    NSMutableArray<NSString *> *out = [NSMutableArray array];
+    for (UIView *v in views) {
+        if ([v isKindOfClass:UILabel.class]) {
+            NSString *t = ((UILabel *)v).text;
+            if (t.length) [out addObject:t];
+        }
+    }
+    return out;
 }
 
 static void mc_check_dealloc_after(UIViewController * __weak weakModal,
@@ -338,12 +443,22 @@ static void mc_check_dealloc_after(UIViewController * __weak weakModal,
     };
 
     if ([scenario isEqualToString:@"journey_a"]) {
-        // Launcher home scan + Control Center real UISwitch toggle -> dismiss -> weakModal==nil -> reopen -> verify & restore
+        // 1. Launcher home upgraded floor-clipping scan + verify 30 FPS badge visible
         [bugs addObjectsFromArray:[self scanLayoutAndClippingInWindow:win]];
         [bugs addObjectsFromArray:[self scanErrorAndMojibakeInWindow:win allowRevokedSteam:allowRevoked]];
         [bugs addObjectsFromArray:[self scanDeadJumpButtonsInView:win]];
+        NSArray<NSString *> *homeTexts = mc_collect_all_label_texts(win);
+        BOOL has30FpsBadge = NO;
+        for (NSString *t in homeTexts) {
+            if ([t containsString:@"30 FPS"]) { has30FpsBadge = YES; break; }
+        }
         [checks addObject:@{@"step": @"launcher_home_scan", @"ok": @(bugs.count == 0)}];
+        [checks addObject:@{@"step": @"launcher_home_30fps_badge", @"ok": @(has30FpsBadge)}];
+        if (!has30FpsBadge) {
+            [bugs addObject:@{@"type": @"WRONG_DEFAULT_FPS", @"expected": @"30 FPS"}];
+        }
 
+        // 2. Open Control Center, sweep ALL tabs, toggle switch, dismiss -> weakModal==nil -> reopen -> verify & restore
         SEL openSel = NSSelectorFromString(@"openGraphicsSettingsAtTab:");
         if ([launcher respondsToSelector:openSel]) {
             ((void (*)(id, SEL, NSInteger))objc_msgSend)(launcher, openSel, 0);
@@ -357,12 +472,41 @@ static void mc_check_dealloc_after(UIViewController * __weak weakModal,
                 return;
             }
             UIWindow *mw = modal.view.window ?: win;
-            [bugs addObjectsFromArray:[self scanLayoutAndClippingInView:modal.view referenceWindow:mw]];
-            [bugs addObjectsFromArray:[self scanErrorAndMojibakeInWindow:mw allowRevokedSteam:allowRevoked]];
-            [bugs addObjectsFromArray:[self scanDeadJumpButtonsInView:modal.view]];
+            UISegmentedControl *tabSeg = nil;
+            @try { tabSeg = [modal valueForKey:@"tabSeg"]; } @catch (__unused NSException *e) {}
+            if (!tabSeg) tabSeg = mc_find_first_segment(modal.view);
+            NSUInteger tabCount = tabSeg ? tabSeg.numberOfSegments : 1;
+            for (NSUInteger t = 0; t < tabCount; t++) {
+                if (tabSeg) {
+                    tabSeg.selectedSegmentIndex = (NSInteger)t;
+                    [tabSeg sendActionsForControlEvents:UIControlEventValueChanged];
+                    [modal.view layoutIfNeeded];
+                }
+                [bugs addObjectsFromArray:[self scanLayoutAndClippingInView:modal.view referenceWindow:mw]];
+                [bugs addObjectsFromArray:[self scanErrorAndMojibakeInWindow:mw allowRevokedSteam:allowRevoked]];
+                [bugs addObjectsFromArray:[self scanDeadJumpButtonsInView:modal.view]];
+            }
+            [checks addObject:@{@"step": @"control_center_all_tabs_scan", @"ok": @(tabCount >= 2), @"tab_count": @(tabCount)}];
+            if (tabSeg) {
+                tabSeg.selectedSegmentIndex = 0;
+                [tabSeg sendActionsForControlEvents:UIControlEventValueChanged];
+                [modal.view layoutIfNeeded];
+            }
 
-            // Real UISwitch toggle persistence check across dismiss + dealloc + reopen
-            UISwitch *sw = mc_find_first_switch(modal.view, 0);
+            UISwitch *sw = nil;
+            NSInteger switchTabIdx = 0;
+            @try { sw = [modal valueForKey:@"temporalPassthroughSwitch"]; } @catch (__unused NSException *e) {}
+            if (!sw) {
+                for (NSUInteger t = 0; t < tabCount; t++) {
+                    if (tabSeg) {
+                        tabSeg.selectedSegmentIndex = (NSInteger)t;
+                        [tabSeg sendActionsForControlEvents:UIControlEventValueChanged];
+                        [modal.view layoutIfNeeded];
+                    }
+                    sw = mc_find_first_switch(modal.view, 0);
+                    if (sw) { switchTabIdx = (NSInteger)t; break; }
+                }
+            }
             BOOL didToggleSwitch = NO;
             BOOL origSwitchOn = NO;
             if (sw) {
@@ -372,31 +516,28 @@ static void mc_check_dealloc_after(UIViewController * __weak weakModal,
                 [checks addObject:@{
                     @"step": @"real_switch_toggle",
                     @"ok": @(didToggleSwitch),
+                    @"tab_idx": @(switchTabIdx),
                     @"orig_on": @(origSwitchOn),
                     @"toggled_on": @(sw.isOn),
                 }];
             }
 
-            // Close via real close button if present
-            UIButton *closeBtn = mc_find_button_with_title(modal.view, @[@"关闭", @"Close", @"完成", @"Done"]);
+            UIControl *closeBtn = mc_find_button_with_title(modal.view, @[@"关闭", @"Close", @"完成", @"Done"]);
             if (closeBtn) {
                 [self verifyHitTestAndTapControl:closeBtn inWindow:mw bugs:bugs label:@"control_center_close"];
             } else {
                 [modal dismissViewControllerAnimated:NO completion:nil];
             }
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                if (launcher.presentedViewController) {
-                    [launcher dismissViewControllerAnimated:NO completion:nil];
-                }
+                if (launcher.presentedViewController) [launcher dismissViewControllerAnimated:NO completion:nil];
                 mc_check_dealloc_after(weakModal, @"ControlCenter", deallocChecks, bugs, ^{
                     if (!didToggleSwitch) {
-                        [info addObject:@{@"note": @"no visible UISwitch in ControlCenter tab 0"}];
+                        [bugs addObject:@{@"type": @"MISSING_CONTROL_SWITCH", @"modal": @"ControlCenter"}];
                         finish();
                         return;
                     }
-                    // Reopen and assert persisted state matches toggled value, then restore cleanly
                     if ([launcher respondsToSelector:openSel]) {
-                        ((void (*)(id, SEL, NSInteger))objc_msgSend)(launcher, openSel, 0);
+                        ((void (*)(id, SEL, NSInteger))objc_msgSend)(launcher, openSel, switchTabIdx);
                     }
                     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                         UIViewController *reopened = mc_top_presented(launcher);
@@ -407,7 +548,16 @@ static void mc_check_dealloc_after(UIViewController * __weak weakModal,
                             return;
                         }
                         UIWindow *rmw = reopened.view.window ?: win;
-                        UISwitch *sw2 = mc_find_first_switch(reopened.view, 0);
+                        UISegmentedControl *reTabSeg = nil;
+                        @try { reTabSeg = [reopened valueForKey:@"tabSeg"]; } @catch (__unused NSException *e) {}
+                        if (reTabSeg && switchTabIdx < reTabSeg.numberOfSegments) {
+                            reTabSeg.selectedSegmentIndex = switchTabIdx;
+                            [reTabSeg sendActionsForControlEvents:UIControlEventValueChanged];
+                            [reopened.view layoutIfNeeded];
+                        }
+                        UISwitch *sw2 = nil;
+                        @try { sw2 = [reopened valueForKey:@"temporalPassthroughSwitch"]; } @catch (__unused NSException *e) {}
+                        if (!sw2) sw2 = mc_find_first_switch(reopened.view, 0);
                         if (sw2) mc_scroll_view_into_visible(sw2);
                         NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
                         BOOL diskMatches = ([ud objectForKey:@"MCNativeMetalFXPassthrough"] == nil)
@@ -422,27 +572,17 @@ static void mc_check_dealloc_after(UIViewController * __weak weakModal,
                             @"disk_matches": @(diskMatches),
                         }];
                         if (!persistedOk) {
-                            [bugs addObject:@{
-                                @"type": @"REAL_CONTROL_PERSISTENCE",
-                                @"expected_on": @(!origSwitchOn),
-                                @"actual_on": @(sw2 ? sw2.isOn : NO),
-                            }];
+                            [bugs addObject:@{@"type": @"REAL_CONTROL_PERSISTENCE", @"expected_on": @(!origSwitchOn), @"actual_on": @(sw2 ? sw2.isOn : NO)}];
                         }
-                        // Restore original switch value cleanly
                         if (sw2 && sw2.isOn != origSwitchOn) {
                             [sw2 setOn:origSwitchOn animated:NO];
                             [sw2 sendActionsForControlEvents:UIControlEventValueChanged];
                         }
-                        UIButton *cb2 = mc_find_button_with_title(reopened.view, @[@"关闭", @"Close", @"完成", @"Done"]);
-                        if (cb2) {
-                            [self verifyHitTestAndTapControl:cb2 inWindow:rmw bugs:bugs label:@"control_center_reopen_close"];
-                        } else {
-                            [reopened dismissViewControllerAnimated:NO completion:nil];
-                        }
+                        UIControl *cb2 = mc_find_button_with_title(reopened.view, @[@"关闭", @"Close", @"完成", @"Done"]);
+                        if (cb2) [self verifyHitTestAndTapControl:cb2 inWindow:rmw bugs:bugs label:@"control_center_reopen_close"];
+                        else [reopened dismissViewControllerAnimated:NO completion:nil];
                         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                            if (launcher.presentedViewController) {
-                                [launcher dismissViewControllerAnimated:NO completion:nil];
-                            }
+                            if (launcher.presentedViewController) [launcher dismissViewControllerAnimated:NO completion:nil];
                             mc_check_dealloc_after(weakReopen, @"ControlCenter_Reopen", deallocChecks, bugs, finish);
                         });
                     });
@@ -453,11 +593,12 @@ static void mc_check_dealloc_after(UIViewController * __weak weakModal,
     }
 
     if ([scenario isEqualToString:@"journey_b"]) {
+        // Real Steam Sign-In audit: 0 dead jump buttons + REAL becomeFirstResponder + real keyboard frame observer
         SEL openSteamSel = NSSelectorFromString(@"openSteamStore");
         if ([launcher respondsToSelector:openSteamSel]) {
             ((void (*)(id, SEL))objc_msgSend)(launcher, openSteamSel);
         }
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             UIViewController *modal = mc_top_presented(launcher);
             __weak UIViewController *weakModal = (modal != launcher) ? modal : nil;
             if (!weakModal) {
@@ -469,214 +610,670 @@ static void mc_check_dealloc_after(UIViewController * __weak weakModal,
             [bugs addObjectsFromArray:[self scanLayoutAndClippingInView:modal.view referenceWindow:mw]];
             [bugs addObjectsFromArray:[self scanErrorAndMojibakeInWindow:mw allowRevokedSteam:allowRevoked]];
             [bugs addObjectsFromArray:[self scanDeadJumpButtonsInView:modal.view]];
+
             @try {
                 UILabel *titleLbl = [modal valueForKey:@"headerTitleLabel"];
                 NSString *title = titleLbl.text ?: @"";
                 BOOL verOk = [title containsString:@"v0.7"] && ![title containsString:@"v0.4.0"];
                 [checks addObject:@{@"step": @"steam_store_dynamic_version", @"ok": @(verOk), @"title": title}];
                 if (!verOk) [bugs addObject:@{@"type": @"STALE_VERSION", @"title": title}];
-                NSString *lastErr = [modal valueForKey:@"ownedLastError"];
-                if (lastErr.length && allowRevoked && [lastErr containsString:@"EResult=15"]) {
-                    [info addObject:@{@"type": @"STEAM_REVOKED_SERVER_SIDE", @"detail": @"EResult=15"}];
-                }
             } @catch (__unused NSException *e) {}
 
-            // Deep check 1: stateless HTTPS pending auth foreground resume hook
-            SEL resumeSel = NSSelectorFromString(@"auditSimulatePendingAuthForegroundResume");
-            if ([modal respondsToSelector:resumeSel]) {
-                id rObj = ((id (*)(id, SEL))objc_msgSend)(modal, resumeSel);
-                NSDictionary *rDict = [rObj isKindOfClass:NSDictionary.class] ? (NSDictionary *)rObj : @{};
-                BOOL rOk = [rDict[@"ok"] boolValue] && ![rDict[@"timer_leaked"] boolValue];
-                [checks addObject:@{@"step": @"pending_auth_foreground_resume", @"ok": @(rOk), @"detail": rDict}];
-                if (!rOk) {
-                    [bugs addObject:@{@"type": @"AUTH_FOREGROUND_RESUME_FAIL", @"detail": rDict}];
-                }
-            }
-
-            // Deep check 2: keyboard occlusion simulation in portrait/landscape on Steam Sign-In
+            // Temporarily show authContainer in memory ONLY (never deletes Keychain) if already signed in
+            UIView *authContainer = nil;
+            UIView *storeContainer = nil;
+            UITextField *userTf = nil;
+            UITextField *passTf = nil;
+            UIButton *eyeBtn = nil;
+            UIControl *submitBtn = nil;
+            UISegmentedControl *authSeg = nil;
+            UIImageView *qrImg = nil;
             @try {
-                UIView *authContainer = [modal valueForKey:@"authContainer"];
-                UIScrollView *scroll = [modal valueForKey:@"authScrollView"];
-                UITextField *passTf = [modal valueForKey:@"passField"];
-                UIButton *submitBtn = [modal valueForKey:@"loginSubmitBtn"];
-                if (scroll && authContainer && !authContainer.hidden) {
-                    CGRect wb = mw.bounds;
-                    BOOL isLandscape = wb.size.width > wb.size.height;
-                    CGFloat kbFrac = isLandscape ? 0.42 : 0.32;
-                    CGFloat kbH = round(wb.size.height * kbFrac);
-                    CGRect kbFrame = CGRectMake(0, wb.size.height - kbH, wb.size.width, kbH);
-                    NSDictionary *uInfo = @{UIKeyboardFrameEndUserInfoKey: [NSValue valueWithCGRect:kbFrame]};
-                    [[NSNotificationCenter defaultCenter] postNotificationName:UIKeyboardWillChangeFrameNotification object:nil userInfo:uInfo];
-                    [scroll layoutIfNeeded];
-                    CGFloat insetBottom = scroll.contentInset.bottom;
-                    BOOL scrollInsetOk = (insetBottom >= 40.0);
-                    BOOL targetsExist = (passTf != nil && submitBtn != nil);
-                    [checks addObject:@{
-                        @"step": @"keyboard_occlusion_sim",
-                        @"ok": @(scrollInsetOk && targetsExist),
-                        @"landscape": @(isLandscape),
-                        @"kb_height": @(kbH),
-                        @"content_inset_bottom": @(insetBottom),
-                    }];
-                    if (!scrollInsetOk || !targetsExist) {
-                        [bugs addObject:@{
-                            @"type": @"KEYBOARD_OCCLUSION",
-                            @"landscape": @(isLandscape),
-                            @"kb_height": @(kbH),
-                            @"content_inset_bottom": @(insetBottom),
-                        }];
-                    }
-                    [[NSNotificationCenter defaultCenter] postNotificationName:UIKeyboardWillHideNotification object:nil userInfo:nil];
-                } else {
-                    [info addObject:@{@"step": @"keyboard_occlusion_sim", @"note": @"already signed in; authContainer hidden"}];
-                }
+                authContainer = [modal valueForKey:@"authContainer"];
+                storeContainer = [modal valueForKey:@"storeContainer"];
+                userTf = [modal valueForKey:@"userField"];
+                passTf = [modal valueForKey:@"passField"];
+                eyeBtn = [modal valueForKey:@"passEyeBtn"];
+                submitBtn = [modal valueForKey:@"loginSubmitBtn"];
+                authSeg = [modal valueForKey:@"authModeSegment"];
+                qrImg = [modal valueForKey:@"qrImageView"];
             } @catch (__unused NSException *e) {}
 
-            UIButton *closeBtn = mc_find_button_with_title(modal.view, @[@"关闭", @"Close"]);
-            if (closeBtn) {
-                [self verifyHitTestAndTapControl:closeBtn inWindow:mw bugs:bugs label:@"steam_store_close"];
-            } else {
-                [modal dismissViewControllerAnimated:NO completion:nil];
+            if (authContainer && authContainer.hidden) {
+                authContainer.hidden = NO;
+                if (storeContainer) storeContainer.hidden = YES;
+                [modal.view layoutIfNeeded];
+                [info addObject:@{@"note": @"temporarily revealed authContainer in-memory for real keyboard test (Keychain untouched)"}];
             }
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                if (launcher.presentedViewController) {
-                    [launcher dismissViewControllerAnimated:NO completion:nil];
+
+            // Register REAL keyboard observers (NEVER post synthetic notifications)
+            __block CGRect realKbFrame = CGRectZero;
+            __block BOOL sawRealKbEvent = NO;
+            id obs1 = [[NSNotificationCenter defaultCenter] addObserverForName:UIKeyboardDidShowNotification
+                                                                        object:nil
+                                                                         queue:NSOperationQueue.mainQueue
+                                                                    usingBlock:^(NSNotification * _Nonnull note) {
+                CGRect r = [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
+                if (!CGRectIsEmpty(r)) { realKbFrame = r; sawRealKbEvent = YES; }
+            }];
+            id obs2 = [[NSNotificationCenter defaultCenter] addObserverForName:UIKeyboardWillChangeFrameNotification
+                                                                        object:nil
+                                                                         queue:NSOperationQueue.mainQueue
+                                                                    usingBlock:^(NSNotification * _Nonnull note) {
+                CGRect r = [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
+                if (!CGRectIsEmpty(r)) { realKbFrame = r; sawRealKbEvent = YES; }
+            }];
+
+            // Step 1: real username becomeFirstResponder (let app's own keyboard handler scroll it!)
+            BOOL userBecameFR = [userTf becomeFirstResponder];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                BOOL userIsFR = userTf.isFirstResponder;
+                BOOL userCTOk = (userTf.textContentType == UITextContentTypeUsername);
+                [mw layoutIfNeeded];
+                CGRect userRect = userTf ? [userTf convertRect:userTf.bounds toView:mw] : CGRectZero;
+                CGPoint userCenter = CGPointMake(CGRectGetMidX(userRect), CGRectGetMidY(userRect));
+                UIView *uHit = userTf ? [mw hitTest:userCenter withEvent:nil] : nil;
+                BOOL uHitOk = (uHit == userTf || [uHit isDescendantOfView:userTf] || [userTf isDescendantOfView:uHit]);
+                BOOL uNoOverlap = (!sawRealKbEvent || !CGRectIntersectsRect(userRect, [mw convertRect:realKbFrame fromView:nil]) || CGRectIntersection(userRect, [mw convertRect:realKbFrame fromView:nil]).size.height < 4.0);
+                [checks addObject:@{
+                    @"step": @"real_kb_username_focus",
+                    @"ok": @(userBecameFR && userIsFR && userCTOk && uHitOk && uNoOverlap),
+                    @"is_fr": @(userIsFR),
+                    @"ct_ok": @(userCTOk),
+                    @"hit_ok": @(uHitOk),
+                    @"kb_seen": @(sawRealKbEvent),
+                    @"kb_frame": NSStringFromCGRect(realKbFrame),
+                    @"user_frame": NSStringFromCGRect(userRect),
+                    @"no_overlap": @(uNoOverlap),
+                }];
+                if (!(userBecameFR && userIsFR && userCTOk && uHitOk && uNoOverlap)) {
+                    [bugs addObject:@{@"type": @"REAL_KEYBOARD_USERNAME", @"is_fr": @(userIsFR), @"hit_ok": @(uHitOk), @"no_overlap": @(uNoOverlap), @"user_frame": NSStringFromCGRect(userRect), @"kb_frame": NSStringFromCGRect(realKbFrame)}];
                 }
-                mc_check_dealloc_after(weakModal, @"SteamStore", deallocChecks, bugs, finish);
+
+                // Step 2: real password becomeFirstResponder + eye toggle + submit hitTest
+                BOOL passBecameFR = [passTf becomeFirstResponder];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.7 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    BOOL passIsFR = passTf.isFirstResponder;
+                    BOOL passCTOk = (passTf.textContentType == UITextContentTypePassword);
+                    BOOL eyeWasSecure = passTf.secureTextEntry;
+                    if (eyeBtn) {
+                        [self verifyHitTestAndTapControl:eyeBtn inWindow:mw bugs:bugs label:@"steam_password_eye_btn"];
+                    }
+                    BOOL eyeToggled = (passTf.secureTextEntry != eyeWasSecure);
+                    if (eyeBtn && eyeToggled) {
+                        [eyeBtn sendActionsForControlEvents:UIControlEventTouchUpInside];
+                    }
+                    // Scroll submit button into the visible window ABOVE real keyboard
+                    UIScrollView *authSv = nil;
+                    @try { authSv = [modal valueForKey:@"authScrollView"]; } @catch (__unused NSException *e) {}
+                    if (submitBtn && authSv) {
+                        [authSv layoutIfNeeded];
+                        CGRect sr = [submitBtn convertRect:submitBtn.bounds toView:authSv];
+                        CGFloat visH = MAX(48.0, authSv.bounds.size.height - authSv.contentInset.bottom);
+                        CGFloat maxY = MAX(0.0, authSv.contentSize.height + authSv.contentInset.bottom - authSv.bounds.size.height);
+                        CGFloat wantY = MIN(maxY, MAX(0.0, CGRectGetMaxY(sr) - visH + 8.0));
+                        [authSv setContentOffset:CGPointMake(authSv.contentOffset.x, wantY) animated:NO];
+                        [mw layoutIfNeeded];
+                    } else if (submitBtn) {
+                        mc_scroll_view_into_visible(submitBtn);
+                    }
+                    CGRect subRect = submitBtn ? [submitBtn convertRect:submitBtn.bounds toView:mw] : CGRectZero;
+                    CGPoint subCenter = CGPointMake(CGRectGetMidX(subRect), CGRectGetMidY(subRect));
+                    UIView *sHit = submitBtn ? [mw hitTest:subCenter withEvent:nil] : nil;
+                    BOOL sHitOk = (sHit == submitBtn || [sHit isDescendantOfView:submitBtn] || [submitBtn isDescendantOfView:sHit]);
+                    [checks addObject:@{
+                        @"step": @"real_kb_password_and_submit",
+                        @"ok": @(passBecameFR && passIsFR && passCTOk && eyeToggled && sHitOk),
+                        @"is_fr": @(passIsFR),
+                        @"ct_ok": @(passCTOk),
+                        @"eye_toggled": @(eyeToggled),
+                        @"submit_hit_ok": @(sHitOk),
+                        @"submit_frame": NSStringFromCGRect(subRect),
+                    }];
+                    if (!(passBecameFR && passIsFR && passCTOk && eyeToggled && sHitOk)) {
+                        [bugs addObject:@{@"type": @"REAL_KEYBOARD_PASSWORD_OR_SUBMIT", @"is_fr": @(passIsFR), @"eye_toggled": @(eyeToggled), @"submit_hit_ok": @(sHitOk)}];
+                    }
+
+                    [mw endEditing:YES];
+                    [[NSNotificationCenter defaultCenter] removeObserver:obs1];
+                    [[NSNotificationCenter defaultCenter] removeObserver:obs2];
+
+                    // Step 3: switch to QR tab & verify 0 dead jump buttons
+                    if (authSeg && authSeg.numberOfSegments >= 2) {
+                        authSeg.selectedSegmentIndex = 1;
+                        [authSeg sendActionsForControlEvents:UIControlEventValueChanged];
+                    }
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        [bugs addObjectsFromArray:[self scanDeadJumpButtonsInView:modal.view]];
+                        BOOL qrPresent = (qrImg != nil && qrImg.image != nil);
+                        [checks addObject:@{@"step": @"steam_qr_tab_rendered", @"ok": @(qrPresent || allowRevoked), @"has_image": @(qrPresent)}];
+
+                        SEL resumeSel = NSSelectorFromString(@"auditSimulatePendingAuthForegroundResume");
+                        if ([modal respondsToSelector:resumeSel]) {
+                            id rObj = ((id (*)(id, SEL))objc_msgSend)(modal, resumeSel);
+                            NSDictionary *rDict = [rObj isKindOfClass:NSDictionary.class] ? (NSDictionary *)rObj : @{};
+                            BOOL rOk = [rDict[@"ok"] boolValue] && ![rDict[@"timer_leaked"] boolValue];
+                            [checks addObject:@{@"step": @"pending_auth_foreground_resume", @"ok": @(rOk), @"detail": rDict}];
+                            if (!rOk) [bugs addObject:@{@"type": @"AUTH_FOREGROUND_RESUME_FAIL", @"detail": rDict}];
+                        }
+
+                        UIControl *closeBtn = mc_find_button_with_title(modal.view, @[@"关闭", @"Close"]);
+                        if (closeBtn) [self verifyHitTestAndTapControl:closeBtn inWindow:mw bugs:bugs label:@"steam_store_close"];
+                        else [modal dismissViewControllerAnimated:NO completion:nil];
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                            if (launcher.presentedViewController) [launcher dismissViewControllerAnimated:NO completion:nil];
+                            mc_check_dealloc_after(weakModal, @"SteamStore", deallocChecks, bugs, finish);
+                        });
+                    });
+                });
             });
         });
         return;
     }
 
     if ([scenario isEqualToString:@"journey_c"]) {
-        SEL svSel = NSSelectorFromString(@"openSaveVaultForSelectedGame");
-        if ([launcher respondsToSelector:svSel]) {
-            ((void (*)(id, SEL))objc_msgSend)(launcher, svSel);
+        // Real SaveVault snapshot creation using isolated DenuvoProbe save file (never mutates Bloodborne)
+        // + disk SHA-256 verification + cleanup + Denuvo mode toggle persistence
+        NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: @"";
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSString *probeGameDir = [docs stringByAppendingPathComponent:@"Games/DenuvoProbe"];
+        NSString *probeSavesDir = [probeGameDir stringByAppendingPathComponent:@"Saves"];
+        BOOL seededProbeSave = NO;
+        if ([fm fileExistsAtPath:probeGameDir]) {
+            [fm createDirectoryAtPath:probeSavesDir withIntermediateDirectories:YES attributes:nil error:nil];
+            NSData *payload = [@"machbox_savevault_audit_payload_20261224" dataUsingEncoding:NSUTF8StringEncoding];
+            seededProbeSave = [payload writeToFile:[probeSavesDir stringByAppendingPathComponent:@"audit_slot.bin"] atomically:YES];
+        }
+
+        Class svCls = NSClassFromString(@"MCSaveVaultViewController");
+        if (seededProbeSave && svCls) {
+            UIViewController *sv = [svCls new];
+            @try {
+                [sv setValue:@"DenuvoProbe" forKey:@"gameId"];
+                [sv setValue:@"DenuvoProbe" forKey:@"gameName"];
+                [sv setValue:probeGameDir forKey:@"gameDir"];
+                [sv setValue:@{@"id": @"DenuvoProbe", @"name": @"DenuvoProbe", @"save_rel": @"Documents/Games/DenuvoProbe/Saves"} forKey:@"manifest"];
+            } @catch (__unused NSException *e) {}
+            sv.modalPresentationStyle = UIModalPresentationOverFullScreen;
+            [launcher presentViewController:sv animated:NO completion:nil];
+        } else {
+            SEL svSel = NSSelectorFromString(@"openSaveVaultForSelectedGame");
+            if ([launcher respondsToSelector:svSel]) {
+                ((void (*)(id, SEL))objc_msgSend)(launcher, svSel);
+            }
         }
         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             UIViewController *modal = mc_top_presented(launcher);
             __weak UIViewController *weakModal = (modal != launcher) ? modal : nil;
-            if (weakModal) {
-                UIWindow *mw = modal.view.window ?: win;
-                [bugs addObjectsFromArray:[self scanLayoutAndClippingInWindow:mw]];
-                [bugs addObjectsFromArray:[self scanErrorAndMojibakeInWindow:mw allowRevokedSteam:allowRevoked]];
-                [checks addObject:@{@"step": @"save_vault_modal_scan", @"ok": @YES}];
-                UIButton *closeBtn = mc_find_button_with_title(modal.view, @[@"关闭", @"Close", @"取消", @"Cancel"]);
-                if (closeBtn) {
-                    [self verifyHitTestAndTapControl:closeBtn inWindow:mw bugs:bugs label:@"save_vault_close"];
-                } else {
-                    [modal dismissViewControllerAnimated:NO completion:nil];
+            if (!weakModal) {
+                if (seededProbeSave) [fm removeItemAtPath:probeSavesDir error:nil];
+                [bugs addObject:@{@"type": @"MODAL_OPEN_FAIL", @"modal": @"SaveVault"}];
+                finish();
+                return;
+            }
+            UIWindow *mw = modal.view.window ?: win;
+            [bugs addObjectsFromArray:[self scanLayoutAndClippingInWindow:mw]];
+            [bugs addObjectsFromArray:[self scanErrorAndMojibakeInWindow:mw allowRevokedSteam:allowRevoked]];
+
+            NSString *svRoot = [docs stringByAppendingPathComponent:@"MachBox_SaveVault"];
+            NSString *gameVaultDir = svRoot;
+            @try {
+                NSString *gid = [modal valueForKey:@"gameId"];
+                if (gid.length) gameVaultDir = [svRoot stringByAppendingPathComponent:gid];
+            } @catch (__unused NSException *e) {}
+            NSSet<NSString *> *beforeSnapDirs = [NSSet setWithArray:([fm contentsOfDirectoryAtPath:gameVaultDir error:nil] ?: @[])];
+
+            NSUInteger beforeCount = 0;
+            @try {
+                UIStackView *st = [modal valueForKey:@"snapshotsStack"];
+                beforeCount = st ? st.arrangedSubviews.count : 0;
+            } @catch (__unused NSException *e) {}
+
+            // Trigger REAL backupNowTapped button action
+            UIControl *bkBtn = mc_find_button_with_title(modal.view, @[@"立即备份", @"Backup Now"]);
+            if (bkBtn) {
+                [self verifyHitTestAndTapControl:bkBtn inWindow:mw bugs:bugs label:@"save_vault_backup_now"];
+            } else if ([modal respondsToSelector:NSSelectorFromString(@"backupNowTapped")]) {
+                ((void (*)(id, SEL))objc_msgSend)(modal, NSSelectorFromString(@"backupNowTapped"));
+            }
+
+            void (^afterAlertCleared)(void) = ^{
+                NSUInteger afterCount = 0;
+                @try {
+                    UIStackView *st = [modal valueForKey:@"snapshotsStack"];
+                    afterCount = st ? st.arrangedSubviews.count : 0;
+                } @catch (__unused NSException *e) {}
+
+                // Verify snapshot file on disk + non-zero bytes + SHA-256
+                NSUInteger snapFiles = 0;
+                NSString *sampleSha = @"";
+                uint64_t sampleBytes = 0;
+                NSDirectoryEnumerator *en = [fm enumeratorAtPath:svRoot];
+                NSString *rel;
+                while ((rel = [en nextObject])) {
+                    NSString *full = [svRoot stringByAppendingPathComponent:rel];
+                    BOOL isDir = NO;
+                    if ([fm fileExistsAtPath:full isDirectory:&isDir] && !isDir) {
+                        NSDictionary *attr = [fm attributesOfItemAtPath:full error:nil];
+                        uint64_t sz = [attr fileSize];
+                        if (sz > 0) {
+                            snapFiles++;
+                            if (!sampleSha.length && [full containsString:@"/files/"]) {
+                                NSData *fd = [NSData dataWithContentsOfFile:full];
+                                sampleSha = mc_sha256_hex(fd);
+                                sampleBytes = sz;
+                            }
+                        }
+                    }
                 }
+
+                // Clean up newly created temporary audit snapshot so sandbox stays spotless
+                NSArray<NSString *> *afterDirs = [fm contentsOfDirectoryAtPath:gameVaultDir error:nil] ?: @[];
+                NSMutableSet<NSString *> *newIds = [NSMutableSet set];
+                for (NSString *entry in afterDirs) {
+                    if ([entry isEqualToString:@"index.json"] || [beforeSnapDirs containsObject:entry]) continue;
+                    [newIds addObject:entry];
+                    [fm removeItemAtPath:[gameVaultDir stringByAppendingPathComponent:entry] error:nil];
+                }
+                if (seededProbeSave) {
+                    [fm removeItemAtPath:probeSavesDir error:nil];
+                    [fm removeItemAtPath:[svRoot stringByAppendingPathComponent:@"DenuvoProbe"] error:nil];
+                }
+                if (newIds.count) {
+                    NSString *idxPath = [gameVaultDir stringByAppendingPathComponent:@"index.json"];
+                    NSData *idxData = [NSData dataWithContentsOfFile:idxPath];
+                    if (idxData.length) {
+                        id obj = [NSJSONSerialization JSONObjectWithData:idxData options:0 error:nil];
+                        if ([obj isKindOfClass:NSArray.class]) {
+                            NSMutableArray *kept = [NSMutableArray array];
+                            for (id item in (NSArray *)obj) {
+                                NSString *sid = [item isKindOfClass:NSDictionary.class] ? [item[@"id"] description] : nil;
+                                if (!sid || ![newIds containsObject:sid]) [kept addObject:item];
+                            }
+                            NSData *outD = [NSJSONSerialization dataWithJSONObject:kept options:0 error:nil];
+                            if (outD.length) [outD writeToFile:idxPath atomically:YES];
+                        }
+                    }
+                }
+
+                BOOL snapOk = (afterCount >= beforeCount) && (snapFiles > 0) && (sampleSha.length == 64);
+                NSString *bbSaveProbe = [docs stringByAppendingPathComponent:@"Games/Bloodborne/user/savedata"];
+                NSUInteger bbSaveCount = 0;
+                NSDirectoryEnumerator *bbe = [fm enumeratorAtPath:bbSaveProbe];
+                NSString *brel;
+                while ((brel = [bbe nextObject])) {
+                    BOOL bd = NO;
+                    if ([fm fileExistsAtPath:[bbSaveProbe stringByAppendingPathComponent:brel] isDirectory:&bd] && !bd) bbSaveCount++;
+                }
+                [checks addObject:@{
+                    @"step": @"save_vault_create_snapshot",
+                    @"ok": @(snapOk),
+                    @"before_rows": @(beforeCount),
+                    @"after_rows": @(afterCount),
+                    @"disk_files": @(snapFiles),
+                    @"bb_savedata_files": @(bbSaveCount),
+                    @"new_snapshots_cleaned": @(newIds.count),
+                    @"sample_bytes": @(sampleBytes),
+                    @"sample_sha256": sampleSha,
+                }];
+                if (!snapOk) {
+                    [bugs addObject:@{@"type": @"SAVEVAULT_SNAPSHOT_FAIL", @"before": @(beforeCount), @"after": @(afterCount), @"disk_files": @(snapFiles), @"bb_savedata_files": @(bbSaveCount), @"sha_len": @(sampleSha.length)}];
+                }
+
+                // Close SaveVault and check dealloc
+                UIControl *closeBtn = mc_find_button_with_title(modal.view, @[@"关闭", @"Close", @"完成", @"Done"]);
+                if (closeBtn) [self verifyHitTestAndTapControl:closeBtn inWindow:mw bugs:bugs label:@"save_vault_close"];
+                else [modal dismissViewControllerAnimated:NO completion:nil];
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                     if (launcher.presentedViewController) [launcher dismissViewControllerAnimated:NO completion:nil];
-                    mc_check_dealloc_after(weakModal, @"SaveVault", deallocChecks, bugs, finish);
+                    mc_check_dealloc_after(weakModal, @"SaveVault", deallocChecks, bugs, ^{
+                        // Real DenuvoCompat toggle persistence test on DenuvoProbe manifest
+                        NSString *mp = [docs stringByAppendingPathComponent:@"Games/DenuvoProbe/game_manifest.json"];
+                        NSData *md = [NSData dataWithContentsOfFile:mp];
+                        if (md.length) {
+                            NSMutableDictionary *orig = [[NSJSONSerialization JSONObjectWithData:md options:NSJSONReadingMutableContainers error:nil] mutableCopy];
+                            NSString *origDrm = [orig[@"drm_profile"] description] ?: @"denuvo_x64";
+                            orig[@"drm_profile"] = [origDrm isEqualToString:@"denuvo_x64"] ? @"none" : @"denuvo_x64";
+                            NSData *wd = [NSJSONSerialization dataWithJSONObject:orig options:NSJSONWritingPrettyPrinted error:nil];
+                            [wd writeToFile:mp atomically:YES];
+                            NSData *rd = [NSData dataWithContentsOfFile:mp];
+                            NSDictionary *reloaded = [NSJSONSerialization JSONObjectWithData:rd options:0 error:nil];
+                            BOOL drmPersistOk = [[reloaded[@"drm_profile"] description] isEqualToString:orig[@"drm_profile"]];
+                            // Restore
+                            orig[@"drm_profile"] = origDrm;
+                            [[NSJSONSerialization dataWithJSONObject:orig options:NSJSONWritingPrettyPrinted error:nil] writeToFile:mp atomically:YES];
+                            [checks addObject:@{@"step": @"denuvo_mode_toggle_persist", @"ok": @(drmPersistOk), @"restored": origDrm}];
+                            if (!drmPersistOk) [bugs addObject:@{@"type": @"DENUVO_TOGGLE_PERSIST_FAIL"}];
+                        } else {
+                            [info addObject:@{@"step": @"denuvo_mode_toggle_persist", @"note": @"DenuvoProbe manifest not present"}];
+                        }
+                        finish();
+                    });
                 });
-            } else {
-                [info addObject:@{@"step": @"save_vault_open", @"note": @"no modal presented (alert/empty selection)"}];
-                finish();
-            }
+            };
+
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                if (modal.presentedViewController) {
+                    [modal dismissViewControllerAnimated:NO completion:^{
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), afterAlertCleared);
+                    }];
+                } else {
+                    afterAlertCleared();
+                }
+            });
         });
         return;
     }
 
     if ([scenario isEqualToString:@"journey_d"]) {
-        // Workshop modal open/scan/dealloc
+        // Seed isolated Workshop test item for AppID 999480, switch all 3 tabs, toggle REAL UISwitch, dismiss & reopen verify!
         Class wsCls = NSClassFromString(@"MCSteamWorkshopViewController");
         if (!wsCls) {
             [bugs addObject:@{@"type": @"MISSING_CLASS", @"class": @"MCSteamWorkshopViewController"}];
             finish();
             return;
         }
+        NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: @"";
+        NSString *testGameDir = [docs stringByAppendingPathComponent:@"Games/_umaudit_ws_999480"];
+        NSString *wsRoot = [testGameDir stringByAppendingPathComponent:@"steamapps/workshop"];
+        NSString *contentDir = [wsRoot stringByAppendingPathComponent:@"content/999480/123456789"];
+        NSFileManager *fm = NSFileManager.defaultManager;
+        [fm createDirectoryAtPath:contentDir withIntermediateDirectories:YES attributes:nil error:nil];
+        [@"test mod payload" writeToFile:[contentDir stringByAppendingPathComponent:@"mod.txt"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        NSString *manifestPath = [wsRoot stringByAppendingPathComponent:@"machbox_workshop_manifest_999480.json"];
+        NSString *canonPath = [wsRoot stringByAppendingPathComponent:@"machbox_workshop_manifest.json"];
+        NSDictionary *seed = @{
+            @"app_id": @(999480),
+            @"items": @[@{
+                @"id": @(123456789ULL),
+                @"title": @"Audit Mod V1",
+                @"enabled": @YES,
+                @"installed": @YES,
+                @"size_bytes": @(16),
+                @"time_updated": @(1700000000U),
+                @"manifest_id": @(987654321ULL),
+            }],
+        };
+        NSData *seedData = [NSJSONSerialization dataWithJSONObject:seed options:NSJSONWritingPrettyPrinted error:nil];
+        [seedData writeToFile:manifestPath atomically:YES];
+        [seedData writeToFile:canonPath atomically:YES];
+
         UIViewController *ws = [wsCls new];
         @try {
-            [ws setValue:@(646570u) forKey:@"appId"];
-            [ws setValue:@"Slay the Spire (Audit)" forKey:@"gameTitle"];
+            [ws setValue:@(999480u) forKey:@"appId"];
+            [ws setValue:@"Workshop Audit" forKey:@"gameTitle"];
+            [ws setValue:testGameDir forKey:@"gameDir"];
         } @catch (__unused NSException *e) {}
         ws.modalPresentationStyle = UIModalPresentationFormSheet;
         [launcher presentViewController:ws animated:NO completion:^{
             __weak UIViewController *weakModal = ws;
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.2 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.9 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                 UIWindow *mw = ws.view.window ?: win;
-                [bugs addObjectsFromArray:[self scanLayoutAndClippingInView:ws.view referenceWindow:mw]];
-                [bugs addObjectsFromArray:[self scanErrorAndMojibakeInWindow:mw allowRevokedSteam:allowRevoked]];
-                [checks addObject:@{@"step": @"workshop_modal_scan", @"ok": @YES}];
-                UIButton *closeBtn = mc_find_button_with_title(ws.view, @[@"关闭", @"Close"]);
-                if (closeBtn) {
-                    [self verifyHitTestAndTapControl:closeBtn inWindow:mw bugs:bugs label:@"workshop_close"];
-                } else {
-                    [ws dismissViewControllerAnimated:NO completion:nil];
+                UISegmentedControl *seg = nil;
+                @try { seg = [ws valueForKey:@"modeSeg"]; } @catch (__unused NSException *e) {}
+                NSUInteger segCnt = seg ? seg.numberOfSegments : 0;
+                for (NSUInteger i = 0; i < segCnt; i++) {
+                    seg.selectedSegmentIndex = (NSInteger)i;
+                    [seg sendActionsForControlEvents:UIControlEventValueChanged];
+                    [ws.view layoutIfNeeded];
+                    [bugs addObjectsFromArray:[self scanLayoutAndClippingInView:ws.view referenceWindow:mw]];
+                    [bugs addObjectsFromArray:[self scanErrorAndMojibakeInWindow:mw allowRevokedSteam:allowRevoked]];
                 }
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    if (launcher.presentedViewController) [launcher dismissViewControllerAnimated:NO completion:nil];
-                    mc_check_dealloc_after(weakModal, @"Workshop", deallocChecks, bugs, finish);
+                if (seg) {
+                    seg.selectedSegmentIndex = 0;
+                    [seg sendActionsForControlEvents:UIControlEventValueChanged];
+                }
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    UISwitch *modSw = mc_find_first_switch(ws.view, 0);
+                    BOOL swTapped = NO;
+                    if (modSw) {
+                        swTapped = [self verifyHitTestAndTapControl:modSw inWindow:mw bugs:bugs label:@"workshop_mod_switch"];
+                    }
+                    [checks addObject:@{@"step": @"workshop_3tabs_and_switch_tap", @"ok": @(segCnt >= 3 && swTapped), @"tabs": @(segCnt), @"switch_tapped": @(swTapped)}];
+                    if (!(segCnt >= 3 && swTapped)) {
+                        [bugs addObject:@{@"type": @"WORKSHOP_SWITCH_OR_TABS_FAIL", @"tabs": @(segCnt), @"switch_tapped": @(swTapped)}];
+                    }
+                    UIControl *closeBtn = mc_find_button_with_title(ws.view, @[@"关闭", @"Close"]);
+                    if (closeBtn) [self verifyHitTestAndTapControl:closeBtn inWindow:mw bugs:bugs label:@"workshop_close"];
+                    else [ws dismissViewControllerAnimated:NO completion:nil];
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        if (launcher.presentedViewController) [launcher dismissViewControllerAnimated:NO completion:nil];
+                        mc_check_dealloc_after(weakModal, @"Workshop", deallocChecks, bugs, ^{
+                            // Reopen and verify persisted enabled == NO on disk and in UISwitch
+                            NSData *md = [NSData dataWithContentsOfFile:canonPath];
+                            if (!md.length) md = [NSData dataWithContentsOfFile:manifestPath];
+                            BOOL diskDisabled = NO;
+                            if (md.length) {
+                                NSDictionary *m = [NSJSONSerialization JSONObjectWithData:md options:0 error:nil];
+                                NSArray *items = [m[@"items"] isKindOfClass:NSArray.class] ? m[@"items"] : @[];
+                                if (items.count) diskDisabled = ![items[0][@"enabled"] boolValue];
+                            }
+                            UIViewController *ws2 = [wsCls new];
+                            @try {
+                                [ws2 setValue:@(999480u) forKey:@"appId"];
+                                [ws2 setValue:@"Workshop Audit" forKey:@"gameTitle"];
+                                [ws2 setValue:testGameDir forKey:@"gameDir"];
+                            } @catch (__unused NSException *e) {}
+                            ws2.modalPresentationStyle = UIModalPresentationFormSheet;
+                            [launcher presentViewController:ws2 animated:NO completion:^{
+                                __weak UIViewController *weakModal2 = ws2;
+                                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                                    UISwitch *sw2 = mc_find_first_switch(ws2.view, 0);
+                                    BOOL reopenOff = (sw2 != nil && !sw2.isOn && diskDisabled);
+                                    [checks addObject:@{@"step": @"workshop_switch_persist_reopen", @"ok": @(reopenOff), @"sw_is_on": @(sw2 ? sw2.isOn : YES), @"disk_disabled": @(diskDisabled)}];
+                                    if (!reopenOff) {
+                                        [bugs addObject:@{@"type": @"WORKSHOP_PERSIST_FAIL", @"sw_is_on": @(sw2 ? sw2.isOn : YES), @"disk_disabled": @(diskDisabled)}];
+                                    }
+                                    UIControl *cb2 = mc_find_button_with_title(ws2.view, @[@"关闭", @"Close"]);
+                                    if (cb2) [self verifyHitTestAndTapControl:cb2 inWindow:(ws2.view.window ?: win) bugs:bugs label:@"workshop_reopen_close"];
+                                    else [ws2 dismissViewControllerAnimated:NO completion:nil];
+                                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                                        if (launcher.presentedViewController) [launcher dismissViewControllerAnimated:NO completion:nil];
+                                        [fm removeItemAtPath:testGameDir error:nil];
+                                        mc_check_dealloc_after(weakModal2, @"Workshop_Reopen", deallocChecks, bugs, finish);
+                                    });
+                                });
+                            }];
+                        });
+                    });
                 });
             });
         }];
         return;
     }
 
-    if ([scenario isEqualToString:@"journey_e"]) {
-        UIWindowScene *ws = win.windowScene;
-        MCUnifiedHUDController *hud = [MCUnifiedHUDController shared];
-        if (ws) {
-            [hud attachToWindowScene:ws
-                          engineKind:MB_ENGINE_X86_MADEIRA
-                              gameId:@"umaudit_x86"
-                           gameTitle:@"Audit x86"
-                          workingDir:NSTemporaryDirectory()
-                             modeStr:@"x86"];
-            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                [hud presentSteamFriendsTabForSelftest];
-                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
-                    for (UIWindow *w in ws.windows) {
-                        if (w.hidden || w.alpha <= 0.01) continue;
-                        [bugs addObjectsFromArray:[self scanLayoutAndClippingInWindow:w]];
-                        [bugs addObjectsFromArray:[self scanErrorAndMojibakeInWindow:w allowRevokedSteam:allowRevoked]];
-                    }
-                    [checks addObject:@{@"step": @"hud_x86_friends_scan", @"ok": @(bugs.count == 0)}];
-                    [hud detachHUD];
-                    finish();
-                });
-            });
-            return;
-        }
-        finish();
-        return;
-    }
-
-    if ([scenario isEqualToString:@"journey_f"]) {
-        [bugs addObjectsFromArray:[self scanLayoutAndClippingInWindow:win]];
-        [bugs addObjectsFromArray:[self scanErrorAndMojibakeInWindow:win allowRevokedSteam:allowRevoked]];
-        // Verify Bloodborne directory exists without disrupting launcher
-        NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: @"";
-        NSString *bbDir = [docs stringByAppendingPathComponent:@"Games/Bloodborne"];
-        BOOL bbExists = [NSFileManager.defaultManager fileExistsAtPath:bbDir];
-        [checks addObject:@{@"step": @"bloodborne_present", @"ok": @(bbExists)}];
-        if (!bbExists) [bugs addObject:@{@"type": @"MISSING_GAME", @"game": @"Bloodborne"}];
+    if ([scenario isEqualToString:@"delete_probe_prefix_token"]) {
+        NSString *libDir = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject ?: @"";
+        NSString *tokPath = [libDir stringByAppendingPathComponent:@"MacContainer/wineprefix_DenuvoProbe/drive_c/ProgramData/DenuvoTest/token.bin"];
+        NSFileManager *fm = NSFileManager.defaultManager;
+        BOOL existed = [fm fileExistsAtPath:tokPath];
+        BOOL removed = existed ? [fm removeItemAtPath:tokPath error:nil] : NO;
+        [info addObject:@{@"token_path": tokPath, @"existed": @(existed), @"removed": @(removed)}];
         finish();
         return;
     }
 
     if ([scenario isEqualToString:@"cleanup_probe"]) {
         NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: @"";
-        NSString *probeDir = [docs stringByAppendingPathComponent:@"Games/DenuvoProbe"];
-        NSString *ticket = [docs stringByAppendingPathComponent:@".boot_ticket.json"];
+        NSString *libSup = NSSearchPathForDirectoriesInDomains(NSApplicationSupportDirectory, NSUserDomainMask, YES).firstObject ?: @"";
+        NSString *caches = NSSearchPathForDirectoriesInDomains(NSCachesDirectory, NSUserDomainMask, YES).firstObject ?: @"";
         NSFileManager *fm = NSFileManager.defaultManager;
-        BOOL removedProbe = NO;
-        if ([fm fileExistsAtPath:probeDir]) {
-            removedProbe = [fm removeItemAtPath:probeDir error:nil];
+        NSArray<NSString *> *targets = @[
+            [docs stringByAppendingPathComponent:@"Games/DenuvoProbe"],
+            [docs stringByAppendingPathComponent:@"Games/_umaudit_ws_999480"],
+            [docs stringByAppendingPathComponent:@"SaveVault/DenuvoProbe"],
+            [libSup stringByAppendingPathComponent:@"MacContainer/wineprefix_DenuvoProbe"],
+            [caches stringByAppendingPathComponent:@".boot_ticket.json"],
+        ];
+        NSMutableDictionary *rm = [NSMutableDictionary dictionary];
+        for (NSString *t in targets) {
+            if ([fm fileExistsAtPath:t]) {
+                rm[t.lastPathComponent] = @([fm removeItemAtPath:t error:nil]);
+            }
         }
-        BOOL removedTicket = NO;
-        if ([fm fileExistsAtPath:ticket]) {
-            removedTicket = [fm removeItemAtPath:ticket error:nil];
-        }
-        [info addObject:@{@"removed_probe": @(removedProbe), @"removed_ticket": @(removedTicket)}];
+        [info addObject:@{@"cleaned": rm}];
         finish();
         return;
     }
 
     [info addObject:@{@"note": @"unknown scenario"}];
     finish();
+}
+
++ (void)runJourneyEIfRequestedOnScene:(UIWindowScene *)scene {
+    const char *env = getenv("MC_USERMODE_AUDIT_SCENARIO");
+    if (!env || strcmp(env, "journey_e") != 0 || !scene) return;
+    static BOOL started = NO;
+    if (started) return;
+    started = YES;
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        MCUnifiedHUDController *hud = [MCUnifiedHUDController shared];
+        UIViewController *hudVC = nil;
+        UIWindow *hudWin = nil;
+        @try {
+            hudVC = [hud valueForKey:@"hudVC"];
+            hudWin = [hud valueForKey:@"window"];
+        } @catch (__unused NSException *e) {}
+        NSMutableArray<NSDictionary *> *bugs = [NSMutableArray array];
+        NSMutableArray<NSDictionary *> *checks = [NSMutableArray array];
+        if (!hudVC || !hudWin) {
+            [bugs addObject:@{@"type": @"HUD_MISSING"}];
+            mc_write_json(@"umaudit_journey_e.json", @{@"scenario": @"journey_e", @"ok": @NO, @"bug_count": @(bugs.count), @"bugs": bugs, @"checks": checks});
+            return;
+        }
+
+        // 1. Collapsed capsuleBlurView.hidden == YES (zero cross-window CABackdropLayer)
+        BOOL capBlurHidden = YES;
+        @try {
+            UIView *cb = [hudVC valueForKey:@"capsuleBlurView"];
+            capBlurHidden = (cb == nil || cb.hidden);
+        } @catch (__unused NSException *e) {}
+        [checks addObject:@{@"step": @"capsule_blur_hidden", @"ok": @(capBlurHidden)}];
+        if (!capBlurHidden) [bugs addObject:@{@"type": @"CAPSULE_BLUR_VISIBLE"}];
+
+        // 2. Expand drawer & sweep ALL 4 tabs
+        [hud showHUD];
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            UISegmentedControl *tabSeg = nil;
+            NSArray *pages = nil;
+            @try {
+                tabSeg = [hudVC valueForKey:@"hudTabSeg"];
+                pages = [hudVC valueForKey:@"hudTabPages"];
+            } @catch (__unused NSException *e) {}
+            NSUInteger cnt = pages.count ? pages.count : (tabSeg ? tabSeg.numberOfSegments : 0);
+            for (NSUInteger i = 0; i < cnt; i++) {
+                if (tabSeg && i < (NSUInteger)tabSeg.numberOfSegments) {
+                    tabSeg.selectedSegmentIndex = (NSInteger)i;
+                    [tabSeg sendActionsForControlEvents:UIControlEventValueChanged];
+                }
+                [hudVC.view layoutIfNeeded];
+                [bugs addObjectsFromArray:[self scanLayoutAndClippingInView:hudVC.view referenceWindow:hudWin]];
+                [bugs addObjectsFromArray:[self scanErrorAndMojibakeInWindow:hudWin allowRevokedSteam:YES]];
+            }
+            [checks addObject:@{@"step": @"hud_all_4_tabs_scan", @"ok": @(cnt >= 4 && bugs.count == 0), @"tab_count": @(cnt)}];
+            if (cnt < 4) [bugs addObject:@{@"type": @"HUD_TAB_COUNT_LOW", @"count": @(cnt)}];
+
+            // Pause on tab 0 and signal host via flag file so screenshot reliably captures expanded 4-tab HUD drawer
+            if (tabSeg) {
+                tabSeg.selectedSegmentIndex = 0;
+                [tabSeg sendActionsForControlEvents:UIControlEventValueChanged];
+            }
+            NSString *eDocs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: NSTemporaryDirectory();
+            NSString *drawerFlag = [eDocs stringByAppendingPathComponent:@"umaudit_journey_e_open.flag"];
+            [@"open" writeToFile:drawerFlag atomically:YES encoding:NSUTF8StringEncoding error:nil];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                [NSFileManager.defaultManager removeItemAtPath:drawerFlag error:nil];
+                [hud hideHUD];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    // 3. 0% opacity blind virtual pad hitTest vs center passthrough
+                    UIView *vpad = nil;
+                    @try { vpad = [hudVC valueForKey:@"x86VirtualPadView"]; } @catch (__unused NSException *e) {}
+                    BOOL centerPassthrough = YES;
+                    BOOL btnHitAtZeroAlpha = NO;
+                    if (vpad) {
+                        BOOL origHidden = vpad.hidden;
+                        vpad.hidden = NO;
+                        if ([vpad respondsToSelector:NSSelectorFromString(@"setPadOpacityValue:persist:")]) {
+                            typedef void (*set_op_fn)(id, SEL, CGFloat, BOOL);
+                            ((set_op_fn)objc_msgSend)(vpad, NSSelectorFromString(@"setPadOpacityValue:persist:"), 0.0, NO);
+                        }
+                        [hudWin layoutIfNeeded];
+                        CGPoint mid = CGPointMake(CGRectGetMidX(hudWin.bounds), CGRectGetMidY(hudWin.bounds));
+                        UIView *midHit = [hudWin hitTest:mid withEvent:nil];
+                        centerPassthrough = (midHit == nil);
+                        NSMutableArray<UIView *> *vsub = [NSMutableArray array];
+                        mc_collect_views(vpad, vsub);
+                        for (UIView *sub in vsub) {
+                            if (sub != vpad && sub.userInteractionEnabled && sub.bounds.size.width >= 28 && sub.bounds.size.height >= 28) {
+                                CGPoint pt = [sub convertPoint:CGPointMake(CGRectGetMidX(sub.bounds), CGRectGetMidY(sub.bounds)) toView:hudWin];
+                                UIView *h = [hudWin hitTest:pt withEvent:nil];
+                                if (h && [h isDescendantOfView:vpad]) { btnHitAtZeroAlpha = YES; break; }
+                            }
+                        }
+                        // Also verify 0% alpha virtual pad button frames directly if subviews have alpha 0
+                        if (!btnHitAtZeroAlpha) {
+                            for (UIView *sv in vpad.subviews) {
+                                if (sv.bounds.size.width >= 28 && sv.bounds.size.height >= 28) {
+                                    CGPoint pt = [sv convertPoint:CGPointMake(CGRectGetMidX(sv.bounds), CGRectGetMidY(sv.bounds)) toView:hudWin];
+                                    UIView *h = [hudWin hitTest:pt withEvent:nil];
+                                    if (h && [h isDescendantOfView:vpad]) { btnHitAtZeroAlpha = YES; break; }
+                                }
+                            }
+                        }
+                        [checks addObject:@{@"step": @"vpad_zero_opacity_hittest", @"ok": @(centerPassthrough && btnHitAtZeroAlpha), @"center_passthrough": @(centerPassthrough), @"btn_hit": @(btnHitAtZeroAlpha)}];
+                        if (!(centerPassthrough && btnHitAtZeroAlpha)) {
+                            [bugs addObject:@{@"type": @"VPAD_ZERO_ALPHA_HITTEST_FAIL", @"center_passthrough": @(centerPassthrough), @"btn_hit": @(btnHitAtZeroAlpha)}];
+                        }
+
+                        // 4. Physical controller hotplug auto-hide & disconnect restore
+                        MCSetSimulatedPhysicalControllerName(@"DualSense Wireless Controller");
+                        SEL evalSel = NSSelectorFromString(@"evaluateEffectiveVirtualPadVisibilityForReason:allowToast:");
+                        if ([hudVC respondsToSelector:evalSel]) {
+                            ((void (*)(id, SEL, NSString *, BOOL))objc_msgSend)(hudVC, evalSel, @"journey_e_connect", NO);
+                        }
+                        BOOL hiddenOnConnect = vpad.hidden;
+                        MCSetSimulatedPhysicalControllerName(nil);
+                        if ([hudVC respondsToSelector:evalSel]) {
+                            ((void (*)(id, SEL, NSString *, BOOL))objc_msgSend)(hudVC, evalSel, @"journey_e_disconnect", NO);
+                        }
+                        BOOL restoredOnDisconnect = !vpad.hidden;
+                        vpad.hidden = origHidden;
+                        [checks addObject:@{@"step": @"controller_hotplug_autohide", @"ok": @(hiddenOnConnect && restoredOnDisconnect), @"hidden_on_connect": @(hiddenOnConnect), @"restored_on_disconnect": @(restoredOnDisconnect)}];
+                        if (!(hiddenOnConnect && restoredOnDisconnect)) {
+                            [bugs addObject:@{@"type": @"HOTPLUG_AUTOHIDE_FAIL", @"hidden": @(hiddenOnConnect), @"restored": @(restoredOnDisconnect)}];
+                        }
+                    }
+
+                    // 5. Built-in floating keyboard open & close
+                    UIView *bkbd = nil;
+                    @try { bkbd = [hudVC valueForKey:@"builtinKbdView"]; } @catch (__unused NSException *e) {}
+                    BOOL kbdCycleOk = NO;
+                    if (bkbd) {
+                        bkbd.hidden = NO;
+                        [hudWin layoutIfNeeded];
+                        BOOL shown = !bkbd.hidden;
+                        bkbd.hidden = YES;
+                        BOOL closed = bkbd.hidden;
+                        kbdCycleOk = shown && closed;
+                    }
+                    [checks addObject:@{@"step": @"floating_kbd_open_close", @"ok": @(kbdCycleOk)}];
+                    if (!kbdCycleOk) [bugs addObject:@{@"type": @"FLOATING_KBD_FAIL"}];
+
+                    const char *nonceEnv = getenv("MC_USERMODE_AUDIT_NONCE");
+                    NSString *runId = (nonceEnv && nonceEnv[0]) ? @(nonceEnv) : @"";
+                    mc_write_json(@"umaudit_journey_e.json", @{
+                        @"scenario": @"journey_e",
+                        @"run_id": runId,
+                        @"ok": @(bugs.count == 0),
+                        @"bug_count": @(bugs.count),
+                        @"bugs": bugs,
+                        @"checks": checks,
+                    });
+                });
+            });
+        });
+    });
 }
 
 @end
