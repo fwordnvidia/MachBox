@@ -78,6 +78,9 @@ static void mc_madeira_backup_denuvo_vault_once(void) {
     mb_free_fn_t mbFree = (mb_free_fn_t)dlsym(RTLD_DEFAULT, "machbox_free_string");
     mb_2str_fn_t mbBackup = (mb_2str_fn_t)dlsym(RTLD_DEFAULT, "machbox_denuvo_vault_backup_json");
     if (!mbBackup || !mbFree) {
+        fprintf(stderr, "[DenuvoTokenVault][FATAL] dlsym failed for FFI symbol! backup=%p free=%p\n",
+                (void *)mbBackup, (void *)mbFree);
+        fflush(stderr);
         return;
     }
     char *res = mbBackup(g_active_prefix_dir, g_active_vault_token_dir);
@@ -110,22 +113,53 @@ static void mc_madeira_write_atomic_file(NSString *path, NSData *data) {
     }
 }
 
+static void mc_madeira_write_ticket_response_atomic(NSString *reqDir,
+                                                    uint32_t reqSeq,
+                                                    int32_t eresult,
+                                                    NSData *ticketData) {
+    if (!reqDir.length) return;
+    const uint32_t magic = 0x5054424Du; /* "MBTP" LE */
+    uint32_t ticketLen = (ticketData && ticketData.length <= 8192) ? (uint32_t)ticketData.length : 0;
+    NSMutableData *pkt = [NSMutableData dataWithCapacity:16 + ticketLen];
+    [pkt appendBytes:&magic length:4];
+    [pkt appendBytes:&reqSeq length:4];
+    [pkt appendBytes:&eresult length:4];
+    [pkt appendBytes:&ticketLen length:4];
+    if (ticketLen > 0) {
+        [pkt appendBytes:ticketData.bytes length:ticketLen];
+    }
+    NSString *respPath = [reqDir stringByAppendingPathComponent:@".machbox_enc_ticket_resp.bin"];
+    mc_madeira_write_atomic_file(respPath, pkt);
+}
+
 static void mc_madeira_handle_ticket_request_file(NSString *reqPath) {
     NSData *reqData = [NSData dataWithContentsOfFile:reqPath];
     if (!reqData.length) return;
     unlink(reqPath.fileSystemRepresentation);
 
+    NSString *reqDir = [reqPath stringByDeletingLastPathComponent];
     if (reqData.length < 8) return;
     const uint8_t *bytes = (const uint8_t *)reqData.bytes;
-    uint32_t appId = 0, cbUserdata = 0, reqSeq = 0;
+    uint32_t magic = 0, appId = 0, cbUserdata = 0, reqSeq = 0;
     size_t hdrLen = 8;
-    memcpy(&appId, bytes, 4);
-    memcpy(&cbUserdata, bytes + 4, 4);
-    if (reqData.length >= 12 && (size_t)cbUserdata == reqData.length - 12) {
-        memcpy(&reqSeq, bytes + 8, 4);
-        hdrLen = 12;
-    } else if ((size_t)cbUserdata != reqData.length - 8) {
-        return;
+    memcpy(&magic, bytes, 4);
+    if (magic == 0x5254424Du && reqData.length >= 16) {
+        /* New atomic MBTR protocol: magic, req_seq, app_id, cb_userdata, userdata[] */
+        memcpy(&reqSeq, bytes + 4, 4);
+        memcpy(&appId, bytes + 8, 4);
+        memcpy(&cbUserdata, bytes + 12, 4);
+        hdrLen = 16;
+        if ((size_t)cbUserdata != reqData.length - 16) return;
+    } else {
+        /* Legacy header compatibility: app_id, cb_userdata[, req_seq], userdata[] */
+        memcpy(&appId, bytes, 4);
+        memcpy(&cbUserdata, bytes + 4, 4);
+        if (reqData.length >= 12 && (size_t)cbUserdata == reqData.length - 12) {
+            memcpy(&reqSeq, bytes + 8, 4);
+            hdrLen = 12;
+        } else if ((size_t)cbUserdata != reqData.length - 8) {
+            return;
+        }
     }
     if (cbUserdata > 1024) return;
     if (appId == 0) {
@@ -137,45 +171,64 @@ static void mc_madeira_handle_ticket_request_file(NSString *reqPath) {
     NSString *userdataB64 = [userdata base64EncodedStringWithOptions:0] ?: @"";
     NSString *outPath = g_active_ticket_out_path[0]
         ? [NSString stringWithUTF8String:g_active_ticket_out_path]
-        : nil;
-    if (!outPath.length) return;
+        : [reqDir stringByAppendingPathComponent:@".machbox_enc_ticket.bin"];
 
     typedef void (*mb_free_fn_t)(char *);
     typedef char *(*mb_ticket_fn_t)(uint32_t, const char *, const char *, const char *);
     mb_free_fn_t mbFree = (mb_free_fn_t)dlsym(RTLD_DEFAULT, "machbox_free_string");
     mb_ticket_fn_t mbReqTicket = (mb_ticket_fn_t)dlsym(RTLD_DEFAULT, "machbox_steam_request_encrypted_app_ticket_json");
+    if (!mbReqTicket || !mbFree) {
+        fprintf(stderr, "[MCSteamTicketBridge][FATAL] dlsym failed for FFI symbol! req=%p free=%p\n",
+                (void *)mbReqTicket, (void *)mbFree);
+        fflush(stderr);
+        mc_madeira_write_ticket_response_atomic(reqDir, reqSeq, 2 /* k_EResultFail */, nil);
+        return;
+    }
 
-    NSString *sessJSON = mc_madeira_active_steam_session_json();
+    NSString *sessJSON = mc_madeira_active_steam_session_json() ?: @"";
+    int32_t eresult = 3; /* k_EResultNoConnection / AUTH_REQUIRED */
     BOOL ok = NO;
-    BOOL needsLoopback = (!sessJSON.length);
-    if (mbReqTicket && mbFree && sessJSON.length > 0 && appId > 0) {
-        char *res = mbReqTicket(appId, userdataB64.UTF8String, sessJSON.UTF8String, outPath.fileSystemRepresentation);
-        if (res) {
-            NSData *rd = [NSData dataWithBytes:res length:strlen(res)];
-            id ro = [NSJSONSerialization JSONObjectWithData:rd options:0 error:nil];
-            if ([ro isKindOfClass:NSDictionary.class]) {
-                ok = [ro[@"ok"] boolValue];
-                NSString *errCode = [ro[@"error_code"] description] ?: @"";
-                if (!ok && [errCode containsString:@"AUTH_REQUIRED"]) {
-                    needsLoopback = YES;
+    NSData *ticketData = nil;
+    char *res = mbReqTicket(appId, userdataB64.UTF8String, sessJSON.UTF8String, outPath.fileSystemRepresentation);
+    if (res) {
+        NSData *rd = [NSData dataWithBytes:res length:strlen(res)];
+        id ro = [NSJSONSerialization JSONObjectWithData:rd options:0 error:nil];
+        if ([ro isKindOfClass:NSDictionary.class]) {
+            NSDictionary *dict = (NSDictionary *)ro;
+            ok = [dict[@"ok"] boolValue];
+            if ([dict[@"eresult"] isKindOfClass:NSNumber.class]) {
+                eresult = [dict[@"eresult"] intValue];
+            } else {
+                NSString *errCode = [dict[@"error_code"] description] ?: @"";
+                eresult = ok ? 1 : ([errCode containsString:@"AUTH_REQUIRED"] ? 3 : 2);
+            }
+            if (ok) {
+                NSString *tb64 = [dict[@"ticket_b64"] isKindOfClass:NSString.class] ? dict[@"ticket_b64"] : nil;
+                if (tb64.length) {
+                    ticketData = [[NSData alloc] initWithBase64EncodedString:tb64 options:0];
+                }
+                if (!ticketData.length && outPath.length) {
+                    ticketData = [NSData dataWithContentsOfFile:outPath];
                 }
             }
-            fprintf(stderr, "[DenuvoTicketBridge] appid=%u seq=%u ok=%d res=%.180s\n",
-                    (unsigned)appId, (unsigned)reqSeq, ok ? 1 : 0, res);
-            fflush(stderr);
-            mbFree(res);
         }
-    }
-    const char *loopEnv = getenv("MACHBOX_DENUVO_PROBE_LOOPBACK");
-    if (!ok && needsLoopback && loopEnv && strcmp(loopEnv, "1") == 0) {
-        NSMutableData *synthetic = [NSMutableData dataWithBytes:"MACHBOX_LOOPBACK_TEST_TICKET_V1\0" length:32];
-        [synthetic appendBytes:&appId length:4];
-        [synthetic appendBytes:&reqSeq length:4];
-        [synthetic appendData:userdata];
-        mc_madeira_write_atomic_file(outPath, synthetic);
-        fprintf(stderr, "[DenuvoTicketBridge] loopback ticket written appid=%u seq=%u len=%lu\n",
-                (unsigned)appId, (unsigned)reqSeq, (unsigned long)synthetic.length);
+        fprintf(stderr, "[DenuvoTicketBridge] appid=%u seq=%u ok=%d eresult=%d tlen=%lu res=%.180s\n",
+                (unsigned)appId, (unsigned)reqSeq, ok ? 1 : 0, (int)eresult,
+                (unsigned long)ticketData.length, res);
         fflush(stderr);
+        mbFree(res);
+    } else {
+        fprintf(stderr, "[MCSteamTicketBridge][FATAL] FFI returned NULL for appid=%u seq=%u\n",
+                (unsigned)appId, (unsigned)reqSeq);
+        fflush(stderr);
+        eresult = 2;
+    }
+
+    if (ok && ticketData.length > 0) {
+        mc_madeira_write_atomic_file(outPath, ticketData);
+        mc_madeira_write_ticket_response_atomic(reqDir, reqSeq, 1 /* k_EResultOK */, ticketData);
+    } else {
+        mc_madeira_write_ticket_response_atomic(reqDir, reqSeq, eresult > 0 ? eresult : 2, nil);
     }
 }
 
@@ -203,12 +256,16 @@ static void mc_madeira_start_ticket_bridge(void) {
                     fflush(stderr);
                     mbFree(wr);
                 }
+            } else {
+                fprintf(stderr, "[MCSteamTicketBridge][FATAL] warmup dlsym failed! req=%p free=%p\n",
+                        (void *)mbReqTicket, (void *)mbFree);
+                fflush(stderr);
             }
         });
     }
 
     dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, g_ticket_bridge_queue);
-    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), 50 * NSEC_PER_MSEC, 15 * NSEC_PER_MSEC);
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC), 20 * NSEC_PER_MSEC, 5 * NSEC_PER_MSEC);
     dispatch_source_set_event_handler(timer, ^{
         NSFileManager *fm = NSFileManager.defaultManager;
         NSString *workReq = g_active_work_dir[0]
@@ -2163,6 +2220,10 @@ int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
             if (mbRestore && mbFree) {
                 char *rr = mbRestore(vaultTokenDir.fileSystemRepresentation, prefixDir.fileSystemRepresentation);
                 if (rr) mbFree(rr);
+            } else {
+                fprintf(stderr, "[DenuvoTokenVault][FATAL] dlsym failed for restore FFI symbol! restore=%p free=%p\n",
+                        (void *)mbRestore, (void *)mbFree);
+                fflush(stderr);
             }
             if (mbHwfp && mbFree) {
                 NSString *salt = [[UIDevice currentDevice].identifierForVendor UUIDString] ?: @"machbox-ios";

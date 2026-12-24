@@ -8087,8 +8087,11 @@ static void MCBBPopulateLaunchConfig(const char *home) {
     fflush(stderr);
 }
 
+extern size_t machbox_exported_rust_ffi_symbol_count(void);
+
 int main(int argc, char *argv[]) {
     // LINE 1 PURE POSIX BOOT DISPATCHER (Zero Foundation / ObjC / heap allocation before ticket unlink)
+    (void)machbox_exported_rust_ffi_symbol_count();
     gHostArgc = argc;
     gHostArgv = argv;
     const char *home = getenv("HOME");

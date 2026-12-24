@@ -1567,6 +1567,9 @@ pub unsafe extern "C" fn machbox_steam_workshop_download_json(request_json: *con
 }
 
 /// Requests a Valve-signed `EncryptedAppTicket` via CM `EMsg 1030/1031` and writes raw bytes to `out_path`.
+/// When `MACHBOX_TICKET_BRIDGE_LOOPBACK_TEST=1` (or legacy `MACHBOX_DENUVO_PROBE_LOOPBACK=1`) is set,
+/// constructs a deterministic signed loopback test ticket echoing `userdata` right inside this Rust FFI
+/// so dynamic cross-dylib `dlsym` -> FFI -> guest IPC can be verified end-to-end without Valve creds.
 /// Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
 #[no_mangle]
 pub unsafe extern "C" fn machbox_steam_request_encrypted_app_ticket_json(
@@ -1576,40 +1579,128 @@ pub unsafe extern "C" fn machbox_steam_request_encrypted_app_ticket_json(
     out_path: *const c_char,
 ) -> *mut c_char {
     ffi_guard_json(|| {
-        let sess_raw = read_required_str(session_json, "session_json").map_err(|(_, m)| m)?;
-        let out_p = read_required_str(out_path, "out_path").map_err(|(_, m)| m)?;
-        let session: SteamSession =
-            serde_json::from_str(&sess_raw).map_err(|e| format!("invalid session_json: {e}"))?;
+        use base64::Engine as _;
+        use sha2::{Digest, Sha256};
+
+        let out_p = if out_path.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(out_path)
+                .to_string_lossy()
+                .trim()
+                .to_string()
+        };
         let ud_b64 = if userdata_b64.is_null() {
             String::new()
         } else {
-            CStr::from_ptr(userdata_b64).to_string_lossy().trim().to_string()
+            CStr::from_ptr(userdata_b64)
+                .to_string_lossy()
+                .trim()
+                .to_string()
         };
         let userdata = if ud_b64.is_empty() {
             Vec::new()
         } else {
-            use base64::Engine as _;
             base64::engine::general_purpose::STANDARD
                 .decode(&ud_b64)
                 .map_err(|e| format!("invalid userdata_b64: {e}"))?
         };
+
+        let write_ticket_atomic = |dst_path: &str, bytes: &[u8]| -> Result<(), String> {
+            if dst_path.is_empty() {
+                return Ok(());
+            }
+            let dst = Path::new(dst_path);
+            if let Some(parent) = dst.parent() {
+                std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
+            }
+            let tmp = dst.with_extension("bin.tmp");
+            std::fs::write(&tmp, bytes).map_err(|e| e.to_string())?;
+            std::fs::rename(&tmp, dst).map_err(|e| e.to_string())
+        };
+
+        let loopback_on = std::env::var("MACHBOX_TICKET_BRIDGE_LOOPBACK_TEST")
+            .ok()
+            .as_deref()
+            == Some("1")
+            || std::env::var("MACHBOX_DENUVO_PROBE_LOOPBACK").ok().as_deref() == Some("1");
+        if loopback_on {
+            let mut ticket = Vec::with_capacity(32 + 4 + 32 + 4 + userdata.len());
+            ticket.extend_from_slice(b"MACHBOX_LOOPBACK_TEST_TICKET_V1\0");
+            ticket.extend_from_slice(&app_id.to_le_bytes());
+            let mut hasher = Sha256::new();
+            hasher.update(b"MACHBOX_LOOPBACK_HMAC_V1");
+            hasher.update(app_id.to_le_bytes());
+            hasher.update(&userdata);
+            let digest = hasher.finalize();
+            ticket.extend_from_slice(&digest);
+            ticket.extend_from_slice(&(userdata.len() as u32).to_le_bytes());
+            ticket.extend_from_slice(&userdata);
+            write_ticket_atomic(&out_p, &ticket)?;
+            let ticket_b64 = base64::engine::general_purpose::STANDARD.encode(&ticket);
+            return Ok(serde_json::json!({
+                "ok": true,
+                "eresult": 1,
+                "loopback": true,
+                "app_id": app_id,
+                "ticket_len": ticket.len(),
+                "ticket_b64": ticket_b64,
+                "path": out_p,
+            }));
+        }
+
+        let sess_raw = if session_json.is_null() {
+            String::new()
+        } else {
+            CStr::from_ptr(session_json)
+                .to_string_lossy()
+                .trim()
+                .to_string()
+        };
+        if sess_raw.is_empty() {
+            return Ok(serde_json::json!({
+                "ok": false,
+                "eresult": 3,
+                "error_code": "AUTH_REQUIRED",
+                "error": "No active Steam session",
+            }));
+        }
+        let session: SteamSession = match serde_json::from_str(&sess_raw) {
+            Ok(s) => s,
+            Err(e) => {
+                return Ok(serde_json::json!({
+                    "ok": false,
+                    "eresult": 3,
+                    "error_code": "AUTH_REQUIRED",
+                    "error": format!("invalid session_json: {e}"),
+                }));
+            }
+        };
+        if session.refresh_token.trim().is_empty() && session.access_token.trim().is_empty() {
+            return Ok(serde_json::json!({
+                "ok": false,
+                "eresult": 3,
+                "error_code": "AUTH_REQUIRED",
+                "error": "Steam session missing valid tokens",
+            }));
+        }
+        if out_p.is_empty() {
+            return Err("missing out_path".to_string());
+        }
         let rt = steam::shared_runtime().map_err(|e| e.to_string())?;
         let ticket = rt
             .block_on(steam::cm::request_encrypted_app_ticket(
                 &session, app_id, &userdata,
             ))
             .map_err(|e| e.to_string())?;
-        let dst = Path::new(&out_p);
-        if let Some(parent) = dst.parent() {
-            std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
-        }
-        let tmp = dst.with_extension("bin.tmp");
-        std::fs::write(&tmp, &ticket).map_err(|e| e.to_string())?;
-        std::fs::rename(&tmp, dst).map_err(|e| e.to_string())?;
+        write_ticket_atomic(&out_p, &ticket)?;
+        let ticket_b64 = base64::engine::general_purpose::STANDARD.encode(&ticket);
         Ok(serde_json::json!({
             "ok": true,
+            "eresult": 1,
             "app_id": app_id,
             "ticket_len": ticket.len(),
+            "ticket_b64": ticket_b64,
             "path": out_p,
         }))
     })

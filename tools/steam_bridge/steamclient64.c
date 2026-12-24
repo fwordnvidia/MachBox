@@ -271,70 +271,117 @@ static int mb_load_encrypted_ticket_file(const char *path) {
     return 1;
 }
 
+static int mb_read_ticket_response_file(const char *resp_path,
+                                        uint32_t expected_seq,
+                                        int32_t *out_eresult) {
+    HANDLE h;
+    unsigned char buf[16 + sizeof(g_enc_ticket)];
+    DWORD got = 0;
+    uint32_t magic = 0, seq = 0, ticket_len = 0;
+    int32_t eresult = 2;
+    if (!resp_path || !resp_path[0]) return 0;
+    h = CreateFileA(resp_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    BOOL ok = ReadFile(h, buf, sizeof(buf), &got, NULL);
+    CloseHandle(h);
+    if (!ok || got < 16) return 0;
+    memcpy(&magic, buf, 4);
+    memcpy(&seq, buf + 4, 4);
+    memcpy(&eresult, buf + 8, 4);
+    memcpy(&ticket_len, buf + 12, 4);
+    if (magic != 0x5054424Du || seq != expected_seq) {
+        return 0; /* stale or partial response */
+    }
+    if (ticket_len > sizeof(g_enc_ticket) || 16u + ticket_len > got) {
+        return 0;
+    }
+    DeleteFileA(resp_path);
+    if (out_eresult) *out_eresult = eresult;
+    if (eresult == 1 && ticket_len > 0) {
+        memcpy(g_enc_ticket, buf + 16, ticket_len);
+        g_enc_ticket_len = ticket_len;
+    } else {
+        g_enc_ticket_len = 0;
+    }
+    return 1;
+}
+
 MB_EXPORT uint64_t mb_user_RequestEncryptedAppTicket(void *self, const void *userdata, int cb_userdata) {
     char env_path[1024];
     char fallback_path[1024];
     char req_path[1024];
     char tmp_path[1024];
+    char resp_path[1024];
     DWORD n;
     int loaded = 0;
+    int got_resp = 0;
     int posted_req = 0;
+    int32_t eresult = 2; /* k_EResultFail */
     LONG req_seq = InterlockedIncrement(&g_enc_ticket_req_seq);
     (void)self;
     steam_init_once();
 
     env_path[0] = '\0';
+    resp_path[0] = '\0';
     n = GetEnvironmentVariableA("MACHBOX_ENC_TICKET_PATH", env_path, sizeof(env_path));
     g_enc_ticket_len = 0;
 
-    if (userdata && cb_userdata > 0 && cb_userdata <= 1024) {
-        if (n > 0 && n < sizeof(env_path)) {
-            DeleteFileA(env_path);
-        }
-        if (g_game_dir[0]) {
-            snprintf(req_path, sizeof(req_path), "%s\\.machbox_enc_ticket_req.bin", g_game_dir);
-            snprintf(tmp_path, sizeof(tmp_path), "%s\\.machbox_enc_ticket_req.bin.tmp", g_game_dir);
-            FILE *rf = fopen(tmp_path, "wb");
-            if (rf) {
-                uint32_t hdr[3] = { g_appid, (uint32_t)cb_userdata, (uint32_t)req_seq };
-                fwrite(hdr, sizeof(uint32_t), 3, rf);
-                fwrite(userdata, 1, (size_t)cb_userdata, rf);
-                fflush(rf);
-                fclose(rf);
-                if (MoveFileExA(tmp_path, req_path, MOVEFILE_REPLACE_EXISTING)) {
-                    posted_req = 1;
-                } else {
-                    DeleteFileA(tmp_path);
-                }
+    if (cb_userdata < 0) cb_userdata = 0;
+    if (cb_userdata > 1024) cb_userdata = 1024;
+    if (n > 0 && n < sizeof(env_path)) {
+        DeleteFileA(env_path);
+    }
+    if (g_game_dir[0]) {
+        snprintf(req_path, sizeof(req_path), "%s\\.machbox_enc_ticket_req.bin", g_game_dir);
+        snprintf(tmp_path, sizeof(tmp_path), "%s\\.machbox_enc_ticket_req.bin.tmp", g_game_dir);
+        snprintf(resp_path, sizeof(resp_path), "%s\\.machbox_enc_ticket_resp.bin", g_game_dir);
+        DeleteFileA(resp_path);
+
+        HANDLE hf = CreateFileA(tmp_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf != INVALID_HANDLE_VALUE) {
+            uint32_t hdr[4] = { 0x5254424Du /* "MBTR" */, (uint32_t)req_seq, g_appid, (uint32_t)cb_userdata };
+            DWORD wr = 0;
+            BOOL w_ok = WriteFile(hf, hdr, sizeof(hdr), &wr, NULL) && wr == sizeof(hdr);
+            if (w_ok && userdata && cb_userdata > 0) {
+                w_ok = WriteFile(hf, userdata, (DWORD)cb_userdata, &wr, NULL) && wr == (DWORD)cb_userdata;
+            }
+            if (w_ok) FlushFileBuffers(hf);
+            CloseHandle(hf);
+            if (w_ok && MoveFileExA(tmp_path, req_path, MOVEFILE_REPLACE_EXISTING)) {
+                posted_req = 1;
+            } else {
+                DeleteFileA(tmp_path);
             }
         }
     }
 
-    if (!posted_req && n > 0 && n < sizeof(env_path)) {
-        loaded = mb_load_encrypted_ticket_file(env_path);
-    }
     fallback_path[0] = '\0';
     if (g_game_dir[0]) {
         snprintf(fallback_path, sizeof(fallback_path), "%s\\.machbox_enc_ticket_%u_%llu.bin",
                  g_game_dir, (unsigned)g_appid, (unsigned long long)g_steamid);
     }
-    if (!loaded && (posted_req || (n > 0 && n < sizeof(env_path)))) {
+    if (posted_req) {
         int wait_i;
-        for (wait_i = 0; wait_i < 50 && !loaded; wait_i++) {
-            Sleep(50);
-            if (n > 0 && n < sizeof(env_path)) {
-                loaded = mb_load_encrypted_ticket_file(env_path);
-            }
-            if (!loaded && fallback_path[0]) {
-                loaded = mb_load_encrypted_ticket_file(fallback_path);
+        for (wait_i = 0; wait_i < 125 && !got_resp; wait_i++) {
+            Sleep(20);
+            if (mb_read_ticket_response_file(resp_path, (uint32_t)req_seq, &eresult)) {
+                got_resp = 1;
+                loaded = (eresult == 1 && g_enc_ticket_len > 0);
+                break;
             }
         }
     }
-    if (!loaded && fallback_path[0]) {
+    if (!got_resp && !loaded && n > 0 && n < sizeof(env_path)) {
+        loaded = mb_load_encrypted_ticket_file(env_path);
+        if (loaded) eresult = 1;
+    }
+    if (!got_resp && !loaded && fallback_path[0]) {
         loaded = mb_load_encrypted_ticket_file(fallback_path);
+        if (loaded) eresult = 1;
     }
 
-    g_enc_ticket_eresult = loaded ? 1 /* k_EResultOK */ : 2 /* k_EResultFail */;
+    g_enc_ticket_eresult = got_resp ? eresult : (loaded ? 1 /* k_EResultOK */ : 2 /* k_EResultFail */);
     g_enc_ticket_cb_payload.m_eResult = g_enc_ticket_eresult;
     InterlockedExchange(&g_enc_ticket_cb_pending, 1);
     InterlockedExchange(&g_enc_ticket_api_pending, 1);

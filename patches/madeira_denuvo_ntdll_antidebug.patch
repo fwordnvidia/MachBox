@@ -1,24 +1,28 @@
 --- a/app/Madeira/WineProcessBridge.m
 +++ b/app/Madeira/WineProcessBridge.m
-@@ -1941,6 +1941,11 @@
+@@ -1941,6 +1941,13 @@
                      "MADEIRA_DESKTOP",          /* the game's Directly / In the Wine desktop choice */
                      "MADEIRA_FASTSYNC", "MADEIRA_FASTSYNC_SEM", "MADEIRA_CPU_COUNT", "DXMT_D9_ANISO_LIMIT",
                      "FEX_X87REDUCEDPRECISION",   /* ml1184: the game's "Reduced-precision x87" */
 +                    "FEX_SMCCHECKS",             /* DenuvoCompat strict SMC tracking */
 +                    "MACHBOX_DENUVO_COMPAT",     /* DenuvoCompat anti-debug & ticket mode */
 +                    "MACHBOX_DENUVO_PROBE_LOOPBACK", /* DenuvoCompat synthetic probe loopback ticket */
++                    "MACHBOX_TICKET_BRIDGE_LOOPBACK_TEST", /* DenuvoCompat Rust FFI loopback ticket */
++                    "MACHBOX_PROBE_OUT",         /* DenuvoCompat probe JSON output path */
 +                    "MACHBOX_ENC_TICKET_PATH",   /* DenuvoCompat staged EncryptedAppTicket */
 +                    "MADEIRA_IMAGE_MAP_GUARD",   /* DenuvoCompat image mapping guard */
                      "MADEIRA_DINPUT_PAD",        /* ml1240: the game's "XInput and DirectInput" */
                      "MADEIRA_FEX_AVX",           /* ml1184: the game's "AVX and AVX2" */
                      "MADEIRA_FRAMEGEN",          /* ml1184: the game's "Frame generation" */
-@@ -2757,6 +2762,11 @@
+@@ -2757,6 +2764,13 @@
          unsetenv("MADEIRA_FASTSYNC"); unsetenv("MADEIRA_FASTSYNC_SEM");
          unsetenv("MADEIRA_CPU_COUNT"); unsetenv("DXMT_D9_ANISO_LIMIT");
          unsetenv("FEX_X87REDUCEDPRECISION");   /* ml1184 */
 +        unsetenv("FEX_SMCCHECKS");
 +        unsetenv("MACHBOX_DENUVO_COMPAT");
 +        unsetenv("MACHBOX_DENUVO_PROBE_LOOPBACK");
++        unsetenv("MACHBOX_TICKET_BRIDGE_LOOPBACK_TEST");
++        unsetenv("MACHBOX_PROBE_OUT");
 +        unsetenv("MACHBOX_ENC_TICKET_PATH");
 +        unsetenv("MADEIRA_IMAGE_MAP_GUARD");
          unsetenv("MADEIRA_DINPUT_PAD");        /* ml1240 */

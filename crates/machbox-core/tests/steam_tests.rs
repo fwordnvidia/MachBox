@@ -3410,3 +3410,66 @@ fn live_cm_steampipe_servers_and_reachability_probe() {
         "steamchina host leaked into live SteamPipe list"
     );
 }
+
+#[test]
+fn encrypted_app_ticket_ffi_loopback_and_fast_auth_required() {
+    use machbox_core::ffi::machbox_steam_request_encrypted_app_ticket_json;
+
+    let td = TempDir::new("enc_ticket_ffi");
+    let out_path = td.path().join("ticket.bin");
+    let out_c = CString::new(out_path.to_str().unwrap()).unwrap();
+    let ud = b"MACHBOX_DENUVO16";
+    let ud_b64 = CString::new(base64::engine::general_purpose::STANDARD.encode(ud)).unwrap();
+    let empty = CString::new("").unwrap();
+
+    // 1. Loopback enabled -> deterministic SHA-256 signed ticket echoing userdata.
+    std::env::set_var("MACHBOX_TICKET_BRIDGE_LOOPBACK_TEST", "1");
+    let raw = unsafe {
+        machbox_steam_request_encrypted_app_ticket_json(
+            480,
+            ud_b64.as_ptr(),
+            empty.as_ptr(),
+            out_c.as_ptr(),
+        )
+    };
+    std::env::remove_var("MACHBOX_TICKET_BRIDGE_LOOPBACK_TEST");
+    assert!(!raw.is_null());
+    let json_str = unsafe { CStr::from_ptr(raw).to_string_lossy().into_owned() };
+    unsafe { machbox_free_string(raw) };
+    let v: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["eresult"], 1);
+    assert_eq!(v["loopback"], true);
+    let ticket_bytes = fs::read(&out_path).unwrap();
+    assert!(ticket_bytes.starts_with(b"MACHBOX_LOOPBACK_TEST_TICKET_V1\0"));
+    assert_eq!(u32::from_le_bytes(ticket_bytes[32..36].try_into().unwrap()), 480);
+    let mut hasher = Sha256::new();
+    hasher.update(b"MACHBOX_LOOPBACK_HMAC_V1");
+    hasher.update(480u32.to_le_bytes());
+    hasher.update(ud);
+    let expected_digest: [u8; 32] = hasher.finalize().into();
+    assert_eq!(&ticket_bytes[36..68], &expected_digest);
+    assert_eq!(u32::from_le_bytes(ticket_bytes[68..72].try_into().unwrap()), 16);
+    assert_eq!(&ticket_bytes[72..], ud);
+
+    // 2. Normal mode with empty session -> immediate AUTH_REQUIRED (eresult=3).
+    std::env::remove_var("MACHBOX_DENUVO_PROBE_LOOPBACK");
+    let start = std::time::Instant::now();
+    let raw2 = unsafe {
+        machbox_steam_request_encrypted_app_ticket_json(
+            480,
+            ud_b64.as_ptr(),
+            empty.as_ptr(),
+            out_c.as_ptr(),
+        )
+    };
+    let elapsed_ms = start.elapsed().as_millis();
+    assert!(!raw2.is_null());
+    let json_str2 = unsafe { CStr::from_ptr(raw2).to_string_lossy().into_owned() };
+    unsafe { machbox_free_string(raw2) };
+    let v2: serde_json::Value = serde_json::from_str(&json_str2).unwrap();
+    assert_eq!(v2["ok"], false);
+    assert_eq!(v2["eresult"], 3);
+    assert_eq!(v2["error_code"], "AUTH_REQUIRED");
+    assert!(elapsed_ms < 150, "AUTH_REQUIRED took too long: {elapsed_ms}ms");
+}
