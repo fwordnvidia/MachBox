@@ -728,6 +728,34 @@ class MachBoxDualAccountAutoResignTests(unittest.TestCase):
         finally:
             shutil.rmtree(tmp, ignore_errors=True)
 
+    def test_resolve_installed_machbox_target_avoids_4th_slot_collision(self):
+        base_tgt = next(t for t in self.config["targets"] if t["id"] == "iphone_machbox")
+        installed_old = [
+            {"bundleIdentifier": "com.kurosaki.macprobe"},
+            {"bundleIdentifier": "io.s2arm.games.hkb7798c37"},
+            {"bundleIdentifier": "com.kurosaki.civ6dlc"},
+        ]
+        adapted_old = self.mbar.resolve_installed_machbox_target(base_tgt, installed_old, self.config)
+        self.assertEqual(adapted_old["bundle_id"], "com.kurosaki.macprobe")
+        self.assertEqual(adapted_old["helper_bundle_id"], "com.kurosaki.macprobe.jithelper")
+        self.assertEqual(adapted_old["team_id"], "KJQFM9Q4R2")
+
+        installed_new = [
+            {"bundleIdentifier": "com.kurosaki.macprobe.hkb7798c37"},
+            {"bundleIdentifier": "io.s2arm.games.hkb7798c37"},
+            {"bundleIdentifier": "com.kurosaki.civ6dlc"},
+        ]
+        adapted_new = self.mbar.resolve_installed_machbox_target(base_tgt, installed_new, self.config)
+        self.assertEqual(adapted_new["bundle_id"], "com.kurosaki.macprobe.hkb7798c37")
+        self.assertEqual(adapted_new["team_id"], "HKB7798C37")
+
+        # When configured target is configured as old bundle ID while new team bundle is installed
+        old_cfg_tgt = dict(base_tgt, bundle_id="com.kurosaki.macprobe", team_id="KJQFM9Q4R2", team_key="kurosaki")
+        adapted_rev = self.mbar.resolve_installed_machbox_target(old_cfg_tgt, installed_new, self.config)
+        self.assertEqual(adapted_rev["bundle_id"], "com.kurosaki.macprobe.hkb7798c37")
+        self.assertEqual(adapted_rev["helper_bundle_id"], "com.kurosaki.macprobe.hkb7798c37.jithelper")
+        self.assertEqual(adapted_rev["team_id"], "HKB7798C37")
+
 
 if __name__ == "__main__":
     unittest.main()

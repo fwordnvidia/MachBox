@@ -1047,11 +1047,58 @@ def resign_s2arm_game_programs(
     return results
 
 
+def resolve_installed_machbox_target(
+    target: dict[str, Any],
+    installed_apps: list[dict[str, Any]],
+    config: dict[str, Any],
+) -> dict[str, Any]:
+    """Adapt an iOS machbox target to the actually installed MachBox bundle ID (and matching team)
+    when all 3 free sideload slots are occupied, preventing a 4th-app 0xe8008021 collision."""
+    if target.get("app_type") != "machbox" or target.get("platform", "ios") != "ios":
+        return dict(target)
+    installed_bids = [
+        str(a.get("bundleIdentifier") or "")
+        for a in (installed_apps or [])
+        if a.get("bundleIdentifier")
+    ]
+    want_bid = str(target.get("bundle_id") or "")
+    if want_bid in installed_bids or len(installed_bids) < 3:
+        return dict(target)
+
+    # Prefer exact base or team-suffixed MachBox bundle already present on the device.
+    existing = next(
+        (b for b in installed_bids if b == "com.kurosaki.macprobe" or b.startswith("com.kurosaki.macprobe.")),
+        None,
+    )
+    if not existing:
+        return dict(target)
+
+    out = dict(target)
+    out["bundle_id"] = existing
+    out["helper_bundle_id"] = f"{existing}.jithelper"
+    teams = config.get("teams") or {}
+    if existing == "com.kurosaki.macprobe":
+        for tkey, tinfo in teams.items():
+            if tkey == "kurosaki" or tinfo.get("team_id") == "KJQFM9Q4R2":
+                out["team_key"] = tkey
+                out["team_id"] = tinfo["team_id"]
+                break
+    else:
+        suffix = existing.split("com.kurosaki.macprobe.", 1)[1].upper()
+        for tkey, tinfo in teams.items():
+            if str(tinfo.get("team_id") or "").upper() == suffix:
+                out["team_key"] = tkey
+                out["team_id"] = tinfo["team_id"]
+                break
+    return out
+
+
 def renew_target(
     target: dict[str, Any],
     cert_rec: dict[str, str],
     need_dylib_resign: bool,
     dry_run: bool = False,
+    config: Optional[dict[str, Any]] = None,
 ) -> dict[str, Any]:
     tid = target["id"]
     team = target["team_id"]
@@ -1062,6 +1109,27 @@ def renew_target(
 
     if dry_run:
         return {"ok": True, "dry_run": True, "target": tid, "team": team, "cert_sha1": sha1, "need_dylib_resign": need_dylib_resign}
+
+    if app_type == "machbox" and target.get("platform", "ios") == "ios":
+        installed_apps = list_installed_user_apps(udid)
+        adapted = resolve_installed_machbox_target(target, installed_apps, config or {})
+        if adapted.get("bundle_id") != bid:
+            log(f"[{tid}] slot-guard: adapting {bid} ({team}) -> installed {adapted['bundle_id']} ({adapted['team_id']}) to preserve 3/3 slots")
+            target = adapted
+            team = target["team_id"]
+            bid = target["bundle_id"]
+            if config is not None:
+                ids = discover_signing_identities()
+                alt_cert = resolve_cert_for_team(team, ids)
+                if alt_cert:
+                    cert_rec = alt_cert
+                    sha1 = cert_rec["sha1"]
+        installed_bids = [a.get("bundleIdentifier") or "" for a in installed_apps if a.get("bundleIdentifier")]
+        if bid not in installed_bids and len(installed_bids) >= 3:
+            raise RuntimeError(
+                f"[{tid}] All {len(installed_bids)} free sideload slots occupied ({installed_bids}); "
+                f"refusing to build/install {bid} or remove any unrelated app"
+            )
 
     prof = _refresh_profile(
         team=team,
@@ -1074,14 +1142,6 @@ def renew_target(
     prof_info = inspect_profile(prof)
 
     if app_type == "machbox":
-        if target.get("platform", "ios") == "ios":
-            installed_apps = list_installed_user_apps(udid)
-            installed_bids = [a.get("bundleIdentifier") or "" for a in installed_apps if a.get("bundleIdentifier")]
-            if bid not in installed_bids and len(installed_bids) >= 3:
-                raise RuntimeError(
-                    f"[{tid}] All {len(installed_bids)} free sideload slots occupied ({installed_bids}); "
-                    f"refusing to build/install {bid} or remove any unrelated app"
-                )
         helper_bid = target["helper_bundle_id"]
         helper_prof = _refresh_profile(
             team=team,
@@ -1370,7 +1430,7 @@ def run_now(
         if ev["action"] != "renew":
             continue
         try:
-            res = renew_target(tgt, cert, ev["need_dylib_resign"], dry_run=dry_run)
+            res = renew_target(tgt, cert, ev["need_dylib_resign"], dry_run=dry_run, config=config)
             log(f"[{tid}] RENEW_OK {json.dumps(res, ensure_ascii=False)}")
             if not dry_run:
                 state["targets"][tid] = {
