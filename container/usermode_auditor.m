@@ -208,6 +208,70 @@ static void mc_write_json(NSString *filename, NSDictionary *payload) {
     return YES;
 }
 
++ (NSArray<NSDictionary *> *)scanDeadJumpButtonsInView:(UIView *)root {
+    NSMutableArray<NSDictionary *> *bugs = [NSMutableArray array];
+    if (!root) return bugs;
+    NSMutableArray<UIView *> *views = [NSMutableArray array];
+    mc_collect_views(root, views);
+    NSArray<NSString *> *forbidden = @[
+        @"跳转登录", @"跳转本机 Steam", @"打开 Steam", @"前往 Steam App", @"steammobile://"
+    ];
+    for (UIView *v in views) {
+        if (!mc_is_effectively_visible(v)) continue;
+        if (![v isKindOfClass:UIButton.class] && ![v isKindOfClass:UILabel.class]) continue;
+        if ([v isKindOfClass:UILabel.class] && !v.userInteractionEnabled) continue;
+        NSString *txt = mc_safe_text_for_view(v);
+        if (!txt.length) continue;
+        for (NSString *tok in forbidden) {
+            if ([txt containsString:tok]) {
+                [bugs addObject:@{
+                    @"type": @"DEAD_JUMP_BUTTON",
+                    @"token": tok,
+                    @"view": NSStringFromClass(v.class),
+                    @"text": txt.length > 80 ? [txt substringToIndex:80] : txt,
+                }];
+                break;
+            }
+        }
+    }
+    return bugs;
+}
+
+static UISwitch *mc_find_first_switch(UIView *root, NSUInteger skipIndex) {
+    NSMutableArray<UIView *> *views = [NSMutableArray array];
+    mc_collect_views(root, views);
+    NSUInteger idx = 0;
+    for (UIView *v in views) {
+        if (![v isKindOfClass:UISwitch.class]) continue;
+        UISwitch *sw = (UISwitch *)v;
+        if (!sw.enabled || !mc_is_effectively_visible(sw)) continue;
+        if (idx == skipIndex) return sw;
+        idx++;
+    }
+    return nil;
+}
+
+static void mc_scroll_view_into_visible(UIView *target) {
+    [target.window layoutIfNeeded];
+    UIView *cur = target.superview;
+    while (cur) {
+        if ([cur isKindOfClass:UIScrollView.class]) {
+            UIScrollView *sv = (UIScrollView *)cur;
+            [sv.superview layoutIfNeeded];
+            [sv layoutIfNeeded];
+            CGRect r = [target convertRect:target.bounds toView:sv];
+            CGFloat maxY = MAX(0.0, sv.contentSize.height - sv.bounds.size.height);
+            if (maxY > 1.0) {
+                CGFloat desiredY = MIN(maxY, MAX(0.0, CGRectGetMidY(r) - sv.bounds.size.height * 0.5));
+                [sv setContentOffset:CGPointMake(sv.contentOffset.x, desiredY) animated:NO];
+                [sv layoutIfNeeded];
+            }
+        }
+        cur = cur.superview;
+    }
+    [target.window layoutIfNeeded];
+}
+
 static UIViewController *mc_top_presented(UIViewController *root) {
     UIViewController *cur = root;
     while (cur.presentedViewController) {
@@ -274,9 +338,10 @@ static void mc_check_dealloc_after(UIViewController * __weak weakModal,
     };
 
     if ([scenario isEqualToString:@"journey_a"]) {
-        // Launcher home scan + Control Center 4 tabs + persistence check + dealloc
+        // Launcher home scan + Control Center real UISwitch toggle -> dismiss -> weakModal==nil -> reopen -> verify & restore
         [bugs addObjectsFromArray:[self scanLayoutAndClippingInWindow:win]];
         [bugs addObjectsFromArray:[self scanErrorAndMojibakeInWindow:win allowRevokedSteam:allowRevoked]];
+        [bugs addObjectsFromArray:[self scanDeadJumpButtonsInView:win]];
         [checks addObject:@{@"step": @"launcher_home_scan", @"ok": @(bugs.count == 0)}];
 
         SEL openSel = NSSelectorFromString(@"openGraphicsSettingsAtTab:");
@@ -294,17 +359,23 @@ static void mc_check_dealloc_after(UIViewController * __weak weakModal,
             UIWindow *mw = modal.view.window ?: win;
             [bugs addObjectsFromArray:[self scanLayoutAndClippingInView:modal.view referenceWindow:mw]];
             [bugs addObjectsFromArray:[self scanErrorAndMojibakeInWindow:mw allowRevokedSteam:allowRevoked]];
+            [bugs addObjectsFromArray:[self scanDeadJumpButtonsInView:modal.view]];
 
-            // Verify persistence roundtrip via NSUserDefaults/settings toggle check
-            NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
-            BOOL origAutoHide = [ud boolForKey:@"mc_auto_hide_vpad_with_gamepad"];
-            [ud setBool:!origAutoHide forKey:@"mc_auto_hide_vpad_with_gamepad"];
-            [ud synchronize];
-            BOOL persisted = ([ud boolForKey:@"mc_auto_hide_vpad_with_gamepad"] == !origAutoHide);
-            [ud setBool:origAutoHide forKey:@"mc_auto_hide_vpad_with_gamepad"];
-            [ud synchronize];
-            [checks addObject:@{@"step": @"settings_persistence_roundtrip", @"ok": @(persisted)}];
-            if (!persisted) [bugs addObject:@{@"type": @"PERSIST_MISMATCH", @"key": @"mc_auto_hide_vpad_with_gamepad"}];
+            // Real UISwitch toggle persistence check across dismiss + dealloc + reopen
+            UISwitch *sw = mc_find_first_switch(modal.view, 0);
+            BOOL didToggleSwitch = NO;
+            BOOL origSwitchOn = NO;
+            if (sw) {
+                mc_scroll_view_into_visible(sw);
+                origSwitchOn = sw.isOn;
+                didToggleSwitch = [self verifyHitTestAndTapControl:sw inWindow:mw bugs:bugs label:@"cc_persist_switch_toggle"];
+                [checks addObject:@{
+                    @"step": @"real_switch_toggle",
+                    @"ok": @(didToggleSwitch),
+                    @"orig_on": @(origSwitchOn),
+                    @"toggled_on": @(sw.isOn),
+                }];
+            }
 
             // Close via real close button if present
             UIButton *closeBtn = mc_find_button_with_title(modal.view, @[@"关闭", @"Close", @"完成", @"Done"]);
@@ -317,7 +388,65 @@ static void mc_check_dealloc_after(UIViewController * __weak weakModal,
                 if (launcher.presentedViewController) {
                     [launcher dismissViewControllerAnimated:NO completion:nil];
                 }
-                mc_check_dealloc_after(weakModal, @"ControlCenter", deallocChecks, bugs, finish);
+                mc_check_dealloc_after(weakModal, @"ControlCenter", deallocChecks, bugs, ^{
+                    if (!didToggleSwitch) {
+                        [info addObject:@{@"note": @"no visible UISwitch in ControlCenter tab 0"}];
+                        finish();
+                        return;
+                    }
+                    // Reopen and assert persisted state matches toggled value, then restore cleanly
+                    if ([launcher respondsToSelector:openSel]) {
+                        ((void (*)(id, SEL, NSInteger))objc_msgSend)(launcher, openSel, 0);
+                    }
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        UIViewController *reopened = mc_top_presented(launcher);
+                        __weak UIViewController *weakReopen = (reopened != launcher) ? reopened : nil;
+                        if (!weakReopen) {
+                            [bugs addObject:@{@"type": @"MODAL_REOPEN_FAIL", @"modal": @"ControlCenter"}];
+                            finish();
+                            return;
+                        }
+                        UIWindow *rmw = reopened.view.window ?: win;
+                        UISwitch *sw2 = mc_find_first_switch(reopened.view, 0);
+                        if (sw2) mc_scroll_view_into_visible(sw2);
+                        NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+                        BOOL diskMatches = ([ud objectForKey:@"MCNativeMetalFXPassthrough"] == nil)
+                            ? (sw2 != nil && sw2.isOn == !origSwitchOn)
+                            : ([ud boolForKey:@"MCNativeMetalFXPassthrough"] == !origSwitchOn);
+                        BOOL persistedOk = (sw2 != nil && sw2.isOn == !origSwitchOn && diskMatches);
+                        [checks addObject:@{
+                            @"step": @"real_control_persistence_reopen",
+                            @"ok": @(persistedOk),
+                            @"expected_on": @(!origSwitchOn),
+                            @"actual_on": @(sw2 ? sw2.isOn : NO),
+                            @"disk_matches": @(diskMatches),
+                        }];
+                        if (!persistedOk) {
+                            [bugs addObject:@{
+                                @"type": @"REAL_CONTROL_PERSISTENCE",
+                                @"expected_on": @(!origSwitchOn),
+                                @"actual_on": @(sw2 ? sw2.isOn : NO),
+                            }];
+                        }
+                        // Restore original switch value cleanly
+                        if (sw2 && sw2.isOn != origSwitchOn) {
+                            [sw2 setOn:origSwitchOn animated:NO];
+                            [sw2 sendActionsForControlEvents:UIControlEventValueChanged];
+                        }
+                        UIButton *cb2 = mc_find_button_with_title(reopened.view, @[@"关闭", @"Close", @"完成", @"Done"]);
+                        if (cb2) {
+                            [self verifyHitTestAndTapControl:cb2 inWindow:rmw bugs:bugs label:@"control_center_reopen_close"];
+                        } else {
+                            [reopened dismissViewControllerAnimated:NO completion:nil];
+                        }
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                            if (launcher.presentedViewController) {
+                                [launcher dismissViewControllerAnimated:NO completion:nil];
+                            }
+                            mc_check_dealloc_after(weakReopen, @"ControlCenter_Reopen", deallocChecks, bugs, finish);
+                        });
+                    });
+                });
             });
         });
         return;
@@ -339,6 +468,7 @@ static void mc_check_dealloc_after(UIViewController * __weak weakModal,
             UIWindow *mw = modal.view.window ?: win;
             [bugs addObjectsFromArray:[self scanLayoutAndClippingInView:modal.view referenceWindow:mw]];
             [bugs addObjectsFromArray:[self scanErrorAndMojibakeInWindow:mw allowRevokedSteam:allowRevoked]];
+            [bugs addObjectsFromArray:[self scanDeadJumpButtonsInView:modal.view]];
             @try {
                 UILabel *titleLbl = [modal valueForKey:@"headerTitleLabel"];
                 NSString *title = titleLbl.text ?: @"";
@@ -348,6 +478,57 @@ static void mc_check_dealloc_after(UIViewController * __weak weakModal,
                 NSString *lastErr = [modal valueForKey:@"ownedLastError"];
                 if (lastErr.length && allowRevoked && [lastErr containsString:@"EResult=15"]) {
                     [info addObject:@{@"type": @"STEAM_REVOKED_SERVER_SIDE", @"detail": @"EResult=15"}];
+                }
+            } @catch (__unused NSException *e) {}
+
+            // Deep check 1: stateless HTTPS pending auth foreground resume hook
+            SEL resumeSel = NSSelectorFromString(@"auditSimulatePendingAuthForegroundResume");
+            if ([modal respondsToSelector:resumeSel]) {
+                id rObj = ((id (*)(id, SEL))objc_msgSend)(modal, resumeSel);
+                NSDictionary *rDict = [rObj isKindOfClass:NSDictionary.class] ? (NSDictionary *)rObj : @{};
+                BOOL rOk = [rDict[@"ok"] boolValue] && ![rDict[@"timer_leaked"] boolValue];
+                [checks addObject:@{@"step": @"pending_auth_foreground_resume", @"ok": @(rOk), @"detail": rDict}];
+                if (!rOk) {
+                    [bugs addObject:@{@"type": @"AUTH_FOREGROUND_RESUME_FAIL", @"detail": rDict}];
+                }
+            }
+
+            // Deep check 2: keyboard occlusion simulation in portrait/landscape on Steam Sign-In
+            @try {
+                UIView *authContainer = [modal valueForKey:@"authContainer"];
+                UIScrollView *scroll = [modal valueForKey:@"authScrollView"];
+                UITextField *passTf = [modal valueForKey:@"passField"];
+                UIButton *submitBtn = [modal valueForKey:@"loginSubmitBtn"];
+                if (scroll && authContainer && !authContainer.hidden) {
+                    CGRect wb = mw.bounds;
+                    BOOL isLandscape = wb.size.width > wb.size.height;
+                    CGFloat kbFrac = isLandscape ? 0.42 : 0.32;
+                    CGFloat kbH = round(wb.size.height * kbFrac);
+                    CGRect kbFrame = CGRectMake(0, wb.size.height - kbH, wb.size.width, kbH);
+                    NSDictionary *uInfo = @{UIKeyboardFrameEndUserInfoKey: [NSValue valueWithCGRect:kbFrame]};
+                    [[NSNotificationCenter defaultCenter] postNotificationName:UIKeyboardWillChangeFrameNotification object:nil userInfo:uInfo];
+                    [scroll layoutIfNeeded];
+                    CGFloat insetBottom = scroll.contentInset.bottom;
+                    BOOL scrollInsetOk = (insetBottom >= 40.0);
+                    BOOL targetsExist = (passTf != nil && submitBtn != nil);
+                    [checks addObject:@{
+                        @"step": @"keyboard_occlusion_sim",
+                        @"ok": @(scrollInsetOk && targetsExist),
+                        @"landscape": @(isLandscape),
+                        @"kb_height": @(kbH),
+                        @"content_inset_bottom": @(insetBottom),
+                    }];
+                    if (!scrollInsetOk || !targetsExist) {
+                        [bugs addObject:@{
+                            @"type": @"KEYBOARD_OCCLUSION",
+                            @"landscape": @(isLandscape),
+                            @"kb_height": @(kbH),
+                            @"content_inset_bottom": @(insetBottom),
+                        }];
+                    }
+                    [[NSNotificationCenter defaultCenter] postNotificationName:UIKeyboardWillHideNotification object:nil userInfo:nil];
+                } else {
+                    [info addObject:@{@"step": @"keyboard_occlusion_sim", @"note": @"already signed in; authContainer hidden"}];
                 }
             } @catch (__unused NSException *e) {}
 
@@ -472,6 +653,24 @@ static void mc_check_dealloc_after(UIViewController * __weak weakModal,
         BOOL bbExists = [NSFileManager.defaultManager fileExistsAtPath:bbDir];
         [checks addObject:@{@"step": @"bloodborne_present", @"ok": @(bbExists)}];
         if (!bbExists) [bugs addObject:@{@"type": @"MISSING_GAME", @"game": @"Bloodborne"}];
+        finish();
+        return;
+    }
+
+    if ([scenario isEqualToString:@"cleanup_probe"]) {
+        NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: @"";
+        NSString *probeDir = [docs stringByAppendingPathComponent:@"Games/DenuvoProbe"];
+        NSString *ticket = [docs stringByAppendingPathComponent:@".boot_ticket.json"];
+        NSFileManager *fm = NSFileManager.defaultManager;
+        BOOL removedProbe = NO;
+        if ([fm fileExistsAtPath:probeDir]) {
+            removedProbe = [fm removeItemAtPath:probeDir error:nil];
+        }
+        BOOL removedTicket = NO;
+        if ([fm fileExistsAtPath:ticket]) {
+            removedTicket = [fm removeItemAtPath:ticket error:nil];
+        }
+        [info addObject:@{@"removed_probe": @(removedProbe), @"removed_ticket": @(removedTicket)}];
         finish();
         return;
     }

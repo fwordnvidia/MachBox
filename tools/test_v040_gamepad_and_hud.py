@@ -413,8 +413,10 @@ class GamepadAndHudConsolidationTest(unittest.TestCase):
 
         self.assertIn("new_challenge_url", steam_ui)
         self.assertIn("qrChallengeUrl", steam_ui)
-        self.assertIn("qrOpenSteamBtn", steam_ui)
-        self.assertIn("openURL:", steam_ui)
+        self.assertNotIn("qrOpenSteamBtn", steam_ui)
+        self.assertNotIn("openURL:", steam_ui)
+        self.assertIn("authModeSegment", steam_ui)
+        self.assertIn("machbox_steam_auth_poll_https_json", steam_ui)
         self.assertIn("beginBackgroundTaskWithName:", steam_ui)
         self.assertIn("UIApplicationDidBecomeActiveNotification", steam_ui)
         self.assertIn("realm=steamglobal", cm_rs)

@@ -881,6 +881,87 @@ def check_v070_arch_invariants(repo_root: str) -> List[CheckResult]:
     return results
 
 
+def check_20261224_regression_gates(repo_root: str) -> List[CheckResult]:
+    results: List[CheckResult] = []
+    # Gate 1: 0 external Steam jump-login buttons/schemes under container/
+    jump_tokens = ("跳转登录", "跳转本机 Steam", "steammobile://")
+    jump_hits: List[str] = []
+    container_dir = os.path.join(repo_root, "container")
+    for fname in sorted(os.listdir(container_dir)):
+        if not (fname.endswith(".m") or fname.endswith(".mm")):
+            continue
+        if fname == "usermode_auditor.m":
+            continue
+        txt = read_text(os.path.join(container_dir, fname))
+        for tok in jump_tokens:
+            if tok in txt:
+                jump_hits.append(f"{fname}:{tok}")
+    if not jump_hits:
+        results.append(CheckResult(
+            id="no_external_steam_jump",
+            title="Zero external Steam jump-login buttons/schemes in container/",
+            status="OK",
+            detail="0 occurrences of 跳转登录 / 跳转本机 Steam / steammobile:// in container/*.{m,mm}",
+        ))
+    else:
+        results.append(CheckResult(
+            id="no_external_steam_jump",
+            title="Zero external Steam jump-login buttons/schemes in container/",
+            status="FAIL",
+            detail="Forbidden external Steam jump tokens found: " + ", ".join(jump_hits),
+        ))
+
+    # Gate 2: Real call sites + machbox_free_string pairing for Denuvo/Steam FFI bridges
+    madeira_mm = read_text(os.path.join(container_dir, "madeira_full_plugin.mm"))
+    hud_m = read_text(os.path.join(container_dir, "unified_hud.m"))
+    cloud_m = read_text(os.path.join(container_dir, "cloud_saves.m"))
+    ffi_issues: List[str] = []
+    if "machbox_steam_request_encrypted_app_ticket_json" not in madeira_mm or "mbFree(" not in madeira_mm:
+        ffi_issues.append("madeira_full_plugin.mm missing EncryptedAppTicket call or mbFree pairing")
+    if "machbox_denuvo_vault_backup_json" not in madeira_mm or "mbFree(" not in madeira_mm:
+        ffi_issues.append("madeira_full_plugin.mm missing DenuvoTokenVault backup call or mbFree pairing")
+    if "machbox_denuvo_vault_backup_json" not in hud_m or "machbox_free_string(" not in hud_m:
+        ffi_issues.append("unified_hud.m missing DenuvoTokenVault backup call or machbox_free_string pairing")
+    if "machbox_denuvo_vault_backup_json" not in cloud_m or "machbox_free_string(" not in cloud_m:
+        ffi_issues.append("cloud_saves.m missing DenuvoTokenVault backup call or machbox_free_string pairing")
+    if not ffi_issues:
+        results.append(CheckResult(
+            id="denuvo_ffi_wired_and_freed",
+            title="EncryptedAppTicket & DenuvoTokenVault FFIs wired with free pairing",
+            status="OK",
+            detail="Real call sites + machbox_free_string/mbFree pairing verified in madeira_full_plugin.mm, unified_hud.m, cloud_saves.m",
+        ))
+    else:
+        results.append(CheckResult(
+            id="denuvo_ffi_wired_and_freed",
+            title="EncryptedAppTicket & DenuvoTokenVault FFIs wired with free pairing",
+            status="FAIL",
+            detail="; ".join(ffi_issues),
+        ))
+
+    # Gate 3: Real unified diff patch + auto-apply hook in build_madeira_prebuilt.py
+    patch_path = os.path.join(repo_root, "patches", "madeira_denuvo_ntdll_antidebug.patch")
+    build_py = read_text(os.path.join(repo_root, "tools", "build_madeira_prebuilt.py"))
+    patch_txt = read_text(patch_path) if os.path.isfile(patch_path) else ""
+    hunk_count = sum(1 for ln in patch_txt.splitlines() if ln.startswith("@@"))
+    has_headers = ("--- a/" in patch_txt and "+++ b/" in patch_txt)
+    if hunk_count > 0 and has_headers and "ensure_denuvo_antidebug_patch(" in build_py:
+        results.append(CheckResult(
+            id="madeira_denuvo_patch_real",
+            title="Madeira Denuvo ntdll anti-debug patch is real unified diff + auto-applied",
+            status="OK",
+            detail=f"patches/madeira_denuvo_ntdll_antidebug.patch has {hunk_count} real @@ hunks and auto-applies in build_madeira_prebuilt.py",
+        ))
+    else:
+        results.append(CheckResult(
+            id="madeira_denuvo_patch_real",
+            title="Madeira Denuvo ntdll anti-debug patch is real unified diff + auto-applied",
+            status="FAIL",
+            detail=f"patch_exists={os.path.isfile(patch_path)} headers={has_headers} hunks={hunk_count} auto_apply={'ensure_denuvo_antidebug_patch(' in build_py}",
+        ))
+    return results
+
+
 def run_offline_audit(repo_root: str, app_path: Optional[str]) -> Dict[str, object]:
     checks: List[CheckResult] = []
     checks.extend(check_launch_paths_and_keyboard(repo_root))
@@ -888,6 +969,7 @@ def run_offline_audit(repo_root: str, app_path: Optional[str]) -> Dict[str, obje
     checks.extend(check_ffi_memory_and_threads(repo_root))
     checks.append(check_container_source_wiring(repo_root))
     checks.extend(check_v070_arch_invariants(repo_root))
+    checks.extend(check_20261224_regression_gates(repo_root))
     checks.extend(check_app_bundle_hygiene(repo_root, app_path))
     checks.extend(check_desktop_ipc_and_isolation(repo_root))
 

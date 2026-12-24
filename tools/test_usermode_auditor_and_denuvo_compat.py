@@ -21,7 +21,10 @@ class UserModeAuditorAndDenuvoCompatTests(unittest.TestCase):
             "RETAIN_CYCLE",
             "DEAD_TAP",
             "CLIPPED_TEXT",
-            "settings_persistence_roundtrip",
+            "DEAD_JUMP_BUTTON",
+            "KEYBOARD_OCCLUSION",
+            "REAL_CONTROL_PERSISTENCE",
+            "real_control_persistence_reopen",
             "journey_a",
             "journey_b",
             "journey_c",
@@ -58,7 +61,8 @@ class UserModeAuditorAndDenuvoCompatTests(unittest.TestCase):
         patch_note = (ROOT / "patches" / "madeira_denuvo_ntdll_antidebug.patch").read_text(encoding="utf-8")
         plugin = (ROOT / "container" / "madeira_full_plugin.mm").read_text(encoding="utf-8")
         sv = (ROOT / "crates" / "machbox-core" / "src" / "save_vault.rs").read_text(encoding="utf-8")
-        self.assertIn("0xC0000353", patch_note)
+        self.assertIn("@@", patch_note)
+        self.assertIn("machbox_denuvo_anti_debug_active", patch_note)
         self.assertIn("ThreadHideFromDebugger", patch_note)
         self.assertIn("FEX_SMCCHECKS", plugin)
         self.assertIn("machbox_denuvo_derive_hwfp_json", plugin)

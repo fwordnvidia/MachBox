@@ -1380,6 +1380,7 @@ fn auth_qr_start_and_poll_transitions() {
                         access_token: String::new(),
                         had_remote_interaction: false,
                         account_name: String::new(),
+                        new_guard_data: String::new(),
                     }
                     .encode())
                 } else if n == 1 {
@@ -1390,6 +1391,7 @@ fn auth_qr_start_and_poll_transitions() {
                         access_token: String::new(),
                         had_remote_interaction: true,
                         account_name: String::new(),
+                        new_guard_data: String::new(),
                     }
                     .encode())
                 } else {
@@ -1400,6 +1402,7 @@ fn auth_qr_start_and_poll_transitions() {
                         access_token: "acc-token-qr-ok".to_string(),
                         had_remote_interaction: true,
                         account_name: "kurosaki_qr".to_string(),
+                        new_guard_data: String::new(),
                     }
                     .encode())
                 }
@@ -1503,6 +1506,7 @@ fn auth_credentials_rsa_encrypt_and_steam_guard_two_step() {
                         access_token: "acc-totp-ok".to_string(),
                         had_remote_interaction: true,
                         account_name: "alice".to_string(),
+                        new_guard_data: String::new(),
                     }
                     .encode())
                 } else {
@@ -1540,6 +1544,7 @@ fn auth_credentials_rsa_encrypt_and_steam_guard_two_step() {
                 client_id: step1.client_id,
                 request_id: step1.request_id,
                 steam_id: step1.steam_id,
+                guard_data: None,
             },
         ))
         .unwrap();

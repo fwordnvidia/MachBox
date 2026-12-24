@@ -12,6 +12,7 @@ NS_ASSUME_NONNULL_BEGIN
 + (NSArray<NSDictionary *> *)scanLayoutAndClippingInWindow:(UIWindow *)window;
 + (NSArray<NSDictionary *> *)scanErrorAndMojibakeInWindow:(UIWindow *)window
                                        allowRevokedSteam:(BOOL)allowRevoked;
++ (NSArray<NSDictionary *> *)scanDeadJumpButtonsInView:(UIView *)root;
 + (BOOL)verifyHitTestAndTapControl:(UIControl *)control
                           inWindow:(UIWindow *)window
                               bugs:(NSMutableArray<NSDictionary *> *)bugs
