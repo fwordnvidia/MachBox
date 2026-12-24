@@ -45,6 +45,195 @@ extern "C" {
 
 #import "Winios/WiniosCursor.h"
 #import "Winios/WiniosGamepad.h"
+#import <objc/message.h>
+#import <objc/runtime.h>
+
+static char g_active_prefix_dir[1024] = {0};
+static char g_active_vault_token_dir[1024] = {0};
+static char g_active_work_dir[1024] = {0};
+static char g_active_exe_dir[1024] = {0};
+static char g_active_ticket_out_path[1024] = {0};
+static _Atomic(int) g_active_denuvo_backup_done = 1;
+static _Atomic(int) g_wine_seen_running = 0;
+static _Atomic(uint32_t) g_active_steam_appid = 0;
+static dispatch_source_t g_ticket_bridge_timer = nil;
+static dispatch_queue_t g_ticket_bridge_queue = nil;
+
+static void mc_madeira_stop_ticket_bridge(void) {
+    if (g_ticket_bridge_timer) {
+        dispatch_source_cancel(g_ticket_bridge_timer);
+        g_ticket_bridge_timer = nil;
+    }
+}
+
+static void mc_madeira_backup_denuvo_vault_once(void) {
+    if (atomic_exchange(&g_active_denuvo_backup_done, 1) != 0) {
+        return;
+    }
+    if (!g_active_prefix_dir[0] || !g_active_vault_token_dir[0]) {
+        return;
+    }
+    typedef void (*mb_free_fn_t)(char *);
+    typedef char *(*mb_2str_fn_t)(const char *, const char *);
+    mb_free_fn_t mbFree = (mb_free_fn_t)dlsym(RTLD_DEFAULT, "machbox_free_string");
+    mb_2str_fn_t mbBackup = (mb_2str_fn_t)dlsym(RTLD_DEFAULT, "machbox_denuvo_vault_backup_json");
+    if (!mbBackup || !mbFree) {
+        return;
+    }
+    char *res = mbBackup(g_active_prefix_dir, g_active_vault_token_dir);
+    if (res) {
+        fprintf(stderr, "[DenuvoTokenVault] exit backup: %.240s\n", res);
+        fflush(stderr);
+        mbFree(res);
+    }
+}
+
+static NSString *mc_madeira_active_steam_session_json(void) {
+    Class mgrCls = NSClassFromString(@"MCSteamCloudManager");
+    SEL sharedSel = NSSelectorFromString(@"shared");
+    SEL sessSel = NSSelectorFromString(@"activeSteamSessionJSON");
+    if (!mgrCls || ![mgrCls respondsToSelector:sharedSel]) return nil;
+    id mgr = ((id (*)(id, SEL))objc_msgSend)(mgrCls, sharedSel);
+    if (!mgr || ![mgr respondsToSelector:sessSel]) return nil;
+    id raw = ((id (*)(id, SEL))objc_msgSend)(mgr, sessSel);
+    if ([raw isKindOfClass:NSString.class] && [(NSString *)raw length] > 0) {
+        return (NSString *)raw;
+    }
+    return nil;
+}
+
+static void mc_madeira_write_atomic_file(NSString *path, NSData *data) {
+    if (!path.length || !data.length) return;
+    NSString *tmp = [path stringByAppendingString:@".tmp"];
+    if ([data writeToFile:tmp atomically:NO]) {
+        rename(tmp.fileSystemRepresentation, path.fileSystemRepresentation);
+    }
+}
+
+static void mc_madeira_handle_ticket_request_file(NSString *reqPath) {
+    NSData *reqData = [NSData dataWithContentsOfFile:reqPath];
+    if (!reqData.length) return;
+    unlink(reqPath.fileSystemRepresentation);
+
+    if (reqData.length < 8) return;
+    const uint8_t *bytes = (const uint8_t *)reqData.bytes;
+    uint32_t appId = 0, cbUserdata = 0, reqSeq = 0;
+    size_t hdrLen = 8;
+    memcpy(&appId, bytes, 4);
+    memcpy(&cbUserdata, bytes + 4, 4);
+    if (reqData.length >= 12 && (size_t)cbUserdata == reqData.length - 12) {
+        memcpy(&reqSeq, bytes + 8, 4);
+        hdrLen = 12;
+    } else if ((size_t)cbUserdata != reqData.length - 8) {
+        return;
+    }
+    if (cbUserdata > 1024) return;
+    if (appId == 0) {
+        appId = atomic_load(&g_active_steam_appid);
+    }
+    NSData *userdata = (cbUserdata > 0)
+        ? [NSData dataWithBytes:(bytes + hdrLen) length:cbUserdata]
+        : [NSData data];
+    NSString *userdataB64 = [userdata base64EncodedStringWithOptions:0] ?: @"";
+    NSString *outPath = g_active_ticket_out_path[0]
+        ? [NSString stringWithUTF8String:g_active_ticket_out_path]
+        : nil;
+    if (!outPath.length) return;
+
+    typedef void (*mb_free_fn_t)(char *);
+    typedef char *(*mb_ticket_fn_t)(uint32_t, const char *, const char *, const char *);
+    mb_free_fn_t mbFree = (mb_free_fn_t)dlsym(RTLD_DEFAULT, "machbox_free_string");
+    mb_ticket_fn_t mbReqTicket = (mb_ticket_fn_t)dlsym(RTLD_DEFAULT, "machbox_steam_request_encrypted_app_ticket_json");
+
+    NSString *sessJSON = mc_madeira_active_steam_session_json();
+    BOOL ok = NO;
+    BOOL needsLoopback = (!sessJSON.length);
+    if (mbReqTicket && mbFree && sessJSON.length > 0 && appId > 0) {
+        char *res = mbReqTicket(appId, userdataB64.UTF8String, sessJSON.UTF8String, outPath.fileSystemRepresentation);
+        if (res) {
+            NSData *rd = [NSData dataWithBytes:res length:strlen(res)];
+            id ro = [NSJSONSerialization JSONObjectWithData:rd options:0 error:nil];
+            if ([ro isKindOfClass:NSDictionary.class]) {
+                ok = [ro[@"ok"] boolValue];
+                NSString *errCode = [ro[@"error_code"] description] ?: @"";
+                if (!ok && [errCode containsString:@"AUTH_REQUIRED"]) {
+                    needsLoopback = YES;
+                }
+            }
+            fprintf(stderr, "[DenuvoTicketBridge] appid=%u seq=%u ok=%d res=%.180s\n",
+                    (unsigned)appId, (unsigned)reqSeq, ok ? 1 : 0, res);
+            fflush(stderr);
+            mbFree(res);
+        }
+    }
+    const char *loopEnv = getenv("MACHBOX_DENUVO_PROBE_LOOPBACK");
+    if (!ok && needsLoopback && loopEnv && strcmp(loopEnv, "1") == 0) {
+        NSMutableData *synthetic = [NSMutableData dataWithBytes:"MACHBOX_LOOPBACK_TEST_TICKET_V1\0" length:32];
+        [synthetic appendBytes:&appId length:4];
+        [synthetic appendBytes:&reqSeq length:4];
+        [synthetic appendData:userdata];
+        mc_madeira_write_atomic_file(outPath, synthetic);
+        fprintf(stderr, "[DenuvoTicketBridge] loopback ticket written appid=%u seq=%u len=%lu\n",
+                (unsigned)appId, (unsigned)reqSeq, (unsigned long)synthetic.length);
+        fflush(stderr);
+    }
+}
+
+static void mc_madeira_start_ticket_bridge(void) {
+    mc_madeira_stop_ticket_bridge();
+    if (!g_ticket_bridge_queue) {
+        g_ticket_bridge_queue = dispatch_queue_create("com.machbox.denuvo.ticket_bridge", DISPATCH_QUEUE_SERIAL);
+    }
+
+    // Async warmup for default ticket when a signed-in Steam session is present.
+    uint32_t warmAppId = atomic_load(&g_active_steam_appid);
+    NSString *warmOut = g_active_ticket_out_path[0] ? [NSString stringWithUTF8String:g_active_ticket_out_path] : nil;
+    if (warmAppId > 0 && warmOut.length > 0) {
+        dispatch_async(g_ticket_bridge_queue, ^{
+            NSString *sessJSON = mc_madeira_active_steam_session_json();
+            if (!sessJSON.length) return;
+            typedef void (*mb_free_fn_t)(char *);
+            typedef char *(*mb_ticket_fn_t)(uint32_t, const char *, const char *, const char *);
+            mb_free_fn_t mbFree = (mb_free_fn_t)dlsym(RTLD_DEFAULT, "machbox_free_string");
+            mb_ticket_fn_t mbReqTicket = (mb_ticket_fn_t)dlsym(RTLD_DEFAULT, "machbox_steam_request_encrypted_app_ticket_json");
+            if (mbReqTicket && mbFree) {
+                char *wr = mbReqTicket(warmAppId, "", sessJSON.UTF8String, warmOut.fileSystemRepresentation);
+                if (wr) {
+                    fprintf(stderr, "[DenuvoTicketBridge] warmup appid=%u res=%.160s\n", (unsigned)warmAppId, wr);
+                    fflush(stderr);
+                    mbFree(wr);
+                }
+            }
+        });
+    }
+
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, g_ticket_bridge_queue);
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 50 * NSEC_PER_MSEC), 50 * NSEC_PER_MSEC, 15 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(timer, ^{
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSString *workReq = g_active_work_dir[0]
+            ? [[NSString stringWithUTF8String:g_active_work_dir] stringByAppendingPathComponent:@".machbox_enc_ticket_req.bin"]
+            : nil;
+        NSString *exeReq = g_active_exe_dir[0]
+            ? [[NSString stringWithUTF8String:g_active_exe_dir] stringByAppendingPathComponent:@".machbox_enc_ticket_req.bin"]
+            : nil;
+        if (workReq.length && [fm fileExistsAtPath:workReq]) {
+            mc_madeira_handle_ticket_request_file(workReq);
+        }
+        if (exeReq.length && ![exeReq isEqualToString:workReq] && [fm fileExistsAtPath:exeReq]) {
+            mc_madeira_handle_ticket_request_file(exeReq);
+        }
+
+        if (wine_process_is_running() != 0) {
+            atomic_store(&g_wine_seen_running, 1);
+        } else if (atomic_load(&g_wine_seen_running) != 0) {
+            mc_madeira_stop_ticket_bridge();
+            mc_madeira_backup_denuvo_vault_once();
+        }
+    });
+    g_ticket_bridge_timer = timer;
+    dispatch_resume(timer);
+}
 
 typedef struct {
     uint32_t cbSize;
@@ -1837,7 +2026,14 @@ void machbox_madeira_set_text_input_callback(MachBoxMadeiraTextInputCallback cb,
 }
 
 bool machbox_madeira_is_running(void) {
-    return wine_process_is_running() != 0;
+    bool running = (wine_process_is_running() != 0);
+    if (running) {
+        atomic_store(&g_wine_seen_running, 1);
+    } else if (atomic_load(&g_wine_seen_running) != 0) {
+        mc_madeira_stop_ticket_bridge();
+        mc_madeira_backup_denuvo_vault_once();
+    }
+    return running;
 }
 
 int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
@@ -2003,6 +2199,24 @@ int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
             setenv("MACHBOX_ENC_TICKET_PATH", ticketOut.fileSystemRepresentation, 1);
         }
         NSString *exeDir = [exePath stringByDeletingLastPathComponent];
+        NSString *defaultDocsDir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: prefixDir;
+        NSString *activeVaultDir = [[defaultDocsDir stringByAppendingPathComponent:@"SaveVault"]
+                                    stringByAppendingPathComponent:[NSString stringWithFormat:@"%s/denuvo_tokens", cfg->game_id ?: "x86"]];
+        NSString *defaultTicketOut = [workDir stringByAppendingPathComponent:
+            [NSString stringWithFormat:@".machbox_enc_ticket_%s.bin", cfg->game_id ?: "0"]];
+        if (!getenv("MACHBOX_ENC_TICKET_PATH")) {
+            setenv("MACHBOX_ENC_TICKET_PATH", defaultTicketOut.fileSystemRepresentation, 1);
+        }
+        mc_madeira_stop_ticket_bridge();
+        snprintf(g_active_prefix_dir, sizeof(g_active_prefix_dir), "%s", prefixDir.fileSystemRepresentation ?: "");
+        snprintf(g_active_vault_token_dir, sizeof(g_active_vault_token_dir), "%s", activeVaultDir.fileSystemRepresentation ?: "");
+        snprintf(g_active_work_dir, sizeof(g_active_work_dir), "%s", workDir.fileSystemRepresentation ?: "");
+        snprintf(g_active_exe_dir, sizeof(g_active_exe_dir), "%s", exeDir.fileSystemRepresentation ?: "");
+        const char *envTicket = getenv("MACHBOX_ENC_TICKET_PATH");
+        snprintf(g_active_ticket_out_path, sizeof(g_active_ticket_out_path), "%s",
+                 (envTicket && envTicket[0]) ? envTicket : (defaultTicketOut.fileSystemRepresentation ?: ""));
+        atomic_store(&g_active_denuvo_backup_done, 0);
+        atomic_store(&g_wine_seen_running, 0);
         if ([fm fileExistsAtPath:[exeDir stringByAppendingPathComponent:@"jre/bin/server/jvm.dll"]] ||
             [fm fileExistsAtPath:[exeDir stringByAppendingPathComponent:@"jre/bin/java.exe"]]) {
             // Avoid HotSpot x86_64 C1/C2 SMC invalidation deadlocks under FEX while letting FEX JIT HotSpot.
@@ -2062,10 +2276,12 @@ int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
         }
 
         if (resolvedAppId.length) {
+            atomic_store(&g_active_steam_appid, (uint32_t)strtoul(resolvedAppId.UTF8String, NULL, 10));
             setenv("MADEIRA_STEAM_APPID", resolvedAppId.UTF8String, 1);
             setenv("MADEIRA_STEAM_APPPATH", winExeDir.UTF8String, 1);
             unsetenv("MADEIRA_NO_STEAM_IDENTITY");
         } else {
+            atomic_store(&g_active_steam_appid, 0);
             unsetenv("MADEIRA_STEAM_APPID");
             unsetenv("MADEIRA_STEAM_APPPATH");
             setenv("MADEIRA_NO_STEAM_IDENTITY", "1", 1);
@@ -2251,6 +2467,10 @@ int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
         if (wine_process_start(prefixDir.fileSystemRepresentation) != 0) {
             write_err(err_buf, err_buf_len, "wine_process_start failed");
             return MACHBOX_MADEIRA_ERR_LAUNCH_FAILED;
+        }
+        atomic_store(&g_wine_seen_running, 1);
+        if (denuvoCompat || resolvedAppId.length > 0) {
+            mc_madeira_start_ticket_bridge();
         }
     }
 

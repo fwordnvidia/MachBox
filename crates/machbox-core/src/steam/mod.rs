@@ -5,6 +5,7 @@
 //! memory (`<= 32 MB`) with cross-platform `pwrite` in-place assembly and instant cancellation.
 
 pub mod auth;
+pub mod client_runtime;
 pub mod cloud;
 pub mod cm;
 pub mod crypto;

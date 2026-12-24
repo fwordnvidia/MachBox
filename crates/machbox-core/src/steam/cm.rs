@@ -497,6 +497,11 @@ fn cm_pool() -> &'static StdMutex<HashMap<u64, PooledCmEntry>> {
 /// Returns a pooled `LiveSteamCmBackend` keyed by canonical `steam_id`, reusing open CM sockets
 /// when clicking across multiple owned/store games in the Steam UI.
 pub fn acquire_shared_cm_backend(session: SteamSession) -> Result<Arc<LiveSteamCmBackend>, SteamError> {
+    if SteamConnectionGate::global().is_held_for_dock() {
+        return Err(SteamError::InvalidInput(
+            "Steam CM connection held for OnlineMadeiraDock".to_string(),
+        ));
+    }
     let key = resolve_session_steam_id(&session);
     if key == 0 {
         return LiveSteamCmBackend::new(session).map(Arc::new);
@@ -1811,6 +1816,30 @@ pub async fn refresh_access_token_via_cm(
     Ok(updated)
 }
 
+/// Process-wide CM connection gate used to yield MachBox's direct Steam CM socket
+/// cleanly while an opt-in `OnlineMadeiraDock` (official Windows Steam client) session runs.
+pub struct SteamConnectionGate {
+    held_for_dock: std::sync::atomic::AtomicBool,
+}
+
+impl SteamConnectionGate {
+    pub fn global() -> &'static Self {
+        static GATE: std::sync::OnceLock<SteamConnectionGate> = std::sync::OnceLock::new();
+        GATE.get_or_init(|| Self {
+            held_for_dock: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    pub fn is_held_for_dock(&self) -> bool {
+        self.held_for_dock.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Returns the previous held state.
+    pub fn set_held_for_dock(&self, held: bool) -> bool {
+        self.held_for_dock.swap(held, std::sync::atomic::Ordering::AcqRel)
+    }
+}
+
 /// Requests a Valve-signed `EncryptedAppTicket` for a legally owned Steam app.
 pub async fn request_encrypted_app_ticket(
     session: &SteamSession,
@@ -2663,4 +2692,21 @@ pub async fn probe_live_cm_steampipe_servers() -> Result<LiveSteamPipeProbeRepor
     }
 
     Err(SteamError::Network(last_err))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_steam_connection_gate_roundtrip() {
+        let gate = SteamConnectionGate::global();
+        let orig = gate.set_held_for_dock(false);
+        assert!(!gate.is_held_for_dock());
+        assert!(!gate.set_held_for_dock(true));
+        assert!(gate.is_held_for_dock());
+        assert!(gate.set_held_for_dock(false));
+        assert!(!gate.is_held_for_dock());
+        gate.set_held_for_dock(orig);
+    }
 }

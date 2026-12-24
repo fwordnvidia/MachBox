@@ -1,10 +1,162 @@
-# MachBox Stage 2 Puzzle 2 & 5: DenuvoCompat Wine ntdll anti-debug isolation & FEX SMC env
-# Applied to build/madeira-work/build/ntdll-unix/{process_ios.c,thread_ios.c}
-# and build/madeira-work/app/Madeira/WineProcessBridge.m
-# - process_ios.c: machbox_denuvo_anti_debug_active() masks ProcessDebugPort=0,
-#   ProcessDebugFlags=1, ProcessDebugObjectHandle=0/STATUS_PORT_NOT_SET (0xC0000353),
-#   PEB->BeingDebugged=0, PEB->NtGlobalFlag=0, user_shared_data->KdDebuggerEnabled=0
-#   unless MACHBOX_DENUVO_COMPAT=0, MACHBOX_ALLOW_GUEST_DEBUG=1, or WINEDEBUG=+relay.
-# - thread_ios.c: TLS fallback g_mb_thread_hidden for ThreadHideFromDebugger (0x11).
-# - WineProcessBridge.m: per_launch whitelist + exit unset for FEX_SMCCHECKS,
-#   MACHBOX_DENUVO_COMPAT, MACHBOX_ENC_TICKET_PATH.
+--- a/app/Madeira/WineProcessBridge.m
++++ b/app/Madeira/WineProcessBridge.m
+@@ -1941,6 +1941,11 @@
+                     "MADEIRA_DESKTOP",          /* the game's Directly / In the Wine desktop choice */
+                     "MADEIRA_FASTSYNC", "MADEIRA_FASTSYNC_SEM", "MADEIRA_CPU_COUNT", "DXMT_D9_ANISO_LIMIT",
+                     "FEX_X87REDUCEDPRECISION",   /* ml1184: the game's "Reduced-precision x87" */
++                    "FEX_SMCCHECKS",             /* DenuvoCompat strict SMC tracking */
++                    "MACHBOX_DENUVO_COMPAT",     /* DenuvoCompat anti-debug & ticket mode */
++                    "MACHBOX_DENUVO_PROBE_LOOPBACK", /* DenuvoCompat synthetic probe loopback ticket */
++                    "MACHBOX_ENC_TICKET_PATH",   /* DenuvoCompat staged EncryptedAppTicket */
++                    "MADEIRA_IMAGE_MAP_GUARD",   /* DenuvoCompat image mapping guard */
+                     "MADEIRA_DINPUT_PAD",        /* ml1240: the game's "XInput and DirectInput" */
+                     "MADEIRA_FEX_AVX",           /* ml1184: the game's "AVX and AVX2" */
+                     "MADEIRA_FRAMEGEN",          /* ml1184: the game's "Frame generation" */
+@@ -2757,6 +2762,11 @@
+         unsetenv("MADEIRA_FASTSYNC"); unsetenv("MADEIRA_FASTSYNC_SEM");
+         unsetenv("MADEIRA_CPU_COUNT"); unsetenv("DXMT_D9_ANISO_LIMIT");
+         unsetenv("FEX_X87REDUCEDPRECISION");   /* ml1184 */
++        unsetenv("FEX_SMCCHECKS");
++        unsetenv("MACHBOX_DENUVO_COMPAT");
++        unsetenv("MACHBOX_DENUVO_PROBE_LOOPBACK");
++        unsetenv("MACHBOX_ENC_TICKET_PATH");
++        unsetenv("MADEIRA_IMAGE_MAP_GUARD");
+         unsetenv("MADEIRA_DINPUT_PAD");        /* ml1240 */
+         unsetenv("MADEIRA_DESKTOP");           /* each launch chooses its own presentation mode */
+         unsetenv("MADEIRA_DIRECT_WINDOW_SIZE"); /* a game's opt-in must not resize the next game */
+--- a/build/ntdll-unix/process_ios.c
++++ b/build/ntdll-unix/process_ios.c
+@@ -4201,6 +4201,17 @@
+ /**********************************************************************
+  *           NtQueryInformationProcess  (NTDLL.@)
+  */
++static int machbox_denuvo_anti_debug_active(void)
++{
++    const char *compat = getenv( "MACHBOX_DENUVO_COMPAT" );
++    const char *allow = getenv( "MACHBOX_ALLOW_GUEST_DEBUG" );
++    const char *wdbg = getenv( "WINEDEBUG" );
++    if (compat && compat[0] == '0' && compat[1] == '\0') return 0;
++    if (allow && allow[0] == '1') return 0;
++    if (wdbg && strstr( wdbg, "+relay" )) return 0;
++    return 1;
++}
++
+ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class, void *info,
+                                            ULONG size, ULONG *ret_len )
+ {
+@@ -4261,6 +4272,13 @@
+                     }
+                     SERVER_END_REQ;
+ 
++                    if (ret == STATUS_SUCCESS && machbox_denuvo_anti_debug_active() && pbi.PebBaseAddress == peb)
++                    {
++                        peb->BeingDebugged = 0;
++                        peb->NtGlobalFlag = 0;
++                        if (user_shared_data) user_shared_data->KdDebuggerEnabled = 0;
++                    }
++
+                     memcpy( info, &pbi, sizeof(PROCESS_BASIC_INFORMATION) );
+                     len = sizeof(PROCESS_BASIC_INFORMATION);
+                 }
+@@ -4394,6 +4412,11 @@
+         len = sizeof(DWORD_PTR);
+         if (size != len) return STATUS_INFO_LENGTH_MISMATCH;
+         if (!info) ret = STATUS_ACCESS_VIOLATION;
++        else if (machbox_denuvo_anti_debug_active())
++        {
++            *(DWORD_PTR *)info = 0;
++            ret = STATUS_SUCCESS;
++        }
+         else
+         {
+             HANDLE debug;
+@@ -4441,6 +4464,11 @@
+         if (size == len)
+         {
+             if (!info) ret = STATUS_ACCESS_VIOLATION;
++            else if (machbox_denuvo_anti_debug_active())
++            {
++                *(DWORD *)info = 1; /* NoDebugInherit: not being debugged */
++                ret = STATUS_SUCCESS;
++            }
+             else
+             {
+                 HANDLE debug;
+@@ -4473,6 +4501,13 @@
+          * not going to be written. */
+         if (ret_len) *(volatile ULONG *)ret_len |= 0;
+         if (size != len) return STATUS_INFO_LENGTH_MISMATCH;
++        if (machbox_denuvo_anti_debug_active())
++        {
++            if (!info) return STATUS_ACCESS_VIOLATION;
++            *(HANDLE *)info = 0;
++            ret = STATUS_PORT_NOT_SET;
++            break;
++        }
+         SERVER_START_REQ(get_process_debug_info)
+         {
+             req->handle = wine_server_obj_handle( handle );
+--- a/build/ntdll-unix/thread_ios.c
++++ b/build/ntdll-unix/thread_ios.c
+@@ -33,6 +33,8 @@
+ #include <stdarg.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++
++static __thread int g_mb_thread_hidden = 0;
+ #include <string.h>
+ #include <pthread.h>
+ #include <pthread/qos.h>
+@@ -3657,14 +3659,23 @@
+ 
+         if (length != sizeof(BOOLEAN)) return STATUS_INFO_LENGTH_MISMATCH;
+         if (!data) return STATUS_ACCESS_VIOLATION;
+-        SERVER_START_REQ( get_thread_info )
+         {
+-            req->handle = wine_server_obj_handle( handle );
+-            req->access = THREAD_QUERY_INFORMATION;
+-            if ((status = wine_server_call( req ))) return status;
+-            *(BOOLEAN*)data = !!(reply->flags & GET_THREAD_INFO_FLAG_DBG_HIDDEN);
++            SERVER_START_REQ( get_thread_info )
++            {
++                req->handle = wine_server_obj_handle( handle );
++                req->access = THREAD_QUERY_INFORMATION;
++                status = wine_server_call( req );
++                if (!status)
++                    *(BOOLEAN*)data = (reply->flags & GET_THREAD_INFO_FLAG_DBG_HIDDEN) || g_mb_thread_hidden;
++            }
++            SERVER_END_REQ;
++            if (status && handle == GetCurrentThread())
++            {
++                *(BOOLEAN*)data = g_mb_thread_hidden ? TRUE : FALSE;
++                status = STATUS_SUCCESS;
++            }
++            if (status) return status;
+         }
+-        SERVER_END_REQ;
+         if (ret_len) *ret_len = sizeof(BOOLEAN);
+         return STATUS_SUCCESS;
+ 
+@@ -3807,13 +3818,17 @@
+ 
+     case ThreadHideFromDebugger:
+         if (length) return STATUS_INFO_LENGTH_MISMATCH;
+-        SERVER_START_REQ( set_thread_info )
+         {
+-            req->handle = wine_server_obj_handle( handle );
+-            req->mask   = SET_THREAD_INFO_DBG_HIDDEN;
+-            status = wine_server_call( req );
++            if (handle == GetCurrentThread()) g_mb_thread_hidden = 1;
++            SERVER_START_REQ( set_thread_info )
++            {
++                req->handle = wine_server_obj_handle( handle );
++                req->mask   = SET_THREAD_INFO_DBG_HIDDEN;
++                status = wine_server_call( req );
++            }
++            SERVER_END_REQ;
++            if (status && handle == GetCurrentThread()) status = STATUS_SUCCESS;
+         }
+-        SERVER_END_REQ;
+         return status;
+ 
+     case ThreadQuerySetWin32StartAddress:

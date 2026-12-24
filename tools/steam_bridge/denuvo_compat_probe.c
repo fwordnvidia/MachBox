@@ -74,8 +74,23 @@ int main(void) {
     HANDLE dbg_obj = (HANDLE)0xDEAD;
     NTSTATUS st_obj = pNtQIP ? pNtQIP(GetCurrentProcess(), ProcessDebugObjectHandle, &dbg_obj, sizeof(dbg_obj), NULL) : -1;
     NTSTATUS st_hide = pNtSIT ? pNtSIT(GetCurrentThread(), ThreadHideFromDebugger, NULL, 0) : -1;
+    ULONG dummy_hide = 1;
+    NTSTATUS st_hide_bad_len = pNtSIT ? pNtSIT(GetCurrentThread(), ThreadHideFromDebugger, &dummy_hide, sizeof(dummy_hide)) : -1;
     BOOLEAN hidden_val = 0;
     NTSTATUS st_qhide = pNtQIT ? pNtQIT(GetCurrentThread(), ThreadHideFromDebugger, &hidden_val, sizeof(hidden_val), NULL) : -1;
+
+    /* 1b. Synthetic Denuvo token file for DenuvoTokenVault backup verification */
+    int probe_token_written = 0;
+    CreateDirectoryA("C:\\ProgramData\\MachBoxDenuvoProbe", NULL);
+    {
+        FILE *tf = fopen("C:\\ProgramData\\MachBoxDenuvoProbe\\token.bin", "wb");
+        if (tf) {
+            const char tok[] = "MACHBOX_DENUVO_PROBE_TOKEN_V1";
+            fwrite(tok, 1, sizeof(tok) - 1, tf);
+            fclose(tf);
+            probe_token_written = 1;
+        }
+    }
 
     /* 2. SEH/VEH PAGE_GUARD & CONTEXT_DEBUG_REGISTERS */
     PVOID veh = AddVectoredExceptionHandler(1, veh_guard_handler);
@@ -163,8 +178,10 @@ int main(void) {
             "  \"dbg_flags\": %lu,\n"
             "  \"dbg_obj_status\": \"0x%08lX\",\n"
             "  \"thread_hide_set_status\": \"0x%08lX\",\n"
+            "  \"thread_hide_bad_len_status\": \"0x%08lX\",\n"
             "  \"thread_hide_query_val\": %d,\n"
             "  \"thread_hide_query_status\": \"0x%08lX\",\n"
+            "  \"probe_token_written\": %d,\n"
             "  \"page_guard_ok\": %d,\n"
             "  \"dr_get1\": %d,\n"
             "  \"dr_set\": %d,\n"
@@ -189,7 +206,9 @@ int main(void) {
             (unsigned long)dbg_flags,
             (unsigned long)st_obj,
             (unsigned long)st_hide,
+            (unsigned long)st_hide_bad_len,
             (int)hidden_val, (unsigned long)st_qhide,
+            probe_token_written,
             guard_ok,
             dr_get1 ? 1 : 0, dr_set ? 1 : 0, dr_get2 ? 1 : 0,
             (unsigned long long)ctx2.Dr0,

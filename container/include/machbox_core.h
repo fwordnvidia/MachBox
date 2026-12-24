@@ -303,6 +303,24 @@ char *machbox_denuvo_vault_backup_json(const char *prefix_root, const char *vaul
  */
 char *machbox_denuvo_vault_restore_json(const char *vault_token_dir, const char *prefix_root);
 
+/**
+ * Checks cached status of official Valve Windows Steam client components (~73 MB).
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_steam_client_components_status_json(const char *cache_root);
+
+/**
+ * Downloads/verifies Valve's 3 pinned client archives (~73 MB) and optionally installs into `prefix_root`.
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_steam_client_components_install_json(const char *cache_root, const char *prefix_root);
+
+/**
+ * Controls the host `SteamConnectionGate` (closes CM session when `held_for_dock == true`).
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_steam_connection_gate_set_json(bool held_for_dock);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus

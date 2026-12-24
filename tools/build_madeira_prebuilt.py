@@ -23,6 +23,55 @@ def run(cmd, env=None):
     return r.stdout
 
 
+def ensure_denuvo_antidebug_patch(work: str) -> None:
+    """Idempotently ensure patches/madeira_denuvo_ntdll_antidebug.patch is applied in `work`."""
+    patch_path = os.path.join(ROOT, "patches", "madeira_denuvo_ntdll_antidebug.patch")
+    if not os.path.isfile(patch_path):
+        sys.exit(f"ERROR: missing Denuvo anti-debug patch: {patch_path}")
+    rev_check = subprocess.run(
+        ["patch", "--dry-run", "--batch", "-R", "-p1", "-d", work, "-i", patch_path],
+        capture_output=True,
+        text=True,
+    )
+    if rev_check.returncode == 0:
+        print("denuvo anti-debug patch already applied.")
+    else:
+        fwd_check = subprocess.run(
+            ["patch", "--dry-run", "--batch", "-p1", "-d", work, "-i", patch_path],
+            capture_output=True,
+            text=True,
+        )
+        if fwd_check.returncode != 0:
+            sys.exit(
+                f"ERROR: {patch_path} neither cleanly applied nor applicable to {work}.\n"
+                f"--- rev stderr ---\n{rev_check.stderr}\n--- fwd stderr ---\n{fwd_check.stderr}"
+            )
+        apply_res = subprocess.run(
+            ["patch", "--batch", "-p1", "-d", work, "-i", patch_path],
+            capture_output=True,
+            text=True,
+        )
+        if apply_res.returncode != 0:
+            sys.exit(f"ERROR applying {patch_path}:\n{apply_res.stdout}\n{apply_res.stderr}")
+        print(f"applied {os.path.relpath(patch_path, ROOT)} to {work}")
+
+    ntdll_lib = os.path.join(work, "app", "Madeira", "libntdll_unix.a")
+    ntdll_srcs = [
+        os.path.join(work, "build", "ntdll-unix", "process_ios.c"),
+        os.path.join(work, "build", "ntdll-unix", "thread_ios.c"),
+    ]
+    if os.path.isfile(ntdll_lib) and any(
+        os.path.isfile(s) and os.path.getmtime(s) > os.path.getmtime(ntdll_lib)
+        for s in ntdll_srcs
+    ):
+        build_sh = os.path.join(work, "build", "ntdll-unix", "build.sh")
+        if os.path.isfile(build_sh):
+            print("rebuilding libntdll_unix.a (sources newer than archive)...")
+            run(["bash", build_sh])
+        else:
+            sys.exit(f"ERROR: libntdll_unix.a stale and {build_sh} missing")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Build prebuilt libMadeiraEngine.dylib from build/madeira-work")
     ap.add_argument(
@@ -41,8 +90,9 @@ def main():
 
     work = os.path.abspath(a.work_dir)
     out_dir = os.path.abspath(a.out_dir)
-    obj_dir = os.path.join(work, "obj_madeira_engine")
     os.makedirs(out_dir, exist_ok=True)
+    ensure_denuvo_antidebug_patch(work)
+    obj_dir = os.path.join(work, "obj_madeira_engine")
     os.makedirs(obj_dir, exist_ok=True)
 
     app_madeira = os.path.join(work, "app", "Madeira")

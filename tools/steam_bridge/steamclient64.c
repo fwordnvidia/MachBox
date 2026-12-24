@@ -252,6 +252,7 @@ typedef struct {
 static unsigned char g_enc_ticket[8192];
 static uint32_t g_enc_ticket_len = 0;
 static volatile LONG g_enc_ticket_cb_pending = 0;
+static volatile LONG g_enc_ticket_req_seq = 0;
 static int32_t g_enc_ticket_eresult = 2; /* k_EResultFail */
 static MBEncryptedAppTicketResponse g_enc_ticket_cb_payload;
 static uint64_t g_enc_ticket_call_id = 0x4D420001ULL;
@@ -274,43 +275,63 @@ MB_EXPORT uint64_t mb_user_RequestEncryptedAppTicket(void *self, const void *use
     char env_path[1024];
     char fallback_path[1024];
     char req_path[1024];
+    char tmp_path[1024];
     DWORD n;
     int loaded = 0;
+    int posted_req = 0;
+    LONG req_seq = InterlockedIncrement(&g_enc_ticket_req_seq);
     (void)self;
     steam_init_once();
 
-    if (userdata && cb_userdata > 0 && cb_userdata <= 1024) {
-        const char *slash = strrchr(g_game_dir, '\\');
-        if (!slash) slash = strrchr(g_game_dir, '/');
-        if (g_game_dir[0]) {
-            snprintf(req_path, sizeof(req_path), "%s\\.machbox_enc_ticket_req.bin", g_game_dir);
-            FILE *rf = fopen(req_path, "wb");
-            if (rf) {
-                uint32_t hdr[2] = { g_appid, (uint32_t)cb_userdata };
-                fwrite(hdr, sizeof(uint32_t), 2, rf);
-                fwrite(userdata, 1, (size_t)cb_userdata, rf);
-                fclose(rf);
-            }
-        }
-        (void)slash;
-    }
-
     env_path[0] = '\0';
     n = GetEnvironmentVariableA("MACHBOX_ENC_TICKET_PATH", env_path, sizeof(env_path));
-    if (n > 0 && n < sizeof(env_path)) {
+    g_enc_ticket_len = 0;
+
+    if (userdata && cb_userdata > 0 && cb_userdata <= 1024) {
+        if (n > 0 && n < sizeof(env_path)) {
+            DeleteFileA(env_path);
+        }
+        if (g_game_dir[0]) {
+            snprintf(req_path, sizeof(req_path), "%s\\.machbox_enc_ticket_req.bin", g_game_dir);
+            snprintf(tmp_path, sizeof(tmp_path), "%s\\.machbox_enc_ticket_req.bin.tmp", g_game_dir);
+            FILE *rf = fopen(tmp_path, "wb");
+            if (rf) {
+                uint32_t hdr[3] = { g_appid, (uint32_t)cb_userdata, (uint32_t)req_seq };
+                fwrite(hdr, sizeof(uint32_t), 3, rf);
+                fwrite(userdata, 1, (size_t)cb_userdata, rf);
+                fflush(rf);
+                fclose(rf);
+                if (MoveFileExA(tmp_path, req_path, MOVEFILE_REPLACE_EXISTING)) {
+                    posted_req = 1;
+                } else {
+                    DeleteFileA(tmp_path);
+                }
+            }
+        }
+    }
+
+    if (!posted_req && n > 0 && n < sizeof(env_path)) {
         loaded = mb_load_encrypted_ticket_file(env_path);
     }
-    if (!loaded && g_game_dir[0]) {
+    fallback_path[0] = '\0';
+    if (g_game_dir[0]) {
         snprintf(fallback_path, sizeof(fallback_path), "%s\\.machbox_enc_ticket_%u_%llu.bin",
                  g_game_dir, (unsigned)g_appid, (unsigned long long)g_steamid);
-        loaded = mb_load_encrypted_ticket_file(fallback_path);
     }
-    if (!loaded && n > 0 && n < sizeof(env_path)) {
+    if (!loaded && (posted_req || (n > 0 && n < sizeof(env_path)))) {
         int wait_i;
-        for (wait_i = 0; wait_i < 25 && !loaded; wait_i++) {
-            Sleep(100);
-            loaded = mb_load_encrypted_ticket_file(env_path);
+        for (wait_i = 0; wait_i < 50 && !loaded; wait_i++) {
+            Sleep(50);
+            if (n > 0 && n < sizeof(env_path)) {
+                loaded = mb_load_encrypted_ticket_file(env_path);
+            }
+            if (!loaded && fallback_path[0]) {
+                loaded = mb_load_encrypted_ticket_file(fallback_path);
+            }
         }
+    }
+    if (!loaded && fallback_path[0]) {
+        loaded = mb_load_encrypted_ticket_file(fallback_path);
     }
 
     g_enc_ticket_eresult = loaded ? 1 /* k_EResultOK */ : 2 /* k_EResultFail */;

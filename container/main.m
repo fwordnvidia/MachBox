@@ -4195,6 +4195,38 @@ static dispatch_queue_t mc_library_scan_queue(void) {
                 [weakSelf presentGameMenuForEntry:g];
             }
         }]];
+        [items addObject:[MCActionMenuItem itemWithTitle:MCLoc(@"下载/校验官方 Steam 客户端组件 (~73 MB)", @"Download/Verify Official Steam Client Components (~73 MB)")
+                                                subtitle:MCLoc(@"从 Valve 官方 CDN 拉取并 SHA-256 校验，按需部署至本游戏 Wine 前缀", @"Fetch from Valve CDN with SHA-256 verify & install into prefix")
+                                              symbolName:@"arrow.down.circle.fill"
+                                             destructive:NO
+                                                 handler:^{
+            NSString *rtPrefix = [[MCSteamCloudManager shared] winePrefixDirForGameDir:g.dirPath manifest:g.manifest];
+            NSString *cacheRoot = [MCAppSupportDir() stringByAppendingPathComponent:@"steam_client_components"];
+            [weakSelf showAlert:MCLoc(@"正在下载/校验组件", @"Downloading/Verifying Components")
+                        message:MCLoc(@"正在从 Valve 官方 CDN 拉取约 73 MB 组件并执行 SHA-256 校验，请稍候…",
+                                      @"Fetching ~73 MB from Valve CDN and verifying SHA-256…")];
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                char *raw = machbox_steam_client_components_install_json(
+                    cacheRoot.fileSystemRepresentation,
+                    rtPrefix.fileSystemRepresentation);
+                NSDictionary *res = nil;
+                if (raw) {
+                    NSData *d = [NSData dataWithBytes:raw length:strlen(raw)];
+                    machbox_free_string(raw);
+                    id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+                    if ([obj isKindOfClass:NSDictionary.class]) res = (NSDictionary *)obj;
+                }
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    BOOL ok = [res[@"ok"] boolValue] && [res[@"verified"] boolValue];
+                    NSString *sha = [res[@"steamclient64_sha256"] description] ?: @"";
+                    NSString *err = [res[@"error"] description] ?: @"";
+                    NSString *msg = ok
+                        ? [NSString stringWithFormat:MCLoc(@"官方组件校验通过并已写入前缀。\nsteamclient64.dll SHA-256: %@", @"Verified and installed into prefix.\nsteamclient64.dll SHA-256: %@"), sha]
+                        : [NSString stringWithFormat:MCLoc(@"组件拉取/校验失败：%@", @"Component install failed: %@"), err.length ? err : @"unknown"];
+                    [weakSelf showAlert:ok ? MCLoc(@"组件就绪", @"Components Ready") : MCLoc(@"组件失败", @"Components Failed") message:msg];
+                });
+            });
+        }]];
     }
     NSString *engLower = [[g.manifest[@"engine"] description] lowercaseString] ?: @"";
     if ([engLower isEqualToString:@"fna"] || [engLower isEqualToString:@"monogame"]) {

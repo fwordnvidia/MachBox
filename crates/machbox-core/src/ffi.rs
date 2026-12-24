@@ -1662,3 +1662,68 @@ pub unsafe extern "C" fn machbox_denuvo_vault_restore_json(
     })
 }
 
+/// Checks status of cached official Valve Windows Steam client components (~73 MB).
+/// Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn machbox_steam_client_components_status_json(
+    cache_root: *const c_char,
+) -> *mut c_char {
+    ffi_guard_json(|| {
+        let c = read_required_str(cache_root, "cache_root").map_err(|(_, m)| m)?;
+        let st = steam::client_runtime::status_in_cache(Path::new(&c));
+        serde_json::to_value(st).map_err(|e| e.to_string())
+    })
+}
+
+/// Downloads/verifies Valve's 3 pinned client archives (~73 MB) and optionally installs them into `prefix_root`.
+/// Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn machbox_steam_client_components_install_json(
+    cache_root: *const c_char,
+    prefix_root: *const c_char,
+) -> *mut c_char {
+    ffi_guard_json(|| {
+        let c = read_required_str(cache_root, "cache_root").map_err(|(_, m)| m)?;
+        let rt = steam::shared_runtime().map_err(|e| e.to_string())?;
+        let mut st = rt
+            .block_on(steam::client_runtime::download_and_verify_components(Path::new(&c)))
+            .map_err(|e| e.to_string())?;
+        if !prefix_root.is_null() {
+            let p = CStr::from_ptr(prefix_root).to_string_lossy().trim().to_string();
+            if !p.is_empty() {
+                st = steam::client_runtime::install_components_into_prefix(Path::new(&c), Path::new(&p))
+                    .map_err(|e| e.to_string())?;
+            }
+        }
+        let mut val = serde_json::to_value(st).map_err(|e| e.to_string())?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("ok".to_string(), serde_json::Value::Bool(true));
+        }
+        Ok(val)
+    })
+}
+
+/// Controls the host `SteamConnectionGate` (prevents dual CM logon while `OnlineMadeiraDock` runs).
+/// Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn machbox_steam_connection_gate_set_json(
+    held_for_dock: bool,
+) -> *mut c_char {
+    ffi_guard_json(|| {
+        let gate = steam::cm::SteamConnectionGate::global();
+        let prev = gate.set_held_for_dock(held_for_dock);
+        if held_for_dock {
+            if let Ok(rt) = steam::shared_runtime() {
+                if let Ok(t) = HybridAuthTransport::shared() {
+                    rt.block_on(t.reset_cm_connection());
+                }
+            }
+        }
+        Ok(serde_json::json!({
+            "ok": true,
+            "held_for_dock": held_for_dock,
+            "previous": prev,
+        }))
+    })
+}
+

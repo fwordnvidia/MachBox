@@ -27,6 +27,8 @@ void MCSteamOnlineHostTerminateSync(void) {
         unlink(gTrackedIpcPath);
         gTrackedIpcPath[0] = '\0';
     }
+    char *gateRes = machbox_steam_connection_gate_set_json(false);
+    if (gateRes) machbox_free_string(gateRes);
 }
 
 @interface MCSteamOnlineHostManager ()
@@ -141,10 +143,23 @@ void MCSteamOnlineHostTerminateSync(void) {
     }
     BOOL foundOfficialClient = NO;
     if (prefixDir.length) {
-        NSString *officialDll = [prefixDir stringByAppendingPathComponent:@"drive_c/Program Files (x86)/Steam/steamclient64_official.dll"];
+        NSString *steamDir = [prefixDir stringByAppendingPathComponent:@"drive_c/Program Files (x86)/Steam"];
+        NSString *officialDll = [steamDir stringByAppendingPathComponent:@"steamclient64_official.dll"];
         if ([fm fileExistsAtPath:officialDll]) {
             NSDictionary *attrs = [fm attributesOfItemAtPath:officialDll error:nil];
             if ([attrs fileSize] > (2ULL * 1024ULL * 1024ULL)) {
+                foundOfficialClient = YES;
+            }
+        }
+        if (!foundOfficialClient) {
+            NSString *valExe = [steamDir stringByAppendingPathComponent:@"steam.exe"];
+            NSString *valClient = [steamDir stringByAppendingPathComponent:@"steamclient64.dll"];
+            NSString *valTier0 = [steamDir stringByAppendingPathComponent:@"tier0_s64.dll"];
+            NSString *valVstd = [steamDir stringByAppendingPathComponent:@"vstdlib_s64.dll"];
+            if ([fm fileExistsAtPath:valExe] &&
+                [fm fileExistsAtPath:valTier0] &&
+                [fm fileExistsAtPath:valVstd] &&
+                [[fm attributesOfItemAtPath:valClient error:nil] fileSize] > (10ULL * 1024ULL * 1024ULL)) {
                 foundOfficialClient = YES;
             }
         }
@@ -176,6 +191,8 @@ void MCSteamOnlineHostTerminateSync(void) {
         // Safety rail: NEVER disable the offline bridge when real Online Host payload is missing.
         unsetenv("MACHBOX_STEAM_BRIDGE_DISABLE");
         unsetenv("MADEIRA_DOCK_HEADLESS");
+        char *gateRes = machbox_steam_connection_gate_set_json(false);
+        if (gateRes) machbox_free_string(gateRes);
         fprintf(stderr, "[MCSteamOnlineHost] OnlineMadeiraDock payload missing; falling back to OfflineBridge safely\n");
         fflush(stderr);
         if (error) {
@@ -186,7 +203,10 @@ void MCSteamOnlineHostTerminateSync(void) {
         return NO;
     }
 
-    // Opt-in OnlineMadeiraDock (only when authentic payload exists): disable offline bridge, block steamwebhelper.exe & Overlay.
+    // Opt-in OnlineMadeiraDock (only when authentic payload exists): yield host CM socket,
+    // disable offline bridge, block steamwebhelper.exe & Overlay.
+    char *gateRes = machbox_steam_connection_gate_set_json(true);
+    if (gateRes) machbox_free_string(gateRes);
     setenv("MACHBOX_STEAM_BRIDGE_DISABLE", "1", 1);
     setenv("MADEIRA_DOCK_HEADLESS", "1", 1);
     if (appId.length) {

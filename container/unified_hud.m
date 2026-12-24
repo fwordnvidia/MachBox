@@ -7239,6 +7239,28 @@ void MCHardExitWithCleanFlush(BOOL clearBootTicket,
     if (atomic_exchange(&gMCHardExitInitiated, 1) != 0) {
         return;
     }
+    NSString *modeLower = modeStr.lowercaseString ?: @"";
+    if (gameId.length > 0 && ([modeLower containsString:@"x86"] || [modeLower containsString:@"madeira"])) {
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSString *appSup = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/MacContainer"];
+        NSString *prefixDir = [appSup stringByAppendingPathComponent:[NSString stringWithFormat:@"wineprefix_%@", gameId]];
+        if (![fm fileExistsAtPath:prefixDir]) {
+            NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: @"";
+            NSString *alt = [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"wine_prefixes/%@", gameId]];
+            if ([fm fileExistsAtPath:alt]) prefixDir = alt;
+        }
+        if ([fm fileExistsAtPath:prefixDir]) {
+            NSString *vaultTokenDir = [[MCSaveVaultRootPath() stringByAppendingPathComponent:gameId]
+                                       stringByAppendingPathComponent:@"denuvo_tokens"];
+            char *bk = machbox_denuvo_vault_backup_json(prefixDir.fileSystemRepresentation,
+                                                        vaultTokenDir.fileSystemRepresentation);
+            if (bk) {
+                fprintf(stderr, "[DenuvoTokenVault] hard-exit backup: %.200s\n", bk);
+                fflush(stderr);
+                machbox_free_string(bk);
+            }
+        }
+    }
     MCSteamOnlineHostTerminateSync();
 
     if (clearBootTicket) {
