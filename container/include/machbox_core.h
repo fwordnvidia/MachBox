@@ -125,6 +125,13 @@ char *machbox_steam_qr_poll_str_json(const char *client_id_str,
                                      const char *request_id_b64);
 
 /**
+ * Stateless HTTPS `PollAuthSessionStatus` for resilient foreground resume.
+ * Ownership: Heap-allocated C string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_steam_auth_poll_https_json(const char *client_id_str,
+                                         const char *request_id_b64);
+
+/**
  * Logs in with Steam credentials + optional Steam Guard code (`request_json` matches `CredentialsLoginRequest`).
  * Ownership: Heap-allocated C string — caller MUST free with `machbox_free_string`.
  */

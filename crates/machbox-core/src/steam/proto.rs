@@ -526,6 +526,7 @@ pub struct PollAuthStatusResponse {
     pub access_token: String,
     pub had_remote_interaction: bool,
     pub account_name: String,
+    pub new_guard_data: String,
 }
 
 impl PollAuthStatusResponse {
@@ -540,6 +541,7 @@ impl PollAuthStatusResponse {
                 4 => out.access_token = val.as_str().unwrap_or_default(),
                 5 => out.had_remote_interaction = val.as_u64().unwrap_or(0) != 0,
                 6 => out.account_name = val.as_str().unwrap_or_default(),
+                7 => out.new_guard_data = val.as_str().unwrap_or_default(),
                 _ => {}
             }
         }
@@ -554,6 +556,9 @@ impl PollAuthStatusResponse {
         w.write_string(4, &self.access_token);
         w.write_bool(5, self.had_remote_interaction);
         w.write_string(6, &self.account_name);
+        if !self.new_guard_data.is_empty() {
+            w.write_string(7, &self.new_guard_data);
+        }
         w.into_bytes()
     }
 }
@@ -696,6 +701,22 @@ pub fn encode_begin_auth_credentials_req(
     encrypted_password_b64: &str,
     encryption_timestamp: u64,
 ) -> Vec<u8> {
+    encode_begin_auth_credentials_req_with_guard(
+        device_name,
+        account_name,
+        encrypted_password_b64,
+        encryption_timestamp,
+        None,
+    )
+}
+
+pub fn encode_begin_auth_credentials_req_with_guard(
+    device_name: &str,
+    account_name: &str,
+    encrypted_password_b64: &str,
+    encryption_timestamp: u64,
+    guard_data: Option<&str>,
+) -> Vec<u8> {
     let mut details = ProtoWriter::new();
     details.write_string(1, device_name); // device_friendly_name
     details.write_uint32_always(2, 1); // platform_type: k_EAuthTokenPlatformType_SteamClient
@@ -712,6 +733,9 @@ pub fn encode_begin_auth_credentials_req(
     w.write_uint32_always(7, 1); // Persistent
     w.write_string(8, "Client");
     w.write_message(9, &details.into_bytes());
+    if let Some(gd) = guard_data.map(str::trim).filter(|s| !s.is_empty()) {
+        w.write_string(10, gd); // guard_data
+    }
     w.into_bytes()
 }
 

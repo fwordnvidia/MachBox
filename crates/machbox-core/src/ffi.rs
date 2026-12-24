@@ -439,6 +439,39 @@ pub unsafe extern "C" fn machbox_steam_qr_poll_str_json(
     })
 }
 
+/// Stateless HTTPS `PollAuthSessionStatus` (survives iOS background/foreground switches cleanly).
+/// Ownership: Heap-allocated C string — caller MUST free with `machbox_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn machbox_steam_auth_poll_https_json(
+    client_id_str: *const c_char,
+    request_id_b64: *const c_char,
+) -> *mut c_char {
+    ffi_guard_json(|| {
+        let cid_raw = read_required_str(client_id_str, "client_id_str").map_err(|(_, m)| m)?;
+        let client_id = cid_raw
+            .trim()
+            .parse::<u64>()
+            .map_err(|e| format!("invalid client_id_str: {e}"))?;
+        let req_id = read_required_str(request_id_b64, "request_id_b64").map_err(|(_, m)| m)?;
+        let rt = steam::shared_runtime().map_err(|e| e.to_string())?;
+        let http = auth::HttpAuthApiTransport::new().map_err(|e| e.to_string())?;
+        let res = rt
+            .block_on(auth::poll_qr_login(&http, client_id, &req_id))
+            .map_err(|e| e.to_string())?;
+        let mut val = serde_json::to_value(&res).map_err(|e| e.to_string())?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("ok".to_string(), serde_json::Value::Bool(true));
+            if let Some(nc) = res.new_client_id {
+                obj.insert("new_client_id_str".to_string(), serde_json::Value::String(nc.to_string()));
+            }
+            if let Some(sess_val) = obj.get_mut("session") {
+                attach_session_u64_strings(sess_val);
+            }
+        }
+        Ok(val)
+    })
+}
+
 /// Logs in with Steam credentials + optional Steam Guard code (`request_json` matches `CredentialsLoginRequest`).
 /// Ownership: Heap-allocated C string — caller MUST free with `machbox_free_string`.
 #[no_mangle]
