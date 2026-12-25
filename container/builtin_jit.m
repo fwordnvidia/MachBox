@@ -1206,6 +1206,19 @@ BOOL MCBuiltinJITHasLocalWireGuardConfig(void) {
     });
 }
 
+static BOOL mc_is_legacy_lockdown_plist(NSData *data) {
+    if (!data.length) return NO;
+    id parsed = [NSPropertyListSerialization propertyListWithData:data
+                                                          options:NSPropertyListImmutable
+                                                           format:NULL
+                                                            error:nil];
+    if (![parsed isKindOfClass:NSDictionary.class]) return NO;
+    NSDictionary *dict = (NSDictionary *)parsed;
+    BOOL hasLockdown = (dict[@"DeviceCertificate"] != nil || dict[@"HostCertificate"] != nil);
+    BOOL hasPublicKey = (dict[@"public_key"] != nil);
+    return hasLockdown && !hasPublicKey;
+}
+
 - (nullable NSData *)readValidatedPairingDataFromURL:(NSURL *)url error:(NSError * _Nullable * _Nullable)outError {
     if (!url) {
         if (outError) {
@@ -1241,6 +1254,15 @@ BOOL MCBuiltinJITHasLocalWireGuardConfig(void) {
         }
         return nil;
     }
+    if (mc_is_legacy_lockdown_plist(data)) {
+        if (outError) {
+            *outError = [NSError errorWithDomain:@"MCBuiltinJIT" code:5 userInfo:@{
+                NSLocalizedDescriptionKey: MCLoc(@"所选文件为旧版 Lockdown 配对文件（缺少 public_key），与 iOS 27 内置 StikJIT 不兼容。请改用「📱 iOS 27 本机配对」生成新版配对文件。",
+                                                 @"Legacy Lockdown pairing file (missing public_key) is incompatible with iOS 27 Built-in StikJIT. Use On-Device Pairing instead.")
+            }];
+        }
+        return nil;
+    }
     return data;
 }
 
@@ -1257,19 +1279,6 @@ BOOL MCBuiltinJITHasLocalWireGuardConfig(void) {
         return NO;
     }
     return YES;
-}
-
-static BOOL mc_is_legacy_lockdown_plist(NSData *data) {
-    if (!data.length) return NO;
-    id parsed = [NSPropertyListSerialization propertyListWithData:data
-                                                          options:NSPropertyListImmutable
-                                                           format:NULL
-                                                            error:nil];
-    if (![parsed isKindOfClass:NSDictionary.class]) return NO;
-    NSDictionary *dict = (NSDictionary *)parsed;
-    BOOL hasLockdown = (dict[@"DeviceCertificate"] != nil || dict[@"HostCertificate"] != nil);
-    BOOL hasPublicKey = (dict[@"public_key"] != nil);
-    return hasLockdown && !hasPublicKey;
 }
 
 BOOL MCBuiltinJITImportStagedPairingIfPresent(void) {

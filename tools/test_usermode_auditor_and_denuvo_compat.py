@@ -199,6 +199,16 @@ class UserModeAuditorAndDenuvoCompatTests(unittest.TestCase):
         self.assertIn('self.pendingPlan[@"companion_depots"]', store_ui)
         self.assertIn('"sync_companion_depots"', aud)
 
+    def test_jit_panel_hides_vpn_setup_when_connected_and_rejects_legacy_lockdown(self) -> None:
+        pg = (ROOT / "container" / "preflight_guard.m").read_text(encoding="utf-8")
+        bj = (ROOT / "container" / "builtin_jit.m").read_text(encoding="utf-8")
+        self.assertIn("self.localWgBtn.hidden = (vpnReady || self.jitReady);", pg)
+        self.assertIn("无需重新配置", pg)
+        self.assertIn("presentWireGuardSetupMenu", pg)
+        self.assertIn("if (ss.loopbackStatus == MCLoopbackStatusConnected && !ss.jitReady && !ss.builtinBusy)", pg)
+        self.assertIn("if (mc_is_legacy_lockdown_plist(data))", bj)
+        self.assertIn("旧版 Lockdown 配对文件", bj)
+
 
 if __name__ == "__main__":
     unittest.main()
