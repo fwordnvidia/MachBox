@@ -43,6 +43,18 @@ class TestV080BBPerfContracts(unittest.TestCase):
         self.assertIn('"BB_JIT": "0"', src)
         self.assertIn('"BB_CPU_JIT": "0"', src)
 
+    def test_no_autobalance_and_orthogonal_launcher_badge(self) -> None:
+        container_dir = ROOT / "container"
+        for p in container_dir.rglob("*"):
+            if p.suffix not in (".m", ".mm", ".h", ".c"):
+                continue
+            txt = p.read_text(encoding="utf-8", errors="ignore")
+            self.assertNotIn("自动配平", txt, f"{p.name} must not contain 自动配平")
+            self.assertNotIn("autoPaired30", txt, f"{p.name} must not auto-pair FI/FPS")
+            self.assertNotIn("turnedOffFi", txt, f"{p.name} must not turn off FI on FPS change")
+        main_m = (container_dir / "main.m").read_text(encoding="utf-8")
+        self.assertIn('prof.metalfx_fi ? @" · 2×FI" : @""', main_m)
+
     def test_audio_session_activates_before_channel_clamping(self) -> None:
         main_m = (ROOT / "container" / "main.m").read_text(encoding="utf-8")
         start = main_m.index("static uint32_t MCConfigureBBAudioSession")

@@ -3631,7 +3631,7 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
     self.bbFiSwitch = [UISwitch new];
     [self.bbFiSwitch addTarget:self action:@selector(bbControlChanged:) forControlEvents:UIControlEventValueChanged];
     self.bbFiSwitch.accessibilityIdentifier = @"bb_settings_metalfx_fi";
-    [g1 addArrangedSubview:[self bbSwitchRow:MCLoc(@"MetalFX 60 帧生成 (30→60)", @"MetalFX 60 FPS Frame Generation (30→60)") toggle:self.bbFiSwitch]];
+    [g1 addArrangedSubview:[self bbSwitchRow:MCLoc(@"MetalFX 2× 插帧 (帧生成)", @"MetalFX 2× Frame Interpolation") toggle:self.bbFiSwitch]];
 
     UILabel *fpsTitle = [UILabel new];
     fpsTitle.text = MCLoc(@"帧率上限", @"Frame Rate Limit");

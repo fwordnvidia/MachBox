@@ -299,7 +299,7 @@ class BloodborneUIWorkstream2Tests(unittest.TestCase):
             self.assertIn(group, page)
         for control in (
             "⚡ 自动混合 JIT", "强制混合 JIT", "纯静态",
-            "MetalFX 60 帧生成", "帧率上限", "SDR（推荐）", "Auto-HDR uses 64-bit",
+            "MetalFX 2× 插帧 (帧生成)", "帧率上限", "SDR（推荐）", "Auto-HDR uses 64-bit",
             "360p", "540p", "720p", "1080p", "视网膜",
             "跳过开场动画", "动态模糊", "色差", "景深", "SSAO", "屏幕空间反射", "Bloom",
             "游戏内抗锯齿", "胶片颗粒", "Model LOD（4 档）",

@@ -126,10 +126,14 @@ class TestVpadFix1(unittest.TestCase):
         self.assertIn('vis.userInteractionEnabled = NO;', dpad_impl)
         self.assertRegex(self.src, r'isKindOfClass:MCX86DPadView\.class[\s\S]{0,200}dp\.visualOpacity = eff;')
 
-    def test_fi_30_60_pairing_wired(self):
-        self.assertIn('if (next.metalfx_fi && next.fps_limit >= 50)', self.src)
+    def test_fi_and_fps_controls_strictly_orthogonal(self):
+        self.assertNotIn("自动配平", self.src)
+        self.assertNotIn("autoPaired30", self.src)
+        self.assertNotIn("turnedOffFi", self.src)
+        self.assertNotIn("高帧率档已自动关闭", self.src)
+        self.assertNotIn("if (next.metalfx_fi && next.fps_limit >= 50)", self.src)
         main_src = (ROOT / "container" / "main.m").read_text(encoding="utf-8")
-        self.assertIn('if (gBBActiveProfile.metalfx_fi && gBBActiveProfile.fps_limit >= 50)', main_src)
+        self.assertNotIn("if (gBBActiveProfile.metalfx_fi && gBBActiveProfile.fps_limit >= 50)", main_src)
 
 
 if __name__ == "__main__":

@@ -2500,9 +2500,12 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     }
 
     self.engPacingTitle.text = MCLoc(@"超分 / 60帧", @"Scale / FI");
-    self.engPacingValue.text = [NSString stringWithFormat:@"%@ · %@",
+    NSString *fpsBaseLabel = (prof.fps_limit >= 1000) ? MCLoc(@"不限帧", @"Unlim")
+        : [NSString stringWithFormat:@"%d FPS", prof.fps_limit ?: 30];
+    self.engPacingValue.text = [NSString stringWithFormat:@"%@ · %@%@",
         BBMachBoxPresetDisplayTitle(prof.preset, highMem),
-        (prof.metalfx_fi ? @"MetalFX 60" : (prof.fps_limit >= 1000 ? MCLoc(@"不限帧", @"Unlim") : [NSString stringWithFormat:@"%d FPS", prof.fps_limit ?: 30]))];
+        fpsBaseLabel,
+        prof.metalfx_fi ? @" · 2×FI" : @""];
     self.engPacingValue.textColor = prof.metalfx_fi
         ? [UIColor colorWithRed:0.46 green:0.94 blue:0.88 alpha:1.0]
         : [UIColor colorWithWhite:0.92 alpha:1.0];
@@ -8118,10 +8121,6 @@ static void MCBBPopulateLaunchConfig(const char *home) {
     gBBLaunchConfig.render_height = gBBActiveProfile.render_height;
     gBBLaunchConfig.output_width = gBBActiveProfile.output_width;
     gBBLaunchConfig.output_height = gBBActiveProfile.output_height;
-    if (gBBActiveProfile.metalfx_fi && gBBActiveProfile.fps_limit >= 50) {
-        /* v0.7.0-fix1: pair 2x MetalFX FI with a 30 FPS native base (30 -> 60). */
-        gBBActiveProfile.fps_limit = 30;
-    }
     gBBLaunchConfig.fps_limit = (uint32_t)(gBBActiveProfile.fps_limit > 0 ? gBBActiveProfile.fps_limit : 30);
     MCStripBBPortFpsLimit(gBBDataDirBuf);
     setenv("BB_METALFX_FI", gBBActiveProfile.metalfx_fi ? "1" : "0", 0);

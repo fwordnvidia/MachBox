@@ -3611,7 +3611,8 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     float presentFps = (rc5 == 0) ? t5.present_fps : tel.fps;
     if (presentFps <= 0.5f) presentFps = simFps;
     BOOL fiOn = (rc5 == 0) && (t5.fi_active != 0);
-    BOOL fiEffective = fiOn && simFps > 1.0f && presentFps > simFps * 1.25f;
+    BOOL fiEncodedActive = (rc5 == 0) && (t5.fi_encoded_frames > 0);
+    BOOL fiEffective = fiOn && fiEncodedActive && simFps > 1.0f && presentFps > simFps * 1.25f;
     self.bbLastSimFPS = simFps;
     self.bbLastPresentFPS = presentFps;
     self.bbLastFPS = presentFps;
@@ -3863,24 +3864,12 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     next.metalfx_fi = sw.isOn ? 1 : 0;
     BBMachBoxProfile active = self.bbActiveProfile;
     active.metalfx_fi = next.metalfx_fi;
-    BOOL autoPaired30 = NO;
-    if (next.metalfx_fi && next.fps_limit >= 50) {
-        /* s2arm-style pairing: pair MetalFX 2x FI with native 30 FPS -> steady 60 FPS output. */
-        next.fps_limit = 30;
-        active.fps_limit = 30;
-        autoPaired30 = YES;
-    }
     self.bbEditedProfile = next;
     self.bbActiveProfile = active;
     [self saveBBProfile];
     if (self.bbContext.setMetalFxFiFn) self.bbContext.setMetalFxFiFn(next.metalfx_fi);
     [self pushBBLiveEffects];
     [self reloadBloodborneControls];
-    if (autoPaired30) {
-        [self showToast:MCLoc(@"MetalFX 2× 已自动配平原生 30 → 插帧 60 FPS",
-                              @"MetalFX 2× paired with native 30 → 60 FPS output")
-               duration:2.0];
-    }
 }
 
 - (void)onBBPresetChanged:(UISegmentedControl *)seg {
@@ -4014,22 +4003,11 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     next.fps_limit = lim;
     BBMachBoxProfile active = self.bbActiveProfile;
     active.fps_limit = lim;
-    BOOL turnedOffFi = NO;
-    if (lim >= 50 && next.metalfx_fi != 0) {
-        next.metalfx_fi = 0;
-        active.metalfx_fi = 0;
-        turnedOffFi = YES;
-        if (self.bbContext.setMetalFxFiFn) self.bbContext.setMetalFxFiFn(0);
-    }
     self.bbEditedProfile = next;
     self.bbActiveProfile = active;
+    [self saveBBProfile];
     [self pushBBLiveEffects];
-    if (turnedOffFi) {
-        [self reloadBloodborneControls];
-        [self showToast:MCLoc(@"高帧率档已自动关闭 MetalFX 2× 插帧",
-                              @"High-FPS cap disabled MetalFX 2× interpolation")
-               duration:1.8];
-    }
+    [self reloadBloodborneControls];
 }
 
 - (void)onBBHdrChanged:(UISegmentedControl *)seg {
@@ -7029,8 +7007,12 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
         double rotSecs = (rotSecsEnv && rotSecsEnv[0]) ? atof(rotSecsEnv) : 60.0;
         const char *rotRxEnv = getenv("MC_AUTO_ROTATE_RX");
         int rxRaw = (rotRxEnv && rotRxEnv[0]) ? atoi(rotRxEnv) : 12000;
+        const char *rotLyEnv = getenv("MC_AUTO_ROTATE_LY");
+        int lyRaw = (rotLyEnv && rotLyEnv[0]) ? atoi(rotLyEnv) : 0;
         if (rxRaw < -32767) rxRaw = -32767;
         if (rxRaw > 32767) rxRaw = 32767;
+        if (lyRaw < -32767) lyRaw = -32767;
+        if (lyRaw > 32767) lyRaw = 32767;
         if (rotStart >= 0.0 && rotStart < 3600.0 && rotSecs > 0.0 && rotSecs <= 600.0) {
             __weak typeof(vc) weakRotVC = vc;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(rotStart * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -7039,9 +7021,10 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
                 MachBoxGamepadState st;
                 memset(&st, 0, sizeof(st));
                 st.rx = (int16_t)rxRaw;
+                st.ly = (int16_t)lyRaw;
                 st.connected = 1;
                 [[MCGamepadBus shared] setVirtualPadState:st connected:YES];
-                fprintf(stderr, "[MC_AUTO_ROTATE] start rx=%d at=%.2fs dur=%.2fs\n", rxRaw, rotStart, rotSecs);
+                fprintf(stderr, "[MC_AUTO_ROTATE] start rx=%d ly=%d at=%.2fs dur=%.2fs\n", rxRaw, lyRaw, rotStart, rotSecs);
                 fflush(stderr);
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(rotSecs * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                     MachBoxGamepadState neutral;
@@ -7051,6 +7034,20 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
                     fprintf(stderr, "[MC_AUTO_ROTATE] stop at=%.2fs\n", rotStart + rotSecs);
                     fflush(stderr);
                 });
+            });
+        }
+    }
+    const char *hudExpandEnv = getenv("MC_BB_HUD_EXPAND_AT");
+    if (hudExpandEnv && hudExpandEnv[0]) {
+        double expDelay = atof(hudExpandEnv);
+        if (expDelay >= 0.0 && expDelay < 3600.0) {
+            __weak typeof(vc) weakExpVC = vc;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(expDelay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                MCUnifiedHUDViewController *strongVC = weakExpVC;
+                if (!strongVC) return;
+                strongVC.expanded = YES;
+                fprintf(stderr, "[MC_BB_HUD_EXPAND] at=%.2fs\n", expDelay);
+                fflush(stderr);
             });
         }
     }

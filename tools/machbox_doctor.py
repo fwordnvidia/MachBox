@@ -1062,6 +1062,54 @@ def check_20261224_regression_gates(repo_root: str) -> List[CheckResult]:
     return results
 
 
+def check_no_autobalance_and_safe_overlap(repo_root: str) -> List[CheckResult]:
+    issues: List[str] = []
+    container_dir = os.path.join(repo_root, "container")
+    banned_tokens = (
+        "自动配平",
+        "autoPaired30",
+        "turnedOffFi",
+        "高帧率档已自动关闭",
+    )
+    banned_re = re.compile(r"metalfx_fi\s*&&[^\n]*fps_limit\s*>=\s*50")
+    for root_dir, _, files in os.walk(container_dir):
+        for fn in files:
+            if not fn.endswith((".m", ".mm", ".h", ".c")):
+                continue
+            path = os.path.join(root_dir, fn)
+            rel = os.path.relpath(path, repo_root)
+            txt = read_text(path)
+            for tok in banned_tokens:
+                if tok in txt:
+                    issues.append(f"{rel}: contains banned '{tok}'")
+            if banned_re.search(txt):
+                issues.append(f"{rel}: contains banned metalfx_fi/fps_limit forced pairing")
+
+    rt_bridge = "/Volumes/2tb（游戏）/kurosaki/Developer/_research/bloodborne-native/bloodborne-runtime/ios/machbox_bridge/bb_machbox_bridge.m"
+    if os.path.isfile(rt_bridge):
+        btxt = read_text(rt_bridge)
+        if 'setenv("BB_FRAME_OVERLAP", "0", 0);' not in btxt:
+            issues.append("bb_machbox_bridge.m: BB_FRAME_OVERLAP default must be '0'")
+        if 'setenv("BB_FRAMES_AHEAD", "1", 0);' not in btxt:
+            issues.append("bb_machbox_bridge.m: BB_FRAMES_AHEAD default must be '1'")
+        if 'setenv("BB_SUBMIT_AHEAD", "2", 0);' not in btxt:
+            issues.append("bb_machbox_bridge.m: BB_SUBMIT_AHEAD default must be '2'")
+
+    if not issues:
+        return [CheckResult(
+            id="v080_orthogonal_and_safe_overlap",
+            title="v0.8.0 orthogonal FI/FPS controls (no auto-balance) & honest BB fences",
+            status="OK",
+            detail="0 '自动配平' / forced FI-FPS coupling in container/; BB_FRAME_OVERLAP=0, BB_FRAMES_AHEAD=1, BB_SUBMIT_AHEAD=2 verified",
+        )]
+    return [CheckResult(
+        id="v080_orthogonal_and_safe_overlap",
+        title="v0.8.0 orthogonal FI/FPS controls (no auto-balance) & honest BB fences",
+        status="FAIL",
+        detail="; ".join(issues),
+    )]
+
+
 def run_offline_audit(repo_root: str, app_path: Optional[str]) -> Dict[str, object]:
     checks: List[CheckResult] = []
     checks.extend(check_launch_paths_and_keyboard(repo_root))
@@ -1070,6 +1118,7 @@ def run_offline_audit(repo_root: str, app_path: Optional[str]) -> Dict[str, obje
     checks.append(check_container_source_wiring(repo_root))
     checks.extend(check_v070_arch_invariants(repo_root))
     checks.extend(check_20261224_regression_gates(repo_root))
+    checks.extend(check_no_autobalance_and_safe_overlap(repo_root))
     checks.extend(check_app_bundle_hygiene(repo_root, app_path))
     checks.extend(check_desktop_ipc_and_isolation(repo_root))
 
