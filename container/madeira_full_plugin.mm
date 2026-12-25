@@ -1271,12 +1271,30 @@ static bool ensure_jit_pool(bool low_mem, const char *exe_path, char *err_buf, s
     g_pool_size = chosenSize;
     g_jit_pool_ready = true;
 
-    NSLog(@"[Madeira] TXM JIT pool ready: RX=%p RW=%p size=%zu MB",
-          g_pool_rx, g_pool_rw, g_pool_size >> 20);
+    const char *pdEnv = getenv("MADEIRA_JIT_PREALLOC_DETACH");
+    const int preallocDetach = (pdEnv && pdEnv[0]) ? (atoi(pdEnv) != 0 ? 1 : 0) : (low_mem ? 0 : 1);
+    const char *daEnv = getenv("MADEIRA_JIT_DETACH_AFTER_SECS");
+    const int detachAfterSec = (daEnv && daEnv[0]) ? MAX(0, (int)strtol(daEnv, NULL, 10)) : 0;
 
-    // Detach early while VM map is small (avoid StikDebug CPU-budget stall).
-    jit26_detach();
-    setenv("MADEIRA_DETACHED", "1", 1);
+    NSLog(@"[Madeira] TXM JIT pool ready: RX=%p RW=%p size=%zu MB prealloc_detach=%d detach_after=%ds",
+          g_pool_rx, g_pool_rw, g_pool_size >> 20, preallocDetach, detachAfterSec);
+
+    if (preallocDetach && detachAfterSec == 0) {
+        // Detach immediately after full pool preallocation so runtime SIGSEGV/PAGE_GUARD never bounce via debugserver.
+        jit26_detach();
+        setenv("MADEIRA_DETACHED", "1", 1);
+    } else if (preallocDetach && detachAfterSec > 0) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)detachAfterSec * NSEC_PER_SEC),
+                       dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            NSLog(@"[Madeira] delayed detach after %ds firing jit26_detach()", detachAfterSec);
+            jit26_detach();
+            setenv("MADEIRA_DETACHED", "1", 1);
+        });
+    } else {
+        // Legacy path: detach early while VM map is small.
+        jit26_detach();
+        setenv("MADEIRA_DETACHED", "1", 1);
+    }
 
     return true;
 }
@@ -2252,6 +2270,109 @@ int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
         if (is_pe64_executable(exePath.fileSystemRepresentation)) {
             setenv("MADEIRA_EC_HOOK_TRACE", "0", 0);
             setenv("MADEIRA_X64_IMAGE_NOCOPY", "1", 0);
+        }
+
+        // Resolve universal x86_64 compatibility & performance profile (Tier 1 heuristics + Tier 2 AppID + user tier).
+        {
+            typedef char *(*mb_resolve_prof_fn_t)(const char *, const char *);
+            typedef void (*mb_free_prof_fn_t)(char *);
+            mb_resolve_prof_fn_t resolveProf = (mb_resolve_prof_fn_t)dlsym(RTLD_DEFAULT, "machbox_x86_resolve_compat_profile_json");
+            mb_free_prof_fn_t freeProf = (mb_free_prof_fn_t)dlsym(RTLD_DEFAULT, "machbox_free_string");
+            if (!resolveProf || !freeProf) {
+                fprintf(stderr, "[X86Profile][FATAL] dlsym failed for machbox_x86_resolve_compat_profile_json!\n");
+                fflush(stderr);
+            } else {
+                NSString *mpProf = [workDir stringByAppendingPathComponent:@"game_manifest.json"];
+                NSData *mdProf = [NSData dataWithContentsOfFile:mpProf];
+                NSDictionary *manifestDict = nil;
+                if (mdProf.length) {
+                    id obj = [NSJSONSerialization JSONObjectWithData:mdProf options:0 error:nil];
+                    if ([obj isKindOfClass:NSDictionary.class]) manifestDict = (NSDictionary *)obj;
+                }
+                NSString *appIdStr = [manifestDict[@"steam_app_id"] description] ?: @"";
+                if (!appIdStr.length && is_all_digits(cfg->game_id)) appIdStr = @(cfg->game_id);
+                NSString *drmStr = [manifestDict[@"drm_profile"] description] ?: @"";
+                NSString *gfxStr = [manifestDict[@"gfx_api"] description] ?: @"d3d11";
+                NSString *engStr = @"";
+                NSString *exeDirP = [exePath stringByDeletingLastPathComponent];
+                if ([fm fileExistsAtPath:[exeDirP stringByAppendingPathComponent:@"UnityPlayer.dll"]] ||
+                    [fm fileExistsAtPath:[workDir stringByAppendingPathComponent:@"UnityPlayer.dll"]]) {
+                    engStr = @"unity";
+                } else if ([fm fileExistsAtPath:[workDir stringByAppendingPathComponent:@"Engine/Binaries"]] ||
+                           [fm fileExistsAtPath:[exeDirP stringByAppendingPathComponent:@"../../Binaries"]]) {
+                    engStr = @"unreal";
+                }
+                BOOL hasCpk = NO;
+                NSArray<NSString *> *cpkDirs = @[
+                    exeDirP ?: @"",
+                    [exeDirP stringByAppendingPathComponent:@"CPK"] ?: @"",
+                    [workDir stringByAppendingPathComponent:@"CPK"] ?: @"",
+                ];
+                for (NSString *cd in cpkDirs) {
+                    if (!cd.length) continue;
+                    NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:cd error:nil];
+                    for (NSString *fn in items) {
+                        if ([fn.lowercaseString hasSuffix:@".cpk"]) { hasCpk = YES; break; }
+                    }
+                    if (hasCpk) break;
+                }
+                NSUserDefaults *udProf = NSUserDefaults.standardUserDefaults;
+                NSDictionary *tierMap = [udProf dictionaryForKey:@"MCPerGameX86PerfTiers"];
+                NSString *userTier = nil;
+                if (cfg->game_id && cfg->game_id[0]) {
+                    id tv = tierMap[@(cfg->game_id)];
+                    if ([tv isKindOfClass:NSString.class]) userTier = (NSString *)tv;
+                }
+                if (!userTier.length) userTier = [udProf stringForKey:@"MCX86PerfTier"];
+                if (!userTier.length) userTier = @"auto";
+                uint64_t physMb = (uint64_t)([NSProcessInfo processInfo].physicalMemory >> 20);
+                NSDictionary *inp = @{
+                    @"steam_app_id": appIdStr,
+                    @"drm_profile": drmStr,
+                    @"gfx_api": gfxStr,
+                    @"engine_hint": engStr,
+                    @"has_criware_cpk": @(hasCpk),
+                    @"phys_mem_mb": @(physMb),
+                    @"user_tier": userTier,
+                };
+                NSData *inpData = [NSJSONSerialization dataWithJSONObject:inp options:0 error:nil];
+                NSString *inpStr = inpData ? [[NSString alloc] initWithData:inpData encoding:NSUTF8StringEncoding] : nil;
+                NSString *bundleProfilesPath = [NSBundle.mainBundle pathForResource:@"x86_compat_profiles" ofType:@"json"];
+                if (inpStr.length) {
+                    char *resC = resolveProf(inpStr.UTF8String, bundleProfilesPath.fileSystemRepresentation ?: "");
+                    if (resC) {
+                        NSData *rd = [NSData dataWithBytes:resC length:strlen(resC)];
+                        freeProf(resC);
+                        id robj = [NSJSONSerialization JSONObjectWithData:rd options:0 error:nil];
+                        if ([robj isKindOfClass:NSDictionary.class]) {
+                            NSDictionary *rdict = (NSDictionary *)robj;
+                            NSDictionary *envDict = [rdict[@"env"] isKindOfClass:NSDictionary.class] ? rdict[@"env"] : nil;
+                            NSUInteger applied = 0;
+                            for (NSString *ek in envDict) {
+                                NSString *ev = [envDict[ek] description];
+                                if (ek.length && ev.length && !getenv(ek.UTF8String)) {
+                                    setenv(ek.UTF8String, ev.UTF8String, 0);
+                                    applied++;
+                                }
+                            }
+                            if ([rdict[@"summary_zh"] isKindOfClass:NSString.class]) {
+                                [udProf setObject:rdict[@"summary_zh"] forKey:@"MCX86ActiveProfileSummary"];
+                            }
+                            NSString *rulesStr = [rdict[@"matched_rules"] isKindOfClass:NSArray.class]
+                                ? [rdict[@"matched_rules"] componentsJoinedByString:@","] : @"";
+                            fprintf(stderr, "[X86Profile] id=%s tier=%s rules=%s applied=%lu total_env=%lu pool=%sMB res=%s\n",
+                                    [[rdict[@"profile_id"] description] UTF8String] ?: "",
+                                    [[rdict[@"tier"] description] UTF8String] ?: "",
+                                    rulesStr.UTF8String ?: "",
+                                    (unsigned long)applied,
+                                    (unsigned long)envDict.count,
+                                    [[rdict[@"jit_pool_mb"] description] UTF8String] ?: "",
+                                    [[rdict[@"recommended_res"] description] UTF8String] ?: "");
+                            fflush(stderr);
+                        }
+                    }
+                }
+            }
         }
 
         // Stage 2 DenuvoCompat runtime setup (legitimate Steam EncryptedAppTicket, constant HW fingerprint,

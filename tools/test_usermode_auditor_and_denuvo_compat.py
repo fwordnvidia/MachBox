@@ -234,6 +234,50 @@ class UserModeAuditorAndDenuvoCompatTests(unittest.TestCase):
         self.assertIn("导出最新 MachBox-LocalJIT.conf 到 WireGuard", pg)
         self.assertIn("tapSetupLocalOfflineWireGuard", pg)
 
+    def test_x86_auto_tuning_profiles_and_prealloc_detach(self) -> None:
+        import json, sys
+        sys.path.insert(0, str(ROOT / "tools"))
+        import launch_with_usb_jit as uj
+
+        prof_json = json.loads((ROOT / "resources" / "x86_compat_profiles.json").read_text(encoding="utf-8"))
+        self.assertIn("1687950", prof_json["app_overrides"])
+        p5r = prof_json["app_overrides"]["1687950"]
+        self.assertEqual(p5r["jit_pool_mb"], 512)
+        self.assertNotIn("MADEIRA_CPU_COUNT", p5r["env"])
+        self.assertEqual(p5r["env"]["MADEIRA_FASTSYNC_SEM"], "1")
+        fam_map = {f["id"]: f for f in prof_json["family_profiles"]}
+        for req in ("denuvo_d3d11_perf", "criware_jrpg_d3d11", "unreal_engine_4_5", "unity_x64_fallback", "general_x64_fast"):
+            self.assertIn(req, fam_map)
+        self.assertEqual(fam_map["criware_jrpg_d3d11"]["env"]["MADEIRA_CPU_COUNT"], "4")
+
+        rs = (ROOT / "crates" / "machbox-core" / "src" / "x86_profiles.rs").read_text(encoding="utf-8")
+        ffi = (ROOT / "crates" / "machbox-core" / "src" / "ffi.rs").read_text(encoding="utf-8")
+        plugin = (ROOT / "container" / "madeira_full_plugin.mm").read_text(encoding="utf-8")
+        hud = (ROOT / "container" / "unified_hud.m").read_text(encoding="utf-8")
+        main_m = (ROOT / "container" / "main.m").read_text(encoding="utf-8")
+        patch = (ROOT / "patches" / "madeira_x86_perf_tuning.patch").read_text(encoding="utf-8")
+        bmp = (ROOT / "tools" / "build_madeira_prebuilt.py").read_text(encoding="utf-8")
+
+        self.assertIn("resolve_x86_compat_profile", rs)
+        self.assertIn("machbox_x86_resolve_compat_profile_json", ffi)
+        self.assertIn("machbox_x86_resolve_compat_profile_json", plugin)
+        self.assertIn("MADEIRA_JIT_PREALLOC_DETACH", plugin)
+        self.assertIn("MADEIRA_JIT_DETACH_AFTER_SECS", plugin)
+        self.assertIn("x86_perf_tier_seg", hud)
+        self.assertIn("onX86PerfTierChanged", hud)
+        self.assertIn("MCPerGameX86PerfTiers", main_m)
+        self.assertIn("FEX_TSOENABLED", patch)
+        self.assertIn("FEX_MULTIBLOCK", patch)
+        self.assertIn("ensure_x86_perf_tuning_patch", bmp)
+
+        sc = uj.build_lldb_attach_detach_script(
+            "UDID-1", 7777, "cold-boot", service_sec=180, detach_on_x16_0=True, detach_after_sec=15
+        )
+        self.assertIn("stay_resident=False", sc)
+        self.assertIn("instant detach after prealloc", sc)
+        self.assertIn("non_f00d_stops", sc)
+        self.assertIn("detach_after_sec = 15", sc)
+
 
 if __name__ == "__main__":
     unittest.main()

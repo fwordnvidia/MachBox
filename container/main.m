@@ -4219,6 +4219,35 @@ static dispatch_queue_t mc_library_scan_queue(void) {
             [weakSelf reloadLibrary];
             [weakSelf presentGameMenuForEntry:g];
         }]];
+        NSUserDefaults *udTier = NSUserDefaults.standardUserDefaults;
+        NSDictionary *tierMap = [udTier dictionaryForKey:@"MCPerGameX86PerfTiers"];
+        NSString *curTier = (g.gameId.length ? tierMap[g.gameId] : nil);
+        if (![curTier isKindOfClass:NSString.class] || !curTier.length) {
+            curTier = [udTier stringForKey:@"MCX86PerfTier"] ?: @"auto";
+        }
+        NSString *tl = curTier.lowercaseString;
+        NSString *nextTier = [tl isEqualToString:@"auto"] ? @"fast" : ([tl isEqualToString:@"fast"] ? @"strict" : @"auto");
+        NSString *tierTitle = [tl isEqualToString:@"fast"]
+            ? MCLoc(@"⚡ 转译性能档位：极速帧率 (关TSO)", @"⚡ Translation Tier: Max Speed (NoTSO)")
+            : ([tl isEqualToString:@"strict"]
+                ? MCLoc(@"⚡ 转译性能档位：严格兼容 (开TSO+mtrack)", @"⚡ Translation Tier: Strict (TSO+mtrack)")
+                : MCLoc(@"⚡ 转译性能档位：自动最优 (推荐)", @"⚡ Translation Tier: Auto Optimal"));
+        [items addObject:[MCActionMenuItem itemWithTitle:tierTitle
+                                                subtitle:MCLoc(@"点此循环切换：自动最优 → 极速帧率 → 严格兼容（下次启动生效）",
+                                                               @"Tap to cycle: Auto Optimal → Max Speed → Strict Compat")
+                                              symbolName:@"bolt.circle.fill"
+                                             destructive:NO
+                                                 handler:^{
+            NSUserDefaults *udW = NSUserDefaults.standardUserDefaults;
+            [udW setObject:nextTier forKey:@"MCX86PerfTier"];
+            if (g.gameId.length) {
+                NSMutableDictionary *mutT = [[udW dictionaryForKey:@"MCPerGameX86PerfTiers"] mutableCopy] ?: [NSMutableDictionary dictionary];
+                mutT[g.gameId] = nextTier;
+                [udW setObject:mutT forKey:@"MCPerGameX86PerfTiers"];
+            }
+            [udW synchronize];
+            [weakSelf presentGameMenuForEntry:g];
+        }]];
         [items addObject:[MCActionMenuItem itemWithTitle:MCLoc(@"下载/校验官方 Steam 客户端组件 (~73 MB)", @"Download/Verify Official Steam Client Components (~73 MB)")
                                                 subtitle:MCLoc(@"从 Valve 官方 CDN 拉取并 SHA-256 校验，按需部署至本游戏 Wine 前缀", @"Fetch from Valve CDN with SHA-256 verify & install into prefix")
                                               symbolName:@"arrow.down.circle.fill"

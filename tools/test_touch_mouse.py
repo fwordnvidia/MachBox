@@ -455,7 +455,7 @@ class TouchMouseTests(unittest.TestCase):
         self.assertIn("launchX86InCurrentPIDForGame:", main_src)
         self.assertIn("launchArmInCurrentPIDForGame:", main_src)
         self.assertIn("[self.view.window makeKeyWindow]", main_src)
-        self.assertIn("maxAttempts:3", jit_src)
+        self.assertIn("maxAttempts:2", jit_src)
 
 
 if __name__ == "__main__":

@@ -1949,6 +1949,8 @@ typedef NS_ENUM(NSInteger, MCPerfOverlayMode) {
 @property (nonatomic, strong) UIButton *exitBtn;
 @property (nonatomic, strong) UIButton *doctorBtn;
 @property (nonatomic, strong) UILabel *steamModeBadgeLabel;
+@property (nonatomic, strong) UISegmentedControl *x86PerfTierSeg;
+@property (nonatomic, strong) UILabel *x86ProfileBadgeLabel;
 @property (nonatomic, strong) UIStackView *steamFriendsListStack;
 @property (nonatomic, strong) UILabel *steamFriendsStatusLabel;
 @property (nonatomic, strong) UITextField *steamChatReplyField;
@@ -3166,6 +3168,28 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
                       [[MCSteamOnlineHostManager shared] displayNameForMode:rtMode]];
     self.steamModeBadgeLabel = modeBadge;
     [tab3 addArrangedSubview:modeBadge];
+
+    if (isX86) {
+        UISegmentedControl *tierSeg = [[UISegmentedControl alloc] initWithItems:@[
+            MCLoc(@"自动最优", @"Auto Optimal"),
+            MCLoc(@"极速帧率", @"Max Speed"),
+            MCLoc(@"严格兼容", @"Strict"),
+        ]];
+        tierSeg.accessibilityIdentifier = @"x86_perf_tier_seg";
+        [tierSeg addTarget:self action:@selector(onX86PerfTierChanged:) forControlEvents:UIControlEventValueChanged];
+        self.x86PerfTierSeg = tierSeg;
+        [tab3 addArrangedSubview:[self rowLabeled:MCLoc(@"⚡ 转译性能档位 (重进生效)", @"⚡ Translation Tier (Restart)") control:tierSeg]];
+
+        UILabel *profBadge = [UILabel new];
+        profBadge.font = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightRegular];
+        profBadge.textColor = [UIColor colorWithRed:0.65 green:0.92 blue:0.86 alpha:0.95];
+        profBadge.numberOfLines = 2;
+        NSString *sum = [NSUserDefaults.standardUserDefaults stringForKey:@"MCX86ActiveProfileSummary"];
+        profBadge.text = sum.length ? [NSString stringWithFormat:MCLoc(@"预设：%@", @"Profile: %@"), sum]
+                                    : MCLoc(@"预设：自动匹配 (引擎/DRM 特征启发式)", @"Profile: Auto-matched");
+        self.x86ProfileBadgeLabel = profBadge;
+        [tab3 addArrangedSubview:profBadge];
+    }
 
     UIButton *exitBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     exitBtn.backgroundColor = [UIColor colorWithRed:0.56 green:0.16 blue:0.18 alpha:1.0];
@@ -4648,6 +4672,21 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
         if (self.x86RcasSeg) self.x86RcasSeg.selectedSegmentIndex = MAX(0, MIN(2, x86Rcas));
         BOOL x86Hdr = ([ud objectForKey:@"MCX86AutoHdr"] != nil) ? [ud boolForKey:@"MCX86AutoHdr"] : NO;
         if (self.x86HdrSeg) self.x86HdrSeg.selectedSegmentIndex = x86Hdr ? 1 : 0;
+        if (self.x86PerfTierSeg) {
+            NSDictionary *tierMap = [ud dictionaryForKey:@"MCPerGameX86PerfTiers"];
+            NSString *tier = (self.gameId.length ? tierMap[self.gameId] : nil);
+            if (![tier isKindOfClass:NSString.class] || !tier.length) {
+                tier = [ud stringForKey:@"MCX86PerfTier"] ?: @"auto";
+            }
+            NSString *tl = tier.lowercaseString;
+            self.x86PerfTierSeg.selectedSegmentIndex = [tl isEqualToString:@"fast"] ? 1 : ([tl isEqualToString:@"strict"] ? 2 : 0);
+        }
+        if (self.x86ProfileBadgeLabel) {
+            NSString *sum = [ud stringForKey:@"MCX86ActiveProfileSummary"];
+            if (sum.length) {
+                self.x86ProfileBadgeLabel.text = [NSString stringWithFormat:MCLoc(@"预设：%@", @"Profile: %@"), sum];
+            }
+        }
     }
     [self refreshLiveMetrics];
 }
@@ -5802,6 +5841,25 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
     [ud setBool:(seg.selectedSegmentIndex == 1) forKey:@"MCX86AutoHdr"];
     [ud synchronize];
     [self refreshLiveMetrics];
+}
+
+- (void)onX86PerfTierChanged:(UISegmentedControl *)seg {
+    static NSString *const keys[] = {@"auto", @"fast", @"strict"};
+    static NSString *const labelsZh[] = {@"自动最优", @"极速帧率 (关TSO)", @"严格兼容 (开TSO+mtrack)"};
+    static NSString *const labelsEn[] = {@"Auto Optimal", @"Max Speed (NoTSO)", @"Strict Compat (TSO+mtrack)"};
+    NSInteger idx = MAX(0, MIN(2, seg.selectedSegmentIndex));
+    NSString *val = keys[(NSUInteger)idx];
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    [ud setObject:val forKey:@"MCX86PerfTier"];
+    if (self.gameId.length) {
+        NSMutableDictionary *map = [[ud dictionaryForKey:@"MCPerGameX86PerfTiers"] mutableCopy] ?: [NSMutableDictionary dictionary];
+        map[self.gameId] = val;
+        [ud setObject:map forKey:@"MCPerGameX86PerfTiers"];
+    }
+    [ud synchronize];
+    [self showToast:[NSString stringWithFormat:MCLoc(@"已切换转译档位：%@（下次启动生效）",
+                                                     @"Translation tier: %@ (next launch)"),
+                     MCLoc(labelsZh[(NSUInteger)idx], labelsEn[(NSUInteger)idx])]];
 }
 
 - (void)onThermalSwitchChanged:(UISwitch *)sw {

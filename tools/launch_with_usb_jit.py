@@ -69,10 +69,13 @@ def build_lldb_attach_detach_script(
     mode: str,
     service_sec: int = 40,
     stay_resident: bool = False,
+    detach_on_x16_0: bool = False,
+    detach_after_sec: int = 0,
 ) -> str:
     """Generate an inline LLDB Python script that attaches, services BRK #0xf00d requests, and detaches."""
     is_cold = "True" if mode == "cold-boot" else "False"
-    resident = "True" if stay_resident else "False"
+    resident = "True" if (stay_resident and not detach_on_x16_0) else "False"
+    instant_detach = "True" if detach_on_x16_0 else "False"
     return f"""
 import lldb, re, signal, struct, sys, time
 dbg = lldb.debugger
@@ -119,7 +122,16 @@ detached = False
 clean_exit = False
 prepared_count = 0
 stop_count = 0
+non_f00d_stops = 0
+detach_after_sec = {int(detach_after_sec)}
+first_prep_ts = None
 while not stop_requested[0] and time.monotonic() < deadline and proc.IsValid():
+    if detach_after_sec > 0 and first_prep_ts is not None and (time.monotonic() - first_prep_ts) >= detach_after_sec:
+        dr = proc.Detach()
+        print(f"[usb-jit] detach_after_sec={{detach_after_sec}} ok={{dr.Success()}} prepared={{prepared_count}} non_f00d_stops={{non_f00d_stops}}")
+        sys.stdout.flush()
+        detached = dr.Success()
+        break
     st = proc.GetState()
     if st in (lldb.eStateExited, lldb.eStateDetached, lldb.eStateCrashed):
         print(f"[usb-jit] process ended state={{lldb.SBDebugger.StateAsCString(st)}} prepared={{prepared_count}}")
@@ -154,12 +166,14 @@ while not stop_requested[0] and time.monotonic() < deadline and proc.IsValid():
                         fr.SetPC(pc + 4)
                         if x16 == 0:
                             if {resident}:
-                                print(f"[usb-jit] brk 0xf00d x16=0 acknowledged (staying resident for future JIT allocs) prepared={{prepared_count}}")
+                                print(f"[usb-jit] brk 0xf00d x16=0 acknowledged (staying resident for future JIT allocs) prepared={{prepared_count}} non_f00d_stops={{non_f00d_stops}}")
                                 sys.stdout.flush()
                                 proc.Continue()
                                 continue
                             dr = proc.Detach()
-                            print(f"[usb-jit] brk 0xf00d detach ok={{dr.Success()}} err={{dr.GetCString() or ''}} prepared={{prepared_count}} final_state={{lldb.SBDebugger.StateAsCString(proc.GetState())}}")
+                            if {instant_detach}:
+                                print(f"[usb-jit] instant detach after prealloc prepared={{prepared_count}} non_f00d_stops={{non_f00d_stops}} ok={{dr.Success()}} final_state={{lldb.SBDebugger.StateAsCString(proc.GetState())}}")
+                            print(f"[usb-jit] brk 0xf00d detach ok={{dr.Success()}} err={{dr.GetCString() or ''}} prepared={{prepared_count}} non_f00d_stops={{non_f00d_stops}} final_state={{lldb.SBDebugger.StateAsCString(proc.GetState())}}")
                             sys.stdout.flush()
                             detached = dr.Success()
                             break
@@ -211,6 +225,8 @@ while not stop_requested[0] and time.monotonic() < deadline and proc.IsValid():
                             if rx0 and rx0.IsValid():
                                 rx0.SetValueFromCString(hex(addr))
                             prepared_count += 1
+                            if first_prep_ts is None:
+                                first_prep_ts = time.monotonic()
                             print(f"[usb-jit] brk 0xf00d prepare size={{hex(x1)}} -> addr={{hex(addr)}}")
                             sys.stdout.flush()
                             proc.Continue()
@@ -223,18 +239,19 @@ while not stop_requested[0] and time.monotonic() < deadline and proc.IsValid():
                             sys.stdout.flush()
                             proc.Continue()
                             continue
+        non_f00d_stops += 1
         if stop_count <= 8:
-            print(f"[usb-jit] non-f00d stop #{{stop_count}} pc={{hex(fr.GetPC()) if fr and fr.IsValid() else '0x0'}} reason={{th.GetStopReason() if th and th.IsValid() else -1}} -> continue")
+            print(f"[usb-jit] non-f00d stop #{{non_f00d_stops}} pc={{hex(fr.GetPC()) if fr and fr.IsValid() else '0x0'}} reason={{th.GetStopReason() if th and th.IsValid() else -1}} -> continue")
             sys.stdout.flush()
         proc.Continue()
     time.sleep(0.05)
 
 if not detached and not clean_exit and proc.IsValid() and proc.GetState() not in (lldb.eStateExited, lldb.eStateDetached):
     dr = proc.Detach()
-    print(f"[usb-jit] timeout detach ok={{dr.Success()}} err={{dr.GetCString() or ''}} prepared={{prepared_count}} final_state={{lldb.SBDebugger.StateAsCString(proc.GetState())}}")
+    print(f"[usb-jit] timeout detach ok={{dr.Success()}} err={{dr.GetCString() or ''}} prepared={{prepared_count}} non_f00d_stops={{non_f00d_stops}} final_state={{lldb.SBDebugger.StateAsCString(proc.GetState())}}")
     sys.stdout.flush()
 elif clean_exit:
-    print(f"[usb-jit] clean exit ok=True prepared={{prepared_count}}")
+    print(f"[usb-jit] clean exit ok=True prepared={{prepared_count}} non_f00d_stops={{non_f00d_stops}}")
     sys.stdout.flush()
 """
 
@@ -315,12 +332,20 @@ def run_lldb_jit_activate(
     timeout_s: int = 60,
     service_sec: int = 40,
     stay_resident: bool = False,
+    detach_on_x16_0: bool = False,
+    detach_after_sec: int = 0,
 ) -> tuple[bool, str]:
     eff_timeout = max(timeout_s, service_sec + 45)
     with tempfile.NamedTemporaryFile(prefix="mb_usb_jit_", suffix=".py", mode="w", delete=False) as tf:
         tf.write(
             build_lldb_attach_detach_script(
-                udid, pid, mode, service_sec=service_sec, stay_resident=stay_resident
+                udid,
+                pid,
+                mode,
+                service_sec=service_sec,
+                stay_resident=stay_resident,
+                detach_on_x16_0=detach_on_x16_0,
+                detach_after_sec=detach_after_sec,
             )
         )
         script_path = tf.name
@@ -361,10 +386,12 @@ def activate_with_usb_jit(
     lldb_timeout: int = 40,
     service_sec: int = 40,
     stay_resident: Optional[bool] = None,
+    detach_on_x16_0: bool = False,
+    detach_after_sec: int = 0,
 ) -> dict:
     env = env or {}
     if stay_resident is None:
-        stay_resident = service_sec >= 120
+        stay_resident = (service_sec >= 120 and not detach_on_x16_0)
     t0 = time.monotonic()
     unlocked, lock_info = check_device_unlocked(udid)
     if not unlocked:
@@ -407,6 +434,8 @@ def activate_with_usb_jit(
         timeout_s=lldb_timeout,
         service_sec=service_sec,
         stay_resident=bool(stay_resident),
+        detach_on_x16_0=detach_on_x16_0,
+        detach_after_sec=detach_after_sec,
     )
     elapsed_ms = round((time.monotonic() - t0) * 1000.0, 1)
     result = {
@@ -435,13 +464,15 @@ def main() -> int:
     ap.add_argument("--env", default=None, help="JSON dict of environment variables for cold-boot")
     ap.add_argument("--service-sec", type=int, default=40, help="Seconds LLDB stays active servicing BRK #0xf00d")
     ap.add_argument("--stay-resident", action="store_true", help="Ignore x16=0 early detach (auto-enabled when service-sec >= 120)")
+    ap.add_argument("--detach-on-x16-0", action="store_true", help="Immediately detach on BRK #0xf00d x16=0 after preallocating the JIT pool")
+    ap.add_argument("--detach-after-sec", type=int, default=0, help="Force detach N seconds after first TXM pool prepare (0 = disabled)")
     ap.add_argument("--lldb-timeout", type=int, default=60)
     ap.add_argument("--fallback-ipad", action="store_true")
     ap.add_argument("--json", action="store_true")
     args = ap.parse_args()
 
     env = json.loads(args.env) if args.env else {}
-    stay_res = True if (args.stay_resident or args.service_sec >= 120) else False
+    stay_res = False if args.detach_on_x16_0 else (True if (args.stay_resident or args.service_sec >= 120) else False)
     eff_lldb_timeout = max(args.lldb_timeout, args.service_sec + 45)
     res = activate_with_usb_jit(
         args.udid,
@@ -452,6 +483,8 @@ def main() -> int:
         lldb_timeout=eff_lldb_timeout,
         service_sec=args.service_sec,
         stay_resident=stay_res,
+        detach_on_x16_0=args.detach_on_x16_0,
+        detach_after_sec=args.detach_after_sec,
     )
     if not res["ok"] and args.fallback_ipad and args.udid != IPAD_PRO_M2_UDID:
         res_fb = activate_with_usb_jit(

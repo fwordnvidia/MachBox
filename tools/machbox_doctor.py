@@ -972,6 +972,7 @@ def check_20261224_regression_gates(repo_root: str) -> List[CheckResult]:
         "machbox_denuvo_derive_hwfp_json",
         "machbox_steam_cloud_sync_execute_json",
         "machbox_steam_friends_list_json",
+        "machbox_x86_resolve_compat_profile_json",
         "machbox_free_string",
     )
     g18_issues: List[str] = []
@@ -996,7 +997,7 @@ def check_20261224_regression_gates(repo_root: str) -> List[CheckResult]:
             id="ffi_export_anchor_and_auditor_floor",
             title="Rust FFI force-export anchor, -Wl,-u flags & CoreText clipping auditor",
             status="OK",
-            detail="7 Rust FFI symbols anchored + -Wl,-u retained (+ nm -gU verified); usermode_auditor enforces minimumScaleFactor/CoreText clipping",
+            detail=f"{len(req_ffi_syms)} Rust FFI symbols anchored + -Wl,-u retained (+ nm -gU verified); usermode_auditor enforces minimumScaleFactor/CoreText clipping",
         ))
     else:
         results.append(CheckResult(

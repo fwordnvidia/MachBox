@@ -1818,3 +1818,39 @@ pub unsafe extern "C" fn machbox_steam_connection_gate_set_json(
     })
 }
 
+/// Resolves declarative x86_64 compatibility & performance profile JSON.
+/// Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn machbox_x86_resolve_compat_profile_json(
+    input_json: *const c_char,
+    profiles_json_path: *const c_char,
+) -> *mut c_char {
+    ffi_guard_json(|| {
+        let inp_str = read_required_str(input_json, "input_json").map_err(|(_, m)| m)?;
+        let inp: crate::x86_profiles::X86ProfileInput =
+            serde_json::from_str(&inp_str).map_err(|e| format!("invalid input_json: {e}"))?;
+        let custom_json = if !profiles_json_path.is_null() {
+            let p = CStr::from_ptr(profiles_json_path)
+                .to_string_lossy()
+                .trim()
+                .to_string();
+            if !p.is_empty() {
+                std::fs::read_to_string(&p).ok()
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let resolved = crate::x86_profiles::resolve_x86_compat_profile(
+            &inp,
+            custom_json.as_deref(),
+        );
+        let mut val = serde_json::to_value(resolved).map_err(|e| e.to_string())?;
+        if let Some(obj) = val.as_object_mut() {
+            obj.insert("ok".to_string(), serde_json::Value::Bool(true));
+        }
+        Ok(val)
+    })
+}
+

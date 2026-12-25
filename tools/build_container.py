@@ -419,6 +419,11 @@ def main():
     if os.path.isfile(madeira_jit_js):
         shutil.copy2(madeira_jit_js, os.path.join(out, "madeira-jit.js"))
 
+    x86_profiles_json = os.path.join(ROOT, "resources", "x86_compat_profiles.json")
+    if os.path.isfile(x86_profiles_json):
+        shutil.copy2(x86_profiles_json, os.path.join(out, "x86_compat_profiles.json"))
+        print(f"bundled x86_compat_profiles.json -> {out}")
+
     madeira_info = build_madeira_engine.build_madeira_engine(
         out_dylib=os.path.join(fw_dir, "libMadeiraEngine.dylib"),
         sdk_name=sdk_name,
@@ -621,6 +626,7 @@ def main():
         "-Wl,-u,_machbox_denuvo_derive_hwfp_json",
         "-Wl,-u,_machbox_steam_cloud_sync_execute_json",
         "-Wl,-u,_machbox_steam_friends_list_json",
+        "-Wl,-u,_machbox_x86_resolve_compat_profile_json",
         "-Wl,-u,_machbox_free_string",
         "-Wl,-export_dynamic",
         "-Wl,-rpath,@executable_path/Frameworks",

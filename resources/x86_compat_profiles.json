@@ -1,0 +1,242 @@
+{
+  "schema_version": 1,
+  "description": "MachBox declarative x86_64 Windows compatibility & performance preset rules (MIT). Tier 1 matches unknown games by engine/DRM heuristics; Tier 2 overrides by exact Steam AppID.",
+  "tiers": {
+    "auto": {
+      "label_zh": "自动最优",
+      "label_en": "Auto Optimal"
+    },
+    "fast": {
+      "label_zh": "极速帧率",
+      "label_en": "Max Speed"
+    },
+    "strict": {
+      "label_zh": "严格兼容",
+      "label_en": "Strict Compat"
+    }
+  },
+  "family_profiles": [
+    {
+      "id": "general_x64_fast",
+      "description": "Baseline fast translation defaults for modern x86_64 Windows games.",
+      "priority": 10,
+      "match": {},
+      "jit_pool_mb": 256,
+      "prealloc_detach": true,
+      "recommended_res": "720p",
+      "recommended_fps_cap": 30,
+      "env": {
+        "MADEIRA_FASTSYNC": "1",
+        "MADEIRA_FASTSYNC_SEM": "1",
+        "FEX_TSOENABLED": "0",
+        "FEX_VECTORTSOENABLED": "0",
+        "FEX_MEMCPYSETTSOENABLED": "0",
+        "FEX_HALFBARRIERTSOENABLED": "1",
+        "FEX_MULTIBLOCK": "1",
+        "FEX_MAXINST": "5000",
+        "FEX_X87REDUCEDPRECISION": "1",
+        "MADEIRA_PCORE_QOS": "1",
+        "MADEIRA_JIT_PREALLOC_DETACH": "1",
+        "MADEIRA_JIT_DETACH_AFTER_SECS": "0"
+      }
+    },
+    {
+      "id": "unity_x64_fallback",
+      "description": "Unity x64 games (UnityPlayer.dll).",
+      "priority": 20,
+      "match": {
+        "engine_hint": "unity"
+      },
+      "jit_pool_mb": 256,
+      "prealloc_detach": true,
+      "recommended_res": "720p",
+      "env": {
+        "MADEIRA_FASTSYNC": "1",
+        "FEX_MULTIBLOCK": "1",
+        "FEX_TSOENABLED": "0",
+        "FEX_HALFBARRIERTSOENABLED": "1",
+        "FEX_X87REDUCEDPRECISION": "1"
+      }
+    },
+    {
+      "id": "unreal_engine_4_5",
+      "description": "Unreal Engine 4/5 titles (Engine/Binaries/Win64 or .pak).",
+      "priority": 25,
+      "match": {
+        "engine_hint": "unreal"
+      },
+      "jit_pool_mb": 512,
+      "prealloc_detach": true,
+      "recommended_res": "720p",
+      "recommended_fps_cap": 30,
+      "env": {
+        "MADEIRA_FASTSYNC": "1",
+        "MADEIRA_FASTSYNC_SEM": "1",
+        "MADEIRA_CPU_COUNT": "6",
+        "FEX_MULTIBLOCK": "1",
+        "FEX_MAXINST": "5000",
+        "FEX_TSOENABLED": "0",
+        "FEX_VECTORTSOENABLED": "0",
+        "FEX_MEMCPYSETTSOENABLED": "0",
+        "FEX_HALFBARRIERTSOENABLED": "1",
+        "MADEIRA_PCORE_QOS": "1",
+        "MADEIRA_JIT_POOL_MB": "512",
+        "MADEIRA_JIT_PREALLOC_DETACH": "1"
+      }
+    },
+    {
+      "id": "denuvo_d3d11_perf",
+      "description": "Denuvo-protected D3D11 x64 games (large pool + instant detach + fast TSO).",
+      "priority": 40,
+      "match": {
+        "drm_profile": "denuvo_x64",
+        "gfx_contains": "d3d11"
+      },
+      "jit_pool_mb": 512,
+      "prealloc_detach": true,
+      "recommended_res": "720p",
+      "recommended_fps_cap": 30,
+      "env": {
+        "MACHBOX_DENUVO_COMPAT": "1",
+        "MADEIRA_FEX_AVX": "1",
+        "MADEIRA_JIT_POOL_MB": "512",
+        "MADEIRA_JIT_PREALLOC_DETACH": "1",
+        "MADEIRA_JIT_DETACH_AFTER_SECS": "0",
+        "MADEIRA_FASTSYNC": "1",
+        "MADEIRA_FASTSYNC_SEM": "1",
+        "FEX_TSOENABLED": "0",
+        "FEX_VECTORTSOENABLED": "0",
+        "FEX_MEMCPYSETTSOENABLED": "0",
+        "FEX_HALFBARRIERTSOENABLED": "1",
+        "FEX_MULTIBLOCK": "1",
+        "FEX_MAXINST": "5000",
+        "FEX_X87REDUCEDPRECISION": "1",
+        "FEX_SMCCHECKS": "mtrack",
+        "MADEIRA_PCORE_QOS": "1"
+      }
+    },
+    {
+      "id": "criware_jrpg_d3d11",
+      "description": "CriWare CPK-based JRPGs running D3D11 (converge logical cores to 4 to reduce lock contention).",
+      "priority": 50,
+      "match": {
+        "has_criware_cpk": true,
+        "gfx_contains": "d3d11"
+      },
+      "recommended_res": "720p",
+      "recommended_fps_cap": 30,
+      "env": {
+        "MADEIRA_CPU_COUNT": "4",
+        "MADEIRA_FASTSYNC": "1",
+        "MADEIRA_FASTSYNC_SEM": "1"
+      }
+    }
+  ],
+  "strict_compat_env": {
+    "FEX_TSOENABLED": "1",
+    "FEX_VECTORTSOENABLED": "1",
+    "FEX_MEMCPYSETTSOENABLED": "1",
+    "FEX_HALFBARRIERTSOENABLED": "0",
+    "FEX_MULTIBLOCK": "0",
+    "FEX_X87REDUCEDPRECISION": "0",
+    "FEX_SMCCHECKS": "mtrack",
+    "MADEIRA_FASTSYNC": "auto",
+    "MADEIRA_FASTSYNC_SEM": "0",
+    "MADEIRA_JIT_PREALLOC_DETACH": "1",
+    "MADEIRA_JIT_DETACH_AFTER_SECS": "0"
+  },
+  "max_speed_env": {
+    "FEX_TSOENABLED": "0",
+    "FEX_VECTORTSOENABLED": "0",
+    "FEX_MEMCPYSETTSOENABLED": "0",
+    "FEX_HALFBARRIERTSOENABLED": "1",
+    "FEX_MULTIBLOCK": "1",
+    "FEX_MAXINST": "5000",
+    "FEX_X87REDUCEDPRECISION": "1",
+    "FEX_SMCCHECKS": "none",
+    "MADEIRA_FASTSYNC": "1",
+    "MADEIRA_FASTSYNC_SEM": "1",
+    "MADEIRA_PCORE_QOS": "1",
+    "MADEIRA_JIT_PREALLOC_DETACH": "1",
+    "MADEIRA_JIT_DETACH_AFTER_SECS": "0"
+  },
+  "app_overrides": {
+    "1687950": {
+      "name": "Persona 5 Royal",
+      "jit_pool_mb": 512,
+      "prealloc_detach": true,
+      "recommended_res": "720p",
+      "recommended_fps_cap": 30,
+      "notes": "Denuvo + CriWare D3D11 JRPG; preserves native core count for Denuvo HWID stability + fastsync_sem + FEX fast TSO/Multiblock + 512M prealloc detach",
+      "env": {
+        "MADEIRA_FASTSYNC": "1",
+        "MADEIRA_FASTSYNC_SEM": "1",
+        "MADEIRA_JIT_POOL_MB": "512",
+        "MADEIRA_JIT_PREALLOC_DETACH": "1",
+        "MADEIRA_JIT_DETACH_AFTER_SECS": "0",
+        "MADEIRA_FEX_AVX": "1",
+        "MADEIRA_PCORE_QOS": "1",
+        "FEX_TSOENABLED": "0",
+        "FEX_VECTORTSOENABLED": "0",
+        "FEX_MEMCPYSETTSOENABLED": "0",
+        "FEX_HALFBARRIERTSOENABLED": "1",
+        "FEX_MULTIBLOCK": "1",
+        "FEX_MAXINST": "5000",
+        "FEX_X87REDUCEDPRECISION": "1",
+        "FEX_SMCCHECKS": "mtrack"
+      }
+    },
+    "2161700": {
+      "name": "Persona 3 Reload",
+      "jit_pool_mb": 512,
+      "prealloc_detach": true,
+      "recommended_res": "720p",
+      "recommended_fps_cap": 30,
+      "notes": "UE4 + Denuvo; preserves native core count for Denuvo HWID stability + 512M prealloc detach",
+      "env": {
+        "MADEIRA_FEX_AVX": "1",
+        "MADEIRA_JIT_POOL_MB": "512",
+        "MADEIRA_FASTSYNC": "1",
+        "MADEIRA_FASTSYNC_SEM": "1"
+      }
+    },
+    "1875830": {
+      "name": "Shin Megami Tensei V: Vengeance",
+      "jit_pool_mb": 512,
+      "prealloc_detach": true,
+      "recommended_res": "720p",
+      "recommended_fps_cap": 30,
+      "notes": "UE4 + Denuvo; preserves native core count for Denuvo HWID stability + 512M prealloc detach",
+      "env": {
+        "MADEIRA_FEX_AVX": "1",
+        "MADEIRA_JIT_POOL_MB": "512",
+        "MADEIRA_FASTSYNC": "1",
+        "MADEIRA_FASTSYNC_SEM": "1"
+      }
+    },
+    "2379780": {
+      "name": "Balatro",
+      "jit_pool_mb": 256,
+      "prealloc_detach": true,
+      "recommended_res": "720p",
+      "recommended_fps_cap": 60,
+      "notes": "Lightweight 2D game",
+      "env": {
+        "MADEIRA_CPU_COUNT": "4",
+        "MADEIRA_FASTSYNC": "1"
+      }
+    },
+    "646570": {
+      "name": "Slay the Spire",
+      "jit_pool_mb": 256,
+      "prealloc_detach": true,
+      "recommended_res": "720p",
+      "recommended_fps_cap": 60,
+      "notes": "Lightweight 2D game",
+      "env": {
+        "MADEIRA_CPU_COUNT": "4",
+        "MADEIRA_FASTSYNC": "1"
+      }
+    }
+  }
+}

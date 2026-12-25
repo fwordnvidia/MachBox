@@ -321,6 +321,13 @@ char *machbox_steam_client_components_install_json(const char *cache_root, const
  */
 char *machbox_steam_connection_gate_set_json(bool held_for_dock);
 
+/**
+ * Resolves declarative x86_64 compatibility & performance profile JSON (family + Steam AppID + tier).
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_x86_resolve_compat_profile_json(const char *input_json,
+                                              const char *profiles_json_path);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus

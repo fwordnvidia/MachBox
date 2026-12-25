@@ -21,6 +21,7 @@ pub mod steam;
 pub mod stub;
 pub mod vdf;
 pub mod wg_keygen;
+pub mod x86_profiles;
 
 #[cfg(feature = "ffi")]
 pub mod ffi;

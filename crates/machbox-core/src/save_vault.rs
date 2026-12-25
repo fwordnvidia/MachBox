@@ -967,7 +967,9 @@ pub fn backup_denuvo_tokens(prefix_root: &Path, vault_token_dir: &Path) -> std::
         ".machbox_hw_fingerprint.json",
         "drive_c/.windows-serial",
         "drive_c/ProgramData",
+        "drive_c/Program Files (x86)/Steam/userdata",
         "drive_c/users/mobile/AppData/Local/Denuvo",
+        "drive_c/users/mythic/AppData/Local/Denuvo",
     ];
     for rel in rel_targets {
         let src = prefix_root.join(rel);
@@ -984,6 +986,9 @@ pub fn backup_denuvo_tokens(prefix_root: &Path, vault_token_dir: &Path) -> std::
         } else if src.is_dir() {
             for ent in WalkDir::new(&src).max_depth(4).into_iter().filter_map(Result::ok) {
                 if !ent.file_type().is_file() {
+                    continue;
+                }
+                if ent.metadata().map(|m| m.len() > 4 * 1024 * 1024).unwrap_or(true) {
                     continue;
                 }
                 let sub = ent.path().strip_prefix(prefix_root).unwrap_or(ent.path());

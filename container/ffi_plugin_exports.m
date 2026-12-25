@@ -14,6 +14,7 @@ const void *const kMachBoxExportedRustFFISymbols[] = {
     (const void *)&machbox_denuvo_derive_hwfp_json,
     (const void *)&machbox_steam_cloud_sync_execute_json,
     (const void *)&machbox_steam_friends_list_json,
+    (const void *)&machbox_x86_resolve_compat_profile_json,
     (const void *)&machbox_free_string,
 };
 

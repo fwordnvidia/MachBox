@@ -383,7 +383,7 @@ MB_EXPORT uint64_t mb_user_RequestEncryptedAppTicket(void *self, const void *use
     }
     if (posted_req) {
         int wait_i;
-        for (wait_i = 0; wait_i < 600 && !got_resp; wait_i++) {
+        for (wait_i = 0; wait_i < 1500 && !got_resp; wait_i++) {
             Sleep(20);
             if (mb_read_ticket_response_file(resp_path, (uint32_t)req_seq, &eresult)) {
                 got_resp = 1;

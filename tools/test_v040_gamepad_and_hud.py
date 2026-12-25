@@ -472,8 +472,8 @@ class GamepadAndHudConsolidationTest(unittest.TestCase):
 
         # BOOT_MODE_X86 keeps ARM-only controls hidden and gets its own MetalFX/RCAS/HDR group.
         self.assertIn("armGfx.hidden = isX86;", hud_m)
-        self.assertIn('MCHudMakeSectionCard(MCLoc(@"帧率、超分、锐化与 Auto HDR"', hud_m)
-        self.assertIn("@[fpsCapRow, x86UpRow, x86RcasRow, x86HdrRow]", hud_m)
+        self.assertIn('MCHudMakeSectionCard(MCLoc(@"帧率、超分与 2× 插帧"', hud_m)
+        self.assertIn("@[fpsCapRow, x86ResRow, x86UpRow, x86FgRow, x86RcasRow, x86HdrRow, x86Note]", hud_m)
         self.assertIn("开启 (10-bit EDR)", hud_m)
 
 
