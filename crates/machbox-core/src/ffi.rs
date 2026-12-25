@@ -1854,3 +1854,148 @@ pub unsafe extern "C" fn machbox_x86_resolve_compat_profile_json(
     })
 }
 
+/// Packs all `*.binaryarchive` files in `dir_path` into an `MBSC` bundle at `out_bundle_path`.
+/// Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn machbox_shader_bundle_pack_dir_json(
+    dir_path: *const c_char,
+    out_bundle_path: *const c_char,
+    engine_build_id: *const c_char,
+    gpu_family: *const c_char,
+    os_version: *const c_char,
+) -> *mut c_char {
+    ffi_guard_json(|| {
+        let dir_s = read_required_str(dir_path, "dir_path").map_err(|(_, m)| m)?;
+        let out_s = read_required_str(out_bundle_path, "out_bundle_path").map_err(|(_, m)| m)?;
+        let eng_s = read_required_str(engine_build_id, "engine_build_id").map_err(|(_, m)| m)?;
+        let gpu_s = read_required_str(gpu_family, "gpu_family").map_err(|(_, m)| m)?;
+        let os_s = if os_version.is_null() {
+            "unknown".to_string()
+        } else {
+            CStr::from_ptr(os_version).to_string_lossy().into_owned()
+        };
+
+        let mut raw_entries: Vec<(String, Vec<u8>)> = Vec::new();
+        for entry in std::fs::read_dir(&dir_s).map_err(|e| format!("read_dir({dir_s}): {e}"))? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = match path.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n.to_string(),
+                None => continue,
+            };
+            if !name.ends_with(".binaryarchive") {
+                continue;
+            }
+            let bytes = std::fs::read(&path).map_err(|e| format!("read({name}): {e}"))?;
+            if !bytes.is_empty() {
+                raw_entries.push((name, bytes));
+            }
+        }
+        raw_entries.sort_by(|a, b| a.0.cmp(&b.0));
+        if raw_entries.is_empty() {
+            return Err("no non-empty .binaryarchive files found".to_string());
+        }
+        let refs: Vec<(&str, &[u8])> = raw_entries
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.as_slice()))
+            .collect();
+        let spec = crate::shader_cache_bundle::BundleSpec {
+            engine_build_id: eng_s,
+            gpu_family: gpu_s,
+            os_version: os_s,
+        };
+        let blob = crate::shader_cache_bundle::pack_bundle(&spec, &refs)
+            .map_err(|e| e.to_string())?;
+        let tmp_path = format!("{out_s}.tmp");
+        std::fs::write(&tmp_path, &blob).map_err(|e| format!("write({tmp_path}): {e}"))?;
+        std::fs::rename(&tmp_path, &out_s).map_err(|e| format!("rename({out_s}): {e}"))?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "entry_count": raw_entries.len(),
+            "bundle_bytes": blob.len(),
+            "out_bundle_path": out_s,
+        }))
+    })
+}
+
+/// Verifies an `MBSC` bundle file against `expected_engine_build_id` and `expected_gpu_family`.
+/// Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn machbox_shader_bundle_verify_file_json(
+    bundle_path: *const c_char,
+    expected_engine_build_id: *const c_char,
+    expected_gpu_family: *const c_char,
+) -> *mut c_char {
+    ffi_guard_json(|| {
+        let bp = read_required_str(bundle_path, "bundle_path").map_err(|(_, m)| m)?;
+        let eng_s = read_required_str(expected_engine_build_id, "expected_engine_build_id")
+            .map_err(|(_, m)| m)?;
+        let gpu_s =
+            read_required_str(expected_gpu_family, "expected_gpu_family").map_err(|(_, m)| m)?;
+        let blob = std::fs::read(&bp).map_err(|e| format!("read({bp}): {e}"))?;
+        let target = crate::shader_cache_bundle::ExpectedTarget {
+            engine_build_id: eng_s,
+            gpu_family: gpu_s,
+        };
+        let manifest = crate::shader_cache_bundle::verify_bundle(&blob, &target)
+            .map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "entry_count": manifest.entry_count,
+            "engine_build_id": manifest.engine_build_id,
+            "gpu_family": manifest.gpu_family,
+            "os_version": manifest.os_version,
+            "bundle_bytes": blob.len(),
+        }))
+    })
+}
+
+/// Verifies and unpacks an `MBSC` bundle into `dest_dir_path` (atomic temp + rename per entry).
+/// Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn machbox_shader_bundle_unpack_dir_json(
+    bundle_path: *const c_char,
+    dest_dir_path: *const c_char,
+    expected_engine_build_id: *const c_char,
+    expected_gpu_family: *const c_char,
+) -> *mut c_char {
+    ffi_guard_json(|| {
+        let bp = read_required_str(bundle_path, "bundle_path").map_err(|(_, m)| m)?;
+        let dest = read_required_str(dest_dir_path, "dest_dir_path").map_err(|(_, m)| m)?;
+        let eng_s = read_required_str(expected_engine_build_id, "expected_engine_build_id")
+            .map_err(|(_, m)| m)?;
+        let gpu_s =
+            read_required_str(expected_gpu_family, "expected_gpu_family").map_err(|(_, m)| m)?;
+        let blob = std::fs::read(&bp).map_err(|e| format!("read({bp}): {e}"))?;
+        let target = crate::shader_cache_bundle::ExpectedTarget {
+            engine_build_id: eng_s,
+            gpu_family: gpu_s,
+        };
+        let (manifest, entries) = crate::shader_cache_bundle::unpack_bundle(&blob, &target)
+            .map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&dest).map_err(|e| format!("create_dir_all({dest}): {e}"))?;
+        let mut unpacked_bytes: u64 = 0;
+        for (name, bytes) in entries {
+            // Strict single-segment filename check (prevent path traversal).
+            if name.is_empty() || name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+                return Err(format!("unsafe entry name in bundle: '{name}'"));
+            }
+            let final_path = std::path::Path::new(&dest).join(&name);
+            let tmp_path = std::path::Path::new(&dest).join(format!("{name}.tmp"));
+            std::fs::write(&tmp_path, &bytes).map_err(|e| format!("write({name}.tmp): {e}"))?;
+            std::fs::rename(&tmp_path, &final_path).map_err(|e| format!("rename({name}): {e}"))?;
+            unpacked_bytes += bytes.len() as u64;
+        }
+        Ok(serde_json::json!({
+            "ok": true,
+            "entry_count": manifest.entry_count,
+            "unpacked_bytes": unpacked_bytes,
+            "dest_dir_path": dest,
+            "gpu_family": manifest.gpu_family,
+        }))
+    })
+}
+

@@ -328,6 +328,33 @@ char *machbox_steam_connection_gate_set_json(bool held_for_dock);
 char *machbox_x86_resolve_compat_profile_json(const char *input_json,
                                               const char *profiles_json_path);
 
+/**
+ * Packs `*.binaryarchive` files from `dir_path` into an `MBSC` bundle at `out_bundle_path`.
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_shader_bundle_pack_dir_json(const char *dir_path,
+                                          const char *out_bundle_path,
+                                          const char *engine_build_id,
+                                          const char *gpu_family,
+                                          const char *os_version);
+
+/**
+ * Verifies an `MBSC` bundle file against `expected_engine_build_id` and `expected_gpu_family`.
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_shader_bundle_verify_file_json(const char *bundle_path,
+                                             const char *expected_engine_build_id,
+                                             const char *expected_gpu_family);
+
+/**
+ * Verifies and unpacks an `MBSC` bundle into `dest_dir_path`.
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_shader_bundle_unpack_dir_json(const char *bundle_path,
+                                            const char *dest_dir_path,
+                                            const char *expected_engine_build_id,
+                                            const char *expected_gpu_family);
+
 #ifdef __cplusplus
 }  // extern "C"
 #endif  // __cplusplus

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later WITH MachBox-Linking-Runtime-Exception
 #import "bb_hud_overlay.h"
+#import <Metal/Metal.h>
 #import <GameController/GameController.h>
 #import "bb_haptics.h"
 #import "bb_fingerprint.h"
@@ -496,6 +497,7 @@ void BBMachBoxLoadProfile(NSString *dataDir, BOOL highMemoryAvailable, BBMachBox
     outProfile->show_debug_imgui_btn = 0;
     outProfile->show_fps_bar = 1;
     outProfile->low_physics = 1;
+    outProfile->cas_sharpen = -1; /* resolved below based on preset (<1080p -> 45, native -> 0) */
     outProfile->auto_hide_vpad = MCAutoHideVirtualPadEnabled() ? 1 : 0;
     outProfile->vpad_opacity = 0.75f;
     outProfile->vpad_global_scale = 1.0f;
@@ -579,6 +581,12 @@ void BBMachBoxLoadProfile(NSString *dataDir, BOOL highMemoryAvailable, BBMachBox
         if ([dict[@"low_physics"] isKindOfClass:NSNumber.class]) {
             outProfile->low_physics = [dict[@"low_physics"] intValue] ? 1 : 0;
         }
+        if ([dict[@"cas_sharpen"] isKindOfClass:NSNumber.class]) {
+            int cs = [dict[@"cas_sharpen"] intValue];
+            if (cs < 0) cs = 0;
+            if (cs > 100) cs = 100;
+            outProfile->cas_sharpen = cs;
+        }
         if ([dict[@"auto_hide_vpad"] isKindOfClass:NSNumber.class]) {
             outProfile->auto_hide_vpad = [dict[@"auto_hide_vpad"] intValue] ? 1 : 0;
         }
@@ -600,6 +608,9 @@ void BBMachBoxLoadProfile(NSString *dataDir, BOOL highMemoryAvailable, BBMachBox
     BBMachBoxComputeDimensions(outProfile->preset, outProfile->aspect_mode,
                                &outProfile->render_width, &outProfile->render_height,
                                &outProfile->output_width, &outProfile->output_height);
+    if (outProfile->cas_sharpen < 0) {
+        outProfile->cas_sharpen = (outProfile->render_height > 0 && outProfile->render_height < 1070u) ? 45 : 0;
+    }
     if (isCustom) {
         uint32_t rw = [dict[@"render_width"] unsignedIntValue];
         uint32_t rh = [dict[@"render_height"] unsignedIntValue];
@@ -649,6 +660,7 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
         @"show_debug_imgui_btn": @(profile->show_debug_imgui_btn ? 1 : 0),
         @"show_fps_bar": @(profile->show_fps_bar ? 1 : 0),
         @"low_physics": @(profile->low_physics ? 1 : 0),
+        @"cas_sharpen": @(MAX(0, MIN(100, profile->cas_sharpen))),
         @"auto_hide_vpad": @(profile->auto_hide_vpad ? 1 : 0),
         @"vpad_opacity": @(roundf(op * 1000.0f) / 1000.0f),
         @"vpad_global_scale": @(roundf(gs * 1000.0f) / 1000.0f),
@@ -657,4 +669,21 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
     NSData *json = [NSJSONSerialization dataWithJSONObject:dict options:NSJSONWritingPrettyPrinted error:nil];
     if (!json) return NO;
     return [json writeToFile:BBProfilePath(dataDir) atomically:YES];
+}
+
+NSString *BBMachBoxCurrentGpuFamily(void) {
+    static NSString *cached = nil;
+    if (cached) return cached;
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    if (!dev) return @"unknown";
+    if ([dev supportsFamily:MTLGPUFamilyApple9]) cached = @"apple9";
+    else if ([dev supportsFamily:MTLGPUFamilyApple8]) cached = @"apple8";
+    else if ([dev supportsFamily:MTLGPUFamilyApple7]) cached = @"apple7";
+    else if ([dev supportsFamily:MTLGPUFamilyApple6]) cached = @"apple6";
+    else cached = @"apple";
+    return cached;
+}
+
+NSString *BBMachBoxEngineBuildId(void) {
+    return @"v0.8.0-bb-perf";
 }

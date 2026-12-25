@@ -99,6 +99,7 @@ static bb_machbox_set_swap_ox_fn gBBSetSwapOxFn = NULL;
 static bb_machbox_set_vibration_cb_fn gBBSetVibrationCbFn = NULL;
 static bb_machbox_get_telemetry_v5_fn gBBTelemetryV5Fn = NULL;
 static bb_machbox_set_metalfx_fi_fn gBBSetMetalFxFiFn = NULL;
+static bb_machbox_set_cas_sharpen_fn gBBSetCasSharpenFn = NULL;
 static bb_machbox_set_live_effects_v5_fn gBBSetEffectsV5Fn = NULL;
 static bb_machbox_set_external_pad_fn gBBSetExternalPadFn = NULL;
 static bb_machbox_set_text_prompt_callback_fn gBBSetTextPromptCbFn = NULL;
@@ -7907,6 +7908,41 @@ static BOOL MCBBLoadEngineAndPreloadRecomp(const char *home,
         snprintf(bbCacheDir, sizeof(bbCacheDir), "%s/Library/Caches/Bloodborne", home);
         mkdir(bbCacheDir, 0755);
         setenv("BB_GPU_USER_DIR", bbCacheDir, 0);
+        /* v0.8.0 Bone 5: automatic .mbsc shader warmup unpack when metal-shadow cache is empty. */
+        @autoreleasepool {
+            NSString *mbscPath = [NSString stringWithFormat:@"%s/Documents/Games/Bloodborne/shader_warmup.mbsc", home];
+            NSString *msDir = [NSString stringWithFormat:@"%s/Library/Caches/Bloodborne/cache/metal-shadow", home];
+            NSFileManager *fm = [NSFileManager defaultManager];
+            if ([fm fileExistsAtPath:mbscPath]) {
+                BOOL hasArchive = NO;
+                for (NSString *fn in ([fm contentsOfDirectoryAtPath:msDir error:nil] ?: @[])) {
+                    if ([fn hasSuffix:@".binaryarchive"]) { hasArchive = YES; break; }
+                }
+                if (!hasArchive) {
+                    NSString *gpuFam = BBMachBoxCurrentGpuFamily();
+                    NSString *engId = BBMachBoxEngineBuildId();
+                    char *res = machbox_shader_bundle_unpack_dir_json(
+                        mbscPath.UTF8String, msDir.UTF8String,
+                        engId.UTF8String, gpuFam.UTF8String);
+                    if (res) {
+                        NSString *rs = @(res);
+                        BOOL ok = [rs containsString:@"\"ok\":true"];
+                        fprintf(stderr, "[BB_MBSC] %s %s\n", ok ? "auto-warmup ok" : "mismatch rejected", rs.UTF8String);
+                        fflush(stderr);
+                        machbox_free_string(res);
+                    }
+                }
+            }
+            /* Seed BB_CAS_SHARPEN from saved profile if not explicitly overridden by caller env. */
+            if (!getenv("BB_CAS_SHARPEN")) {
+                BBMachBoxProfile pf;
+                NSString *bbData = [NSString stringWithFormat:@"%s/Documents/Games/Bloodborne", home];
+                BBMachBoxLoadProfile(bbData, YES, &pf);
+                char casBuf[16];
+                snprintf(casBuf, sizeof(casBuf), "%d", (int)MAX(0, MIN(100, pf.cas_sharpen)));
+                setenv("BB_CAS_SHARPEN", casBuf, 0);
+            }
+        }
     }
 
     char enginePath[PATH_MAX];
@@ -7982,6 +8018,7 @@ static BOOL MCBBLoadEngineAndPreloadRecomp(const char *home,
     gBBSetVibrationCbFn = (bb_machbox_set_vibration_cb_fn)dlsym(gBBEngineHandle, "bb_machbox_set_vibration_cb");
     gBBTelemetryV5Fn = (bb_machbox_get_telemetry_v5_fn)dlsym(gBBEngineHandle, "bb_machbox_get_telemetry_v5");
     gBBSetMetalFxFiFn = (bb_machbox_set_metalfx_fi_fn)dlsym(gBBEngineHandle, "bb_machbox_set_metalfx_fi");
+    gBBSetCasSharpenFn = (bb_machbox_set_cas_sharpen_fn)dlsym(gBBEngineHandle, "bb_machbox_set_cas_sharpen");
     gBBSetEffectsV5Fn = (bb_machbox_set_live_effects_v5_fn)dlsym(gBBEngineHandle, "bb_machbox_set_live_effects_v5");
     gBBSetExternalPadFn = (bb_machbox_set_external_pad_fn)dlsym(gBBEngineHandle, "bb_machbox_set_external_pad");
     gBBSetTextPromptCbFn = (bb_machbox_set_text_prompt_callback_fn)dlsym(gBBEngineHandle, "bb_machbox_set_text_prompt_callback");

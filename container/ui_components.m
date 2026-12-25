@@ -1,4 +1,5 @@
 #import "ui_components.h"
+#include "include/machbox_core.h"
 #import "bb_fingerprint.h"
 #import "bb_haptics.h"
 #import "bb_hud_overlay.h"
@@ -1601,9 +1602,11 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
 @property (nonatomic, strong) UILabel *bbHapHwLabel;
 @property (nonatomic, strong) UILabel *bbNs2Label;
 @property (nonatomic, strong) UILabel *bbBackupStatusLabel;
+@property (nonatomic, strong) UILabel *bbMbscStatusLabel;
 @property (nonatomic, strong) UILabel *bbPresetHintLabel;
 @property (nonatomic, strong) UISegmentedControl *bbCpuSeg;
 @property (nonatomic, strong) UISegmentedControl *bbPresetSeg;
+@property (nonatomic, strong) UISegmentedControl *bbCasSeg;
 @property (nonatomic, strong) UISegmentedControl *bbHdrSeg;
 @property (nonatomic, strong) UISegmentedControl *bbFpsSeg;
 @property (nonatomic, strong) UISegmentedControl *bbAudioSeg;
@@ -3633,6 +3636,15 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
     self.bbFiSwitch.accessibilityIdentifier = @"bb_settings_metalfx_fi";
     [g1 addArrangedSubview:[self bbSwitchRow:MCLoc(@"MetalFX 2× 插帧 (帧生成)", @"MetalFX 2× Frame Interpolation") toggle:self.bbFiSwitch]];
 
+    UILabel *casTitle = [UILabel new];
+    casTitle.text = MCLoc(@"CAS 锐化", @"CAS Sharpen");
+    casTitle.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold];
+    casTitle.textColor = [UIColor colorWithWhite:0.86 alpha:1.0];
+    [g1 addArrangedSubview:casTitle];
+    self.bbCasSeg = [self bbSegmented:@[MCLoc(@"关", @"Off"), MCLoc(@"标准", @"Std"), MCLoc(@"清晰", @"Crisp")] action:@selector(bbControlChanged:)];
+    self.bbCasSeg.accessibilityIdentifier = @"bb_settings_cas_sharpen";
+    [g1 addArrangedSubview:self.bbCasSeg];
+
     UILabel *fpsTitle = [UILabel new];
     fpsTitle.text = MCLoc(@"帧率上限", @"Frame Rate Limit");
     fpsTitle.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold];
@@ -3791,6 +3803,26 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
     status.text = MCLoc(@"打包 user/savedata 为 ZIP 并调起系统分享；目录不存在或为空时会提示。", @"Zips user/savedata into a ZIP and opens the share sheet; reports missing or empty saves.");
     [g3 addArrangedSubview:status];
     self.bbBackupStatusLabel = status;
+
+    UIStackView *mbscRow = [UIStackView new];
+    mbscRow.axis = UILayoutConstraintAxisHorizontal;
+    mbscRow.spacing = 8;
+    mbscRow.distribution = UIStackViewDistributionFillEqually;
+    UIButton *expMbsc = [self bbActionButton:MCLoc(@"导出着色器包", @"Export .mbsc") symbol:@"shippingbox" action:@selector(bbExportMbscTapped) destructive:NO];
+    expMbsc.accessibilityIdentifier = @"bb_settings_export_mbsc";
+    UIButton *impMbsc = [self bbActionButton:MCLoc(@"导入预热包", @"Import .mbsc") symbol:@"arrow.down.doc" action:@selector(bbImportMbscTapped) destructive:NO];
+    impMbsc.accessibilityIdentifier = @"bb_settings_import_mbsc";
+    [mbscRow addArrangedSubview:expMbsc];
+    [mbscRow addArrangedSubview:impMbsc];
+    [g3 addArrangedSubview:mbscRow];
+    UILabel *mbscSt = [UILabel new];
+    mbscSt.font = [UIFont systemFontOfSize:10.5];
+    mbscSt.textColor = [UIColor colorWithWhite:0.68 alpha:1.0];
+    mbscSt.numberOfLines = 0;
+    mbscSt.text = MCLoc(@"将 MetalBinaryArchive 打包/解包为 shader_warmup.mbsc（严格校验 GPU 架构与构建版本）。",
+                        @"Packs/unpacks MetalBinaryArchive as shader_warmup.mbsc (strict GPU & build check).");
+    [g3 addArrangedSubview:mbscSt];
+    self.bbMbscStatusLabel = mbscSt;
     UIView *g3Card = [self wrapGlassRow:g3];
     [page addArrangedSubview:g3Card];
 
@@ -3799,6 +3831,7 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
         [MCFocusRow segmentRowWithId:@"bb_cpu_mode" card:g1Card segment:self.bbCpuSeg firstInCard:YES],
         [MCFocusRow segmentRowWithId:@"bb_preset" card:g1Card segment:self.bbPresetSeg firstInCard:YES],
         [MCFocusRow switchRowWithId:@"bb_metalfx_fi" card:g1Card toggle:self.bbFiSwitch firstInCard:YES],
+        [MCFocusRow segmentRowWithId:@"bb_cas_sharpen" card:g1Card segment:self.bbCasSeg firstInCard:YES],
         [MCFocusRow segmentRowWithId:@"bb_fps_limit" card:g1Card segment:self.bbFpsSeg firstInCard:YES],
         [MCFocusRow segmentRowWithId:@"bb_hdr_mode" card:g1Card segment:self.bbHdrSeg firstInCard:YES],
         [MCFocusRow segmentRowWithId:@"bb_audio_mode" card:g1Card segment:self.bbAudioSeg firstInCard:YES],
@@ -3856,6 +3889,9 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
                                        (unsigned)rw, (unsigned)rh, (unsigned)ow, (unsigned)oh];
     }
     self.bbFiSwitch.on = (p.metalfx_fi != 0);
+    if (self.bbCasSeg) {
+        self.bbCasSeg.selectedSegmentIndex = (p.cas_sharpen >= 65) ? 2 : ((p.cas_sharpen >= 20) ? 1 : 0);
+    }
     self.bbFpsSeg.selectedSegmentIndex = (p.fps_limit >= 1000) ? 2 : ((p.fps_limit >= 50) ? 1 : 0);
     self.bbHdrSeg.selectedSegmentIndex = (p.hdr_mode <= BB_MACHBOX_HDR_BT2446A) ? (NSInteger)p.hdr_mode : 0;
     self.bbAudioSeg.selectedSegmentIndex = (p.audio_mode == BB_MACHBOX_AUDIO_STEREO) ? 0 : 1;
@@ -3907,6 +3943,10 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
         p.preset = BBProfilePresetCompat540;
     }
     p.metalfx_fi = self.bbFiSwitch.isOn ? 1 : 0;
+    if (self.bbCasSeg) {
+        const NSInteger casIdx = self.bbCasSeg.selectedSegmentIndex;
+        p.cas_sharpen = (casIdx == 2) ? 80 : ((casIdx == 1) ? 45 : 0);
+    }
     p.fps_limit = (self.bbFpsSeg.selectedSegmentIndex == 2) ? 1000 : ((self.bbFpsSeg.selectedSegmentIndex == 1) ? 60 : 30);
     p.hdr_mode = (uint32_t)MAX(0, MIN(3, self.bbHdrSeg.selectedSegmentIndex));
     p.audio_mode = (self.bbAudioSeg.selectedSegmentIndex == 0) ? BB_MACHBOX_AUDIO_STEREO : BB_MACHBOX_AUDIO_SPATIAL_7_1;
@@ -3972,6 +4012,61 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
         [self presentViewController:al animated:YES completion:nil];
     } else if (self.bbBackupStatusLabel) {
         self.bbBackupStatusLabel.text = MCLoc(@"已生成存档 ZIP，系统分享面板已打开。", @"Save ZIP generated; the share sheet is open.");
+    }
+}
+
+- (void)bbExportMbscTapped {
+    NSString *home = NSHomeDirectory();
+    NSString *msDir = [home stringByAppendingPathComponent:@"Library/Caches/Bloodborne/cache/metal-shadow"];
+    NSString *outPath = [home stringByAppendingPathComponent:@"Documents/Games/Bloodborne/shader_warmup.mbsc"];
+    NSString *gpuFam = BBMachBoxCurrentGpuFamily();
+    NSString *engId = BBMachBoxEngineBuildId();
+    NSString *osVer = UIDevice.currentDevice.systemVersion ?: @"26.0";
+    char *res = machbox_shader_bundle_pack_dir_json(msDir.UTF8String, outPath.UTF8String,
+                                                    engId.UTF8String, gpuFam.UTF8String, osVer.UTF8String);
+    if (res) {
+        NSString *rs = @(res);
+        machbox_free_string(res);
+        NSData *d = [rs dataUsingEncoding:NSUTF8StringEncoding];
+        NSDictionary *j = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+        if (self.bbMbscStatusLabel) {
+            if ([j[@"ok"] boolValue]) {
+                self.bbMbscStatusLabel.text = [NSString stringWithFormat:
+                    MCLoc(@"✅ 已导出 shader_warmup.mbsc（%@ 个归档，%.1f KiB）",
+                          @"✅ Exported shader_warmup.mbsc (%@ archives, %.1f KiB)"),
+                    j[@"entry_count"] ?: @0, [j[@"bundle_bytes"] doubleValue] / 1024.0];
+            } else {
+                self.bbMbscStatusLabel.text = [NSString stringWithFormat:
+                    MCLoc(@"⚠️ 导出失败：%@", @"⚠️ Export failed: %@"), j[@"error"] ?: rs];
+            }
+        }
+    }
+}
+
+- (void)bbImportMbscTapped {
+    NSString *home = NSHomeDirectory();
+    NSString *msDir = [home stringByAppendingPathComponent:@"Library/Caches/Bloodborne/cache/metal-shadow"];
+    NSString *mbscPath = [home stringByAppendingPathComponent:@"Documents/Games/Bloodborne/shader_warmup.mbsc"];
+    NSString *gpuFam = BBMachBoxCurrentGpuFamily();
+    NSString *engId = BBMachBoxEngineBuildId();
+    char *res = machbox_shader_bundle_unpack_dir_json(mbscPath.UTF8String, msDir.UTF8String,
+                                                      engId.UTF8String, gpuFam.UTF8String);
+    if (res) {
+        NSString *rs = @(res);
+        machbox_free_string(res);
+        NSData *d = [rs dataUsingEncoding:NSUTF8StringEncoding];
+        NSDictionary *j = d ? [NSJSONSerialization JSONObjectWithData:d options:0 error:nil] : nil;
+        if (self.bbMbscStatusLabel) {
+            if ([j[@"ok"] boolValue]) {
+                self.bbMbscStatusLabel.text = [NSString stringWithFormat:
+                    MCLoc(@"✅ 已预热导入 %@ 个归档（%.1f KiB，%@）",
+                          @"✅ Unpacked %@ archives (%.1f KiB, %@)"),
+                    j[@"entry_count"] ?: @0, [j[@"unpacked_bytes"] doubleValue] / 1024.0, gpuFam];
+            } else {
+                self.bbMbscStatusLabel.text = [NSString stringWithFormat:
+                    MCLoc(@"⚠️ 校验拒绝：%@", @"⚠️ Rejected: %@"), j[@"error"] ?: rs];
+            }
+        }
     }
 }
 

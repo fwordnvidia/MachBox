@@ -335,3 +335,62 @@ fn ffi_plan_sync_blocks_empty_device_and_frees_strings() {
         let _ = fs::remove_dir_all(&tmp);
     }
 }
+
+#[test]
+fn ffi_shader_bundle_pack_verify_unpack_and_mismatch_reject() {
+    unsafe {
+        let tmp = temp_dir("ffi_mbsc");
+        let src_dir = tmp.join("src_cache");
+        let dst_dir = tmp.join("dst_cache");
+        let bundle = tmp.join("shader_warmup.mbsc");
+        fs::create_dir_all(&src_dir).unwrap();
+        fs::write(src_dir.join("gfx.binaryarchive"), b"MTL_GFX_ARCHIVE_PAYLOAD").unwrap();
+        fs::write(src_dir.join("cs.binaryarchive"), b"MTL_CS_ARCHIVE_PAYLOAD").unwrap();
+
+        let c_src = CString::new(src_dir.to_string_lossy().as_ref()).unwrap();
+        let c_dst = CString::new(dst_dir.to_string_lossy().as_ref()).unwrap();
+        let c_bun = CString::new(bundle.to_string_lossy().as_ref()).unwrap();
+        let c_eng = CString::new("v0.8.0-bb-perf").unwrap();
+        let c_gpu = CString::new("apple9").unwrap();
+        let c_bad_gpu = CString::new("apple8").unwrap();
+        let c_os = CString::new("26.0").unwrap();
+
+        let p_res = machbox_core::ffi::machbox_shader_bundle_pack_dir_json(
+            c_src.as_ptr(), c_bun.as_ptr(), c_eng.as_ptr(), c_gpu.as_ptr(), c_os.as_ptr(),
+        );
+        let pv: serde_json::Value = serde_json::from_str(CStr::from_ptr(p_res).to_str().unwrap()).unwrap();
+        machbox_free_string(p_res);
+        assert_eq!(pv["ok"], true);
+        assert_eq!(pv["entry_count"], 2);
+
+        let v_ok = machbox_core::ffi::machbox_shader_bundle_verify_file_json(
+            c_bun.as_ptr(), c_eng.as_ptr(), c_gpu.as_ptr(),
+        );
+        let vv: serde_json::Value = serde_json::from_str(CStr::from_ptr(v_ok).to_str().unwrap()).unwrap();
+        machbox_free_string(v_ok);
+        assert_eq!(vv["ok"], true);
+        assert_eq!(vv["gpu_family"], "apple9");
+
+        // GPU mismatch MUST reject cleanly
+        let v_bad = machbox_core::ffi::machbox_shader_bundle_unpack_dir_json(
+            c_bun.as_ptr(), c_dst.as_ptr(), c_eng.as_ptr(), c_bad_gpu.as_ptr(),
+        );
+        let bv: serde_json::Value = serde_json::from_str(CStr::from_ptr(v_bad).to_str().unwrap()).unwrap();
+        machbox_free_string(v_bad);
+        assert_eq!(bv["ok"], false);
+        assert!(bv["error"].as_str().unwrap().contains("GPU family mismatch"));
+
+        // Matching GPU unpacks cleanly
+        let u_ok = machbox_core::ffi::machbox_shader_bundle_unpack_dir_json(
+            c_bun.as_ptr(), c_dst.as_ptr(), c_eng.as_ptr(), c_gpu.as_ptr(),
+        );
+        let uv: serde_json::Value = serde_json::from_str(CStr::from_ptr(u_ok).to_str().unwrap()).unwrap();
+        machbox_free_string(u_ok);
+        assert_eq!(uv["ok"], true);
+        assert_eq!(uv["entry_count"], 2);
+        assert_eq!(fs::read(dst_dir.join("gfx.binaryarchive")).unwrap(), b"MTL_GFX_ARCHIVE_PAYLOAD");
+        assert_eq!(fs::read(dst_dir.join("cs.binaryarchive")).unwrap(), b"MTL_CS_ARCHIVE_PAYLOAD");
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

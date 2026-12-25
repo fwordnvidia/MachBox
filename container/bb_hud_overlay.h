@@ -40,6 +40,7 @@ typedef struct {
     int32_t show_debug_imgui_btn;  /* 0 default (hidden), 1 shown */
     int32_t show_fps_bar;          /* 0 hidden, 1 MachBox top FPS/status bar (default) */
     int32_t low_physics;           /* 0 or 1: non-asset "Lower object/corpse physics" patch (next boot) */
+    int32_t cas_sharpen;           /* v0.8.0 Bone 2: 0..100 (default 45 on upscaled <1080p, 0 on native) */
     int32_t auto_hide_vpad;        /* 0 or 1: auto-hide on-screen vpad when physical controller connects (default 1) */
     float vpad_opacity;            /* 0.0 (true blind-touch) .. 1.0 (default 0.75) */
     float vpad_global_scale;       /* 0.60 .. 1.50 (default 1.0) */
@@ -82,5 +83,7 @@ void MCSetSimulatedPhysicalControllerName(NSString * _Nullable name);
 /* Localized short label helper for preset/CPU mode. */
 NSString *BBMachBoxPresetDisplayTitle(BBProfilePreset preset, BOOL highMemoryAvailable);
 NSString *BBMachBoxCpuModeShortTitle(BBProfileCpuMode mode);
+NSString *BBMachBoxCurrentGpuFamily(void);
+NSString *BBMachBoxEngineBuildId(void);
 
 NS_ASSUME_NONNULL_END
