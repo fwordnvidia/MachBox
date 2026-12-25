@@ -95,12 +95,22 @@ static NSString *mc_madeira_active_steam_session_json(void) {
     Class mgrCls = NSClassFromString(@"MCSteamCloudManager");
     SEL sharedSel = NSSelectorFromString(@"shared");
     SEL sessSel = NSSelectorFromString(@"activeSteamSessionJSON");
-    if (!mgrCls || ![mgrCls respondsToSelector:sharedSel]) return nil;
-    id mgr = ((id (*)(id, SEL))objc_msgSend)(mgrCls, sharedSel);
-    if (!mgr || ![mgr respondsToSelector:sessSel]) return nil;
-    id raw = ((id (*)(id, SEL))objc_msgSend)(mgr, sessSel);
-    if ([raw isKindOfClass:NSString.class] && [(NSString *)raw length] > 0) {
-        return (NSString *)raw;
+    if (mgrCls && [mgrCls respondsToSelector:sharedSel]) {
+        id mgr = ((id (*)(id, SEL))objc_msgSend)(mgrCls, sharedSel);
+        if (mgr && [mgr respondsToSelector:sessSel]) {
+            id raw = ((id (*)(id, SEL))objc_msgSend)(mgr, sessSel);
+            if ([raw isKindOfClass:NSString.class] && [(NSString *)raw length] > 0) {
+                return (NSString *)raw;
+            }
+        }
+    }
+    typedef NSString *(*mc_kc_load_fn_t)(void);
+    mc_kc_load_fn_t kcLoad = (mc_kc_load_fn_t)dlsym(RTLD_DEFAULT, "MCKeychainLoadSteamSessionJSON");
+    if (kcLoad) {
+        NSString *kc = kcLoad();
+        if ([kc isKindOfClass:NSString.class] && kc.length > 0) {
+            return kc;
+        }
     }
     return nil;
 }
@@ -239,6 +249,12 @@ static void mc_madeira_start_ticket_bridge(void) {
     }
 
     // Async warmup for default ticket when a signed-in Steam session is present.
+    NSString *initSess = mc_madeira_active_steam_session_json();
+    fprintf(stderr, "[DenuvoTicketBridge] start has_session=%d len=%lu appid=%u\n",
+            initSess.length > 0 ? 1 : 0,
+            (unsigned long)initSess.length,
+            (unsigned)atomic_load(&g_active_steam_appid));
+    fflush(stderr);
     uint32_t warmAppId = atomic_load(&g_active_steam_appid);
     NSString *warmOut = g_active_ticket_out_path[0] ? [NSString stringWithUTF8String:g_active_ticket_out_path] : nil;
     if (warmAppId > 0 && warmOut.length > 0) {
@@ -2209,6 +2225,37 @@ int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
             if (!getenv("FEX_SMCCHECKS")) {
                 setenv("FEX_SMCCHECKS", "mtrack", 0);
             }
+            if (!getenv("MADEIRA_FEX_AVX")) {
+                setenv("MADEIRA_FEX_AVX", "1", 0);
+            }
+            if (!getenv("MADEIRA_JIT_POOL_MB")) {
+                setenv("MADEIRA_JIT_POOL_MB", "256", 0);
+            }
+            if (!getenv("MADEIRA_EXE_WINDOW_MB")) {
+                uint32_t peImageMb = 512;
+                NSString *mpWin = [workDir stringByAppendingPathComponent:@"game_manifest.json"];
+                NSData *mdWin = [NSData dataWithContentsOfFile:mpWin];
+                if (mdWin.length) {
+                    id moWin = [NSJSONSerialization JSONObjectWithData:mdWin options:0 error:nil];
+                    if ([moWin isKindOfClass:NSDictionary.class] &&
+                        [((NSDictionary *)moWin)[@"pe_size_of_image_mb"] isKindOfClass:NSNumber.class]) {
+                        uint32_t v = [((NSDictionary *)moWin)[@"pe_size_of_image_mb"] unsignedIntValue];
+                        if (v > 0) peImageMb = v;
+                    }
+                }
+                uint64_t physMem = [NSProcessInfo processInfo].physicalMemory;
+                uint32_t recWinMb = madeira_denuvo_recommended_window_mb(peImageMb, physMem);
+                char winBuf[16];
+                snprintf(winBuf, sizeof(winBuf), "%u", (unsigned)recWinMb);
+                setenv("MADEIRA_EXE_WINDOW_MB", winBuf, 0);
+                fprintf(stderr, "[DenuvoCompat] env defaults: MADEIRA_FEX_AVX=%s MADEIRA_JIT_POOL_MB=%s MADEIRA_EXE_WINDOW_MB=%s (pe_mb=%u phys_mb=%llu)\n",
+                        getenv("MADEIRA_FEX_AVX") ?: "",
+                        getenv("MADEIRA_JIT_POOL_MB") ?: "",
+                        getenv("MADEIRA_EXE_WINDOW_MB") ?: "",
+                        (unsigned)peImageMb,
+                        (unsigned long long)(physMem >> 20));
+                fflush(stderr);
+            }
             typedef void (*mb_free_fn_t)(char *);
             typedef char *(*mb_2str_fn_t)(const char *, const char *);
             mb_free_fn_t mbFree = (mb_free_fn_t)dlsym(RTLD_DEFAULT, "machbox_free_string");
@@ -2237,19 +2284,26 @@ int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
                         NSDictionary *fp = (NSDictionary *)ho;
                         [hd writeToFile:[prefixDir stringByAppendingPathComponent:@".machbox_hw_fingerprint.json"] atomically:YES];
                         NSString *volSer = [fp[@"volume_serial"] description] ?: @"1A2B3C4D";
+                        if (!volSer.length || [volSer isEqualToString:@"00000000"]) volSer = @"A74C91E2";
                         NSString *serialPath = [driveC stringByAppendingPathComponent:@".windows-serial"];
+                        NSString *madeiraSerialPath = [prefixDir stringByAppendingPathComponent:@".madeira-volume-serial"];
                         [volSer writeToFile:serialPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
-                        // Ensure constant MachineGuid & ProductId in system.reg (idempotent).
+                        [[volSer stringByAppendingString:@"\n"] writeToFile:madeiraSerialPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                        // Ensure constant MachineGuid, ProductId & ComputerName in system.reg (idempotent).
                         NSString *sysRegPath = [prefixDir stringByAppendingPathComponent:@"system.reg"];
                         NSMutableString *regTxt = [NSMutableString stringWithContentsOfFile:sysRegPath encoding:NSUTF8StringEncoding error:nil];
                         if (!regTxt) regTxt = [NSMutableString string];
                         NSString *mg = [fp[@"machine_guid"] description] ?: @"";
                         NSString *pid = [fp[@"product_id"] description] ?: @"";
+                        NSString *compName = [fp[@"computer_name"] description] ?: @"";
                         if (mg.length && ![regTxt containsString:@"\"MachineGuid\"="]) {
                             [regTxt appendFormat:@"\n[Software\\\\Microsoft\\\\Cryptography]\n\"MachineGuid\"=\"%@\"\n", mg];
                         }
                         if (pid.length && ![regTxt containsString:@"\"ProductId\"="]) {
                             [regTxt appendFormat:@"\n[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion]\n\"ProductId\"=\"%@\"\n\"CurrentBuildNumber\"=\"19045\"\n", pid];
+                        }
+                        if (compName.length && ![regTxt containsString:@"\"ComputerName\"="]) {
+                            [regTxt appendFormat:@"\n[System\\\\CurrentControlSet\\\\Control\\\\ComputerName\\\\ComputerName]\n\"ComputerName\"=\"%@\"\n\n[System\\\\CurrentControlSet\\\\Control\\\\ComputerName\\\\ActiveComputerName]\n\"ComputerName\"=\"%@\"\n", compName, compName];
                         }
                         [regTxt writeToFile:sysRegPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
                     }

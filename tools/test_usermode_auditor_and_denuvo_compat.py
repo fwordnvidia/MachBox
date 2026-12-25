@@ -142,6 +142,38 @@ class UserModeAuditorAndDenuvoCompatTests(unittest.TestCase):
         self.assertIn("metLbl.adjustsFontSizeToFitWidth = YES;", hud)
         self.assertIn("clippedInsideSafeScroll", aud)
 
+    def test_r3_commercial_denuvo_four_gap_fixes(self) -> None:
+        plugin = (ROOT / "container" / "madeira_full_plugin.mm").read_text(encoding="utf-8")
+        patch = (ROOT / "patches" / "madeira_denuvo_ntdll_antidebug.patch").read_text(encoding="utf-8")
+        import sys
+        sys.path.insert(0, str(ROOT / "tools"))
+        import launch_with_usb_jit as uj
+
+        # Gap 1: FEX AVX=1 + 256 MiB JIT pool + dynamic EXE window + session fallback
+        self.assertIn('setenv("MADEIRA_FEX_AVX", "1", 0)', plugin)
+        self.assertIn('setenv("MADEIRA_JIT_POOL_MB", "256", 0)', plugin)
+        self.assertIn("madeira_denuvo_recommended_window_mb", plugin)
+        self.assertIn("MCKeychainLoadSteamSessionJSON", plugin)
+
+        # Gap 2: Resident LLDB servicing for --service-sec >= 120
+        script = uj.build_lldb_attach_detach_script("UDID-X", 5555, "cold-boot", service_sec=420, stay_resident=True)
+        self.assertIn("stay_resident=True", script)
+        self.assertIn("service_sec=420", script)
+        self.assertIn("staying resident for future JIT allocs", script)
+        self.assertIn("clean exit ok=True", script)
+
+        # Gap 3: Thread-level Dr0..Dr7 shadow registers in patch (unwind.h + signal_arm64_ios.c)
+        self.assertIn("CONTEXT_AMD64_DEBUG_REGISTERS", patch)
+        self.assertIn("AMD64_Dr0", patch)
+        self.assertIn("mb_shadow_dr_store", patch)
+        self.assertIn("mb_shadow_dr_load", patch)
+
+        # Gap 4: Non-zero constant C:\ volume serial & ComputerName for 64-bit DenuvoCompat
+        self.assertIn("drive_c/.windows-serial", patch)
+        self.assertIn('getenv("MACHBOX_DENUVO_COMPAT")', patch)
+        self.assertIn(".madeira-volume-serial", plugin)
+        self.assertIn("ActiveComputerName", plugin)
+
 
 if __name__ == "__main__":
     unittest.main()

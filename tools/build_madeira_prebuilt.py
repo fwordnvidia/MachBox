@@ -59,6 +59,8 @@ def ensure_denuvo_antidebug_patch(work: str) -> None:
     ntdll_srcs = [
         os.path.join(work, "build", "ntdll-unix", "process_ios.c"),
         os.path.join(work, "build", "ntdll-unix", "thread_ios.c"),
+        os.path.join(work, "build", "ntdll-unix", "signal_arm64_ios.c"),
+        os.path.join(work, "wine", "dlls", "ntdll", "unix", "file.c"),
     ]
     if os.path.isfile(ntdll_lib) and any(
         os.path.isfile(s) and os.path.getmtime(s) > os.path.getmtime(ntdll_lib)
