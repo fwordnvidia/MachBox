@@ -175,8 +175,8 @@ class Phase2DrawerContractTests(unittest.TestCase):
     def test_bb_three_pages_content(self) -> None:
         page = between(self.hud, "- (void)buildBloodbornePageInto:", "- (void)onBBFiChanged:")
         # Tab 0 画质与帧率
-        for item in ("高帧优先", "均衡", "高画质", "360→540", "360→1080",
-                     "540→1080", "630→1260", "30", "60", "无限制",
+        for item in ("高帧优先", "均衡", "高画质", "360p", "540p",
+                     "720p", "1080p", "视网膜", "30", "60", "无限制",
                      "MetalFX 2× 智能插帧", "SDR 推荐", "Auto-HDR (10-bit EDR)"):
             self.assertIn(item, page)
         # Tab 1 操控与触感

@@ -3474,13 +3474,14 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     if (self.bbShowFpsSwitch) self.bbShowFpsSwitch.on = (p.show_fps_bar != 0);
     if (self.bbLowPhysicsSwitch) self.bbLowPhysicsSwitch.on = (p.low_physics != 0);
     if (self.bbResSeg) {
-        NSInteger resIdx = 1;
+        NSInteger resIdx = UISegmentedControlNoSegment;
         switch (p.preset) {
-            case BBProfilePresetCompat540: resIdx = 0; break;
-            case BBProfilePresetLow1080: resIdx = 1; break;
-            case BBProfilePresetBal1080: resIdx = 2; break;
+            case BBProfilePresetCompat540: resIdx = UISegmentedControlNoSegment; break;
+            case BBProfilePresetLow1080: resIdx = 0; break;
+            case BBProfilePresetBal1080: resIdx = 1; break;
             case BBProfilePresetHigh1080: resIdx = 2; break;
-            case BBProfilePresetRet1260: resIdx = 3; break;
+            case BBProfilePresetNative1080: resIdx = 3; break;
+            case BBProfilePresetRet1260: resIdx = 4; break;
         }
         self.bbResSeg.selectedSegmentIndex = resIdx;
     }
@@ -3686,9 +3687,20 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
                                                   @[[self rowLabeled:MCLoc(@"性能 ↔ 画质", @"Performance ↔ Quality") control:preset]])];
 
     UISegmentedControl *res = [[UISegmentedControl alloc] initWithItems:@[
-        MCLoc(@"360→540", @"360→540"), MCLoc(@"360→1080", @"360→1080"),
-        MCLoc(@"540→1080", @"540→1080"), MCLoc(@"630→1260", @"630→1260"),
+        MCLoc(@"360p", @"360p"), MCLoc(@"540p", @"540p"),
+        MCLoc(@"720p", @"720p"), MCLoc(@"1080p", @"1080p"),
+        MCLoc(@"视网膜", @"Retina"),
     ]];
+    res.apportionsSegmentWidthsByContent = YES;
+    UIFont *resFont = [UIFont systemFontOfSize:11.0 weight:UIFontWeightSemibold];
+    [res setTitleTextAttributes:@{
+        NSFontAttributeName: resFont,
+        NSForegroundColorAttributeName: [UIColor colorWithWhite:0.90 alpha:1.0],
+    } forState:UIControlStateNormal];
+    [res setTitleTextAttributes:@{
+        NSFontAttributeName: resFont,
+        NSForegroundColorAttributeName: UIColor.blackColor,
+    } forState:UIControlStateSelected];
     res.accessibilityIdentifier = @"bb_hud_resolution";
     [res addTarget:self action:@selector(onBBResChanged:) forControlEvents:UIControlEventValueChanged];
     self.bbResSeg = res;
@@ -3911,9 +3923,14 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
 }
 
 - (void)onBBResChanged:(UISegmentedControl *)seg {
-    static const BBProfilePreset presets[] = {BBProfilePresetCompat540, BBProfilePresetLow1080,
-                                              BBProfilePresetBal1080, BBProfilePresetRet1260};
-    NSInteger idx = MAX(0, MIN(3, seg.selectedSegmentIndex));
+    static const BBProfilePreset presets[5] = {
+        BBProfilePresetLow1080,
+        BBProfilePresetBal1080,
+        BBProfilePresetHigh1080,
+        BBProfilePresetNative1080,
+        BBProfilePresetRet1260,
+    };
+    NSInteger idx = MAX(0, MIN(4, seg.selectedSegmentIndex));
     BBMachBoxProfile next = self.bbEditedProfile;
     BBMachBoxProfile before = next;
     next.preset = presets[idx];
@@ -5545,7 +5562,7 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
     NSString *compactMode = [self isBloodborneEngine] ? (self.bbCompactMode ?: @"JIT")
         : ([self isX86Engine] ? @"x86" : @"ARM");
     if ([self isBloodborneEngine]) {
-        if (self.bbFiEffective) compactMode = @"2×";
+        if (self.bbFiEffective) compactMode = @"2×FI";
         else if (self.bbFiOn) compactMode = @"2×待机";
         else compactMode = self.bbCompactMode ?: @"JIT";
     }

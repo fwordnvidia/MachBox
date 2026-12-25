@@ -3597,12 +3597,28 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
     presetTitle.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold];
     presetTitle.textColor = [UIColor colorWithWhite:0.86 alpha:1.0];
     [g1 addArrangedSubview:presetTitle];
-    self.bbPresetSeg = [self bbSegmented:@[MCLoc(@"Compat 540p", @"Compat 540p"), MCLoc(@"Low 1080p", @"Low 1080p"), MCLoc(@"Balanced 1080p", @"Balanced 1080p"), MCLoc(@"Retina 1260p", @"Retina 1260p")]
+    self.bbPresetSeg = [self bbSegmented:@[
+        MCLoc(@"360p", @"360p"),
+        MCLoc(@"540p", @"540p"),
+        MCLoc(@"720p", @"720p"),
+        MCLoc(@"1080p", @"1080p"),
+        MCLoc(@"视网膜", @"Retina"),
+    ]
                                  action:@selector(bbControlChanged:)];
+    self.bbPresetSeg.apportionsSegmentWidthsByContent = YES;
+    UIFont *bbPresetFont = [UIFont systemFontOfSize:11.0 weight:UIFontWeightSemibold];
+    [self.bbPresetSeg setTitleTextAttributes:@{
+        NSFontAttributeName: bbPresetFont,
+        NSForegroundColorAttributeName: [UIColor colorWithWhite:0.86 alpha:1.0],
+    } forState:UIControlStateNormal];
+    [self.bbPresetSeg setTitleTextAttributes:@{
+        NSFontAttributeName: bbPresetFont,
+        NSForegroundColorAttributeName: UIColor.blackColor,
+    } forState:UIControlStateSelected];
     if (!self.bbHighMemoryAvailable) {
-        [self.bbPresetSeg setEnabled:NO forSegmentAtIndex:1];
-        [self.bbPresetSeg setEnabled:NO forSegmentAtIndex:2];
-        [self.bbPresetSeg setEnabled:NO forSegmentAtIndex:3];
+        for (NSUInteger i = 0; i < 5; i++) {
+            [self.bbPresetSeg setEnabled:NO forSegmentAtIndex:i];
+        }
     }
     self.bbPresetSeg.accessibilityIdentifier = @"bb_settings_preset";
     [g1 addArrangedSubview:self.bbPresetSeg];
@@ -3820,14 +3836,15 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
     }
     self.bbCpuSeg.selectedSegmentIndex = (p.cpu_mode == BBProfileCpuModeForceJIT) ? 1
         : ((p.cpu_mode == BBProfileCpuModePureStatic) ? 2 : 0);
-    static const BBProfilePreset kBBCCPresetOrder[4] = {
-        BBProfilePresetCompat540,
+    static const BBProfilePreset kBBCCPresetOrder[5] = {
         BBProfilePresetLow1080,
         BBProfilePresetBal1080,
+        BBProfilePresetHigh1080,
+        BBProfilePresetNative1080,
         BBProfilePresetRet1260,
     };
-    NSInteger presetSegIdx = 1;
-    for (NSInteger i = 0; i < 4; i++) {
+    NSInteger presetSegIdx = UISegmentedControlNoSegment;
+    for (NSInteger i = 0; i < 5; i++) {
         if (kBBCCPresetOrder[i] == p.preset) { presetSegIdx = i; break; }
     }
     self.bbPresetSeg.selectedSegmentIndex = presetSegIdx;
@@ -3876,13 +3893,19 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
     BBMachBoxProfile p = self.bbProfile;
     p.cpu_mode = (self.bbCpuSeg.selectedSegmentIndex == 1) ? BBProfileCpuModeForceJIT
         : ((self.bbCpuSeg.selectedSegmentIndex == 2) ? BBProfileCpuModePureStatic : BBProfileCpuModeAutoJIT);
-    static const BBProfilePreset kBBCCPresetOrder[4] = {
-        BBProfilePresetCompat540,
+    static const BBProfilePreset kBBCCPresetOrder[5] = {
         BBProfilePresetLow1080,
         BBProfilePresetBal1080,
+        BBProfilePresetHigh1080,
+        BBProfilePresetNative1080,
         BBProfilePresetRet1260,
     };
-    p.preset = kBBCCPresetOrder[MAX(0, MIN(3, self.bbPresetSeg.selectedSegmentIndex))];
+    const NSInteger selPresetIdx = self.bbPresetSeg.selectedSegmentIndex;
+    if (self.bbHighMemoryAvailable && selPresetIdx >= 0 && selPresetIdx < 5) {
+        p.preset = kBBCCPresetOrder[selPresetIdx];
+    } else if (!self.bbHighMemoryAvailable) {
+        p.preset = BBProfilePresetCompat540;
+    }
     p.metalfx_fi = self.bbFiSwitch.isOn ? 1 : 0;
     p.fps_limit = (self.bbFpsSeg.selectedSegmentIndex == 2) ? 1000 : ((self.bbFpsSeg.selectedSegmentIndex == 1) ? 60 : 30);
     p.hdr_mode = (uint32_t)MAX(0, MIN(3, self.bbHdrSeg.selectedSegmentIndex));

@@ -94,7 +94,7 @@ class FiLiveToggleTests(unittest.TestCase):
                       self.hud)
         self.assertIn("FPS %.1f (原生 %.1f ×2)", self.hud)
         self.assertIn("FPS %.1f (2× 待机)", self.hud)
-        self.assertIn('if (self.bbFiEffective) compactMode = @"2×";', self.hud)
+        self.assertIn('if (self.bbFiEffective) compactMode = @"2×FI";', self.hud)
         self.assertIn('else if (self.bbFiOn) compactMode = @"2×待机";', self.hud)
         # The one unique line remains a single label; no duplicated telemetry block.
         self.assertEqual(self.hud.count('@"bb_hud_live_status"'), 1)
