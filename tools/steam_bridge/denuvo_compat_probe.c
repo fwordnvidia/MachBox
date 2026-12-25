@@ -265,6 +265,23 @@ int main(int argc, char **argv) {
     int has_bmi2 = (regs7[1] & (1 << 8)) != 0;
     unsigned long long xcr0 = has_osxsave ? safe_xgetbv0() : 0ULL;
     int cpuid_xgetbv_ok = (!has_osxsave || ((xcr0 & 0x3ULL) == 0x3ULL)) ? 1 : 0;
+    int avx_vaddps_ok = 0;
+    if (has_avx && ((xcr0 & 0x6ULL) == 0x6ULL)) {
+        float __attribute__((aligned(32))) a[8] = {1,2,3,4,5,6,7,8};
+        float __attribute__((aligned(32))) b[8] = {10,20,30,40,50,60,70,80};
+        float __attribute__((aligned(32))) c[8] = {0};
+        __asm__ volatile (
+            ".byte 0xc5, 0xfc, 0x28, 0x00\n\t" /* vmovaps ymm0, [rax] */
+            ".byte 0xc5, 0xfc, 0x58, 0x03\n\t" /* vaddps  ymm0, ymm0, [rbx] */
+            ".byte 0xc5, 0xfc, 0x29, 0x01\n\t" /* vmovaps [rcx], ymm0 */
+            ".byte 0xc5, 0xf8, 0x77\n\t"       /* vzeroupper */
+            : : "a"(a), "b"(b), "c"(c) : "memory", "ymm0"
+        );
+        avx_vaddps_ok = 1;
+        for (int k = 0; k < 8; k++) {
+            if (c[k] != a[k] + b[k]) { avx_vaddps_ok = 0; break; }
+        }
+    }
 
     /* 5. Constant hardware fingerprint & DenuvoTokenVault backup/restore check */
     char mguid[128] = {0};
@@ -416,6 +433,7 @@ int main(int argc, char **argv) {
         "  \"has_bmi2\": %d,\n"
         "  \"xcr0\": \"0x%llX\",\n"
         "  \"cpuid_xgetbv_ok\": %d,\n"
+        "  \"avx_vaddps_ok\": %d,\n"
         "  \"machine_guid\": \"%s\",\n"
         "  \"product_id\": \"%s\",\n"
         "  \"computer_name\": \"%s\",\n"
@@ -448,7 +466,7 @@ int main(int argc, char **argv) {
         smc_v1, smc_v2, (smc_v1 == 0x11223344u && smc_v2 == 0x55667788u) ? 1 : 0,
         (unsigned int)regs1[2],
         has_sse42, has_aes, has_pclmul, has_avx, has_osxsave, has_bmi1, has_bmi2,
-        xcr0, cpuid_xgetbv_ok,
+        xcr0, cpuid_xgetbv_ok, avx_vaddps_ok,
         mguid, prod_id, comp, (unsigned long)vol_serial,
         token_preexisted, token_content_ok, token_written,
         has_winhttp, ticket_cb_seen, ticket_eresult, ticket_ok,

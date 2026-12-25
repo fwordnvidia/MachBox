@@ -107,6 +107,39 @@ def ensure_x86_perf_tuning_patch(work: str) -> None:
     print(f"applied {os.path.relpath(patch_path, ROOT)} to {work}")
 
 
+def ensure_dxmt_async_readback_patch(work: str) -> None:
+    """Idempotently ensure patches/madeira_dxmt_async_readback.patch is applied in `work`."""
+    patch_path = os.path.join(ROOT, "patches", "madeira_dxmt_async_readback.patch")
+    if not os.path.isfile(patch_path):
+        sys.exit(f"ERROR: missing DXMT async readback patch: {patch_path}")
+    rev_check = subprocess.run(
+        ["patch", "--dry-run", "--batch", "-R", "-p1", "-d", work, "-i", patch_path],
+        capture_output=True,
+        text=True,
+    )
+    if rev_check.returncode == 0:
+        print("dxmt async readback patch already applied.")
+        return
+    fwd_check = subprocess.run(
+        ["patch", "--dry-run", "--batch", "-p1", "-d", work, "-i", patch_path],
+        capture_output=True,
+        text=True,
+    )
+    if fwd_check.returncode != 0:
+        sys.exit(
+            f"ERROR: {patch_path} neither cleanly applied nor applicable to {work}.\n"
+            f"--- rev stderr ---\n{rev_check.stderr}\n--- fwd stderr ---\n{fwd_check.stderr}"
+        )
+    apply_res = subprocess.run(
+        ["patch", "--batch", "-p1", "-d", work, "-i", patch_path],
+        capture_output=True,
+        text=True,
+    )
+    if apply_res.returncode != 0:
+        sys.exit(f"ERROR applying {patch_path}:\n{apply_res.stdout}\n{apply_res.stderr}")
+    print(f"applied {os.path.relpath(patch_path, ROOT)} to {work}")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Build prebuilt libMadeiraEngine.dylib from build/madeira-work")
     ap.add_argument(
@@ -128,6 +161,7 @@ def main():
     os.makedirs(out_dir, exist_ok=True)
     ensure_denuvo_antidebug_patch(work)
     ensure_x86_perf_tuning_patch(work)
+    ensure_dxmt_async_readback_patch(work)
     obj_dir = os.path.join(work, "obj_madeira_engine")
     os.makedirs(obj_dir, exist_ok=True)
 
