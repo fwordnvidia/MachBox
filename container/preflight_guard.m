@@ -739,7 +739,55 @@ static NSString *const kMCLastWgConfKey = @"mc_last_wg_conf_text";
                           forState:UIControlStateNormal];
         [ss refreshJitStatus];
         if (!ok) {
-            [ss showWizardAlertTitle:MCLoc(@"内置开启 JIT 未成功", @"Built-in StikJIT Notice") message:message];
+            NSString *lower = (message ?: @"").lowercaseString;
+            BOOL isWgErr = ([lower containsString:@"[wg_key_mismatch]"] ||
+                            [lower containsString:@"[wg_no_traffic]"] ||
+                            [lower containsString:@"127.0.0.1:51821"] ||
+                            [lower containsString:@"unreachable"] ||
+                            [lower containsString:@"超时"] ||
+                            [lower containsString:@"timed out"]);
+            BOOL isPairErr = (!isWgErr &&
+                              ([lower containsString:@"pairing"] ||
+                               [lower containsString:@"配对"] ||
+                               [lower containsString:@"invalidhostid"] ||
+                               [lower containsString:@"pairingrejected"]));
+            if (isWgErr) {
+                UIAlertController *ac = [UIAlertController alertControllerWithTitle:MCLoc(@"内置开启 JIT 未成功", @"Built-in StikJIT Notice")
+                                                                            message:message
+                                                                     preferredStyle:UIAlertControllerStyleAlert];
+                [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"📤 导出最新 MachBox-LocalJIT.conf 到 WireGuard",
+                                                                   @"📤 Export Latest MachBox-LocalJIT.conf")
+                                                       style:UIAlertActionStyleDefault
+                                                     handler:^(__unused UIAlertAction *a) {
+                    [ss tapSetupLocalOfflineWireGuard];
+                }]];
+                [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"⚙️ 切换 VPN / 局域网中继配置",
+                                                                   @"⚙️ Switch VPN / LAN Relay")
+                                                       style:UIAlertActionStyleDefault
+                                                     handler:^(__unused UIAlertAction *a) {
+                    [ss presentWireGuardSetupMenu];
+                }]];
+                [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"确定", @"OK")
+                                                       style:UIAlertActionStyleCancel
+                                                     handler:nil]];
+                [ss presentViewController:ac animated:YES completion:nil];
+            } else if (isPairErr) {
+                UIAlertController *ac = [UIAlertController alertControllerWithTitle:MCLoc(@"内置开启 JIT 未成功", @"Built-in StikJIT Notice")
+                                                                            message:message
+                                                                     preferredStyle:UIAlertControllerStyleAlert];
+                [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"📱 重新进行 iOS 27 本机配对",
+                                                                   @"📱 Re-pair On-Device (iOS 27)")
+                                                       style:UIAlertActionStyleDefault
+                                                     handler:^(__unused UIAlertAction *a) {
+                    [ss tapStartOnDevicePairing];
+                }]];
+                [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"确定", @"OK")
+                                                       style:UIAlertActionStyleCancel
+                                                     handler:nil]];
+                [ss presentViewController:ac animated:YES completion:nil];
+            } else {
+                [ss showWizardAlertTitle:MCLoc(@"内置开启 JIT 未成功", @"Built-in StikJIT Notice") message:message];
+            }
         }
     }];
 }

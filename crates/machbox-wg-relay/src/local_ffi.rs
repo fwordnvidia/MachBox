@@ -7,7 +7,7 @@
 use std::ffi::{c_char, c_void, CStr};
 use std::io::ErrorKind;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -19,8 +19,17 @@ use crate::reflect::reflect_ipv4_loopback;
 
 const MAX_WG_DATAGRAM: usize = 4096;
 
+#[derive(Default)]
+struct LocalWgStats {
+    rx_packets: AtomicU64,
+    handshake_ok: AtomicU64,
+    decrypt_errors: AtomicU64,
+    reflected_packets: AtomicU64,
+}
+
 pub struct LocalWgHandle {
     stop: Arc<AtomicBool>,
+    stats: Arc<LocalWgStats>,
     bound_port: u16,
     thread: Option<JoinHandle<()>>,
 }
@@ -105,7 +114,9 @@ fn handle_tunnel_datagram(
     target_ip: Ipv4Addr,
     src: SocketAddr,
     datagram: &[u8],
+    stats: &LocalWgStats,
 ) {
+    stats.rx_packets.fetch_add(1, Ordering::Relaxed);
     let mut scratch = [0u8; MAX_WG_DATAGRAM];
     match tunn.decapsulate(Some(src.ip()), datagram, &mut scratch) {
         TunnResult::Done => {
@@ -113,11 +124,13 @@ fn handle_tunnel_datagram(
         }
         TunnResult::WriteToNetwork(pkt) => {
             *last_endpoint = Some(src);
+            stats.handshake_ok.fetch_add(1, Ordering::Relaxed);
             let _ = socket.send_to(pkt, src);
             for _ in 0..8 {
                 let mut extra = [0u8; MAX_WG_DATAGRAM];
                 match tunn.decapsulate(None, &[], &mut extra) {
                     TunnResult::WriteToNetwork(p) => {
+                        stats.handshake_ok.fetch_add(1, Ordering::Relaxed);
                         let _ = socket.send_to(p, src);
                     }
                     TunnResult::WriteToTunnelV4(inner, _) => {
@@ -125,6 +138,7 @@ fn handle_tunnel_datagram(
                         if reflect_ipv4_loopback(&mut reflected, client_ip, target_ip) {
                             let mut enc = vec![0u8; reflected.len() + 128];
                             if let TunnResult::WriteToNetwork(w) = tunn.encapsulate(&reflected, &mut enc) {
+                                stats.reflected_packets.fetch_add(1, Ordering::Relaxed);
                                 let _ = socket.send_to(w, src);
                             }
                         }
@@ -139,6 +153,7 @@ fn handle_tunnel_datagram(
             if reflect_ipv4_loopback(&mut reflected, client_ip, target_ip) {
                 let mut enc = vec![0u8; reflected.len() + 128];
                 if let TunnResult::WriteToNetwork(w) = tunn.encapsulate(&reflected, &mut enc) {
+                    stats.reflected_packets.fetch_add(1, Ordering::Relaxed);
                     let _ = socket.send_to(w, src);
                 }
             }
@@ -146,7 +161,9 @@ fn handle_tunnel_datagram(
         TunnResult::WriteToTunnelV6(_, _) => {
             *last_endpoint = Some(src);
         }
-        TunnResult::Err(_) => {}
+        TunnResult::Err(_) => {
+            stats.decrypt_errors.fetch_add(1, Ordering::Relaxed);
+        }
     }
 }
 
@@ -220,6 +237,8 @@ pub unsafe extern "C" fn machbox_wg_local_start(
 
     let stop = Arc::new(AtomicBool::new(false));
     let stop_worker = Arc::clone(&stop);
+    let stats = Arc::new(LocalWgStats::default());
+    let stats_worker = Arc::clone(&stats);
     let handle = thread::Builder::new()
         .name("machbox-wg-local".to_string())
         .spawn(move || {
@@ -238,6 +257,7 @@ pub unsafe extern "C" fn machbox_wg_local_start(
                             target_ip,
                             src,
                             &recv_buf[..n],
+                            &stats_worker,
                         );
                     }
                     Ok(_) => {}
@@ -259,6 +279,7 @@ pub unsafe extern "C" fn machbox_wg_local_start(
     match handle {
         Ok(join) => Box::into_raw(Box::new(LocalWgHandle {
             stop,
+            stats,
             bound_port,
             thread: Some(join),
         })) as *mut c_void,
@@ -276,6 +297,33 @@ pub unsafe extern "C" fn machbox_wg_local_bound_port(handle: *const c_void) -> u
     }
     let h = &*(handle as *const LocalWgHandle);
     h.bound_port
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn machbox_wg_local_stats(
+    handle: *const c_void,
+    out_rx_packets: *mut u64,
+    out_handshake_ok: *mut u64,
+    out_decrypt_errors: *mut u64,
+    out_reflected_packets: *mut u64,
+) -> i32 {
+    if handle.is_null() {
+        return -1;
+    }
+    let h = &*(handle as *const LocalWgHandle);
+    if !out_rx_packets.is_null() {
+        *out_rx_packets = h.stats.rx_packets.load(Ordering::Relaxed);
+    }
+    if !out_handshake_ok.is_null() {
+        *out_handshake_ok = h.stats.handshake_ok.load(Ordering::Relaxed);
+    }
+    if !out_decrypt_errors.is_null() {
+        *out_decrypt_errors = h.stats.decrypt_errors.load(Ordering::Relaxed);
+    }
+    if !out_reflected_packets.is_null() {
+        *out_reflected_packets = h.stats.reflected_packets.load(Ordering::Relaxed);
+    }
+    0
 }
 
 #[no_mangle]
@@ -419,9 +467,78 @@ mod tests {
         assert_eq!(&got[16..20], &[10, 7, 0, 2]);
         assert_eq!(ipv4_header_checksum(&got[..20]), 0);
 
+        let (mut rx, mut hs, mut err_cnt, mut refl) = (0u64, 0u64, 0u64, 0u64);
+        assert_eq!(
+            unsafe { machbox_wg_local_stats(handle, &mut rx, &mut hs, &mut err_cnt, &mut refl) },
+            0
+        );
+        assert!(rx >= 2, "expected rx >= 2, got {rx}");
+        assert!(hs >= 1, "expected hs >= 1, got {hs}");
+        assert!(refl >= 1, "expected refl >= 1, got {refl}");
+        assert_eq!(err_cnt, 0, "expected decrypt_errors == 0, got {err_cnt}");
+
         unsafe { machbox_wg_local_stop(handle) };
         // Port must be cleanly closed and immediately re-bindable
         let rebind = UdpSocket::bind(srv_addr);
         assert!(rebind.is_ok(), "port {port} was not released on stop: {:?}", rebind.err());
+    }
+
+    #[test]
+    fn local_udp_key_mismatch_increments_decrypt_errors() {
+        let (s_priv_b64, _s_pub_b64) = generate_keypair_b64();
+        let (_expected_c_priv_b64, expected_c_pub_b64) = generate_keypair_b64();
+        let (_wrong_s_priv_b64, wrong_s_pub_b64) = generate_keypair_b64();
+        let (wrong_c_priv_b64, _wrong_c_pub_b64) = generate_keypair_b64();
+
+        let s_priv_c = std::ffi::CString::new(s_priv_b64).unwrap();
+        let c_pub_c = std::ffi::CString::new(expected_c_pub_b64).unwrap();
+        let cli_ip_c = std::ffi::CString::new("10.7.0.2").unwrap();
+        let lo_ip_c = std::ffi::CString::new("10.7.0.1").unwrap();
+        let mut err = [0i8; 256];
+
+        let handle = unsafe {
+            machbox_wg_local_start(
+                s_priv_c.as_ptr(),
+                c_pub_c.as_ptr(),
+                cli_ip_c.as_ptr(),
+                lo_ip_c.as_ptr(),
+                0,
+                err.as_mut_ptr(),
+                err.len(),
+            )
+        };
+        assert!(!handle.is_null());
+        let port = unsafe { machbox_wg_local_bound_port(handle) };
+        let srv_addr = SocketAddr::from(([127, 0, 0, 1], port));
+        let cli_sock = UdpSocket::bind("127.0.0.1:0").unwrap();
+
+        let wrong_secret = decode_secret_key(&wrong_c_priv_b64).unwrap();
+        let wrong_server_pub = decode_public_key(&wrong_s_pub_b64).unwrap();
+        let mut wrong_client = Tunn::new(wrong_secret, wrong_server_pub, None, None, 3, None);
+        let mut out = [0u8; 2048];
+        if let TunnResult::WriteToNetwork(init_pkt) = wrong_client.format_handshake_initiation(&mut out, false) {
+            cli_sock.send_to(init_pkt, srv_addr).unwrap();
+        } else {
+            panic!("expected handshake initiation");
+        }
+
+        let mut rx = 0u64;
+        let mut hs = 0u64;
+        let mut dec_err = 0u64;
+        let mut refl = 0u64;
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            unsafe { machbox_wg_local_stats(handle, &mut rx, &mut hs, &mut dec_err, &mut refl) };
+            if dec_err >= 1 {
+                break;
+            }
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert!(rx >= 1, "expected rx >= 1, got {rx}");
+        assert!(dec_err >= 1, "expected dec_err >= 1, got {dec_err}");
+        assert_eq!(hs, 0, "expected hs == 0, got {hs}");
+        assert_eq!(refl, 0, "expected refl == 0, got {refl}");
+
+        unsafe { machbox_wg_local_stop(handle) };
     }
 }

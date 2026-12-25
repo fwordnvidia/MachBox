@@ -34,6 +34,14 @@ void *machbox_wg_local_start(const char *server_priv_b64,
 /// Returns the bound local UDP port for an active reflector handle (useful when started with port 0).
 uint16_t machbox_wg_local_bound_port(const void *handle);
 
+/// Reads atomic packet counters for an active local reflector handle (any pointer may be NULL).
+/// Returns 0 on success, -1 if handle is NULL.
+int32_t machbox_wg_local_stats(const void *handle,
+                               uint64_t *out_rx_packets,
+                               uint64_t *out_handshake_ok,
+                               uint64_t *out_decrypt_errors,
+                               uint64_t *out_reflected_packets);
+
 /// Signals the reflector loop to exit, joins the worker thread, closes the UDP socket, and frees memory.
 void machbox_wg_local_stop(void *handle);
 

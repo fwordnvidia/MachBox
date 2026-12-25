@@ -209,6 +209,31 @@ class UserModeAuditorAndDenuvoCompatTests(unittest.TestCase):
         self.assertIn("if (mc_is_legacy_lockdown_plist(data))", bj)
         self.assertIn("旧版 Lockdown 配对文件", bj)
 
+    def test_jit_helper_wg_stats_fast_diag_and_recovery(self) -> None:
+        wg_h = (ROOT / "crates" / "machbox-wg-relay" / "include" / "machbox_wg_local.h").read_text(encoding="utf-8")
+        wg_rs = (ROOT / "crates" / "machbox-wg-relay" / "src" / "local_ffi.rs").read_text(encoding="utf-8")
+        helper = (ROOT / "container" / "jit_helper" / "MachBoxJITHelper.swift").read_text(encoding="utf-8")
+        bj = (ROOT / "container" / "builtin_jit.m").read_text(encoding="utf-8")
+        pg = (ROOT / "container" / "preflight_guard.m").read_text(encoding="utf-8")
+
+        self.assertIn("machbox_wg_local_stats", wg_h)
+        self.assertIn("pub unsafe extern \"C\" fn machbox_wg_local_stats", wg_rs)
+        self.assertIn("decrypt_errors", wg_rs)
+        self.assertIn("machbox_wg_local_stats", helper)
+        self.assertIn("[WG_KEY_MISMATCH]", helper)
+        self.assertIn("[WG_NO_TRAFFIC]", helper)
+        self.assertIn("connectionTimeout: 6", helper)
+        self.assertIn("mc_jit_error_is_retryable", bj)
+        self.assertIn("@\"[wg_key_mismatch]\"", bj)
+        self.assertIn("@\"[wg_no_traffic]\"", bj)
+        self.assertIn("if (deadlineUptime <= 0.0 && !MCProcessIsTraced() &&", bj)
+        self.assertIn("cancelExtensionRequestWithIdentifier:sc.requestIdentifier", bj)
+        self.assertIn("maxAttempts:2", bj)
+        self.assertIn("[wg_key_mismatch]", pg)
+        self.assertIn("[wg_no_traffic]", pg)
+        self.assertIn("导出最新 MachBox-LocalJIT.conf 到 WireGuard", pg)
+        self.assertIn("tapSetupLocalOfflineWireGuard", pg)
+
 
 if __name__ == "__main__":
     unittest.main()

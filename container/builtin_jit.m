@@ -35,6 +35,34 @@ static NSString *const kMCJitRespKey = @"machbox-jit-response";
 static NSString *const kMCHelperDirName = @"MachBoxJITHelper.appex";
 static NSString *const kMCLocalWgEnabledKey = @"mc_local_wg_enabled";
 
+static BOOL mc_jit_error_is_retryable(NSString * _Nullable message) {
+    if (!message.length) return NO;
+    NSString *lower = message.lowercaseString;
+    NSArray<NSString *> *nonRetryable = @[
+        @"[wg_key_mismatch]",
+        @"[wg_no_traffic]",
+        @"bind 127.0.0.1",
+        @"address already in use",
+        @"配对",
+        @"pairing",
+        @"invalidhostid",
+        @"pairingrejected",
+        @"developermode",
+        @"开发者模式",
+        @"超时",
+        @"timed out",
+        @"missing",
+        @"未找到",
+        @"ddi",
+    ];
+    for (NSString *marker in nonRetryable) {
+        if ([lower containsString:marker]) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
 static NSString * _Nullable mc_resolve_app_group_id(void) {
     NSString *bid = NSBundle.mainBundle.bundleIdentifier;
     if (!bid.length) return nil;
@@ -570,6 +598,10 @@ BOOL MCBuiltinJITHasLocalWireGuardConfig(void) {
             }
             BOOL ok = [resp[@"success"] boolValue];
             NSString *msg = [resp[@"message"] isKindOfClass:NSString.class] ? resp[@"message"] : (ok ? @"OK" : @"Failed");
+            NSLog(@"[builtin-jit] %@ completed ok=%d msg=%@", opCopy, ok ? 1 : 0, msg);
+            fprintf(stderr, "[builtin-jit] %s completed ok=%d msg=%s\n",
+                    opCopy.UTF8String ?: "", ok ? 1 : 0, msg.UTF8String ?: "");
+            fflush(stderr);
             finishCall(ok, msg, YES, ok);
         }];
 
@@ -577,11 +609,19 @@ BOOL MCBuiltinJITHasLocalWireGuardConfig(void) {
             NSString *msg = err.localizedDescription.length
                 ? err.localizedDescription
                 : MCLoc(@"内置 JIT 助手请求被系统取消。", @"Built-in JIT helper request was cancelled.");
+            NSLog(@"[builtin-jit] %@ cancelled msg=%@", opCopy, msg);
+            fprintf(stderr, "[builtin-jit] %s cancelled msg=%s\n",
+                    opCopy.UTF8String ?: "", msg.UTF8String ?: "");
+            fflush(stderr);
             finishCall(NO, msg, YES, YES);
         }];
 
         [extObj setRequestInterruptionBlock:^(__unused NSUUID *reqId) {
-            finishCall(NO, MCLoc(@"内置 JIT 助手扩展意外中断，请重试。", @"Built-in JIT helper extension was interrupted."), YES, YES);
+            NSString *msg = MCLoc(@"内置 JIT 助手扩展意外中断，请重试。", @"Built-in JIT helper extension was interrupted.");
+            NSLog(@"[builtin-jit] %@ interrupted", opCopy);
+            fprintf(stderr, "[builtin-jit] %s interrupted\n", opCopy.UTF8String ?: "");
+            fflush(stderr);
+            finishCall(NO, msg, YES, YES);
         }];
 
         NSExtensionItem *item = [[NSExtensionItem alloc] init];
@@ -625,6 +665,17 @@ BOOL MCBuiltinJITHasLocalWireGuardConfig(void) {
                 if ([NSDate.date compare:deadline] == NSOrderedDescending) {
                     dispatch_source_cancel(timer);
                     sc.jitPollTimer = nil;
+                    NSLog(@"[builtin-jit] %@ watchJit timed out after 25s (deadlineUptime=%.3f)", opCopy, deadlineUptime);
+                    fprintf(stderr, "[builtin-jit] %s watchJit timed out after 25s (deadlineUptime=%.3f)\n",
+                            opCopy.UTF8String ?: "", deadlineUptime);
+                    fflush(stderr);
+                    if (deadlineUptime <= 0.0 && !MCProcessIsTraced() &&
+                        sc.requestIdentifier &&
+                        [extObj respondsToSelector:@selector(cancelExtensionRequestWithIdentifier:)]) {
+                        NSLog(@"[builtin-jit] cancelling hung interactive helper request %@ to release 127.0.0.1:51821",
+                              sc.requestIdentifier);
+                        [extObj cancelExtensionRequestWithIdentifier:sc.requestIdentifier];
+                    }
                     finishCall(NO, MCLoc(@"激活 JIT 超时（25秒）。请检查：1) 是否已开启 LocalDevVPN 回环通道；2) 系统「开发者模式」是否已打开；3) 配对文件是否与本机当前系统匹配。",
                                          @"JIT activation timed out (25s). Verify LocalDevVPN loopback is ON, Developer Mode is enabled, and the pairing file matches this device."), YES, YES);
                 }
@@ -910,7 +961,7 @@ BOOL MCBuiltinJITHasLocalWireGuardConfig(void) {
             finishAttempt(YES, message);
             return;
         }
-        if (allowRetry && attempt < maxAttempts) {
+        if (allowRetry && attempt < maxAttempts && mc_jit_error_is_retryable(message)) {
             double delaySec = 0.6 * (double)(1 << (attempt - 1));
             [ss2 dispatchStatus:onStatus
                         message:[NSString stringWithFormat:
@@ -993,7 +1044,7 @@ BOOL MCBuiltinJITHasLocalWireGuardConfig(void) {
         };
         if (allowRetry) {
             [strongSelf enableJITForCurrentProcessAttempt:1
-                                               maxAttempts:3
+                                               maxAttempts:2
                                                 allowRetry:YES
                                                 generation:gen
                                             deadlineUptime:0.0
