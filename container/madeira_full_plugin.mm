@@ -1436,10 +1436,16 @@ void machbox_madeira_set_surface_frame(double win_x,
 static _Atomic int g_mc_x86_upscale = 1;
 static _Atomic int g_mc_x86_rcas = 1;
 static _Atomic int g_mc_x86_hdr = 0;
+static _Atomic int g_mc_x86_framegen = 0;
+static _Atomic int g_mc_x86_fg_active = 0;
+static _Atomic uint64_t g_mc_x86_fg_generated = 0;
 static _Atomic int g_mc_x86_cap = -1;   /* -1 auto, 0 unlimited, >0 FPS */
 static _Atomic float g_mc_x86_edr = 1.0f;
 static _Atomic int g_mc_x86_target_w = 0;
 static _Atomic int g_mc_x86_target_h = 0;
+static _Atomic int g_mc_x86_src_w = 0;
+static _Atomic int g_mc_x86_src_h = 0;
+static char g_mc_x86_active_game_id[128] = "";
 static double g_mc_x86_settings_last = 0.0;
 static pthread_mutex_t g_mc_x86_settings_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -1460,7 +1466,21 @@ static void MCRefreshX86Settings(void) {
     if (rcas > 2) rcas = 2;
     id hdrObj = [ud objectForKey:@"MCX86AutoHdr"];
     int hdr = hdrObj ? ([ud boolForKey:@"MCX86AutoHdr"] ? 1 : 0) : 0;
-    NSString *capStr = [ud stringForKey:@"MCFrameCap"];
+    int fg = 0;
+    id fgObj = [ud objectForKey:@"MCX86FrameGen"];
+    if (fgObj != nil) {
+        fg = [ud boolForKey:@"MCX86FrameGen"] ? 1 : 0;
+    } else {
+        NSString *fgStr = ([ud stringForKey:@"MCFrameGenMode"] ?: @"off").lowercaseString;
+        fg = ([fgStr isEqualToString:@"2x"] || [fgStr hasPrefix:@"2x"]) ? 1 : 0;
+    }
+    NSString *capStr = nil;
+    if (g_mc_x86_active_game_id[0]) {
+        NSDictionary *perGame = [ud dictionaryForKey:@"MCPerGameFrameCaps"];
+        id v = perGame[@(g_mc_x86_active_game_id)];
+        if ([v isKindOfClass:NSString.class]) capStr = (NSString *)v;
+    }
+    if (!capStr.length) capStr = [ud stringForKey:@"MCFrameCap"];
     int cap = -1;
     if (capStr.length && ![capStr isEqualToString:@"auto"]) {
         cap = [capStr intValue];
@@ -1469,8 +1489,32 @@ static void MCRefreshX86Settings(void) {
     atomic_store_explicit(&g_mc_x86_upscale, up, memory_order_relaxed);
     atomic_store_explicit(&g_mc_x86_rcas, rcas, memory_order_relaxed);
     atomic_store_explicit(&g_mc_x86_hdr, hdr, memory_order_relaxed);
+    atomic_store_explicit(&g_mc_x86_framegen, fg, memory_order_relaxed);
     atomic_store_explicit(&g_mc_x86_cap, cap, memory_order_relaxed);
     pthread_mutex_unlock(&g_mc_x86_settings_lock);
+}
+
+extern "C" int machbox_madeira_framegen_enabled(void) {
+    MCRefreshX86Settings();
+    return atomic_load_explicit(&g_mc_x86_framegen, memory_order_relaxed);
+}
+
+extern "C" void machbox_madeira_note_framegen_status(int active, uint64_t generated) {
+    atomic_store_explicit(&g_mc_x86_fg_active, active ? 1 : 0, memory_order_relaxed);
+    atomic_store_explicit(&g_mc_x86_fg_generated, generated, memory_order_relaxed);
+}
+
+extern "C" void machbox_madeira_get_x86_pipeline_status(
+    int *upscale_on, int *fg_on, int *fg_active,
+    int *src_w, int *src_h, int *dst_w, int *dst_h) {
+    MCRefreshX86Settings();
+    if (upscale_on) *upscale_on = atomic_load_explicit(&g_mc_x86_upscale, memory_order_relaxed);
+    if (fg_on) *fg_on = atomic_load_explicit(&g_mc_x86_framegen, memory_order_relaxed);
+    if (fg_active) *fg_active = atomic_load_explicit(&g_mc_x86_fg_active, memory_order_relaxed);
+    if (src_w) *src_w = atomic_load_explicit(&g_mc_x86_src_w, memory_order_relaxed);
+    if (src_h) *src_h = atomic_load_explicit(&g_mc_x86_src_h, memory_order_relaxed);
+    if (dst_w) *dst_w = atomic_load_explicit(&g_mc_x86_target_w, memory_order_acquire);
+    if (dst_h) *dst_h = atomic_load_explicit(&g_mc_x86_target_h, memory_order_acquire);
 }
 
 extern "C" void machbox_madeira_set_present_target(int32_t width, int32_t height) {
@@ -1845,6 +1889,8 @@ extern "C" int machbox_madeira_present_postprocess(
 
     const uint32_t targetW = (uint32_t)dst.width;
     const uint32_t targetH = (uint32_t)dst.height;
+    atomic_store_explicit(&g_mc_x86_src_w, (int)metalSrc.width, memory_order_relaxed);
+    atomic_store_explicit(&g_mc_x86_src_h, (int)metalSrc.height, memory_order_relaxed);
     id<MTLTexture> finalTex = metalSrc;
     BOOL nativeTex = NO;
     if (up && (metalSrc.width != targetW || metalSrc.height != targetH)) {
@@ -2342,8 +2388,19 @@ int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
             // Avoid HotSpot x86_64 C1/C2 SMC invalidation deadlocks under FEX while letting FEX JIT HotSpot.
             setenv("_JAVA_OPTIONS", "-Xint -XX:+UseSerialGC", 0);
         }
-        if (!getenv("MADEIRA_SCREEN_W")) setenv("MADEIRA_SCREEN_W", "1280", 1);
-        if (!getenv("MADEIRA_SCREEN_H")) setenv("MADEIRA_SCREEN_H", "720", 1);
+        snprintf(g_mc_x86_active_game_id, sizeof(g_mc_x86_active_game_id), "%s", cfg->game_id ?: "");
+        NSString *resPref = ([NSUserDefaults.standardUserDefaults stringForKey:@"MCX86RenderRes"] ?: @"720p").lowercaseString;
+        const char *defW = "1280";
+        const char *defH = "720";
+        if ([resPref isEqualToString:@"540p"]) { defW = "960"; defH = "540"; }
+        else if ([resPref isEqualToString:@"900p"]) { defW = "1600"; defH = "900"; }
+        else if ([resPref isEqualToString:@"1080p"]) { defW = "1920"; defH = "1080"; }
+        if (!getenv("MADEIRA_SCREEN_W")) setenv("MADEIRA_SCREEN_W", defW, 1);
+        if (!getenv("MADEIRA_SCREEN_H")) setenv("MADEIRA_SCREEN_H", defH, 1);
+        MCRefreshX86Settings();
+        if (atomic_load_explicit(&g_mc_x86_framegen, memory_order_relaxed) != 0) {
+            setenv("MADEIRA_FRAMEGEN", "1", 1);
+        }
 
         NSString *resolvedAppId = nil;
         if (is_all_digits(cfg->game_id)) {

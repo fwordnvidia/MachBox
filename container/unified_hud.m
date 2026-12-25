@@ -1930,7 +1930,9 @@ typedef NS_ENUM(NSInteger, MCPerfOverlayMode) {
 @property (nonatomic, strong) UILabel *hdrTelemetryLabel;
 @property (nonatomic, strong) UISegmentedControl *debandSeg;
 @property (nonatomic, strong) UISegmentedControl *rcasSeg;
+@property (nonatomic, strong) UISegmentedControl *x86ResSeg;
 @property (nonatomic, strong) UISegmentedControl *x86UpscaleSeg;
+@property (nonatomic, strong) UISwitch *x86FrameGenSwitch;
 @property (nonatomic, strong) UISegmentedControl *x86RcasSeg;
 @property (nonatomic, strong) UISegmentedControl *x86HdrSeg;
 @property (nonatomic, strong) UISwitch *frameGenSwitch;
@@ -2511,7 +2513,7 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     NSArray<NSString *> *tabTitles = isBB
         ? @[MCLoc(@"画质与帧率", @"Graphics & FPS"), MCLoc(@"操控与触感", @"Controls & Haptics"), MCLoc(@"系统与特效", @"System & Effects")]
         : (isX86
-            ? @[MCLoc(@"显示与容器", @"Display & Container"), MCLoc(@"触控与键鼠", @"Touch & Input"), MCLoc(@"性能与会话", @"Performance & Session"), MCLoc(@"👥 好友与联机", @"👥 Friends")]
+            ? @[MCLoc(@"画质与插帧", @"Graphics & FG"), MCLoc(@"触控与键鼠", @"Touch & Input"), MCLoc(@"性能与会话", @"Performance & Session"), MCLoc(@"👥 好友与联机", @"👥 Friends")]
             : @[MCLoc(@"画质与插帧", @"Graphics & Frame Gen"), MCLoc(@"操控与触感", @"Controls & Haptics"), MCLoc(@"性能与会话", @"Performance & Session"), MCLoc(@"👥 好友与联机", @"👥 Friends")]);
     UISegmentedControl *tabSeg = [[UISegmentedControl alloc] initWithItems:tabTitles];
     [tabSeg.heightAnchor constraintEqualToConstant:32.0].active = YES;
@@ -2950,6 +2952,14 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     [armGfx addArrangedSubview:[self rowLabeled:MCLoc(@"暗场去色带", @"Debanding") control:debSeg]];
     [tab1 addArrangedSubview:armGfx];
 
+    UISegmentedControl *x86ResSeg = [[UISegmentedControl alloc] initWithItems:@[
+        @"540p", @"720p", @"900p", @"1080p"
+    ]];
+    x86ResSeg.selectedSegmentIndex = 1;
+    self.x86ResSeg = x86ResSeg;
+    [x86ResSeg addTarget:self action:@selector(onX86ResChanged:) forControlEvents:UIControlEventValueChanged];
+    UIView *x86ResRow = [self rowLabeled:MCLoc(@"渲染分辨率 (重进生效)", @"Render Res (Restart)") control:x86ResSeg];
+
     UISegmentedControl *x86UpSeg = [[UISegmentedControl alloc] initWithItems:@[
         MCLoc(@"关", @"Off"), MCLoc(@"MetalFX", @"MetalFX")
     ]];
@@ -2957,6 +2967,11 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     self.x86UpscaleSeg = x86UpSeg;
     [x86UpSeg addTarget:self action:@selector(onX86UpscaleChanged:) forControlEvents:UIControlEventValueChanged];
     UIView *x86UpRow = [self rowLabeled:MCLoc(@"MetalFX 空间超分", @"MetalFX Spatial") control:x86UpSeg];
+
+    UISwitch *x86FgSw = [UISwitch new];
+    self.x86FrameGenSwitch = x86FgSw;
+    [x86FgSw addTarget:self action:@selector(onX86FrameGenChanged:) forControlEvents:UIControlEventValueChanged];
+    UIView *x86FgRow = [self rowLabeled:MCLoc(@"MetalFX 2× 光流插帧 (实时)", @"MetalFX 2× Frame Gen (Live)") control:x86FgSw];
 
     UISegmentedControl *x86Rcas = [[UISegmentedControl alloc] initWithItems:@[
         MCLoc(@"关", @"Off"), MCLoc(@"适中", @"Med"), MCLoc(@"清晰", @"High")
@@ -2976,16 +2991,16 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
 
     UILabel *x86Note = [UILabel new];
     x86Note.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightRegular];
-    x86Note.textColor = [UIColor colorWithWhite:1.0 alpha:0.55];
-    x86Note.numberOfLines = 1;
+    x86Note.textColor = [UIColor colorWithWhite:1.0 alpha:0.65];
+    x86Note.numberOfLines = 2;
     x86Note.adjustsFontSizeToFitWidth = YES;
     x86Note.minimumScaleFactor = 0.80;
-    x86Note.text = MCLoc(@"MetalFX 1280×720→Retina · RCAS · Auto-HDR 32-bit BGR10_XR",
-                         @"MetalFX 1280x720→Retina · RCAS · Auto-HDR 32-bit BGR10_XR");
+    x86Note.text = MCLoc(@"MetalFX 1280×720→Retina · 2×光流插帧 · RCAS · Auto-HDR 10-bit EDR",
+                         @"MetalFX 1280x720→Retina · 2× Frame Gen · RCAS · Auto-HDR 10-bit EDR");
     UIView *x86Gfx = nil;
     if (isX86) {
-        x86Gfx = MCHudMakeSectionCard(MCLoc(@"帧率、超分、锐化与 Auto HDR", @"Pacing, Upscale, RCAS & Auto HDR"),
-                                      @[fpsCapRow, x86UpRow, x86RcasRow, x86HdrRow]);
+        x86Gfx = MCHudMakeSectionCard(MCLoc(@"帧率、超分与 2× 插帧", @"Pacing, Upscale & 2× FG"),
+                                      @[fpsCapRow, x86ResRow, x86UpRow, x86FgRow, x86RcasRow, x86HdrRow, x86Note]);
     } else {
         x86Gfx = MCHudMakeSectionCard(nil, @[x86UpRow, x86RcasRow, x86HdrRow, x86Note]);
         x86Gfx.hidden = YES;
@@ -3173,13 +3188,12 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
             [tab3 insertArrangedSubview:thermalRow atIndex:0];
         }
         if (isX86) {
-            NSArray<UIView *> *extViews = [tab2.arrangedSubviews copy];
-            for (UIView *v in extViews) {
-                [tab2 removeArrangedSubview:v];
-                [page0 addArrangedSubview:v];
-            }
             for (UIView *v in [tab1.arrangedSubviews copy]) {
                 [tab1 removeArrangedSubview:v];
+                [page0 addArrangedSubview:v];
+            }
+            for (UIView *v in [tab2.arrangedSubviews copy]) {
+                [tab2 removeArrangedSubview:v];
                 [page0 addArrangedSubview:v];
             }
             for (UIView *v in [tab0.arrangedSubviews copy]) {
@@ -3235,8 +3249,10 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
         for (id c in @[self.bbLowPhysicsSwitch, self.bbCpuSeg]) if (c) [b2 addObject:c];
         focus0 = b0; focus1 = b1; focus2 = b2;
     } else if (isX86) {
-        NSMutableArray *x86Focus0 = [NSMutableArray arrayWithObjects:extSeg, openExtBtn, saSeg, htSw, fpsSeg, nil];
-        for (id c in @[self.x86UpscaleSeg, self.x86RcasSeg, self.x86HdrSeg]) if (c) [x86Focus0 addObject:c];
+        NSMutableArray *x86Focus0 = [NSMutableArray arrayWithObjects:fpsSeg, nil];
+        for (id c in @[self.x86ResSeg, self.x86UpscaleSeg, self.x86FrameGenSwitch, self.x86RcasSeg, self.x86HdrSeg, extSeg, openExtBtn, saSeg, htSw]) {
+            if (c) [x86Focus0 addObject:c];
+        }
         focus0 = x86Focus0;
         focus1 = t0Focus;
         focus2 = [@[thSw] arrayByAddingObjectsFromArray:t3Focus];
@@ -4611,9 +4627,22 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
         BOOL xpadOn = (self.x86VirtualPadView != nil && !self.x86VirtualPadView.hidden);
         [self refreshVirtualPadIndicators:xpadOn];
         NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+        NSString *resStr = ([ud stringForKey:@"MCX86RenderRes"] ?: @"720p").lowercaseString;
+        NSInteger resIdx = [resStr isEqualToString:@"540p"] ? 0
+            : ([resStr isEqualToString:@"900p"] ? 2
+            : ([resStr isEqualToString:@"1080p"] ? 3 : 1));
+        if (self.x86ResSeg) self.x86ResSeg.selectedSegmentIndex = resIdx;
         BOOL x86Up = ([ud objectForKey:@"MCX86MetalFxUpscale"] != nil)
             ? [ud boolForKey:@"MCX86MetalFxUpscale"] : YES;
         if (self.x86UpscaleSeg) self.x86UpscaleSeg.selectedSegmentIndex = x86Up ? 1 : 0;
+        BOOL x86Fg = NO;
+        if ([ud objectForKey:@"MCX86FrameGen"] != nil) {
+            x86Fg = [ud boolForKey:@"MCX86FrameGen"];
+        } else {
+            NSString *fgStr = ([ud stringForKey:@"MCFrameGenMode"] ?: @"off").lowercaseString;
+            x86Fg = ([fgStr isEqualToString:@"2x"] || [fgStr hasPrefix:@"2x"]);
+        }
+        if (self.x86FrameGenSwitch) self.x86FrameGenSwitch.on = x86Fg;
         NSInteger x86Rcas = ([ud objectForKey:@"MCX86RcasMode"] != nil)
             ? [ud integerForKey:@"MCX86RcasMode"] : 1;
         if (self.x86RcasSeg) self.x86RcasSeg.selectedSegmentIndex = MAX(0, MIN(2, x86Rcas));
@@ -5374,14 +5403,17 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
         typedef void (*madeira_perf_fn_t)(float *, float *);
         typedef uint64_t (*madeira_fc_fn_t)(void);
         typedef void (*madeira_size_fn_t)(int32_t *, int32_t *);
+        typedef void (*madeira_x86_status_fn_t)(int *, int *, int *, int *, int *, int *, int *);
         static madeira_perf_fn_t perfFn = NULL;
         static madeira_fc_fn_t fcFn = NULL;
         static madeira_size_fn_t sizeFn = NULL;
+        static madeira_x86_status_fn_t x86StatusFn = NULL;
         static dispatch_once_t symOnce;
         dispatch_once(&symOnce, ^{
             perfFn = (madeira_perf_fn_t)dlsym(RTLD_DEFAULT, "machbox_madeira_get_live_perf");
             fcFn = (madeira_fc_fn_t)dlsym(RTLD_DEFAULT, "machbox_madeira_frame_count");
             sizeFn = (madeira_size_fn_t)dlsym(RTLD_DEFAULT, "machbox_madeira_get_guest_size");
+            x86StatusFn = (madeira_x86_status_fn_t)dlsym(RTLD_DEFAULT, "machbox_madeira_get_x86_pipeline_status");
         });
         if (perfFn) {
             perfFn(&fps, &ms);
@@ -5407,15 +5439,35 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
         }
         int32_t gw = 1280, gh = 720;
         if (sizeFn) sizeFn(&gw, &gh);
+        int upOn = 1, fgOn = 0, fgActive = 0, srcW = 0, srcH = 0, dstW = 0, dstH = 0;
+        if (x86StatusFn) {
+            x86StatusFn(&upOn, &fgOn, &fgActive, &srcW, &srcH, &dstW, &dstH);
+        } else {
+            upOn = (self.x86UpscaleSeg ? self.x86UpscaleSeg.selectedSegmentIndex == 1 : YES) ? 1 : 0;
+            fgOn = (self.x86FrameGenSwitch ? self.x86FrameGenSwitch.on : NO) ? 1 : 0;
+        }
+        int showInW = (srcW > 0) ? srcW : gw;
+        int showInH = (srcH > 0) ? srcH : gh;
+        NSString *resSummary = (upOn && dstW > 0 && dstH > 0)
+            ? [NSString stringWithFormat:@"MetalFX %dx%d→%dx%d", showInW, showInH, dstW, dstH]
+            : [NSString stringWithFormat:MCLoc(@"原生 %dx%d", @"Native %dx%d"), showInW, showInH];
+        NSString *fgSummary = fgActive
+            ? MCLoc(@"2×插帧 运行中", @"2× FG ON")
+            : (fgOn ? MCLoc(@"2×插帧 待机", @"2× FG Ready") : MCLoc(@"2×插帧 关", @"2× FG Off"));
+        NSString *capHint = (effCap >= 60 && fps > 1.0f && fps <= 31.5f)
+            ? MCLoc(@"\n（若游戏内仍锁30帧，可开启2×插帧或调高游戏内帧率设置）",
+                    @"\n(Game may cap at 30 FPS; enable 2× FG or check in-game settings)")
+            : @"";
         MCGamepadBus *gpb = [MCGamepadBus shared];
         NSString *padModeTxt = !gpb.isControlEnabled
             ? @"Pad Off"
             : (gpb.workMode == MCGamepadWorkModeKBM ? @"Pad->KBM" : @"XInput+DInput");
-        snprintf(pipe, sizeof(pipe), "DXMT %dx%d · %s · Cap %u Hz", gw, gh, padModeTxt.UTF8String ?: "XInput+DInput", effCap);
-        self.x86GraphicsLabel.text = [NSString stringWithFormat:
-            MCLoc(@"DXMT %dx%d · 手柄 %@ · Win32 触控对齐",
-                  @"DXMT %dx%d · Pad %@ · Win32 touch"),
-            gw, gh, padModeTxt];
+        snprintf(pipe, sizeof(pipe), "%s · %s · %s · Cap %u Hz",
+                 resSummary.UTF8String ?: "DXMT",
+                 fgSummary.UTF8String ?: "",
+                 padModeTxt.UTF8String ?: "XInput+DInput",
+                 effCap);
+        self.x86GraphicsLabel.text = [NSString stringWithFormat:@"%@ · %@%@", resSummary, fgSummary, capHint];
         [self refreshVirtualPadIndicators:(self.x86VirtualPadView != nil && !self.x86VirtualPadView.hidden)];
     }
 
@@ -5458,9 +5510,28 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
         else if (self.bbFiOn) compactMode = @"2×待机";
         else compactMode = self.bbCompactMode ?: @"JIT";
     }
-    self.compactFpsLabel.text = [NSString stringWithFormat:@"%@ FPS · %@", fpsCompact, compactMode];
-    if (![self isBloodborneEngine]) {
-        self.hudTelemetryLabel.text = [NSString stringWithFormat:@"FPS %.1f  ·  %@", fps, compactMode];
+    BOOL x86FgLive = NO;
+    if ([self isX86Engine]) {
+        typedef void (*madeira_x86_st_t)(int *, int *, int *, int *, int *, int *, int *);
+        static madeira_x86_st_t stFn = NULL;
+        static dispatch_once_t stOnce;
+        dispatch_once(&stOnce, ^{
+            stFn = (madeira_x86_st_t)dlsym(RTLD_DEFAULT, "machbox_madeira_get_x86_pipeline_status");
+        });
+        if (stFn) {
+            int u = 0, fo = 0, fa = 0, sw = 0, sh = 0, dw = 0, dh = 0;
+            stFn(&u, &fo, &fa, &sw, &sh, &dw, &dh);
+            x86FgLive = (fa != 0 && fps > 0.5f);
+        }
+    }
+    if (x86FgLive) {
+        self.compactFpsLabel.text = [NSString stringWithFormat:@"%.0f→%.0f FPS · x86 2×", fps, MIN(120.0f, fps * 2.0f)];
+        self.hudTelemetryLabel.text = [NSString stringWithFormat:@"FPS %.0f→%.0f  ·  x86 2×", fps, MIN(120.0f, fps * 2.0f)];
+    } else {
+        self.compactFpsLabel.text = [NSString stringWithFormat:@"%@ FPS · %@", fpsCompact, compactMode];
+        if (![self isBloodborneEngine]) {
+            self.hudTelemetryLabel.text = [NSString stringWithFormat:@"FPS %.1f  ·  %@", fps, compactMode];
+        }
     }
     self.miniPerfBarLabel.text = [NSString stringWithFormat:
         @"%@ FPS · %.1fms · CPU %.0f%% · %.0f/%.0f MB · %@",
@@ -5689,10 +5760,33 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
     [self refreshLiveMetrics];
 }
 
+- (void)onX86ResChanged:(UISegmentedControl *)seg {
+    static NSString *const keys[] = {@"540p", @"720p", @"900p", @"1080p"};
+    NSInteger idx = MAX(0, MIN(3, seg.selectedSegmentIndex));
+    NSString *val = keys[(NSUInteger)idx];
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    [ud setObject:val forKey:@"MCX86RenderRes"];
+    [ud synchronize];
+    [self showToast:[NSString stringWithFormat:MCLoc(@"渲染分辨率已设为 %@（下次启动生效）",
+                                                     @"Render resolution set to %@ (next launch)"), val]];
+    [self refreshLiveMetrics];
+}
+
 - (void)onX86UpscaleChanged:(UISegmentedControl *)seg {
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
     [ud setBool:(seg.selectedSegmentIndex == 1) forKey:@"MCX86MetalFxUpscale"];
     [ud synchronize];
+    [self refreshLiveMetrics];
+}
+
+- (void)onX86FrameGenChanged:(UISwitch *)sw {
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    [ud setBool:sw.on forKey:@"MCX86FrameGen"];
+    [ud setObject:(sw.on ? @"2x" : @"off") forKey:@"MCFrameGenMode"];
+    [ud synchronize];
+    [self showToast:(sw.on
+        ? MCLoc(@"MetalFX 2× 光流插帧已开启（实时生效）", @"MetalFX 2× Frame Gen enabled (live)")
+        : MCLoc(@"MetalFX 2× 光流插帧已关闭", @"MetalFX 2× Frame Gen disabled"))];
     [self refreshLiveMetrics];
 }
 
