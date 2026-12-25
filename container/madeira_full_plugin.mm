@@ -146,6 +146,9 @@ static void mc_madeira_handle_ticket_request_file(NSString *reqPath) {
     NSData *reqData = [NSData dataWithContentsOfFile:reqPath];
     if (!reqData.length) return;
     unlink(reqPath.fileSystemRepresentation);
+    fprintf(stderr, "[DenuvoTicketBridge] picked up req path=%s bytes=%lu\n",
+            reqPath.lastPathComponent.UTF8String, (unsigned long)reqData.length);
+    fflush(stderr);
 
     NSString *reqDir = [reqPath stringByDeletingLastPathComponent];
     if (reqData.length < 8) return;
@@ -257,8 +260,10 @@ static void mc_madeira_start_ticket_bridge(void) {
     fflush(stderr);
     uint32_t warmAppId = atomic_load(&g_active_steam_appid);
     NSString *warmOut = g_active_ticket_out_path[0] ? [NSString stringWithUTF8String:g_active_ticket_out_path] : nil;
-    if (warmAppId > 0 && warmOut.length > 0) {
-        dispatch_async(g_ticket_bridge_queue, ^{
+    if (warmAppId > 0 && warmOut.length > 0 && !getenv("MACHBOX_DENUVO_COMPAT")) {
+        // Skip unrequested empty-userdata warmup under DenuvoCompat so it never contends
+        // with the game's own RequestEncryptedAppTicket(userdata) on the shared CM lock.
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
             NSString *sessJSON = mc_madeira_active_steam_session_json();
             if (!sessJSON.length) return;
             typedef void (*mb_free_fn_t)(char *);
@@ -268,7 +273,7 @@ static void mc_madeira_start_ticket_bridge(void) {
             if (mbReqTicket && mbFree) {
                 char *wr = mbReqTicket(warmAppId, "", sessJSON.UTF8String, warmOut.fileSystemRepresentation);
                 if (wr) {
-                    fprintf(stderr, "[DenuvoTicketBridge] warmup appid=%u res=%.160s\n", (unsigned)warmAppId, wr);
+                    fprintf(stderr, "[DenuvoTicketBridge] warmup appid=%u res=%.220s\n", (unsigned)warmAppId, wr);
                     fflush(stderr);
                     mbFree(wr);
                 }
@@ -2420,6 +2425,40 @@ int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
                 [fm createDirectoryAtPath:steamHostDir withIntermediateDirectories:YES attributes:nil error:nil];
                 NSString *dstDll = [steamHostDir stringByAppendingPathComponent:@"steamclient64.dll"];
                 BOOL clientOk = MCMadeiraAtomicReplaceFile(bridgeDllSrc, dstDll);
+                // Persist active SteamID64 to machbox_steam_id.txt because Wine iOS env allowlist
+                // filters out MACHBOX_STEAM_ID before guest startup.
+                NSString *syncedSidStr = nil;
+                NSString *sessRaw = mc_madeira_active_steam_session_json();
+                if (sessRaw.length > 0) {
+                    id sessObj = [NSJSONSerialization JSONObjectWithData:[sessRaw dataUsingEncoding:NSUTF8StringEncoding]
+                                                                 options:0 error:nil];
+                    if ([sessObj isKindOfClass:NSDictionary.class]) {
+                        id sidVal = sessObj[@"steam_id_str"] ?: sessObj[@"steam_id"];
+                        NSString *cand = [sidVal isKindOfClass:NSString.class] ? sidVal : [sidVal description];
+                        if (cand.length > 0) {
+                            unsigned long long parsed = strtoull(cand.UTF8String, NULL, 10);
+                            if (parsed > 0) syncedSidStr = [NSString stringWithFormat:@"%llu", parsed];
+                        }
+                    }
+                }
+                if (!syncedSidStr.length) {
+                    const char *envSid = getenv("MACHBOX_STEAM_ID");
+                    if (envSid && envSid[0]) {
+                        unsigned long long parsed = strtoull(envSid, NULL, 10);
+                        if (parsed > 0) syncedSidStr = [NSString stringWithFormat:@"%llu", parsed];
+                    }
+                }
+                if (syncedSidStr.length > 0) {
+                    NSString *sidFile = [steamHostDir stringByAppendingPathComponent:@"machbox_steam_id.txt"];
+                    NSData *sidBytes = [[syncedSidStr stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
+                    mc_madeira_write_atomic_file(sidFile, sidBytes);
+                    NSString *tail = syncedSidStr.length >= 4
+                        ? [syncedSidStr substringFromIndex:syncedSidStr.length - 4]
+                        : syncedSidStr;
+                    fprintf(stderr, "[DenuvoTicketBridge] synced steam_id_len=%lu tail=%s\n",
+                            (unsigned long)syncedSidStr.length, tail.UTF8String);
+                    fflush(stderr);
+                }
                 NSString *saveWin = [NSString stringWithFormat:
                     @"C:\\users\\steamuser\\AppData\\Roaming\\MachBoxSteamSaves\\%@\\remote\\", resolvedAppId];
                 NSString *saveHost = [prefixDir stringByAppendingPathComponent:

@@ -52,8 +52,8 @@ class UserModeAuditorAndDenuvoCompatTests(unittest.TestCase):
         proto = (ROOT / "crates" / "machbox-core" / "src" / "steam" / "proto.rs").read_text(encoding="utf-8")
         cm = (ROOT / "crates" / "machbox-core" / "src" / "steam" / "cm.rs").read_text(encoding="utf-8")
         sc = (ROOT / "tools" / "steam_bridge" / "steamclient64.c").read_text(encoding="utf-8")
-        self.assertIn("EMSG_CLIENT_REQUEST_ENCRYPTED_APP_TICKET: u32 = 1030", proto)
-        self.assertIn("EMSG_CLIENT_REQUEST_ENCRYPTED_APP_TICKET_RESPONSE: u32 = 1031", proto)
+        self.assertIn("EMSG_CLIENT_REQUEST_ENCRYPTED_APP_TICKET: u32 = 5526", proto)
+        self.assertIn("EMSG_CLIENT_REQUEST_ENCRYPTED_APP_TICKET_RESPONSE: u32 = 5527", proto)
         self.assertIn("pub async fn request_encrypted_app_ticket", cm)
         self.assertIn("mb_user_RequestEncryptedAppTicket", sc)
         self.assertIn("mb_user_GetEncryptedAppTicket", sc)
@@ -173,6 +173,31 @@ class UserModeAuditorAndDenuvoCompatTests(unittest.TestCase):
         self.assertIn('getenv("MACHBOX_DENUVO_COMPAT")', patch)
         self.assertIn(".madeira-volume-serial", plugin)
         self.assertIn("ActiveComputerName", plugin)
+
+    def test_r3_steam_apicall_completed_703_and_steamid_propagation(self) -> None:
+        sc = (ROOT / "tools" / "steam_bridge" / "steamclient64.c").read_text(encoding="utf-8")
+        plugin = (ROOT / "container" / "madeira_full_plugin.mm").read_text(encoding="utf-8")
+        # Steam_BGetCallback must dispatch 703 (SteamAPICallCompleted_t), not raw 154
+        self.assertIn("m->m_iCallback = 703;", sc)
+        self.assertIn("MBSteamAPICallCompleted", sc)
+        self.assertIn("g_enc_ticket_api_ready", sc)
+        # 1-byte bool* ABI (uint8_t *failed) on all three API-call methods
+        self.assertIn("int Steam_GetAPICallResult(uint32_t pipe, uint64_t call, void *cb, int cap, int expected, uint8_t *failed)", sc)
+        self.assertIn("int mb_utils_IsAPICallCompleted(void *self, uint64_t call, uint8_t *failed)", sc)
+        self.assertIn("int mb_utils_GetAPICallResult(void *self, uint64_t call, void *cb, int cap, int expected, uint8_t *failed)", sc)
+        # Real SteamID64 propagated via machbox_steam_id.txt (survives Wine iOS env allowlist)
+        self.assertIn("machbox_steam_id.txt", plugin)
+        self.assertIn("machbox_steam_id.txt", sc)
+
+    def test_r3_multi_depot_companion_language_support(self) -> None:
+        planner = (ROOT / "crates" / "machbox-core" / "src" / "steam" / "planner.rs").read_text(encoding="utf-8")
+        store_ui = (ROOT / "container" / "steam_store_ui.m").read_text(encoding="utf-8")
+        aud = (ROOT / "container" / "usermode_auditor.m").read_text(encoding="utf-8")
+        self.assertIn("pub struct CompanionDepotPlan", planner)
+        self.assertIn("pub companion_depots: Vec<CompanionDepotPlan>", planner)
+        self.assertIn('collect_companion_depots', planner)
+        self.assertIn('self.pendingPlan[@"companion_depots"]', store_ui)
+        self.assertIn('"sync_companion_depots"', aud)
 
 
 if __name__ == "__main__":

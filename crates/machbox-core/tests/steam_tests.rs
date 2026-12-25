@@ -1218,6 +1218,70 @@ fn planner_pure_windows_pe_falls_back_to_l4_madeira() {
 }
 
 #[test]
+fn planner_selects_schinese_companion_depot_and_skips_english_and_french() {
+    let key = test_depot_key();
+    let vdf = r#"
+    "appinfo" {
+        "common" { "name" "Persona 5 Royal Mock" }
+        "depots" {
+            "1687951" {
+                "config" { "oslist" "windows" "osarch" "64" }
+                "manifests" { "public" { "gid" "11" "size" "40000000" } }
+            }
+            "1687952" {
+                "config" { "language" "english" "oslist" "windows" }
+                "manifests" { "public" { "gid" "12" "size" "700000" } }
+            }
+            "1687959" {
+                "config" { "language" "schinese" "oslist" "windows" }
+                "manifests" { "public" { "gid" "19" "size" "600000" } }
+            }
+            "1687953" {
+                "config" { "language" "french" "oslist" "windows" }
+                "manifests" { "public" { "gid" "13" "size" "650000" } }
+            }
+        }
+    }"#;
+    let mut keys = HashMap::new();
+    let mut manifests = HashMap::new();
+    for (did, mid, orig, comp, fname) in [
+        (1687951u32, 11u64, 40_000_000u64, 20_000_000u64, "WinGame/P5R.exe"),
+        (1687952u32, 12u64, 700_000u64, 500_000u64, "WinGame/CPK/EN.CPK"),
+        (1687959u32, 19u64, 600_000u64, 450_000u64, "WinGame/CPK/SC.CPK"),
+        (1687953u32, 13u64, 650_000u64, 480_000u64, "WinGame/CPK/FR.CPK"),
+    ] {
+        keys.insert(did, key);
+        manifests.insert(
+            did,
+            DepotManifest {
+                depot_id: did,
+                manifest_id: mid,
+                creation_time: 1,
+                total_original_bytes: orig,
+                total_compressed_bytes: comp,
+                files: vec![empty_file(fname, orig)],
+            },
+        );
+    }
+    let backend = MockBackend {
+        app_info: parse_pics_appinfo_vdf(1687950, vdf),
+        keys,
+        manifests,
+        servers: Vec::new(),
+    };
+    let plan = shared_runtime()
+        .unwrap()
+        .block_on(plan_install(1687950, &backend, &MockCdn::new(), &AtomicBool::new(false)))
+        .unwrap();
+    assert_eq!(plan.selected_depot_id, Some(1687951));
+    assert_eq!(plan.companion_depots.len(), 1);
+    assert_eq!(plan.companion_depots[0].depot_id, 1687959);
+    assert_eq!(plan.companion_depots[0].language.as_deref(), Some("schinese"));
+    assert_eq!(plan.estimated_download_bytes, 20_450_000);
+    assert_eq!(plan.estimated_disk_bytes, 40_600_000);
+}
+
+#[test]
 fn planner_intel_only_mac_exclusive_selects_l3_jit() {
     let key = test_depot_key();
     let vdf = r#"

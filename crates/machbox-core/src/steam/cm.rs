@@ -1677,33 +1677,85 @@ impl LiveSteamCmBackend {
         Ok(app_ids)
     }
 
-    /// Requests a Valve-signed EncryptedAppTicket via CM EMsg 1030 -> 1031.
+    /// Requests a Valve-signed EncryptedAppTicket via CM EMsg 5526 -> 5527.
     pub async fn request_encrypted_app_ticket(
         &self,
         app_id: u32,
         userdata: &[u8],
     ) -> Result<Vec<u8>, SteamError> {
         let body = super::proto::encode_request_encrypted_app_ticket_req(app_id, userdata);
-        let pkt = self
-            .rpc_packet(
-                EMSG_CLIENT_REQUEST_ENCRYPTED_APP_TICKET,
-                EMSG_CLIENT_REQUEST_ENCRYPTED_APP_TICKET_RESPONSE,
-                body,
+        let mut guard = self.conn.lock().await;
+        for attempt in 0..2 {
+            let state = self.ensure_connected(&mut guard).await?;
+            state.last_used = Instant::now();
+            let job_id = state.job_seq;
+            state.job_seq += 1;
+
+            let pkt = ProtoPacket {
+                emsg: EMSG_CLIENT_REQUEST_ENCRYPTED_APP_TICKET,
+                header: CMsgProtoBufHeader {
+                    steamid: state.steam_id,
+                    client_sessionid: state.client_session_id,
+                    jobid_source: job_id,
+                    ..Default::default()
+                },
+                body: body.clone(),
+            };
+            if let Err(e) = state.ws.send(Message::Binary(pkt.encode().into())).await {
+                *guard = None;
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(SteamError::Network(format!("Steam CM send error: {e}")));
+            }
+            // EMsg 5527 does not always echo jobid_target, so match strictly by response EMsg 5527.
+            match tokio::time::timeout(
+                Duration::from_secs(12),
+                Self::wait_for_emsg_counted_with_sink(
+                    &mut state.ws,
+                    &[EMSG_CLIENT_REQUEST_ENCRYPTED_APP_TICKET_RESPONSE],
+                    None,
+                    &mut 0,
+                    &mut 0,
+                    |other| self.capture_friends_packet(other),
+                ),
             )
-            .await?;
-        let (eresult, _resp_app, ticket) =
-            super::proto::decode_request_encrypted_app_ticket_resp(&pkt.body)?;
-        if eresult != 1 {
-            return Err(SteamError::AuthRequired(format!(
-                "ClientRequestEncryptedAppTicket rejected (EResult={eresult})"
-            )));
+            .await
+            {
+                Ok(Ok(p)) => {
+                    state.last_used = Instant::now();
+                    let (eresult, _resp_app, ticket) =
+                        super::proto::decode_request_encrypted_app_ticket_resp(&p.body)?;
+                    if eresult != 1 {
+                        return Err(SteamError::AuthRequired(format!(
+                            "ClientRequestEncryptedAppTicket rejected (EResult={eresult})"
+                        )));
+                    }
+                    if ticket.is_empty() {
+                        return Err(SteamError::Protocol(
+                            "ClientRequestEncryptedAppTicket returned empty ticket".to_string(),
+                        ));
+                    }
+                    return Ok(ticket);
+                }
+                Ok(Err(e)) => {
+                    *guard = None;
+                    if attempt == 0 && matches!(e, SteamError::Network(_)) {
+                        continue;
+                    }
+                    return Err(e);
+                }
+                Err(_) => {
+                    *guard = None;
+                    return Err(SteamError::Network(
+                        "Steam CM RPC timed out (emsg=5526)".to_string(),
+                    ));
+                }
+            }
         }
-        if ticket.is_empty() {
-            return Err(SteamError::Protocol(
-                "ClientRequestEncryptedAppTicket returned empty ticket".to_string(),
-            ));
-        }
-        Ok(ticket)
+        Err(SteamError::Network(
+            "Steam CM RPC retries exhausted (emsg=5526)".to_string(),
+        ))
     }
 
     /// Fetches PICS appinfo (name / `common.type` / VR flags) for a set of AppIDs.

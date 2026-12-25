@@ -139,6 +139,17 @@ static void steam_init_once(void) {
         uint64_t sid = (uint64_t)_strtoui64(buf, NULL, 10);
         if (sid != 0) g_steamid = sid;
     }
+    if (g_steamid == STEAMID_PLAYER) {
+        FILE *sf = fopen("C:\\Program Files (x86)\\Steam\\machbox_steam_id.txt", "rb");
+        if (sf) {
+            char sbuf[64] = {0};
+            if (fgets(sbuf, sizeof(sbuf), sf)) {
+                uint64_t sid = (uint64_t)_strtoui64(sbuf, NULL, 10);
+                if (sid != 0) g_steamid = sid;
+            }
+            fclose(sf);
+        }
+    }
     n = GetEnvironmentVariableA("MACHBOX_STEAM_LANG", buf, sizeof(buf));
     if (n && n < sizeof(g_language)) copy_out(g_language, sizeof(g_language), buf);
     n = GetEnvironmentVariableA("MACHBOX_STEAM_NAME", buf, sizeof(buf));
@@ -249,14 +260,23 @@ typedef struct {
     int32_t m_eResult;
 } MBEncryptedAppTicketResponse;
 
+#pragma pack(push, 8)
+typedef struct {
+    uint64_t m_hAsyncCall;
+    int32_t m_iCallback;
+    uint32_t m_cubParam;
+} MBSteamAPICallCompleted;
+#pragma pack(pop)
+
 static unsigned char g_enc_ticket[8192];
 static uint32_t g_enc_ticket_len = 0;
 static volatile LONG g_enc_ticket_cb_pending = 0;
 static volatile LONG g_enc_ticket_req_seq = 0;
 static int32_t g_enc_ticket_eresult = 2; /* k_EResultFail */
 static MBEncryptedAppTicketResponse g_enc_ticket_cb_payload;
+static MBSteamAPICallCompleted g_enc_ticket_apicall_completed;
 static uint64_t g_enc_ticket_call_id = 0x4D420001ULL;
-static volatile LONG g_enc_ticket_api_pending = 0;
+static volatile LONG g_enc_ticket_api_ready = 0;
 
 static int mb_load_encrypted_ticket_file(const char *path) {
     FILE *f;
@@ -363,7 +383,7 @@ MB_EXPORT uint64_t mb_user_RequestEncryptedAppTicket(void *self, const void *use
     }
     if (posted_req) {
         int wait_i;
-        for (wait_i = 0; wait_i < 125 && !got_resp; wait_i++) {
+        for (wait_i = 0; wait_i < 600 && !got_resp; wait_i++) {
             Sleep(20);
             if (mb_read_ticket_response_file(resp_path, (uint32_t)req_seq, &eresult)) {
                 got_resp = 1;
@@ -381,11 +401,20 @@ MB_EXPORT uint64_t mb_user_RequestEncryptedAppTicket(void *self, const void *use
         if (loaded) eresult = 1;
     }
 
+    uint64_t call_id = 0x4D420000ULL + (uint64_t)(uint32_t)req_seq;
+    g_enc_ticket_call_id = call_id;
     g_enc_ticket_eresult = got_resp ? eresult : (loaded ? 1 /* k_EResultOK */ : 2 /* k_EResultFail */);
     g_enc_ticket_cb_payload.m_eResult = g_enc_ticket_eresult;
+    g_enc_ticket_apicall_completed.m_hAsyncCall = call_id;
+    g_enc_ticket_apicall_completed.m_iCallback = 154; /* EncryptedAppTicketResponse_t */
+    g_enc_ticket_apicall_completed.m_cubParam = (uint32_t)sizeof(MBEncryptedAppTicketResponse);
+    InterlockedExchange(&g_enc_ticket_api_ready, 1);
     InterlockedExchange(&g_enc_ticket_cb_pending, 1);
-    InterlockedExchange(&g_enc_ticket_api_pending, 1);
-    return g_enc_ticket_call_id;
+    fprintf(stderr, "[SteamBridge] RequestEncryptedAppTicket appid=%u sid=%llu call=0x%llx eresult=%d tlen=%u\n",
+            (unsigned)g_appid, (unsigned long long)g_steamid,
+            (unsigned long long)call_id, (int)g_enc_ticket_eresult, (unsigned)g_enc_ticket_len);
+    fflush(stderr);
+    return call_id;
 }
 
 MB_EXPORT int mb_user_GetEncryptedAppTicket(void *self, void *ticket, int cb_max, uint32_t *out_size) {
@@ -399,6 +428,9 @@ MB_EXPORT int mb_user_GetEncryptedAppTicket(void *self, void *ticket, int cb_max
     if (out_size) *out_size = g_enc_ticket_len;
     if (g_enc_ticket_len == 0 || !ticket || cb_max < (int)g_enc_ticket_len) return 0;
     memcpy(ticket, g_enc_ticket, g_enc_ticket_len);
+    fprintf(stderr, "[SteamBridge] GetEncryptedAppTicket -> 1 tlen=%u sid=%llu\n",
+            (unsigned)g_enc_ticket_len, (unsigned long long)g_steamid);
+    fflush(stderr);
     return 1;
 }
 
@@ -755,9 +787,14 @@ MB_EXPORT int mb_utils_IsSteamRunningInVR(void *self) { (void)self; return 0; }
 MB_EXPORT int mb_utils_IsSteamInBigPictureMode(void *self) { (void)self; return 0; }
 MB_EXPORT int mb_utils_IsSteamRunningOnSteamDeck(void *self) { (void)self; return 0; }
 MB_EXPORT int mb_utils_IsSteamChinaLauncher(void *self) { (void)self; return 0; }
-MB_EXPORT int mb_utils_IsAPICallCompleted(void *self, uint64_t call, int *failed) {
-    MBAsyncCallSlot *slot = mb_find_async_slot(call);
+MB_EXPORT int mb_utils_IsAPICallCompleted(void *self, uint64_t call, uint8_t *failed) {
+    MBAsyncCallSlot *slot;
     (void)self;
+    if (call != 0 && call == g_enc_ticket_call_id && InterlockedCompareExchange(&g_enc_ticket_api_ready, 1, 1) == 1) {
+        if (failed) *failed = 0;
+        return 1;
+    }
+    slot = mb_find_async_slot(call);
     if (slot) {
         if (failed) *failed = (slot->eresult != 1) ? 1 : 0;
         return slot->completed;
@@ -769,9 +806,20 @@ MB_EXPORT uint32_t mb_utils_GetAPICallFailureReason(void *self, uint64_t call) {
     (void)self; (void)call;
     return 0xFFFFFFFFu; /* k_ESteamAPICallFailureNone = -1 */
 }
-MB_EXPORT int mb_utils_GetAPICallResult(void *self, uint64_t call, void *cb, int cap, int expected, int *failed) {
-    MBAsyncCallSlot *slot = mb_find_async_slot(call);
-    (void)self; (void)expected;
+MB_EXPORT int mb_utils_GetAPICallResult(void *self, uint64_t call, void *cb, int cap, int expected, uint8_t *failed) {
+    MBAsyncCallSlot *slot;
+    (void)self;
+    if (call != 0 && call == g_enc_ticket_call_id &&
+        InterlockedCompareExchange(&g_enc_ticket_api_ready, 1, 1) == 1 &&
+        (expected == 0 || expected == 154) && cb && cap >= (int)sizeof(MBEncryptedAppTicketResponse)) {
+        memcpy(cb, &g_enc_ticket_cb_payload, sizeof(MBEncryptedAppTicketResponse));
+        if (failed) *failed = 0;
+        fprintf(stderr, "[SteamBridge] ISteamUtils::GetAPICallResult call=0x%llx cb=154 eresult=%d\n",
+                (unsigned long long)call, (int)g_enc_ticket_cb_payload.m_eResult);
+        fflush(stderr);
+        return 1;
+    }
+    slot = mb_find_async_slot(call);
     if (slot && slot->completed) {
         if (failed) *failed = (slot->eresult != 1) ? 1 : 0;
         if (slot->is_read && cb && cap >= 24) {
@@ -1223,22 +1271,29 @@ MB_EXPORT int Steam_BGetCallback(uint32_t pipe, void *callback_msg) {
     if (callback_msg && InterlockedCompareExchange(&g_enc_ticket_cb_pending, 0, 1) == 1) {
         MBCallbackMsg *m = (MBCallbackMsg *)callback_msg;
         m->m_hSteamUser = 1;
-        m->m_iCallback = 154; /* EncryptedAppTicketResponse_t */
-        m->m_pubParam = (uint8_t *)&g_enc_ticket_cb_payload;
-        m->m_cubParam = (int32_t)sizeof(g_enc_ticket_cb_payload);
+        m->m_iCallback = 703; /* SteamAPICallCompleted_t */
+        m->m_pubParam = (uint8_t *)&g_enc_ticket_apicall_completed;
+        m->m_cubParam = (int32_t)sizeof(g_enc_ticket_apicall_completed);
+        fprintf(stderr, "[SteamBridge] Steam_BGetCallback -> 703 call=0x%llx inner=154 cub=%u\n",
+                (unsigned long long)g_enc_ticket_apicall_completed.m_hAsyncCall,
+                (unsigned)g_enc_ticket_apicall_completed.m_cubParam);
+        fflush(stderr);
         return 1;
     }
     return 0;
 }
 MB_EXPORT void Steam_FreeLastCallback(uint32_t pipe) { (void)pipe; }
-MB_EXPORT int Steam_GetAPICallResult(uint32_t pipe, uint64_t call, void *cb, int cap, int expected, int *failed) {
+MB_EXPORT int Steam_GetAPICallResult(uint32_t pipe, uint64_t call, void *cb, int cap, int expected, uint8_t *failed) {
     (void)pipe;
-    if (call == g_enc_ticket_call_id && (expected == 0 || expected == 154) && cb && cap >= (int)sizeof(MBEncryptedAppTicketResponse)) {
-        if (InterlockedCompareExchange(&g_enc_ticket_api_pending, 0, 1) == 1) {
-            memcpy(cb, &g_enc_ticket_cb_payload, sizeof(MBEncryptedAppTicketResponse));
-            if (failed) *failed = 0;
-            return 1;
-        }
+    if (call != 0 && call == g_enc_ticket_call_id &&
+        InterlockedCompareExchange(&g_enc_ticket_api_ready, 1, 1) == 1 &&
+        (expected == 0 || expected == 154) && cb && cap >= (int)sizeof(MBEncryptedAppTicketResponse)) {
+        memcpy(cb, &g_enc_ticket_cb_payload, sizeof(MBEncryptedAppTicketResponse));
+        if (failed) *failed = 0;
+        fprintf(stderr, "[SteamBridge] Steam_GetAPICallResult -> 1 call=0x%llx expected=%d eresult=%d\n",
+                (unsigned long long)call, expected, (int)g_enc_ticket_cb_payload.m_eResult);
+        fflush(stderr);
+        return 1;
     }
     if (failed) *failed = 0;
     return 0;

@@ -1116,6 +1116,126 @@ static void mc_check_dealloc_after(UIViewController * __weak weakModal,
         return;
     }
 
+    if ([scenario isEqualToString:@"sync_companion_depots"]) {
+        extern char *machbox_steam_plan_install_json(uint32_t app_id, const char *session_json);
+        extern int32_t machbox_steam_download_depot_json(uint64_t task_id, const char *request_json,
+                                                         void (*on_progress)(uint64_t, uint64_t, uint64_t, void *),
+                                                         void *progress_ctx, char **out_json, char **err_out);
+        extern void machbox_free_string(char *s);
+
+        const char *appEnv = getenv("MACHBOX_COMPANION_APPID");
+        uint32_t appId = (appEnv && appEnv[0]) ? (uint32_t)strtoul(appEnv, NULL, 10) : 1687950u;
+        NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: NSTemporaryDirectory();
+        const char *outEnv = getenv("MACHBOX_COMPANION_OUT");
+        NSString *outDir = (outEnv && outEnv[0])
+            ? [NSString stringWithUTF8String:outEnv]
+            : [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"Games/steam_%u/WinGame", appId]];
+
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSString *sessJSON = nil;
+            Class mgrCls = NSClassFromString(@"MCSteamCloudManager");
+            SEL sharedSel = NSSelectorFromString(@"shared");
+            SEL sessSel = NSSelectorFromString(@"activeSteamSessionJSON");
+            if (mgrCls && [mgrCls respondsToSelector:sharedSel]) {
+                id mgr = ((id (*)(id, SEL))objc_msgSend)(mgrCls, sharedSel);
+                if (mgr && [mgr respondsToSelector:sessSel]) {
+                    id raw = ((id (*)(id, SEL))objc_msgSend)(mgr, sessSel);
+                    if ([raw isKindOfClass:NSString.class] && [(NSString *)raw length] > 0) {
+                        sessJSON = raw;
+                    }
+                }
+            }
+            if (!sessJSON.length) {
+                mc_write_json(@"umaudit_sync_companion_depots.json", @{
+                    @"ok": @NO,
+                    @"app_id": @(appId),
+                    @"error": @"missing activeSteamSessionJSON",
+                });
+                dispatch_async(dispatch_get_main_queue(), finish);
+                return;
+            }
+            id sessObj = [NSJSONSerialization JSONObjectWithData:[sessJSON dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+            char *planRaw = machbox_steam_plan_install_json(appId, sessJSON.UTF8String);
+            NSDictionary *plan = nil;
+            if (planRaw) {
+                NSData *pd = [NSData dataWithBytes:planRaw length:strlen(planRaw)];
+                id po = [NSJSONSerialization JSONObjectWithData:pd options:0 error:nil];
+                if ([po isKindOfClass:NSDictionary.class]) plan = po;
+                machbox_free_string(planRaw);
+            }
+            if (![plan[@"ok"] boolValue]) {
+                mc_write_json(@"umaudit_sync_companion_depots.json", @{
+                    @"ok": @NO,
+                    @"app_id": @(appId),
+                    @"error": plan[@"error"] ?: @"plan_install failed",
+                });
+                dispatch_async(dispatch_get_main_queue(), finish);
+                return;
+            }
+            NSArray *companions = [plan[@"companion_depots"] isKindOfClass:NSArray.class] ? plan[@"companion_depots"] : @[];
+            NSMutableArray *results = [NSMutableArray array];
+            BOOL allOk = YES;
+            NSString *syncOutDir = outDir;
+            // Some depots include WinGame/ prefix in manifest paths; detect from primary launch_executable or existing CPK folder.
+            NSString *winGameParent = [outDir stringByDeletingLastPathComponent];
+            if ([outDir.lastPathComponent isEqualToString:@"WinGame"]) {
+                NSString *lExe = [plan[@"launch_executable"] isKindOfClass:NSString.class] ? plan[@"launch_executable"] : @"";
+                if ([lExe.lowercaseString hasPrefix:@"wingame/"] || [lExe.lowercaseString hasPrefix:@"wingame\\"]) {
+                    syncOutDir = winGameParent;
+                }
+            }
+            uint64_t tid = 91000ULL;
+            for (NSDictionary *c in companions) {
+                uint32_t cDepot = [c[@"depot_id"] unsignedIntValue];
+                uint64_t cManifest = [c[@"manifest_id"] unsignedLongLongValue];
+                if (!cDepot || !cManifest) continue;
+                NSDictionary *dlReq = @{
+                    @"session": sessObj ?: @{},
+                    @"app_id": @(appId),
+                    @"depot_id": @(cDepot),
+                    @"manifest_id": @(cManifest),
+                    @"output_dir": syncOutDir,
+                    @"max_concurrency": @8,
+                };
+                NSData *rd = [NSJSONSerialization dataWithJSONObject:dlReq options:0 error:nil];
+                NSString *reqJSON = [[NSString alloc] initWithData:rd encoding:NSUTF8StringEncoding];
+                char *outJ = NULL;
+                char *errJ = NULL;
+                int32_t rc = machbox_steam_download_depot_json(++tid, reqJSON.UTF8String, NULL, NULL, &outJ, &errJ);
+                NSMutableDictionary *entry = [NSMutableDictionary dictionaryWithDictionary:@{
+                    @"depot_id": @(cDepot),
+                    @"manifest_id": @(cManifest),
+                    @"language": c[@"language"] ?: @"",
+                    @"output_dir": syncOutDir,
+                    @"rc": @(rc),
+                    @"ok": @(rc == 0),
+                }];
+                if (outJ) {
+                    NSData *od = [NSData dataWithBytes:outJ length:strlen(outJ)];
+                    id oo = [NSJSONSerialization JSONObjectWithData:od options:0 error:nil];
+                    if ([oo isKindOfClass:NSDictionary.class]) entry[@"receipt"] = oo;
+                    machbox_free_string(outJ);
+                }
+                if (errJ) {
+                    entry[@"error"] = [NSString stringWithUTF8String:errJ];
+                    machbox_free_string(errJ);
+                }
+                if (rc != 0) allOk = NO;
+                [results addObject:entry];
+            }
+            mc_write_json(@"umaudit_sync_companion_depots.json", @{
+                @"ok": @(allOk && results.count > 0),
+                @"app_id": @(appId),
+                @"output_dir": syncOutDir,
+                @"selected_depot_id": plan[@"selected_depot_id"] ?: @0,
+                @"companion_depots": companions,
+                @"results": results,
+            });
+            dispatch_async(dispatch_get_main_queue(), finish);
+        });
+        return;
+    }
+
     [info addObject:@{@"note": @"unknown scenario"}];
     finish();
 }

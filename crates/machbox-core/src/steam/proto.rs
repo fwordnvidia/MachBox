@@ -283,8 +283,8 @@ pub const EMSG_CLIENT_PICS_PRODUCT_INFO_RESP: u32 = 8904;
 pub const EMSG_CLIENT_GET_DEPOT_KEY: u32 = 5438;
 pub const EMSG_CLIENT_GET_DEPOT_KEY_RESP: u32 = 5439;
 pub const EMSG_CLIENT_LICENSE_LIST: u32 = 780;
-pub const EMSG_CLIENT_REQUEST_ENCRYPTED_APP_TICKET: u32 = 1030;
-pub const EMSG_CLIENT_REQUEST_ENCRYPTED_APP_TICKET_RESPONSE: u32 = 1031;
+pub const EMSG_CLIENT_REQUEST_ENCRYPTED_APP_TICKET: u32 = 5526;
+pub const EMSG_CLIENT_REQUEST_ENCRYPTED_APP_TICKET_RESPONSE: u32 = 5527;
 pub const EMSG_SERVICE_METHOD_CALL_FROM_CLIENT: u32 = 151;
 pub const EMSG_SERVICE_METHOD_CALL_FROM_CLIENT_NON_AUTHED: u32 = 9804;
 pub const EMSG_SERVICE_METHOD_RESPONSE: u32 = 147;
@@ -1546,7 +1546,7 @@ pub fn decode_client_persona_state(data: &[u8]) -> Result<Vec<SteamFriendPersona
     Ok(out)
 }
 
-/// Encodes `CMsgClientRequestEncryptedAppTicket` (EMsg 1030).
+/// Encodes `CMsgClientRequestEncryptedAppTicket` (EMsg 5526).
 pub fn encode_request_encrypted_app_ticket_req(app_id: u32, userdata: &[u8]) -> Vec<u8> {
     let mut w = ProtoWriter::new();
     w.write_uint32_always(1, app_id);
@@ -1556,7 +1556,7 @@ pub fn encode_request_encrypted_app_ticket_req(app_id: u32, userdata: &[u8]) -> 
     w.into_bytes()
 }
 
-/// Decodes `CMsgClientRequestEncryptedAppTicketResponse` (EMsg 1031) -> `(eresult, app_id, ticket_bytes)`.
+/// Decodes `CMsgClientRequestEncryptedAppTicketResponse` (EMsg 5527) -> `(eresult, app_id, ticket_bytes)`.
 pub fn decode_request_encrypted_app_ticket_resp(
     data: &[u8],
 ) -> Result<(i32, u32, Vec<u8>), SteamError> {

@@ -318,11 +318,14 @@ int main(int argc, char **argv) {
     ULONGLONG ticket_elapsed_ms = 0;
     const char ud[16] = "MACHBOX_DENUVO16";
     HMODULE steam_dll = LoadLibraryA("steamclient64.dll");
+    if (!steam_dll) {
+        steam_dll = LoadLibraryA("C:\\Program Files (x86)\\Steam\\steamclient64.dll");
+    }
     if (steam_dll) {
         typedef uint64_t (*req_fn)(void *, const void *, int);
         typedef int (*get_fn)(void *, void *, int, uint32_t *);
         typedef int (*bget_cb_fn)(uint32_t, void *);
-        typedef int (*get_api_fn)(uint32_t, uint64_t, void *, int, int, int *);
+        typedef int (*get_api_fn)(uint32_t, uint64_t, void *, int, int, uint8_t *);
         req_fn fnReq = (req_fn)GetProcAddress(steam_dll, "mb_user_RequestEncryptedAppTicket");
         get_fn fnGet = (get_fn)GetProcAddress(steam_dll, "mb_user_GetEncryptedAppTicket");
         bget_cb_fn fnBGetCb = (bget_cb_fn)GetProcAddress(steam_dll, "Steam_BGetCallback");
@@ -334,15 +337,30 @@ int main(int argc, char **argv) {
             if (fnBGetCb) {
                 ProbeCallbackMsg msg;
                 memset(&msg, 0, sizeof(msg));
-                if (fnBGetCb(1, &msg) && msg.m_iCallback == 154 && msg.m_pubParam && msg.m_cubParam >= 4) {
-                    ticket_cb_seen = 1;
-                    memcpy(&ticket_eresult, msg.m_pubParam, 4);
+                if (fnBGetCb(1, &msg) && msg.m_pubParam) {
+                    if (msg.m_iCallback == 703 && fnGetApi && msg.m_cubParam >= 16) {
+                        uint64_t completed_call = 0;
+                        int32_t inner_cb = 0;
+                        memcpy(&completed_call, msg.m_pubParam, 8);
+                        memcpy(&inner_cb, msg.m_pubParam + 8, 4);
+                        if (completed_call == call_id && inner_cb == 154) {
+                            int32_t er = -1;
+                            uint8_t failed = 0;
+                            if (fnGetApi(1, completed_call, &er, sizeof(er), 154, &failed) && !failed) {
+                                ticket_cb_seen = 1;
+                                ticket_eresult = er;
+                            }
+                        }
+                    } else if (msg.m_iCallback == 154 && msg.m_cubParam >= 4) {
+                        ticket_cb_seen = 1;
+                        memcpy(&ticket_eresult, msg.m_pubParam, 4);
+                    }
                 }
             }
             if (!ticket_cb_seen && fnGetApi) {
                 int32_t er = -1;
-                int failed = 0;
-                if (fnGetApi(1, call_id, &er, sizeof(er), 154, &failed)) {
+                uint8_t failed = 0;
+                if (fnGetApi(1, call_id, &er, sizeof(er), 154, &failed) && !failed) {
                     ticket_cb_seen = 1;
                     ticket_eresult = er;
                 }

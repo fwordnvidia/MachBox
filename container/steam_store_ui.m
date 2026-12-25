@@ -2652,6 +2652,46 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
                                                        &errOut);
         NSString *errMsg = mc_consume_rust_str(errOut);
         if (outJson) machbox_free_string(outJson);
+
+        // Download required companion depots (e.g. Simplified Chinese / English language CPKs) into the same rawDir.
+        NSArray *companions = [self.pendingPlan[@"companion_depots"] isKindOfClass:NSArray.class]
+            ? self.pendingPlan[@"companion_depots"]
+            : @[];
+        if (rc == MACHBOX_OK && companions.count > 0) {
+            NSUInteger cidx = 0;
+            for (NSDictionary *comp in companions) {
+                if (![comp isKindOfClass:NSDictionary.class]) continue;
+                uint32_t cDepot = [comp[@"depot_id"] isKindOfClass:NSNumber.class] ? [comp[@"depot_id"] unsignedIntValue] : 0;
+                uint64_t cManifest = [comp[@"manifest_id"] isKindOfClass:NSNumber.class] ? [comp[@"manifest_id"] unsignedLongLongValue] : 0;
+                if (!cDepot || !cManifest) continue;
+                cidx++;
+                NSDictionary *cReq = @{
+                    @"session": self.activeSession,
+                    @"app_id": @(appId),
+                    @"depot_id": @(cDepot),
+                    @"manifest_id": @(cManifest),
+                    @"output_dir": rawDir,
+                    @"max_concurrency": @8,
+                };
+                NSData *cReqData = [NSJSONSerialization dataWithJSONObject:cReq options:0 error:nil];
+                NSString *cReqJSON = [[NSString alloc] initWithData:cReqData encoding:NSUTF8StringEncoding];
+                char *cOutJson = NULL;
+                char *cErrOut = NULL;
+                int32_t crc = machbox_steam_download_depot_json(taskId + cidx,
+                                                                cReqJSON.UTF8String,
+                                                                mc_steam_progress_trampoline,
+                                                                ctx,
+                                                                &cOutJson,
+                                                                &cErrOut);
+                NSString *cErrMsg = mc_consume_rust_str(cErrOut);
+                if (cOutJson) machbox_free_string(cOutJson);
+                if (crc != MACHBOX_OK) {
+                    rc = crc;
+                    errMsg = cErrMsg ?: [NSString stringWithFormat:@"Companion depot %u download failed (rc=%d)", cDepot, crc];
+                    break;
+                }
+            }
+        }
         free(ctx);
 
         dispatch_async(dispatch_get_main_queue(), ^{
