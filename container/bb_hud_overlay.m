@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later WITH MachBox-Linking-Runtime-Exception
 #import "bb_hud_overlay.h"
+#import <GameController/GameController.h>
 #import "bb_haptics.h"
 #import "bb_fingerprint.h"
 #import "preflight_guard.h"
@@ -12,6 +13,53 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <zlib.h>
+
+NSString *const MCAutoHideVirtualPadDefaultsKey = @"MCAutoHideVirtualPadOnController";
+static NSString *g_simulatedPhysicalPadName = nil;
+
+BOOL MCAutoHideVirtualPadEnabled(void) {
+    id val = [NSUserDefaults.standardUserDefaults objectForKey:MCAutoHideVirtualPadDefaultsKey];
+    if (val == nil) return YES;
+    return [val boolValue];
+}
+
+void MCSetAutoHideVirtualPadEnabled(BOOL enabled) {
+    [NSUserDefaults.standardUserDefaults setBool:enabled forKey:MCAutoHideVirtualPadDefaultsKey];
+    [NSUserDefaults.standardUserDefaults synchronize];
+}
+
+void MCSetSimulatedPhysicalControllerName(NSString * _Nullable name) {
+    g_simulatedPhysicalPadName = name.length ? [name copy] : nil;
+}
+
+NSString * _Nullable MCPrimaryPhysicalControllerName(void) {
+    if (g_simulatedPhysicalPadName.length) {
+        return g_simulatedPhysicalPadName;
+    }
+    const char *simEnv = getenv("MC_SIMULATE_PHYSICAL_CONTROLLER");
+    if (simEnv && simEnv[0] != '\0' && strcmp(simEnv, "0") != 0) {
+        return [NSString stringWithUTF8String:simEnv];
+    }
+    for (GCController *c in GCController.controllers) {
+        if (!c || (c.extendedGamepad == nil && c.microGamepad == nil)) continue;
+        NSString *ven = c.vendorName ?: @"";
+        NSString *cat = c.productCategory ?: @"";
+        NSString *venLow = ven.lowercaseString;
+        NSString *catLow = cat.lowercaseString;
+        if ([venLow containsString:@"virtual"] || [catLow containsString:@"virtual"]) continue;
+        if (ven.length) return ven;
+        if (cat.length) return cat;
+        return @"Controller";
+    }
+    if ([[MCGamepadBus shared] ns2Connected]) {
+        return @"Switch 2 Controller";
+    }
+    return nil;
+}
+
+BOOL MCHasPhysicalControllerConnected(void) {
+    return MCPrimaryPhysicalControllerName().length > 0;
+}
 
 static uint32_t bb_round_even(double v) {
     uint32_t r = (uint32_t)(llround(v / 2.0) * 2LL);
@@ -368,7 +416,7 @@ NSString *BBMachBoxPresetDisplayTitle(BBProfilePreset preset, BOOL highMemoryAva
 
 NSString *BBMachBoxCpuModeShortTitle(BBProfileCpuMode mode) {
     switch (mode) {
-        case BBProfileCpuModePureStatic: return MCLoc(@"🛡 纯静态 (免VPN)", @"🛡 Pure Static");
+        case BBProfileCpuModePureStatic: return MCLoc(@"⚡ 纯静态 AOT (零等待免VPN)", @"⚡ Pure Static AOT");
         case BBProfileCpuModeForceJIT: return MCLoc(@"🔥 强制混合 JIT", @"🔥 Force JIT");
         case BBProfileCpuModeAutoJIT:
         default: return MCLoc(@"⚡ 自动混合 JIT", @"⚡ Auto JIT");
@@ -402,20 +450,26 @@ static uint32_t BBHapticsModeFromObject(id obj, BOOL fallbackEnabled) {
 void BBMachBoxLoadProfile(NSString *dataDir, BOOL highMemoryAvailable, BBMachBoxProfile *outProfile) {
     if (!outProfile) return;
     memset(outProfile, 0, sizeof(*outProfile));
-    /* Golden default locked for v0.5.0 (2026-12-19): "High FPS" preset at 640x360 +
-       MetalFX Spatial 1920x1080, full model LOD 0, bloom/sharpen/skip-intro only, and
-       the non-asset corpse-physics reduction. Adaptive MetalFX FI measured only ~25 FPS
-       present (the thermal gate yields at <24 FPS input), so the factory default keeps
-       FI off; it remains one switch away in the drawer. Existing profiles are untouched;
-       this is only the fresh-install default. */
-    outProfile->preset = highMemoryAvailable ? BBProfilePresetLow1080 : BBProfilePresetCompat540;
-    outProfile->cpu_mode = BBProfileCpuModeAutoJIT;
+    const BOOL isPad = (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad);
+    /* Golden default locked for v0.6.0 Phase 4 (2026-12-20):
+       - Phone: 640x360 -> 1920x1080 (low_1080), 24 FPS ProMotion steady bin, touch controls ON.
+       - iPad:  960x540 -> 1920x1080 (bal_1080), 30 FPS (avoids 85.3C thermal cliff -> 70.5-77.2C),
+                controller-friendly touch controls OFF.
+       Both keep full model LOD 0, bloom/sharpen/skip-intro, low_physics=1, and MetalFX FI off
+       by default (FI remains one toggle away in the HUD drawer). */
+    outProfile->preset = highMemoryAvailable
+        ? (isPad ? BBProfilePresetBal1080 : BBProfilePresetLow1080)
+        : BBProfilePresetCompat540;
+    /* v0.7.0-fix4: default to Pure Static AOT (NATIVE_AOT, 0-wait, VPN-free) since all
+       181,570 game functions are baked AOT with zero live rewrites. Users can still opt
+       into Auto JIT or Force Hybrid JIT from the HUD drawer. */
+    outProfile->cpu_mode = BBProfileCpuModePureStatic;
     outProfile->aspect_mode = BB_MACHBOX_ASPECT_16_9;
     /* High-FPS mask: keep bloom, sharpen and the intro skip; drop shadows, SSAO, DOF,
        game AA and the cinematic effects. Every switch stays live in the drawer. */
     outProfile->effects_mask = BB_MACHBOX_FX_SHARPEN | BB_MACHBOX_FX_BLOOM |
                                BB_MACHBOX_FX_SKIP_INTRO;
-    outProfile->touch_controls = 1;
+    outProfile->touch_controls = isPad ? 0 : 1;
     outProfile->hdr_mode = BB_MACHBOX_HDR_OFF;
     outProfile->audio_mode = BB_MACHBOX_AUDIO_SPATIAL_7_1;
     outProfile->haptics_mode = BBHapticsModeAuto;
@@ -423,16 +477,16 @@ void BBMachBoxLoadProfile(NSString *dataDir, BOOL highMemoryAvailable, BBMachBox
     outProfile->swap_ox = 0;
     outProfile->metalfx_fi = 0;
     /* Full model geometry by default: 360p + LOD 1 clipped the hunter's near-camera
-       triangle hat brim into the head wrap on device; the 24 FPS phone default leaves
-       enough headroom to keep the character model intact. The drawer's 0|1|2|3 control
-       stays live for players who want it. */
+       triangle hat brim into the head wrap on device; keeping LOD 0 preserves the hat. */
     outProfile->model_lod = 0;
-    /* Phone: 24 FPS (120 Hz / 5 = 41.67 ms) is the ProMotion integer-division steady bin
-       that avoids the 30 FPS cliff and the 60 FPS heat jitter. Pad keeps 60 FPS. */
-    outProfile->fps_limit = (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad) ? 60 : 24;
+    /* v0.7.0 golden default: unified 30 FPS on both iPhone and iPad. */
+    outProfile->fps_limit = 30;
     outProfile->show_debug_imgui_btn = 0;
     outProfile->show_fps_bar = 1;
     outProfile->low_physics = 1;
+    outProfile->auto_hide_vpad = MCAutoHideVirtualPadEnabled() ? 1 : 0;
+    outProfile->vpad_opacity = 0.75f;
+    outProfile->vpad_global_scale = 1.0f;
 
     NSData *raw = dataDir.length ? [NSData dataWithContentsOfFile:BBProfilePath(dataDir)] : nil;
     NSDictionary *dict = raw ? [NSJSONSerialization JSONObjectWithData:raw options:0 error:nil] : nil;
@@ -513,6 +567,23 @@ void BBMachBoxLoadProfile(NSString *dataDir, BOOL highMemoryAvailable, BBMachBox
         if ([dict[@"low_physics"] isKindOfClass:NSNumber.class]) {
             outProfile->low_physics = [dict[@"low_physics"] intValue] ? 1 : 0;
         }
+        if ([dict[@"auto_hide_vpad"] isKindOfClass:NSNumber.class]) {
+            outProfile->auto_hide_vpad = [dict[@"auto_hide_vpad"] intValue] ? 1 : 0;
+        }
+        if ([dict[@"vpad_opacity"] isKindOfClass:NSNumber.class]) {
+            float op = [dict[@"vpad_opacity"] floatValue];
+            if (isnan(op)) op = 0.75f;
+            if (op < 0.0f) op = 0.0f;
+            if (op > 1.0f) op = 1.0f;
+            outProfile->vpad_opacity = op;
+        }
+        if ([dict[@"vpad_global_scale"] isKindOfClass:NSNumber.class]) {
+            float gs = [dict[@"vpad_global_scale"] floatValue];
+            if (isnan(gs)) gs = 1.0f;
+            if (gs < 0.60f) gs = 0.60f;
+            if (gs > 1.50f) gs = 1.50f;
+            outProfile->vpad_global_scale = gs;
+        }
     }
     BBMachBoxComputeDimensions(outProfile->preset, outProfile->aspect_mode,
                                &outProfile->render_width, &outProfile->render_height,
@@ -538,6 +609,12 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
     NSString *cpuStr = @"auto_jit";
     if (profile->cpu_mode == BBProfileCpuModePureStatic) cpuStr = @"pure_static";
     else if (profile->cpu_mode == BBProfileCpuModeForceJIT) cpuStr = @"force_jit";
+    float op = profile->vpad_opacity;
+    if (isnan(op)) op = 0.75f;
+    op = fmaxf(0.0f, fminf(1.0f, op));
+    float gs = profile->vpad_global_scale;
+    if (isnan(gs) || gs <= 0.0f) gs = 1.0f;
+    gs = fmaxf(0.60f, fminf(1.50f, gs));
     NSDictionary *dict = @{
         @"schema_version": @5,
         @"preset": BBPresetKey(profile->preset),
@@ -560,7 +637,11 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
         @"show_debug_imgui_btn": @(profile->show_debug_imgui_btn ? 1 : 0),
         @"show_fps_bar": @(profile->show_fps_bar ? 1 : 0),
         @"low_physics": @(profile->low_physics ? 1 : 0),
+        @"auto_hide_vpad": @(profile->auto_hide_vpad ? 1 : 0),
+        @"vpad_opacity": @(roundf(op * 1000.0f) / 1000.0f),
+        @"vpad_global_scale": @(roundf(gs * 1000.0f) / 1000.0f),
     };
+    MCSetAutoHideVirtualPadEnabled(profile->auto_hide_vpad != 0);
     NSData *json = [NSJSONSerialization dataWithJSONObject:dict options:NSJSONWritingPrettyPrinted error:nil];
     if (!json) return NO;
     return [json writeToFile:BBProfilePath(dataDir) atomically:YES];

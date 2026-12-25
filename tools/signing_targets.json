@@ -1,0 +1,102 @@
+{
+  "schema_version": 1,
+  "teams": {
+    "kurosaki": {
+      "team_id": "KJQFM9Q4R2",
+      "name": "一护 黑崎 (Personal Team)",
+      "cert_sha1": "49A7D5F547D113152D5C446A8E921B79EFC66B75",
+      "presign_cn": "CS3NWAM8AX",
+      "default_for_devices": ["ipad", "appletv"]
+    },
+    "iphone_new": {
+      "team_id": "HKB7798C37",
+      "name": "Schwarz Kopfel (Personal Team)",
+      "cert_sha1": "AUTO_DETECT",
+      "presign_cn": "AUTO_DETECT",
+      "default_for_devices": ["iphone"]
+    }
+  },
+  "default_benchmark_fps": 30,
+  "home_lan": {
+    "gateway_ip": "192.168.50.1",
+    "gateway_mac": "58:ea:1f:99:23:10"
+  },
+  "renewal_policy": {
+    "threshold_hours": 84.0,
+    "active_defer_min_hours": 12.0,
+    "poll_interval_sec": 1800
+  },
+  "targets": [
+    {
+      "id": "ipad_machbox",
+      "name": "MachBox (iPad Pro 11\" M2)",
+      "app_type": "machbox",
+      "repo_path": "/Volumes/2tb（游戏）/macos-on-ios-public",
+      "udid": "00008112-0016094934DA201E",
+      "device_class": "ipad",
+      "platform": "ios",
+      "team_key": "kurosaki",
+      "team_id": "KJQFM9Q4R2",
+      "bundle_id": "com.kurosaki.macprobe",
+      "helper_bundle_id": "com.kurosaki.macprobe.jithelper",
+      "entitlements": ["com.apple.developer.kernel.increased-memory-limit"],
+      "helper_no_iml": true,
+      "iphone_flag": false,
+      "process_match": "MacContainer",
+      "runner_dylibs": [
+        "/Volumes/2tb（游戏）/kurosaki/tmp_v070/eng_out_overnight_final/libBloodborneEngine.dylib",
+        "/Volumes/2tb（游戏）/kurosaki/tmp_v070/recomp_build/librecomp_s3_slim.dylib"
+      ]
+    },
+    {
+      "id": "appletv_tvplayer",
+      "name": "Freedom Player (Apple TV 4K)",
+      "app_type": "freedom_player",
+      "repo_path": "/Users/kurosaki/Public/freedom-player",
+      "udid": "e6d782e1cd16e9e882ebeec6791bc357e980cdce",
+      "device_class": "appletv",
+      "platform": "tvos",
+      "team_key": "kurosaki",
+      "team_id": "KJQFM9Q4R2",
+      "bundle_id": "com.yourname.tvplayer.KJQFM9Q4R2",
+      "entitlements": [],
+      "process_match": "TVPlayer"
+    },
+    {
+      "id": "iphone_machbox",
+      "name": "MachBox (iPhone Air)",
+      "app_type": "machbox",
+      "repo_path": "/Volumes/2tb（游戏）/macos-on-ios-public",
+      "udid": "00008150-000A3C960178401C",
+      "device_class": "iphone",
+      "platform": "ios",
+      "team_key": "iphone_new",
+      "team_id": "HKB7798C37",
+      "bundle_id": "com.kurosaki.macprobe.hkb7798c37",
+      "helper_bundle_id": "com.kurosaki.macprobe.hkb7798c37.jithelper",
+      "entitlements": ["com.apple.developer.kernel.increased-memory-limit"],
+      "helper_no_iml": true,
+      "iphone_flag": true,
+      "process_match": "MacContainer",
+      "runner_dylibs": [
+        "/Volumes/2tb（游戏）/kurosaki/tmp_v070/eng_out_overnight_final/libBloodborneEngine.dylib",
+        "/Volumes/2tb（游戏）/kurosaki/tmp_v070/recomp_build/librecomp_s3_slim.dylib"
+      ]
+    },
+    {
+      "id": "iphone_s2arm",
+      "name": "S2Arm (iPhone Air)",
+      "app_type": "s2arm",
+      "ipa_path": "/Volumes/2tb（游戏）/S2Arm/library/S2Arm.ipa",
+      "app_path": "/Volumes/2tb（游戏）/S2Arm/library/.container-qc6g68nh/S2Arm.app",
+      "udid": "00008150-000A3C960178401C",
+      "device_class": "iphone",
+      "platform": "ios",
+      "team_key": "iphone_new",
+      "team_id": "HKB7798C37",
+      "bundle_id": "io.s2arm.games.hkb7798c37",
+      "entitlements": ["com.apple.developer.kernel.increased-memory-limit"],
+      "process_match": "S2Arm"
+    }
+  ]
+}

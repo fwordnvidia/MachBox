@@ -20,7 +20,13 @@
 #define IDX_ISteamClient_GetISteamUtils 9
 #define IDX_ISteamClient_GetISteamApps 15
 #define IDX_ISteamClient_GetISteamRemoteStorage 17
+#define IDX_ISteamClient_GetISteamUGC 22
 #define IDX_ISteamUtils_GetAppID 9
+#define IDX_ISteamUGC_GetNumSubscribedItems 67
+#define IDX_ISteamUGC_GetSubscribedItems 68
+#define IDX_ISteamUGC_GetItemState 69
+#define IDX_ISteamUGC_GetItemInstallInfo 70
+#define IDX_ISteamUGC_GetItemDownloadInfo 71
 
 static char g_log_path[MAX_PATH];
 static int g_fail = 0;

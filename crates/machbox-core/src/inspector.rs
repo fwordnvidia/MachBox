@@ -97,6 +97,10 @@ pub struct InspectResult {
     pub requires_luasteam: bool,
     pub godot_src: String,
     pub archs: Vec<String>,
+    #[serde(default)]
+    pub drm_profile: String,
+    #[serde(default)]
+    pub pe_size_of_image_mb: u32,
 }
 
 impl InspectResult {
@@ -134,6 +138,8 @@ impl InspectResult {
             requires_luasteam: false,
             godot_src: String::new(),
             archs: Vec::new(),
+            drm_profile: String::new(),
+            pe_size_of_image_mb: 0,
         }
     }
 
@@ -263,6 +269,10 @@ pub struct PeInfo {
     pub imported_dlls: Vec<String>,
     pub has_embedded_zip: bool,
     pub has_embedded_gdpc: bool,
+    pub size_of_image_mb: u32,
+    pub max_exec_section_mb: u32,
+    pub drm_profile: String,
+    pub has_denuvo_api_hints: bool,
 }
 
 fn shannon_entropy(blob: &[u8]) -> f64 {
@@ -329,6 +339,12 @@ pub fn inspect_pe_binary(path: &Path) -> PeInfo {
         0
     };
     let is_pe32_plus = opt_magic == 0x20B;
+    let size_of_image = if opt_sz >= 60 && opt_off + 60 <= head.len() {
+        u32::from_le_bytes(head[opt_off + 56..opt_off + 60].try_into().unwrap())
+    } else {
+        0
+    };
+    res.size_of_image_mb = size_of_image.div_ceil(1024 * 1024);
     let dd_off = opt_off + if is_pe32_plus { 112 } else { 96 };
     let num_rva = if dd_off >= 4 && dd_off <= head.len() {
         u32::from_le_bytes(head[dd_off - 4..dd_off].try_into().unwrap()) as usize
@@ -364,8 +380,14 @@ pub fn inspect_pe_binary(path: &Path) -> PeInfo {
         let roff = u32::from_le_bytes(head[so + 20..so + 24].try_into().unwrap());
         let schars = u32::from_le_bytes(head[so + 36..so + 40].try_into().unwrap());
         sections.push((vrva, vsz, roff, rsz, schars));
+        if (schars & 0x20000000) != 0 {
+            let sec_mb = vsz.max(rsz).div_ceil(1024 * 1024);
+            if sec_mb > res.max_exec_section_mb {
+                res.max_exec_section_mb = sec_mb;
+            }
+        }
         let low = sname.to_lowercase();
-        for m in [".denuvo", ".vmp0", ".vmp1", ".themida", ".bind", ".upx0", ".enigma"] {
+        for m in [".denuvo", ".arch", ".srdata", ".vmp0", ".vmp1", ".themida", ".bind", ".upx0", ".enigma"] {
             if low.starts_with(m) {
                 res.drm_markers.push(sname.clone());
             }
@@ -465,6 +487,19 @@ pub fn inspect_pe_binary(path: &Path) -> PeInfo {
             if tail.windows(4).any(|w| w == b"PK\x05\x06") {
                 res.has_embedded_zip = true;
             }
+        }
+    }
+    if res.arch == "x86_64" {
+        let denuvo_section = res.drm_markers.iter().any(|m| {
+            let l = m.to_lowercase();
+            l.starts_with(".denuvo") || l.starts_with(".arch") || l.starts_with(".srdata") || l.starts_with(".bind") || l.starts_with(".vmp0")
+        });
+        let has_winhttp_or_steam = res.imported_dlls.iter().any(|d| d.contains("winhttp") || d.contains("steam_api64"));
+        let has_ticket_str = has_winhttp_or_steam && head.windows(25).any(|w| w == b"RequestEncryptedAppTicket");
+        res.has_denuvo_api_hints = has_ticket_str || (has_winhttp_or_steam && res.size_of_image_mb >= 128);
+        let heavy_vm = (res.max_exec_section_mb >= 64 || res.size_of_image_mb >= 128) && res.max_exec_entropy >= 7.2 && res.has_denuvo_api_hints;
+        if denuvo_section || heavy_vm {
+            res.drm_profile = "denuvo_x64".to_string();
         }
     }
     res
@@ -1573,6 +1608,25 @@ pub fn inspect_installed_game(
     }
 
     if let Some(ref pe) = primary_pe {
+        if pe.drm_profile == "denuvo_x64" {
+            let drm = if pe.drm_markers.is_empty() {
+                "denuvo_x64_heuristic".to_string()
+            } else {
+                pe.drm_markers.join(", ")
+            };
+            let mut r = InspectResult::make(
+                "L4",
+                "native_cpp",
+                pe.gfx_apis.first().map(|s| s.as_str()).unwrap_or("d3d12"),
+                "inspected",
+                &format!("检测到 Denuvo 正版保护 ({drm}, {} MB)：已自动启用 x86 大地址窗与正版加密票据兼容模式；首次启动需保持联网签发激活令牌，24 小时内请勿频繁重置容器以免消耗每日 5 次激活额度", pe.size_of_image_mb),
+                &format!("Denuvo legitimate DRM detected ({drm}, {} MB); auto-enabling x86 large VA window & EncryptedAppTicket compat mode (stay online on first launch; avoid resetting container to preserve 5/24h activations)", pe.size_of_image_mb),
+            );
+            r.anti_cheat = drm;
+            r.drm_profile = "denuvo_x64".to_string();
+            r.pe_size_of_image_mb = pe.size_of_image_mb;
+            return r;
+        }
         if !pe.drm_markers.is_empty() {
             let drm = pe.drm_markers.join(", ");
             let mut r = InspectResult::make(
@@ -1584,6 +1638,7 @@ pub fn inspect_installed_game(
                 &format!("Strong DRM/packer detected ({drm}); blocked"),
             );
             r.anti_cheat = drm;
+            r.pe_size_of_image_mb = pe.size_of_image_mb;
             return r;
         }
     }

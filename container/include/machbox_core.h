@@ -125,6 +125,13 @@ char *machbox_steam_qr_poll_str_json(const char *client_id_str,
                                      const char *request_id_b64);
 
 /**
+ * Stateless HTTPS `PollAuthSessionStatus` for resilient foreground resume.
+ * Ownership: Heap-allocated C string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_steam_auth_poll_https_json(const char *client_id_str,
+                                         const char *request_id_b64);
+
+/**
  * Logs in with Steam credentials + optional Steam Guard code (`request_json` matches `CredentialsLoginRequest`).
  * Ownership: Heap-allocated C string — caller MUST free with `machbox_free_string`.
  */
@@ -221,6 +228,105 @@ int32_t machbox_core_render_local_wg_conf(const char *client_priv_b64,
                                           uint16_t port,
                                           char *out_conf,
                                           size_t out_cap);
+
+/**
+ * Evaluates Steam Cloud UFS path mapping + 3-way sync plan (offline-capable, SaveVault-safe).
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_steam_cloud_plan_json(const char *request_json);
+
+/**
+ * Checks Steam Cloud file list via the authenticated CM session with hard timeout (`<= 3500 ms`).
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_steam_cloud_fetch_list_json(uint32_t app_id,
+                                          uint64_t synced_change_number,
+                                          const char *session_json,
+                                          uint64_t timeout_ms);
+
+/**
+ * Executes real byte-level Steam Cloud PULL / PUSH with PICS ufs caching, SaveVault snapshot,
+ * SHA-1 verification, and remotecache.vdf persistence.
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_steam_cloud_sync_execute_json(const char *request_json);
+
+/**
+ * Fetches real Steam friends list & persona presence via authenticated CM WebSocket.
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_steam_friends_list_json(const char *session_json, uint64_t timeout_ms);
+
+/**
+ * Manages local Steam Workshop manifest & `appworkshop_<appid>.acf` state and ARM symlink.
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_steam_workshop_local_json(const char *request_json);
+
+/**
+ * Queries Steam Workshop (`PublishedFile` service) via CM session.
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_steam_workshop_query_json(const char *request_json);
+
+/**
+ * Downloads a Steam Workshop item (`hcontent_file` depot manifest or legacy `file_url` ZIP/file)
+ * and updates `machbox_workshop_manifest.json` + `appworkshop_<appid>.acf`.
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_steam_workshop_download_json(const char *request_json);
+
+/**
+ * Requests a Valve-signed `EncryptedAppTicket` via CM `EMsg 1030/1031` and writes raw bytes to `out_path`.
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_steam_request_encrypted_app_ticket_json(uint32_t app_id,
+                                                      const char *userdata_b64,
+                                                      const char *session_json,
+                                                      const char *out_path);
+
+/**
+ * Derives a deterministic constant Windows hardware fingerprint for DenuvoCompat (5/24h quota safety).
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_denuvo_derive_hwfp_json(const char *device_salt, const char *app_id);
+
+/**
+ * Backs up Denuvo offline activation tokens from a Wine prefix into `vault_token_dir`.
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_denuvo_vault_backup_json(const char *prefix_root, const char *vault_token_dir);
+
+/**
+ * Restores missing Denuvo offline activation tokens from `vault_token_dir` into a Wine prefix.
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_denuvo_vault_restore_json(const char *vault_token_dir, const char *prefix_root);
+
+/**
+ * Checks cached status of official Valve Windows Steam client components (~73 MB).
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_steam_client_components_status_json(const char *cache_root);
+
+/**
+ * Downloads/verifies Valve's 3 pinned client archives (~73 MB) and optionally installs into `prefix_root`.
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_steam_client_components_install_json(const char *cache_root, const char *prefix_root);
+
+/**
+ * Controls the host `SteamConnectionGate` (closes CM session when `held_for_dock == true`).
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_steam_connection_gate_set_json(bool held_for_dock);
+
+/**
+ * Resolves declarative x86_64 compatibility & performance profile JSON (family + Steam AppID + tier).
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_x86_resolve_compat_profile_json(const char *input_json,
+                                              const char *profiles_json_path);
 
 #ifdef __cplusplus
 }  // extern "C"

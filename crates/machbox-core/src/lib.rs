@@ -11,14 +11,17 @@ pub mod archive;
 pub mod gap;
 pub mod inspector;
 pub mod macho;
+pub mod offline_port_advisor;
 pub mod repack;
 pub mod save_vault;
 pub mod scan_reservations;
+pub mod shader_cache_bundle;
 pub mod stage;
 pub mod steam;
 pub mod stub;
 pub mod vdf;
 pub mod wg_keygen;
+pub mod x86_profiles;
 
 #[cfg(feature = "ffi")]
 pub mod ffi;

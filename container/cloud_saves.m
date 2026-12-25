@@ -1,5 +1,6 @@
 #import "cloud_saves.h"
 #import "mc_i18n.h"
+#include "include/machbox_core.h"
 
 #import <CommonCrypto/CommonDigest.h>
 #import <unistd.h>
@@ -165,12 +166,21 @@ NSArray<NSString *> *MCCloudResolveSaveRelPaths(NSString *gameDir, NSDictionary 
         addPath(@"Library/Application Support");
         addPath(@"Documents/Saves");
         if (gameDir.length) {
-            NSString *gameSaves = [gameDir stringByAppendingPathComponent:@"Saves"];
-            BOOL isDir = NO;
-            if ([NSFileManager.defaultManager fileExistsAtPath:gameSaves isDirectory:&isDir] && isDir) {
-                NSString *home = MCCloudContainerHome();
-                if ([gameSaves hasPrefix:home]) {
-                    addPath([gameSaves substringFromIndex:home.length]);
+            NSString *homeStd = [MCCloudContainerHome() stringByStandardizingPath];
+            if ([homeStd hasPrefix:@"/private/"]) homeStd = [homeStd substringFromIndex:8];
+            for (NSString *sub in @[@"Saves", @"user/savedata", @"savedata"]) {
+                NSString *gameSaves = [[gameDir stringByAppendingPathComponent:sub] stringByStandardizingPath];
+                if ([gameSaves hasPrefix:@"/private/"]) gameSaves = [gameSaves substringFromIndex:8];
+                BOOL isDir = NO;
+                if ([NSFileManager.defaultManager fileExistsAtPath:gameSaves isDirectory:&isDir] && isDir) {
+                    if ([gameSaves hasPrefix:homeStd]) {
+                        addPath([gameSaves substringFromIndex:homeStd.length]);
+                    } else {
+                        NSRange docRange = [gameSaves rangeOfString:@"/Documents/"];
+                        if (docRange.location != NSNotFound) {
+                            addPath([gameSaves substringFromIndex:docRange.location + 1]);
+                        }
+                    }
                 }
             }
         }
@@ -1002,6 +1012,29 @@ NSDictionary * _Nullable MCSaveCreateSnapshot(NSString * _Nullable gameDir,
         @"tree_hash": treeHash ?: @"",
         @"rel_paths": relPaths,
     } mutableCopy];
+    // Best-effort DenuvoTokenVault backup alongside every SaveVault snapshot for Wine prefixes.
+    {
+        NSString *appSup = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/MacContainer"];
+        NSString *prefixDir = [appSup stringByAppendingPathComponent:[NSString stringWithFormat:@"wineprefix_%@", gameId]];
+        if (![fm fileExistsAtPath:prefixDir] && gameDir.length) {
+            NSString *inlinePrefix = [gameDir stringByAppendingPathComponent:@"wine_prefix"];
+            if ([fm fileExistsAtPath:inlinePrefix]) prefixDir = inlinePrefix;
+        }
+        BOOL isDir = NO;
+        if ([fm fileExistsAtPath:prefixDir isDirectory:&isDir] && isDir) {
+            NSString *vaultTokenDir = [MCSaveGameVaultDir(gameId) stringByAppendingPathComponent:@"denuvo_tokens"];
+            char *bk = machbox_denuvo_vault_backup_json(prefixDir.fileSystemRepresentation,
+                                                        vaultTokenDir.fileSystemRepresentation);
+            if (bk) {
+                NSData *bkData = [NSData dataWithBytes:bk length:strlen(bk)];
+                machbox_free_string(bk);
+                id bkObj = [NSJSONSerialization JSONObjectWithData:bkData options:0 error:nil];
+                if ([bkObj isKindOfClass:NSDictionary.class] && [bkObj[@"ok"] boolValue]) {
+                    rec[@"denuvo_tokens_backed_up"] = @YES;
+                }
+            }
+        }
+    }
     [existing insertObject:rec atIndex:0];
 
     // Rolling prune: keep all locked snapshots + at most 15 unlocked snapshots

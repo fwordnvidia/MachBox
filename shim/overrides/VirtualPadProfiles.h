@@ -23,11 +23,11 @@ static inline NSDictionary *ShimVPadNormalizedGeometry(NSDictionary *raw) {
     if ([raw isKindOfClass:NSDictionary.class]) {
         NSNumber *gNum = raw[@"globalScale"];
         if ([gNum isKindOfClass:NSNumber.class]) {
-            gs = fmin(1.35, fmax(0.75, gNum.doubleValue));
+            gs = fmin(1.50, fmax(0.60, gNum.doubleValue));
         }
         NSNumber *aNum = raw[@"padAlpha"];
         if ([aNum isKindOfClass:NSNumber.class]) {
-            pa = fmin(1.0, fmax(0.35, aNum.doubleValue));
+            pa = fmin(1.0, fmax(0.0, aNum.doubleValue));
         }
         NSDictionary *cMap = raw[@"controls"];
         if ([cMap isKindOfClass:NSDictionary.class]) {

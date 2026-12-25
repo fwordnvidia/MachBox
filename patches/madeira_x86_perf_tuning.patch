@@ -1,0 +1,62 @@
+--- a/app/Madeira/WineProcessBridge.m	2026-12-14 13:34:36
++++ b/app/Madeira/WineProcessBridge.m	2026-12-25 14:20:14
+@@ -1941,6 +1941,17 @@
+                     "MADEIRA_DESKTOP",          /* the game's Directly / In the Wine desktop choice */
+                     "MADEIRA_FASTSYNC", "MADEIRA_FASTSYNC_SEM", "MADEIRA_CPU_COUNT", "DXMT_D9_ANISO_LIMIT",
+                     "FEX_X87REDUCEDPRECISION",   /* ml1184: the game's "Reduced-precision x87" */
++                    "FEX_SMCCHECKS",             /* DenuvoCompat strict SMC tracking */
++                    "FEX_TSOENABLED", "FEX_VECTORTSOENABLED", "FEX_MEMCPYSETTSOENABLED",
++                    "FEX_HALFBARRIERTSOENABLED", "FEX_MULTIBLOCK", "FEX_MAXINST", "FEX_HIDEHYBRID",
++                    "MADEIRA_PCORE_QOS", "MADEIRA_JIT_PREALLOC_DETACH", "MADEIRA_JIT_DETACH_AFTER_SECS",
++                    "MACHBOX_DENUVO_COMPAT",     /* DenuvoCompat anti-debug & ticket mode */
++                    "MACHBOX_DENUVO_PROBE_LOOPBACK", /* DenuvoCompat synthetic probe loopback ticket */
++                    "MACHBOX_TICKET_BRIDGE_LOOPBACK_TEST", /* DenuvoCompat Rust FFI loopback ticket */
++                    "MACHBOX_PROBE_OUT",         /* DenuvoCompat probe JSON output path */
++                    "MACHBOX_PROBE_HOLD_SECS",   /* DenuvoCompat probe Win32 hold duration */
++                    "MACHBOX_ENC_TICKET_PATH",   /* DenuvoCompat staged EncryptedAppTicket */
++                    "MADEIRA_IMAGE_MAP_GUARD",   /* DenuvoCompat image mapping guard */
+                     "MADEIRA_DINPUT_PAD",        /* ml1240: the game's "XInput and DirectInput" */
+                     "MADEIRA_FEX_AVX",           /* ml1184: the game's "AVX and AVX2" */
+                     "MADEIRA_FRAMEGEN",          /* ml1184: the game's "Frame generation" */
+@@ -2048,6 +2059,22 @@
+                     setenv("DXMT_IOS_CACHE_DIR", "1", 0);
+                     fprintf(stderr, "[madeira-env] DXMT_IOS_CACHE_DIR=1 (default: shader caches under Library/Caches)\n");
+                 }
++                fprintf(stderr,
++                        "[madeira-env] FEX perf: TSO=%s VTSO=%s MTSO=%s HB=%s MB=%s MAXINST=%s X87=%s SMC=%s FASTSYNC=%s SEM=%s CPU=%s PCORE_QOS=%s PREALLOC_DETACH=%s DETACH_AFTER=%s\n",
++                        getenv("FEX_TSOENABLED") ?: "(dflt)",
++                        getenv("FEX_VECTORTSOENABLED") ?: "(dflt)",
++                        getenv("FEX_MEMCPYSETTSOENABLED") ?: "(dflt)",
++                        getenv("FEX_HALFBARRIERTSOENABLED") ?: "(dflt)",
++                        getenv("FEX_MULTIBLOCK") ?: "(dflt)",
++                        getenv("FEX_MAXINST") ?: "(dflt)",
++                        getenv("FEX_X87REDUCEDPRECISION") ?: "(dflt)",
++                        getenv("FEX_SMCCHECKS") ?: "(dflt)",
++                        getenv("MADEIRA_FASTSYNC") ?: "(dflt)",
++                        getenv("MADEIRA_FASTSYNC_SEM") ?: "(dflt)",
++                        getenv("MADEIRA_CPU_COUNT") ?: "(dflt)",
++                        getenv("MADEIRA_PCORE_QOS") ?: "(dflt)",
++                        getenv("MADEIRA_JIT_PREALLOC_DETACH") ?: "(dflt)",
++                        getenv("MADEIRA_JIT_DETACH_AFTER_SECS") ?: "(dflt)");
+             }
+         }
+ 
+@@ -2757,6 +2784,18 @@
+         unsetenv("MADEIRA_FASTSYNC"); unsetenv("MADEIRA_FASTSYNC_SEM");
+         unsetenv("MADEIRA_CPU_COUNT"); unsetenv("DXMT_D9_ANISO_LIMIT");
+         unsetenv("FEX_X87REDUCEDPRECISION");   /* ml1184 */
++        unsetenv("FEX_SMCCHECKS");
++        unsetenv("FEX_TSOENABLED"); unsetenv("FEX_VECTORTSOENABLED"); unsetenv("FEX_MEMCPYSETTSOENABLED");
++        unsetenv("FEX_HALFBARRIERTSOENABLED"); unsetenv("FEX_MULTIBLOCK"); unsetenv("FEX_MAXINST");
++        unsetenv("FEX_HIDEHYBRID"); unsetenv("MADEIRA_PCORE_QOS");
++        unsetenv("MADEIRA_JIT_PREALLOC_DETACH"); unsetenv("MADEIRA_JIT_DETACH_AFTER_SECS");
++        unsetenv("MACHBOX_DENUVO_COMPAT");
++        unsetenv("MACHBOX_DENUVO_PROBE_LOOPBACK");
++        unsetenv("MACHBOX_TICKET_BRIDGE_LOOPBACK_TEST");
++        unsetenv("MACHBOX_PROBE_OUT");
++        unsetenv("MACHBOX_PROBE_HOLD_SECS");
++        unsetenv("MACHBOX_ENC_TICKET_PATH");
++        unsetenv("MADEIRA_IMAGE_MAP_GUARD");
+         unsetenv("MADEIRA_DINPUT_PAD");        /* ml1240 */
+         unsetenv("MADEIRA_DESKTOP");           /* each launch chooses its own presentation mode */
+         unsetenv("MADEIRA_DIRECT_WINDOW_SIZE"); /* a game's opt-in must not resize the next game */

@@ -287,7 +287,7 @@ class BloodborneUIWorkstream2Tests(unittest.TestCase):
 
     # ③ Native Control Center tab 4 remains the profile editor shared with the HUD.
     def test_control_center_fourth_bloodborne_tab(self) -> None:
-        self.assertIn("🩸 血源引擎与补丁", self.ui)
+        self.assertIn("🩸 血源与补丁", self.ui)
         self.assertIn("UIStackView *page3 = [UIStackView new];", self.ui)
         self.assertIn("self.tabPages = @[page0, page1, page2, page3];", self.ui)
         self.assertIn("[self buildBloodbornePageIntoStack:page3];", self.ui)

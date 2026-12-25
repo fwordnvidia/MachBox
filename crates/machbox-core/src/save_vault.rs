@@ -921,3 +921,151 @@ pub fn plan_bidirectional_sync(
         reason: "双端存在独立变更或缺少同步基线，请手动裁决保留方向（已保留本地快照）。".to_string(),
     }
 }
+
+/// Deterministic Windows hardware fingerprint derived from `(device_salt, app_id)` so
+/// legitimate Denuvo offline activation tokens stay valid across container upgrades (5/24h quota).
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WindowsHwFingerprint {
+    pub machine_guid: String,
+    pub product_id: String,
+    pub current_build_number: String,
+    pub computer_name: String,
+    pub volume_serial: String,
+}
+
+pub fn derive_windows_hw_fingerprint(device_salt: &str, app_id: &str) -> WindowsHwFingerprint {
+    let mut h = Sha256::new();
+    h.update(b"machbox-denuvo-hwfp-v1:");
+    h.update(device_salt.as_bytes());
+    h.update(b":");
+    h.update(app_id.as_bytes());
+    let d = h.finalize();
+    let machine_guid = format!(
+        "{:02x}{:02x}{:02x}{:02x}-{:02x}{:02x}-4{:01x}{:02x}-{:02x}{:02x}-{:02x}{:02x}{:02x}{:02x}{:02x}{:02x}",
+        d[0], d[1], d[2], d[3],
+        d[4], d[5],
+        d[6] & 0x0f, d[7],
+        (d[8] & 0x3f) | 0x80, d[9],
+        d[10], d[11], d[12], d[13], d[14], d[15],
+    );
+    let product_id = format!("00330-80000-00000-AA{:02X}{:02X}", d[16], d[17]);
+    let volume_serial = format!("{:02X}{:02X}{:02X}{:02X}", d[18], d[19], d[20], d[21]);
+    WindowsHwFingerprint {
+        machine_guid,
+        product_id,
+        current_build_number: "19045".to_string(),
+        computer_name: "MACHBOX-WIN10".to_string(),
+        volume_serial,
+    }
+}
+
+/// Backs up Denuvo offline activation token files + `.machbox_hw_fingerprint.json` from a Wine prefix.
+pub fn backup_denuvo_tokens(prefix_root: &Path, vault_token_dir: &Path) -> std::io::Result<usize> {
+    let _ = fs::create_dir_all(vault_token_dir);
+    let mut copied = 0usize;
+    let rel_targets = [
+        ".machbox_hw_fingerprint.json",
+        "drive_c/.windows-serial",
+        "drive_c/ProgramData",
+        "drive_c/Program Files (x86)/Steam/userdata",
+        "drive_c/users/mobile/AppData/Local/Denuvo",
+        "drive_c/users/mythic/AppData/Local/Denuvo",
+    ];
+    for rel in rel_targets {
+        let src = prefix_root.join(rel);
+        if !src.exists() {
+            continue;
+        }
+        if src.is_file() {
+            let dst = vault_token_dir.join(rel);
+            if let Some(p) = dst.parent() {
+                fs::create_dir_all(p)?;
+            }
+            fs::copy(&src, &dst)?;
+            copied += 1;
+        } else if src.is_dir() {
+            for ent in WalkDir::new(&src).max_depth(4).into_iter().filter_map(Result::ok) {
+                if !ent.file_type().is_file() {
+                    continue;
+                }
+                if ent.metadata().map(|m| m.len() > 4 * 1024 * 1024).unwrap_or(true) {
+                    continue;
+                }
+                let sub = ent.path().strip_prefix(prefix_root).unwrap_or(ent.path());
+                let dst = vault_token_dir.join(sub);
+                if let Some(p) = dst.parent() {
+                    fs::create_dir_all(p)?;
+                }
+                fs::copy(ent.path(), &dst)?;
+                copied += 1;
+            }
+        }
+    }
+    Ok(copied)
+}
+
+/// Restores backed-up Denuvo tokens into a fresh/missing Wine prefix (never overwrites non-empty active files).
+pub fn restore_denuvo_tokens_if_missing(vault_token_dir: &Path, prefix_root: &Path) -> std::io::Result<usize> {
+    if !vault_token_dir.is_dir() {
+        return Ok(0);
+    }
+    let mut restored = 0usize;
+    for ent in WalkDir::new(vault_token_dir).into_iter().filter_map(Result::ok) {
+        if !ent.file_type().is_file() {
+            continue;
+        }
+        let sub = ent.path().strip_prefix(vault_token_dir).unwrap_or(ent.path());
+        let dst = prefix_root.join(sub);
+        let already_non_empty = dst.metadata().map(|m| m.len() > 0).unwrap_or(false);
+        if already_non_empty {
+            continue;
+        }
+        if let Some(p) = dst.parent() {
+            fs::create_dir_all(p)?;
+        }
+        fs::copy(ent.path(), &dst)?;
+        restored += 1;
+    }
+    Ok(restored)
+}
+
+#[cfg(test)]
+mod denuvo_vault_tests {
+    use super::*;
+
+    #[test]
+    fn hw_fingerprint_is_deterministic_and_scoped() {
+        let a1 = derive_windows_hw_fingerprint("device-xyz", "2106840");
+        let a2 = derive_windows_hw_fingerprint("device-xyz", "2106840");
+        let b = derive_windows_hw_fingerprint("device-xyz", "646570");
+        assert_eq!(a1, a2);
+        assert_ne!(a1.machine_guid, b.machine_guid);
+        assert_eq!(a1.machine_guid.len(), 36);
+        assert_eq!(a1.volume_serial.len(), 8);
+        assert_eq!(a1.current_build_number, "19045");
+    }
+
+    #[test]
+    fn denuvo_token_vault_roundtrip_does_not_overwrite_newer_file() {
+        let tmp = std::env::temp_dir().join(format!("mb_denuvo_vault_test_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let src = tmp.join("prefix1");
+        let vault = tmp.join("vault");
+        let dst = tmp.join("prefix2");
+        fs::create_dir_all(src.join("drive_c/ProgramData/Steam")).unwrap();
+        fs::write(src.join(".machbox_hw_fingerprint.json"), b"{\"machine_guid\":\"abc\"}").unwrap();
+        fs::write(src.join("drive_c/ProgramData/Steam/token.dat"), b"TOKEN_V1").unwrap();
+
+        assert_eq!(backup_denuvo_tokens(&src, &vault).unwrap(), 2);
+        // Existing non-empty file in dst must NOT be overwritten
+        fs::create_dir_all(dst.join("drive_c/ProgramData/Steam")).unwrap();
+        fs::write(dst.join("drive_c/ProgramData/Steam/token.dat"), b"TOKEN_V2_NEWER").unwrap();
+        assert_eq!(restore_denuvo_tokens_if_missing(&vault, &dst).unwrap(), 1);
+        assert_eq!(
+            fs::read(dst.join("drive_c/ProgramData/Steam/token.dat")).unwrap(),
+            b"TOKEN_V2_NEWER"
+        );
+        assert!(dst.join(".machbox_hw_fingerprint.json").is_file());
+        let _ = fs::remove_dir_all(&tmp);
+    }
+}

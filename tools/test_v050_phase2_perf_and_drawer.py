@@ -164,12 +164,12 @@ class Phase2DrawerContractTests(unittest.TestCase):
         self.assertIn('@"画质与帧率", @"Graphics & FPS"', tabs)
         self.assertIn('@"操控与触感", @"Controls & Haptics"', tabs)
         self.assertIn('@"系统与特效", @"System & Effects"', tabs)
-        self.assertIn('@"显示与容器", @"Display & Container"', tabs)
+        self.assertIn('@"画质与插帧", @"Graphics & FG"', tabs)
         self.assertIn('@"触控与键鼠", @"Touch & Input"', tabs)
         self.assertIn('@"画质与插帧", @"Graphics & Frame Gen"', tabs)
         self.assertNotIn("血源", tabs)
         self.assertNotIn("setEnabled:NO forSegmentAtIndex", h)
-        self.assertIn("NSArray<UIStackView *> *pages = @[page0, page1, page2];", h)
+        self.assertIn("NSMutableArray<UIStackView *> *pagesMut = [NSMutableArray arrayWithObjects:page0, page1, page2, nil];", h)
         self.assertIn("self.hudTabPages = pages;", h)
 
     def test_bb_three_pages_content(self) -> None:

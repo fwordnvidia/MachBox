@@ -56,7 +56,7 @@
 
 | Channel | Tag Pattern | Target Audience | Default Behavior |
 | :--- | :--- | :--- | :--- |
-| **Stable (`Latest`)** | `v0.5.x` | Everyday play | Three-engine container (ARM64 / Madeira x86_64 / external `BOOT_MODE_BB` runner at C ABI v5), on-device Rust Steam installer, streaming self-signer, right-side glass `MCUnifiedHUD` drawer, 24 FPS ProMotion steady bin, MetalFX/RCAS, 10-bit EDR Auto-HDR, 4-mode haptics and unified gamepad bus. |
+| **Stable (`Latest`)** | `v0.7.x` | Everyday play | Zero-JIT pure-static *Bloodborne* AOT (`30 FPS`), native zero-jump Steam suite, legitimate Denuvo x64 compatibility + declarative `x86_compat_profiles.json` (2× FG default OFF per-game), dual Apple ID wireless auto-resign, and `19/19` `machbox_doctor.py` gates. See [`docs/RELEASE_NOTES_v0.7.0.md`](docs/RELEASE_NOTES_v0.7.0.md). |
 | **Beta (`Pre-release`)** | `v0.5.x-beta.x` | Early testers | Previews upcoming graphics/audio pipeline tuning and store/engine compatibility fixes. |
 
 ---

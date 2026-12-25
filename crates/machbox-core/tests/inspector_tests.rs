@@ -513,8 +513,8 @@ fn l5_anticheat_eac_battleye_vanguard_and_denuvo_blocked() {
     )
     .unwrap();
     let res_den = inspector::inspect_installed_game(&tmp_den, None, &CompatIndex::default());
-    assert_eq!(res_den.tier, "L5");
-    assert_eq!(res_den.badge, BADGE_GRAY_BLOCKED);
-    assert_eq!(res_den.execution_mode, ExecutionMode::Blocked);
+    assert_eq!(res_den.tier, "L4");
+    assert_eq!(res_den.drm_profile, "denuvo_x64");
+    assert_eq!(res_den.execution_mode, ExecutionMode::X86Madeira);
     let _ = fs::remove_dir_all(&tmp_den);
 }

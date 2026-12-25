@@ -23,24 +23,30 @@ use super::manifest::{
     PicsAppInfo,
 };
 use super::proto::{
-    decode_client_license_list_resp, decode_client_logon_resp, decode_client_logon_resp_with_cell,
+    decode_client_friends_list, decode_client_license_list_resp, decode_client_logon_resp,
+    decode_client_logon_resp_with_cell, decode_client_persona_state,
     decode_get_cdn_auth_token_resp, decode_get_depot_key_resp,
     decode_get_manifest_request_code_resp, decode_get_servers_for_steampipe_resp,
     decode_pics_access_token_resp, decode_pics_app_info_vdf, decode_pics_package_info_vdf,
     decode_pics_product_info_vdf, decode_request_free_license_resp,
-    encode_client_license_list_req, encode_client_logon, encode_client_logon_with_options,
+    encode_client_change_status, encode_client_license_list_req, encode_client_logon,
+    encode_client_logon_with_options, encode_client_request_friend_data,
     encode_get_cdn_auth_token_req, encode_get_depot_key_req,
     encode_get_manifest_request_code_req, encode_get_servers_for_steampipe_req,
     encode_pics_access_token_req, encode_pics_apps_req, encode_pics_packages_req,
     encode_pics_product_info_req, encode_request_free_license_req, is_steam_china_cdn_host,
     is_steam_china_endpoint, unpack_cmsg_multi, BeginAuthViaQrResponse, ClientLogonOptions,
-    CMsgProtoBufHeader, ProtoPacket, ANON_STEAM_ID, EMSG_CLIENT_GET_DEPOT_KEY,
-    EMSG_CLIENT_GET_DEPOT_KEY_RESP, EMSG_CLIENT_LICENSE_LIST, EMSG_CLIENT_LOGON,
-    EMSG_CLIENT_LOGON_RESPONSE, EMSG_CLIENT_PICS_ACCESS_TOKEN_REQ,
+    CMsgProtoBufHeader, ProtoPacket, ANON_STEAM_ID, EMSG_CLIENT_CHANGE_STATUS,
+    EMSG_CLIENT_FRIENDS_LIST, EMSG_CLIENT_GET_DEPOT_KEY, EMSG_CLIENT_GET_DEPOT_KEY_RESP,
+    EMSG_CLIENT_LICENSE_LIST, EMSG_CLIENT_LOGON, EMSG_CLIENT_LOGON_RESPONSE,
+    EMSG_CLIENT_PERSONA_STATE, EMSG_CLIENT_PICS_ACCESS_TOKEN_REQ,
     EMSG_CLIENT_PICS_ACCESS_TOKEN_RESP, EMSG_CLIENT_PICS_PRODUCT_INFO_REQ,
     EMSG_CLIENT_PICS_PRODUCT_INFO_RESP, EMSG_CLIENT_REQUEST_FREE_LICENSE,
-    EMSG_CLIENT_REQUEST_FREE_LICENSE_RESP, EMSG_MULTI, EMSG_SERVICE_METHOD_CALL_FROM_CLIENT,
-    EMSG_SERVICE_METHOD_RESPONSE,
+    EMSG_CLIENT_REQUEST_ENCRYPTED_APP_TICKET,
+    EMSG_CLIENT_REQUEST_ENCRYPTED_APP_TICKET_RESPONSE,
+    EMSG_CLIENT_REQUEST_FREE_LICENSE_RESP,
+    EMSG_CLIENT_REQUEST_FRIEND_DATA, EMSG_MULTI,
+    EMSG_SERVICE_METHOD_CALL_FROM_CLIENT, EMSG_SERVICE_METHOD_RESPONSE,
 };
 use super::SteamError;
 
@@ -491,6 +497,11 @@ fn cm_pool() -> &'static StdMutex<HashMap<u64, PooledCmEntry>> {
 /// Returns a pooled `LiveSteamCmBackend` keyed by canonical `steam_id`, reusing open CM sockets
 /// when clicking across multiple owned/store games in the Steam UI.
 pub fn acquire_shared_cm_backend(session: SteamSession) -> Result<Arc<LiveSteamCmBackend>, SteamError> {
+    if SteamConnectionGate::global().is_held_for_dock() {
+        return Err(SteamError::InvalidInput(
+            "Steam CM connection held for OnlineMadeiraDock".to_string(),
+        ));
+    }
     let key = resolve_session_steam_id(&session);
     if key == 0 {
         return LiveSteamCmBackend::new(session).map(Arc::new);
@@ -527,6 +538,9 @@ pub struct LiveSteamCmBackend {
     cdn_tokens: StdMutex<HashMap<(u32, String), (String, Instant)>>,
     cached_cdn_servers: StdMutex<Option<(Vec<CdnServer>, Instant)>>,
     claimed_free_apps: StdMutex<HashSet<u32>>,
+    cached_friends_list: StdMutex<Option<Vec<(u64, u32)>>>,
+    cached_personas: StdMutex<HashMap<u64, super::proto::SteamFriendPersona>>,
+    cached_license_packages: StdMutex<Option<Vec<u32>>>,
 }
 
 impl LiveSteamCmBackend {
@@ -573,7 +587,40 @@ impl LiveSteamCmBackend {
             cdn_tokens: StdMutex::new(HashMap::new()),
             cached_cdn_servers: StdMutex::new(None),
             claimed_free_apps: StdMutex::new(HashSet::new()),
+            cached_friends_list: StdMutex::new(None),
+            cached_personas: StdMutex::new(HashMap::new()),
+            cached_license_packages: StdMutex::new(None),
         })
+    }
+
+    pub fn cell_id(&self) -> u32 {
+        self.cell_id.load(Ordering::Relaxed)
+    }
+
+    fn capture_friends_packet(&self, pkt: &ProtoPacket) {
+        if pkt.emsg == EMSG_CLIENT_FRIENDS_LIST {
+            if let Ok(list) = decode_client_friends_list(&pkt.body) {
+                if let Ok(mut g) = self.cached_friends_list.lock() {
+                    *g = Some(list);
+                }
+            }
+        } else if pkt.emsg == EMSG_CLIENT_PERSONA_STATE {
+            if let Ok(personas) = decode_client_persona_state(&pkt.body) {
+                if let Ok(mut g) = self.cached_personas.lock() {
+                    for p in personas {
+                        g.insert(p.steam_id, p);
+                    }
+                }
+            }
+        } else if pkt.emsg == EMSG_CLIENT_LICENSE_LIST {
+            if let Ok((eresult, packages)) = decode_client_license_list_resp(&pkt.body) {
+                if eresult == 1 && !packages.is_empty() {
+                    if let Ok(mut g) = self.cached_license_packages.lock() {
+                        *g = Some(packages);
+                    }
+                }
+            }
+        }
     }
 
     pub fn with_webapi_base_url(mut self, base_url: impl Into<String>) -> Self {
@@ -622,6 +669,9 @@ impl LiveSteamCmBackend {
             false
         };
         if cm_token_changed {
+            if let Ok(mut g) = self.cached_license_packages.lock() {
+                *g = None;
+            }
             if let Ok(mut c) = self.conn.try_lock() {
                 *c = None;
             }
@@ -721,13 +771,17 @@ impl LiveSteamCmBackend {
         self.get_cm_hosts().await
     }
 
-    async fn wait_for_emsg_counted(
+    async fn wait_for_emsg_counted_with_sink<F>(
         ws: &mut WsStream,
         target_emsgs: &[u32],
         target_job: Option<u64>,
         multi_envelopes: &mut usize,
         multi_subpackets: &mut usize,
-    ) -> Result<ProtoPacket, SteamError> {
+        mut on_other: F,
+    ) -> Result<ProtoPacket, SteamError>
+    where
+        F: FnMut(&ProtoPacket),
+    {
         loop {
             let msg = ws
                 .next()
@@ -751,6 +805,7 @@ impl LiveSteamCmBackend {
             if pkt.emsg == EMSG_MULTI {
                 let mut queue: VecDeque<(ProtoPacket, u8)> = VecDeque::new();
                 queue.push_back((pkt, 0));
+                let mut found: Option<ProtoPacket> = None;
                 while let Some((cur, depth)) = queue.pop_front() {
                     if cur.emsg == EMSG_MULTI {
                         if depth >= 4 {
@@ -766,22 +821,48 @@ impl LiveSteamCmBackend {
                             let sub_pkt = ProtoPacket::decode(&sub_raw)?;
                             if sub_pkt.emsg == EMSG_MULTI {
                                 queue.push_back((sub_pkt, depth + 1));
-                            } else if target_emsgs.contains(&sub_pkt.emsg)
+                            } else if found.is_none()
+                                && target_emsgs.contains(&sub_pkt.emsg)
                                 && target_job.map_or(true, |j| {
                                     sub_pkt.header.jobid_target == j || sub_pkt.header.jobid_target == 0
                                 })
                             {
-                                return Ok(sub_pkt);
+                                found = Some(sub_pkt);
+                            } else {
+                                on_other(&sub_pkt);
                             }
                         }
                     }
+                }
+                if let Some(hit) = found {
+                    return Ok(hit);
                 }
             } else if target_emsgs.contains(&pkt.emsg)
                 && target_job.map_or(true, |j| pkt.header.jobid_target == j || pkt.header.jobid_target == 0)
             {
                 return Ok(pkt);
+            } else {
+                on_other(&pkt);
             }
         }
+    }
+
+    async fn wait_for_emsg_counted(
+        ws: &mut WsStream,
+        target_emsgs: &[u32],
+        target_job: Option<u64>,
+        multi_envelopes: &mut usize,
+        multi_subpackets: &mut usize,
+    ) -> Result<ProtoPacket, SteamError> {
+        Self::wait_for_emsg_counted_with_sink(
+            ws,
+            target_emsgs,
+            target_job,
+            multi_envelopes,
+            multi_subpackets,
+            |_| {},
+        )
+        .await
     }
 
     /// Executes a read-only live protocol probe against Valve's CM directory, TLS WebSocket,
@@ -1068,7 +1149,14 @@ impl LiveSteamCmBackend {
 
             let logon_resp = match tokio::time::timeout(
                 Duration::from_secs(12),
-                Self::wait_for_emsg(&mut ws, EMSG_CLIENT_LOGON_RESPONSE, None),
+                Self::wait_for_emsg_counted_with_sink(
+                    &mut ws,
+                    &[EMSG_CLIENT_LOGON_RESPONSE],
+                    None,
+                    &mut 0,
+                    &mut 0,
+                    |other| self.capture_friends_packet(other),
+                ),
             )
             .await
             {
@@ -1129,6 +1217,9 @@ impl LiveSteamCmBackend {
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_secs())
             .unwrap_or(0);
+        if let Ok(mut g) = self.cached_license_packages.lock() {
+            *g = None;
+        }
         let cur_sess = self.current_session();
         let plan = select_cm_logon_token(&cur_sess, now_unix)?;
 
@@ -1230,7 +1321,14 @@ impl LiveSteamCmBackend {
 
             match tokio::time::timeout(
                 Duration::from_secs(15),
-                Self::wait_for_emsg(&mut state.ws, resp_emsg, Some(job_id)),
+                Self::wait_for_emsg_counted_with_sink(
+                    &mut state.ws,
+                    &[resp_emsg],
+                    Some(job_id),
+                    &mut 0,
+                    &mut 0,
+                    |other| self.capture_friends_packet(other),
+                ),
             )
             .await
             {
@@ -1267,6 +1365,212 @@ impl LiveSteamCmBackend {
         )
         .await
     }
+
+    /// Public ServiceMethod RPC helper for Steam Cloud / PublishedFile calls.
+    pub async fn call_service_method(
+        &self,
+        method_name: &str,
+        body: Vec<u8>,
+    ) -> Result<Vec<u8>, SteamError> {
+        let pkt = self.rpc_service_method(method_name, body).await?;
+        Ok(pkt.body)
+    }
+
+    /// ServiceMethod RPC helper that enforces CM header `eresult` (`0` or `1`).
+    pub async fn call_service_method_checked(
+        &self,
+        method_name: &str,
+        body: Vec<u8>,
+    ) -> Result<Vec<u8>, SteamError> {
+        let pkt = self.rpc_service_method(method_name, body).await?;
+        if pkt.header.eresult != 0 && pkt.header.eresult != 1 {
+            return Err(SteamError::Protocol(format!(
+                "{method_name} rejected (EResult={}{})",
+                pkt.header.eresult,
+                if pkt.header.error_message.is_empty() {
+                    String::new()
+                } else {
+                    format!(", {}", pkt.header.error_message)
+                }
+            )));
+        }
+        Ok(pkt.body)
+    }
+
+    /// Queries the authenticated account's Steam friends list and persona states via CM.
+    /// Returns `(cm_responded, friends)`.
+    pub async fn fetch_friends_list(
+        &self,
+        timeout_ms: u64,
+    ) -> Result<(bool, Vec<SteamFriendEntry>), SteamError> {
+        let deadline = Duration::from_millis(timeout_ms.clamp(500, 12_000));
+        let mut guard = self.conn.lock().await;
+        let state = self.ensure_connected(&mut guard).await?;
+        state.last_used = Instant::now();
+
+        let cached_fl = self.cached_friends_list.lock().ok().and_then(|g| g.clone());
+        let raw_friends = if let Some(list) = cached_fl {
+            list
+        } else {
+            let status_pkt = ProtoPacket {
+                emsg: EMSG_CLIENT_CHANGE_STATUS,
+                header: CMsgProtoBufHeader {
+                    steamid: state.steam_id,
+                    client_sessionid: state.client_session_id,
+                    ..Default::default()
+                },
+                body: encode_client_change_status(1),
+            };
+            state
+                .ws
+                .send(Message::Binary(status_pkt.encode().into()))
+                .await
+                .map_err(|e| SteamError::Network(format!("Steam CM change status send error: {e}")))?;
+
+            let fl_pkt = match tokio::time::timeout(
+                deadline,
+                Self::wait_for_emsg_counted_with_sink(
+                    &mut state.ws,
+                    &[EMSG_CLIENT_FRIENDS_LIST],
+                    None,
+                    &mut 0,
+                    &mut 0,
+                    |other| self.capture_friends_packet(other),
+                ),
+            )
+            .await
+            {
+                Ok(Ok(p)) => p,
+                Ok(Err(e)) => {
+                    *guard = None;
+                    return Err(e);
+                }
+                Err(_) => {
+                    return Ok((false, Vec::new()));
+                }
+            };
+            let list = decode_client_friends_list(&fl_pkt.body)?;
+            if let Ok(mut g) = self.cached_friends_list.lock() {
+                *g = Some(list.clone());
+            }
+            list
+        };
+        // efriendrelationship == 3 => Friend
+        let friend_ids: Vec<u64> = raw_friends
+            .into_iter()
+            .filter_map(|(sid, rel)| if rel == 3 && sid != 0 { Some(sid) } else { None })
+            .take(200)
+            .collect();
+
+        if friend_ids.is_empty() {
+            state.last_used = Instant::now();
+            return Ok((true, Vec::new()));
+        }
+
+        let req_pkt = ProtoPacket {
+            emsg: EMSG_CLIENT_REQUEST_FRIEND_DATA,
+            header: CMsgProtoBufHeader {
+                steamid: state.steam_id,
+                client_sessionid: state.client_session_id,
+                ..Default::default()
+            },
+            body: encode_client_request_friend_data(0x35F, &friend_ids),
+        };
+        let _ = state.ws.send(Message::Binary(req_pkt.encode().into())).await;
+
+        let mut persona_map: HashMap<u64, super::proto::SteamFriendPersona> = self
+            .cached_personas
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let collect_until = Instant::now() + Duration::from_millis(1200);
+        while Instant::now() < collect_until
+            && friend_ids.iter().any(|id| !persona_map.contains_key(id))
+        {
+            let rem = collect_until.saturating_duration_since(Instant::now());
+            match tokio::time::timeout(
+                rem,
+                Self::wait_for_emsg_counted_with_sink(
+                    &mut state.ws,
+                    &[EMSG_CLIENT_PERSONA_STATE],
+                    None,
+                    &mut 0,
+                    &mut 0,
+                    |other| self.capture_friends_packet(other),
+                ),
+            )
+            .await
+            {
+                Ok(Ok(pp)) => {
+                    if let Ok(list) = decode_client_persona_state(&pp.body) {
+                        for p in list {
+                            persona_map.insert(p.steam_id, p);
+                        }
+                    }
+                }
+                _ => break,
+            }
+        }
+        state.last_used = Instant::now();
+
+        let mut entries: Vec<SteamFriendEntry> = friend_ids
+            .into_iter()
+            .map(|sid| {
+                let p = persona_map.remove(&sid);
+                let (name, state_code, game_app_id, game_name) = match p {
+                    Some(x) => (
+                        if x.player_name.is_empty() {
+                            format!("Steam {sid}")
+                        } else {
+                            x.player_name
+                        },
+                        x.persona_state,
+                        x.game_app_id,
+                        x.game_name,
+                    ),
+                    None => (format!("Steam {sid}"), 0, 0, String::new()),
+                };
+                let status = if game_app_id != 0 {
+                    if !game_name.is_empty() {
+                        format!("Playing {game_name}")
+                    } else {
+                        format!("Playing App {game_app_id}")
+                    }
+                } else {
+                    match state_code {
+                        1 => "Online".to_string(),
+                        2 => "Busy".to_string(),
+                        3 => "Away".to_string(),
+                        4 => "Snooze".to_string(),
+                        5 => "Looking to Trade".to_string(),
+                        6 => "Looking to Play".to_string(),
+                        _ => "Offline".to_string(),
+                    }
+                };
+                SteamFriendEntry {
+                    steam_id: sid.to_string(),
+                    name,
+                    persona_state: state_code,
+                    status,
+                    game_app_id,
+                    game_name,
+                }
+            })
+            .collect();
+        entries.sort_by_key(|e| (e.game_app_id == 0, e.persona_state == 0, e.name.to_ascii_lowercase()));
+        Ok((true, entries))
+    }
+}
+
+/// Public friend entry returned to native UI via FFI.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SteamFriendEntry {
+    pub steam_id: String,
+    pub name: String,
+    pub persona_state: u32,
+    pub status: String,
+    pub game_app_id: u32,
+    pub game_name: String,
 }
 
 /// Result of resolving the live CM `ClientLicenseList` -> PICS packages -> AppIDs union,
@@ -1278,9 +1582,60 @@ pub struct LicenseUnion {
 }
 
 impl LiveSteamCmBackend {
-    /// Fetches the account's current owned package ids (always fresh; never cached across
-    /// refreshes, so a newly purchased package shows up on the next sync).
+    /// Fetches the account's current owned package ids, reusing the fresh
+    /// `EMSG_CLIENT_LICENSE_LIST (780)` push captured on the active CM connection
+    /// (and falling back to a short push-wait + request if none has arrived yet).
     pub async fn fetch_owned_package_ids(&self) -> Result<Vec<u32>, SteamError> {
+        {
+            let mut guard = self.conn.lock().await;
+            let state = self.ensure_connected(&mut guard).await?;
+            state.last_used = Instant::now();
+            if let Some(pkgs) = self
+                .cached_license_packages
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+            {
+                return Ok(pkgs);
+            }
+            // Steam CM pushes EMSG_CLIENT_LICENSE_LIST (780) immediately after ClientLogon;
+            // drain for a short window before sending an explicit fallback request.
+            let wait_res = tokio::time::timeout(
+                Duration::from_millis(1800),
+                Self::wait_for_emsg_counted_with_sink(
+                    &mut state.ws,
+                    &[EMSG_CLIENT_LICENSE_LIST],
+                    None,
+                    &mut 0,
+                    &mut 0,
+                    |other| self.capture_friends_packet(other),
+                ),
+            )
+            .await;
+            if let Ok(Ok(pkt)) = wait_res {
+                if let Ok((eresult, packages)) = decode_client_license_list_resp(&pkt.body) {
+                    if eresult == 1 {
+                        if !packages.is_empty() {
+                            if let Ok(mut g) = self.cached_license_packages.lock() {
+                                *g = Some(packages.clone());
+                            }
+                        }
+                        return Ok(packages);
+                    }
+                    return Err(SteamError::Protocol(format!(
+                        "ClientLicenseList eresult={eresult}"
+                    )));
+                }
+            }
+        }
+        if let Some(pkgs) = self
+            .cached_license_packages
+            .lock()
+            .ok()
+            .and_then(|g| g.clone())
+        {
+            return Ok(pkgs);
+        }
         let pkt = self
             .rpc_packet(
                 EMSG_CLIENT_LICENSE_LIST,
@@ -1293,6 +1648,11 @@ impl LiveSteamCmBackend {
             return Err(SteamError::Protocol(format!(
                 "ClientLicenseList eresult={eresult}"
             )));
+        }
+        if !packages.is_empty() {
+            if let Ok(mut g) = self.cached_license_packages.lock() {
+                *g = Some(packages.clone());
+            }
         }
         Ok(packages)
     }
@@ -1317,6 +1677,87 @@ impl LiveSteamCmBackend {
         Ok(app_ids)
     }
 
+    /// Requests a Valve-signed EncryptedAppTicket via CM EMsg 5526 -> 5527.
+    pub async fn request_encrypted_app_ticket(
+        &self,
+        app_id: u32,
+        userdata: &[u8],
+    ) -> Result<Vec<u8>, SteamError> {
+        let body = super::proto::encode_request_encrypted_app_ticket_req(app_id, userdata);
+        let mut guard = self.conn.lock().await;
+        for attempt in 0..2 {
+            let state = self.ensure_connected(&mut guard).await?;
+            state.last_used = Instant::now();
+            let job_id = state.job_seq;
+            state.job_seq += 1;
+
+            let pkt = ProtoPacket {
+                emsg: EMSG_CLIENT_REQUEST_ENCRYPTED_APP_TICKET,
+                header: CMsgProtoBufHeader {
+                    steamid: state.steam_id,
+                    client_sessionid: state.client_session_id,
+                    jobid_source: job_id,
+                    ..Default::default()
+                },
+                body: body.clone(),
+            };
+            if let Err(e) = state.ws.send(Message::Binary(pkt.encode().into())).await {
+                *guard = None;
+                if attempt == 0 {
+                    continue;
+                }
+                return Err(SteamError::Network(format!("Steam CM send error: {e}")));
+            }
+            // EMsg 5527 does not always echo jobid_target, so match strictly by response EMsg 5527.
+            match tokio::time::timeout(
+                Duration::from_secs(12),
+                Self::wait_for_emsg_counted_with_sink(
+                    &mut state.ws,
+                    &[EMSG_CLIENT_REQUEST_ENCRYPTED_APP_TICKET_RESPONSE],
+                    None,
+                    &mut 0,
+                    &mut 0,
+                    |other| self.capture_friends_packet(other),
+                ),
+            )
+            .await
+            {
+                Ok(Ok(p)) => {
+                    state.last_used = Instant::now();
+                    let (eresult, _resp_app, ticket) =
+                        super::proto::decode_request_encrypted_app_ticket_resp(&p.body)?;
+                    if eresult != 1 {
+                        return Err(SteamError::AuthRequired(format!(
+                            "ClientRequestEncryptedAppTicket rejected (EResult={eresult})"
+                        )));
+                    }
+                    if ticket.is_empty() {
+                        return Err(SteamError::Protocol(
+                            "ClientRequestEncryptedAppTicket returned empty ticket".to_string(),
+                        ));
+                    }
+                    return Ok(ticket);
+                }
+                Ok(Err(e)) => {
+                    *guard = None;
+                    if attempt == 0 && matches!(e, SteamError::Network(_)) {
+                        continue;
+                    }
+                    return Err(e);
+                }
+                Err(_) => {
+                    *guard = None;
+                    return Err(SteamError::Network(
+                        "Steam CM RPC timed out (emsg=5526)".to_string(),
+                    ));
+                }
+            }
+        }
+        Err(SteamError::Network(
+            "Steam CM RPC retries exhausted (emsg=5526)".to_string(),
+        ))
+    }
+
     /// Fetches PICS appinfo (name / `common.type` / VR flags) for a set of AppIDs.
     pub async fn fetch_app_meta_batch(
         &self,
@@ -1337,6 +1778,128 @@ impl LiveSteamCmBackend {
         }
         Ok(out)
     }
+}
+
+/// Refreshes a short-lived Web `access_token` from `session.refresh_token` over the
+/// international Steam CM `Authentication.GenerateAccessTokenForApp#1` RPC channel.
+/// Attempts the authenticated shared CM connection first, then falls back to `CmAuthTransport`.
+pub async fn refresh_access_token_via_cm(
+    session: &SteamSession,
+) -> Result<SteamSession, SteamError> {
+    let trimmed = session.refresh_token.trim();
+    if trimmed.is_empty() {
+        return Err(SteamError::AuthRequired(
+            "empty refresh_token cannot refresh via CM".to_string(),
+        ));
+    }
+    let steam_id = resolve_session_steam_id(session);
+    let authed_err = if steam_id != 0 {
+        match acquire_shared_cm_backend(session.clone()) {
+            Ok(backend) => {
+                let req_bytes =
+                    super::proto::encode_generate_access_token_req(trimmed, steam_id);
+                match backend
+                    .call_service_method_checked(
+                        "Authentication.GenerateAccessTokenForApp#1",
+                        req_bytes,
+                    )
+                    .await
+                {
+                    Ok(resp_bytes) => {
+                        match super::proto::decode_generate_access_token_resp(&resp_bytes) {
+                            Ok((access_token, rotated_refresh)) if !access_token.is_empty() => {
+                                return Ok(SteamSession {
+                                    steam_id,
+                                    account_name: session.account_name.clone(),
+                                    refresh_token: if rotated_refresh.is_empty() {
+                                        trimmed.to_string()
+                                    } else {
+                                        rotated_refresh
+                                    },
+                                    access_token,
+                                    client_id: session.client_id,
+                                });
+                            }
+                            Ok(_) => Some(SteamError::AuthRequired(
+                                "CM GenerateAccessTokenForApp returned empty access_token"
+                                    .to_string(),
+                            )),
+                            Err(e) => Some(e),
+                        }
+                    }
+                    Err(e) => Some(e),
+                }
+            }
+            Err(e) => Some(e),
+        }
+    } else {
+        None
+    };
+
+    let cm_auth = CmAuthTransport::new()?;
+    let hint = if session.account_name.trim().is_empty() {
+        None
+    } else {
+        Some(session.account_name.as_str())
+    };
+    let mut updated =
+        match super::auth::restore_session_from_refresh_token(&cm_auth, trimmed, hint).await {
+            Ok(u) => u,
+            Err(fallback_err) => {
+                if let Some(ae) = authed_err {
+                    return Err(SteamError::AuthRequired(format!(
+                        "CM auth refresh failed (authed: {}; anon: {})",
+                        super::sanitize_error_msg(&ae.to_string(), &[&session.access_token, trimmed]),
+                        super::sanitize_error_msg(&fallback_err.to_string(), &[&session.access_token, trimmed]),
+                    )));
+                }
+                return Err(fallback_err);
+            }
+        };
+    if updated.steam_id == 0 {
+        updated.steam_id = session.steam_id;
+    }
+    if updated.client_id == 0 {
+        updated.client_id = session.client_id;
+    }
+    if updated.account_name.is_empty() {
+        updated.account_name = session.account_name.clone();
+    }
+    Ok(updated)
+}
+
+/// Process-wide CM connection gate used to yield MachBox's direct Steam CM socket
+/// cleanly while an opt-in `OnlineMadeiraDock` (official Windows Steam client) session runs.
+pub struct SteamConnectionGate {
+    held_for_dock: std::sync::atomic::AtomicBool,
+}
+
+impl SteamConnectionGate {
+    pub fn global() -> &'static Self {
+        static GATE: std::sync::OnceLock<SteamConnectionGate> = std::sync::OnceLock::new();
+        GATE.get_or_init(|| Self {
+            held_for_dock: std::sync::atomic::AtomicBool::new(false),
+        })
+    }
+
+    pub fn is_held_for_dock(&self) -> bool {
+        self.held_for_dock.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    /// Returns the previous held state.
+    pub fn set_held_for_dock(&self, held: bool) -> bool {
+        self.held_for_dock.swap(held, std::sync::atomic::Ordering::AcqRel)
+    }
+}
+
+/// Requests a Valve-signed `EncryptedAppTicket` for a legally owned Steam app.
+pub async fn request_encrypted_app_ticket(
+    session: &SteamSession,
+    app_id: u32,
+    userdata: &[u8],
+) -> Result<Vec<u8>, SteamError> {
+    let backend = acquire_shared_cm_backend(session.clone())?;
+    backend.request_encrypted_app_ticket(app_id, userdata).await
 }
 
 /// Resolves the live owned-license union (ClientLicenseList -> PICS package -> AppID) and
@@ -2181,4 +2744,21 @@ pub async fn probe_live_cm_steampipe_servers() -> Result<LiveSteamPipeProbeRepor
     }
 
     Err(SteamError::Network(last_err))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn test_steam_connection_gate_roundtrip() {
+        let gate = SteamConnectionGate::global();
+        let orig = gate.set_held_for_dock(false);
+        assert!(!gate.is_held_for_dock());
+        assert!(!gate.set_held_for_dock(true));
+        assert!(gate.is_held_for_dock());
+        assert!(gate.set_held_for_dock(false));
+        assert!(!gate.is_held_for_dock());
+        gate.set_held_for_dock(orig);
+    }
 }

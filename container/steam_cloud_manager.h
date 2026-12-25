@@ -1,0 +1,70 @@
+// SPDX-License-Identifier: GPL-3.0-or-later WITH MachBox-Linking-Runtime-Exception
+#import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+
+NS_ASSUME_NONNULL_BEGIN
+
+typedef NS_ENUM(NSInteger, MCSteamCloudResolution) {
+    MCSteamCloudResolutionPrompt = 0,
+    MCSteamCloudResolutionPreferCloud = 1,
+    MCSteamCloudResolutionPreferLocal = 2,
+    MCSteamCloudResolutionSkip = 3,
+};
+
+FOUNDATION_EXPORT NSString *const MCSteamCloudDidSyncNotification;
+
+/// Lightweight host-native Steam Cloud UFS sync manager with zero `steam.exe` memory overhead.
+/// Reuses the saved Keychain Steam session, enforces SaveVault `pre_steam_cloud_pull` snapshots,
+/// blocks empty-directory auto-PUSH, and caps pre-launch checks at <= 3.5 seconds.
+@interface MCSteamCloudManager : NSObject
+
++ (instancetype)shared;
+
+- (BOOL)isCloudEnabledForGameId:(NSString *)gameId;
+- (void)setCloudEnabled:(BOOL)enabled forGameId:(NSString *)gameId;
+
+- (NSString *)remoteStorageDirForGameDir:(NSString *)gameDir
+                                manifest:(NSDictionary *)manifest;
+- (NSString *)winePrefixDirForGameDir:(NSString *)gameDir
+                             manifest:(NSDictionary *)manifest;
+
+- (NSString * _Nullable)steamAppIdFromManifest:(NSDictionary *)manifest;
+- (NSString * _Nullable)activeSteamSessionJSON;
+- (uint64_t)activeSteamId64;
+
+/// Reads `MC_STEAM_CLOUD_CONFLICT_POLICY=prefer_cloud|prefer_local|skip`.
+- (MCSteamCloudResolution)envConflictPolicy;
+
+/// Evaluates sync plan via Rust `machbox_steam_cloud_plan_json` and enforces zero-byte guard.
+- (NSDictionary *)evaluateLocalPlanForGameDir:(NSString *)gameDir
+                                     manifest:(NSDictionary *)manifest
+                                   cloudFiles:(NSArray<NSDictionary *> *)cloudFiles
+                         lastSyncedManifestSha:(NSString * _Nullable)lastSha
+                                       policy:(MCSteamCloudResolution)policy;
+
+/// Executes real byte-level Steam Cloud sync (`auto` | `pull` | `push`) via Rust CM/HTTPS.
+- (NSDictionary *)executeSyncForGameDir:(NSString *)gameDir
+                               manifest:(NSDictionary *)manifest
+                              direction:(NSString *)direction
+                                 policy:(MCSteamCloudResolution)policy;
+
+/// Creates mandatory `pre_steam_cloud_pull` SaveVault SHA-256 snapshot before overwriting local saves.
+- (BOOL)createPrePullSnapshotForGameId:(NSString *)gameId
+                               saveDir:(NSString *)saveDir
+                               outMeta:(NSDictionary * _Nullable * _Nullable)outMeta;
+
+/// Non-blocking pre-launch cloud check (hard timeout <= 3.5s; degrades cleanly offline).
+- (void)preLaunchSyncForGameDir:(NSString *)gameDir
+                       manifest:(NSDictionary *)manifest
+                         hostVC:(UIViewController * _Nullable)hostVC
+                     completion:(void (^)(BOOL ok, NSString *status, NSString *summary))completion;
+
+/// Async PUSH triggered on game exit or HUD "立即同步存档".
+- (void)pushSyncForGameDir:(NSString *)gameDir
+                  manifest:(NSDictionary *)manifest
+                    reason:(NSString *)reason
+                completion:(void (^ _Nullable)(BOOL ok, NSString *summary))completion;
+
+@end
+
+NS_ASSUME_NONNULL_END

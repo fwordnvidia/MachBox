@@ -35,6 +35,34 @@ static NSString *const kMCJitRespKey = @"machbox-jit-response";
 static NSString *const kMCHelperDirName = @"MachBoxJITHelper.appex";
 static NSString *const kMCLocalWgEnabledKey = @"mc_local_wg_enabled";
 
+static BOOL mc_jit_error_is_retryable(NSString * _Nullable message) {
+    if (!message.length) return NO;
+    NSString *lower = message.lowercaseString;
+    NSArray<NSString *> *nonRetryable = @[
+        @"[wg_key_mismatch]",
+        @"[wg_no_traffic]",
+        @"bind 127.0.0.1",
+        @"address already in use",
+        @"配对",
+        @"pairing",
+        @"invalidhostid",
+        @"pairingrejected",
+        @"developermode",
+        @"开发者模式",
+        @"超时",
+        @"timed out",
+        @"missing",
+        @"未找到",
+        @"ddi",
+    ];
+    for (NSString *marker in nonRetryable) {
+        if ([lower containsString:marker]) {
+            return NO;
+        }
+    }
+    return YES;
+}
+
 static NSString * _Nullable mc_resolve_app_group_id(void) {
     NSString *bid = NSBundle.mainBundle.bundleIdentifier;
     if (!bid.length) return nil;
@@ -570,6 +598,10 @@ BOOL MCBuiltinJITHasLocalWireGuardConfig(void) {
             }
             BOOL ok = [resp[@"success"] boolValue];
             NSString *msg = [resp[@"message"] isKindOfClass:NSString.class] ? resp[@"message"] : (ok ? @"OK" : @"Failed");
+            NSLog(@"[builtin-jit] %@ completed ok=%d msg=%@", opCopy, ok ? 1 : 0, msg);
+            fprintf(stderr, "[builtin-jit] %s completed ok=%d msg=%s\n",
+                    opCopy.UTF8String ?: "", ok ? 1 : 0, msg.UTF8String ?: "");
+            fflush(stderr);
             finishCall(ok, msg, YES, ok);
         }];
 
@@ -577,11 +609,19 @@ BOOL MCBuiltinJITHasLocalWireGuardConfig(void) {
             NSString *msg = err.localizedDescription.length
                 ? err.localizedDescription
                 : MCLoc(@"内置 JIT 助手请求被系统取消。", @"Built-in JIT helper request was cancelled.");
+            NSLog(@"[builtin-jit] %@ cancelled msg=%@", opCopy, msg);
+            fprintf(stderr, "[builtin-jit] %s cancelled msg=%s\n",
+                    opCopy.UTF8String ?: "", msg.UTF8String ?: "");
+            fflush(stderr);
             finishCall(NO, msg, YES, YES);
         }];
 
         [extObj setRequestInterruptionBlock:^(__unused NSUUID *reqId) {
-            finishCall(NO, MCLoc(@"内置 JIT 助手扩展意外中断，请重试。", @"Built-in JIT helper extension was interrupted."), YES, YES);
+            NSString *msg = MCLoc(@"内置 JIT 助手扩展意外中断，请重试。", @"Built-in JIT helper extension was interrupted.");
+            NSLog(@"[builtin-jit] %@ interrupted", opCopy);
+            fprintf(stderr, "[builtin-jit] %s interrupted\n", opCopy.UTF8String ?: "");
+            fflush(stderr);
+            finishCall(NO, msg, YES, YES);
         }];
 
         NSExtensionItem *item = [[NSExtensionItem alloc] init];
@@ -625,6 +665,17 @@ BOOL MCBuiltinJITHasLocalWireGuardConfig(void) {
                 if ([NSDate.date compare:deadline] == NSOrderedDescending) {
                     dispatch_source_cancel(timer);
                     sc.jitPollTimer = nil;
+                    NSLog(@"[builtin-jit] %@ watchJit timed out after 25s (deadlineUptime=%.3f)", opCopy, deadlineUptime);
+                    fprintf(stderr, "[builtin-jit] %s watchJit timed out after 25s (deadlineUptime=%.3f)\n",
+                            opCopy.UTF8String ?: "", deadlineUptime);
+                    fflush(stderr);
+                    if (deadlineUptime <= 0.0 && !MCProcessIsTraced() &&
+                        sc.requestIdentifier &&
+                        [extObj respondsToSelector:@selector(cancelExtensionRequestWithIdentifier:)]) {
+                        NSLog(@"[builtin-jit] cancelling hung interactive helper request %@ to release 127.0.0.1:51821",
+                              sc.requestIdentifier);
+                        [extObj cancelExtensionRequestWithIdentifier:sc.requestIdentifier];
+                    }
                     finishCall(NO, MCLoc(@"激活 JIT 超时（25秒）。请检查：1) 是否已开启 LocalDevVPN 回环通道；2) 系统「开发者模式」是否已打开；3) 配对文件是否与本机当前系统匹配。",
                                          @"JIT activation timed out (25s). Verify LocalDevVPN loopback is ON, Developer Mode is enabled, and the pairing file matches this device."), YES, YES);
                 }
@@ -910,7 +961,7 @@ BOOL MCBuiltinJITHasLocalWireGuardConfig(void) {
             finishAttempt(YES, message);
             return;
         }
-        if (allowRetry && attempt < maxAttempts) {
+        if (allowRetry && attempt < maxAttempts && mc_jit_error_is_retryable(message)) {
             double delaySec = 0.6 * (double)(1 << (attempt - 1));
             [ss2 dispatchStatus:onStatus
                         message:[NSString stringWithFormat:
@@ -993,7 +1044,7 @@ BOOL MCBuiltinJITHasLocalWireGuardConfig(void) {
         };
         if (allowRetry) {
             [strongSelf enableJITForCurrentProcessAttempt:1
-                                               maxAttempts:3
+                                               maxAttempts:2
                                                 allowRetry:YES
                                                 generation:gen
                                             deadlineUptime:0.0
@@ -1206,6 +1257,19 @@ BOOL MCBuiltinJITHasLocalWireGuardConfig(void) {
     });
 }
 
+static BOOL mc_is_legacy_lockdown_plist(NSData *data) {
+    if (!data.length) return NO;
+    id parsed = [NSPropertyListSerialization propertyListWithData:data
+                                                          options:NSPropertyListImmutable
+                                                           format:NULL
+                                                            error:nil];
+    if (![parsed isKindOfClass:NSDictionary.class]) return NO;
+    NSDictionary *dict = (NSDictionary *)parsed;
+    BOOL hasLockdown = (dict[@"DeviceCertificate"] != nil || dict[@"HostCertificate"] != nil);
+    BOOL hasPublicKey = (dict[@"public_key"] != nil);
+    return hasLockdown && !hasPublicKey;
+}
+
 - (nullable NSData *)readValidatedPairingDataFromURL:(NSURL *)url error:(NSError * _Nullable * _Nullable)outError {
     if (!url) {
         if (outError) {
@@ -1241,6 +1305,15 @@ BOOL MCBuiltinJITHasLocalWireGuardConfig(void) {
         }
         return nil;
     }
+    if (mc_is_legacy_lockdown_plist(data)) {
+        if (outError) {
+            *outError = [NSError errorWithDomain:@"MCBuiltinJIT" code:5 userInfo:@{
+                NSLocalizedDescriptionKey: MCLoc(@"所选文件为旧版 Lockdown 配对文件（缺少 public_key），与 iOS 27 内置 StikJIT 不兼容。请改用「📱 iOS 27 本机配对」生成新版配对文件。",
+                                                 @"Legacy Lockdown pairing file (missing public_key) is incompatible with iOS 27 Built-in StikJIT. Use On-Device Pairing instead.")
+            }];
+        }
+        return nil;
+    }
     return data;
 }
 
@@ -1257,6 +1330,40 @@ BOOL MCBuiltinJITHasLocalWireGuardConfig(void) {
         return NO;
     }
     return YES;
+}
+
+BOOL MCBuiltinJITImportStagedPairingIfPresent(void) {
+    NSData *existing = MCKeychainLoadJitPairingData();
+    if (mc_is_legacy_lockdown_plist(existing)) {
+        MCKeychainClearJitPairingData();
+        fprintf(stderr, "[JITDIAG] purged incompatible legacy Lockdown pairing from Keychain (missing public_key)\n");
+        fflush(stderr);
+    }
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    if (!docs.length) return NO;
+    NSString *stagedPath = [docs stringByAppendingPathComponent:@"pairingFile.plist"];
+    NSFileManager *fm = [NSFileManager defaultManager];
+    if (![fm fileExistsAtPath:stagedPath]) return NO;
+    NSData *raw = [NSData dataWithContentsOfFile:stagedPath];
+    if (mc_is_legacy_lockdown_plist(raw)) {
+        [fm removeItemAtPath:stagedPath error:nil];
+        fprintf(stderr, "[JITDIAG] rejected legacy Lockdown Documents/pairingFile.plist (missing public_key, unlinked)\n");
+        fflush(stderr);
+        return NO;
+    }
+    NSURL *url = [NSURL fileURLWithPath:stagedPath];
+    NSError *err = nil;
+    BOOL ok = [[MCBuiltinJITManager shared] importPairingFileFromURL:url error:&err];
+    [fm removeItemAtPath:stagedPath error:nil];
+    if (ok) {
+        fprintf(stderr, "[JITDIAG] imported staged Documents/pairingFile.plist into Keychain (unlinked)\n");
+        fflush(stderr);
+    } else {
+        fprintf(stderr, "[JITDIAG] staged Documents/pairingFile.plist import failed (%s) (unlinked)\n",
+                err ? err.localizedDescription.UTF8String : "unknown");
+        fflush(stderr);
+    }
+    return ok;
 }
 
 #pragma mark - iOS 27 On-Device Pairing
@@ -1394,7 +1501,8 @@ static NSString * _Nullable mc_take_rppairing_string(char *cstr) {
 
     id request = [[reqCls alloc] initWithIdentifier:ident
                                               title:MCLoc(@"正在等待 MachBox 本机配对", @"Waiting for MachBox Pairing")
-                                           subtitle:MCLoc(@"设置 › 隐私与安全性 › 开发者模式", @"Settings › Privacy & Security › Developer Mode")];
+                                           subtitle:MCLoc(@"设置 › 隐私与安全性 › 开发者模式 › 与 MachBox 配对",
+                                                          @"Settings › Privacy & Security › Developer Mode › Pair with MachBox")];
     if ([request respondsToSelector:@selector(setStrategy:)]) {
         [request setStrategy:1]; // fail strategy
     }
@@ -1490,7 +1598,8 @@ static NSString * _Nullable mc_take_rppairing_string(char *cstr) {
 
     if ([self.rpContinuedTask respondsToSelector:@selector(updateTitle:subtitle:)]) {
         [self.rpContinuedTask updateTitle:[NSString stringWithFormat:@"MachBox 配对码 %@", pin]
-                                 subtitle:MCLoc(@"请在「开发者模式」中输入此 PIN 码", @"Enter this PIN in Developer Mode")];
+                                 subtitle:MCLoc(@"设置 › 隐私与安全性 › 开发者模式 › 与 MachBox 配对",
+                                                @"Settings › Privacy & Security › Developer Mode › Pair with MachBox")];
     }
     if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
         [self postPairingNotificationWithTitle:[NSString stringWithFormat:@"MachBox 配对码: %@", pin]
@@ -1640,13 +1749,25 @@ static NSString * _Nullable mc_take_rppairing_string(char *cstr) {
             effectiveHost]
         : (self.rpBgLimited
             ? [NSString stringWithFormat:
-                MCLoc(@"打开「设置 › 隐私与安全性 › 开发者模式」，下拉点击「与 %@ 配对」（后台等待窗口约 30 秒，请立即前往设置）。",
-                      @"Open Settings › Privacy & Security › Developer Mode and tap Pair with %@ (~30s background grace)."),
-                effectiveHost]
+                MCLoc(@"⚠️ 不是去「通用 › VPN与设备管理」点信任！\n"
+                      @"① 允许「本地网络」与「通知」（配对瞬间暂关 Shadowrocket 等全局代理，配完再开 WireGuard 回环）；\n"
+                      @"② 保持本配对窗口广播开启（切勿上滑关闭 MachBox），切到「设置 › 隐私与安全性 › 拉到最底部『开发者模式』」（后台窗口约 30 秒，请立即前往）；\n"
+                      @"③ 点击动态刷出的「与 %@ 配对 (Pair with %@)」并输入上方显示的 6 位 PIN 码。",
+                      @"⚠️ NOT in General › VPN & Device Management › Trust!\n"
+                      @"(1) Allow Local Network & Notifications; pause global proxy VPNs like Shadowrocket (re-enable WireGuard after pairing).\n"
+                      @"(2) Keep this broadcast open (do NOT swipe MachBox closed) and go to Settings › Privacy & Security › Developer Mode (~30s background grace).\n"
+                      @"(3) Tap 'Pair with %@' and enter the 6-digit PIN."),
+                effectiveHost, effectiveHost]
             : [NSString stringWithFormat:
-                MCLoc(@"打开「设置 › 隐私与安全性 › 开发者模式」，下拉点击「与 %@ 配对」，系统弹窗会要求输入下方显示的 6 位 PIN 码。",
-                      @"Open Settings › Privacy & Security › Developer Mode and tap Pair with %@, then enter the 6-digit PIN."),
-                effectiveHost]);
+                MCLoc(@"⚠️ 不是去「通用 › VPN与设备管理」点信任！\n"
+                      @"① 允许「本地网络」与「通知」（配对瞬间暂关 Shadowrocket 等全局代理，配完再开 WireGuard 回环）；\n"
+                      @"② 保持本配对窗口广播开启（切勿上滑关闭 MachBox），切到「设置 › 隐私与安全性 › 拉到最底部『开发者模式』」；\n"
+                      @"③ 点击动态刷出的「与 %@ 配对 (Pair with %@)」并输入上方显示的 6 位 PIN 码。",
+                      @"⚠️ NOT in General › VPN & Device Management › Trust!\n"
+                      @"(1) Allow Local Network & Notifications; pause global proxy VPNs like Shadowrocket (re-enable WireGuard after pairing).\n"
+                      @"(2) Keep this broadcast open (do NOT swipe MachBox closed) and go to Settings › Privacy & Security › Developer Mode.\n"
+                      @"(3) Tap 'Pair with %@' and enter the 6-digit PIN."),
+                effectiveHost, effectiveHost]);
     [self emitPairingState:MCPairingStateWaiting pin:nil detail:waitDetail];
 
     __weak typeof(self) weakSelf = self;
@@ -1888,77 +2009,50 @@ static NSString * _Nullable mc_ifname_for_ipv4(in_addr_t ip) {
     return found;
 }
 
-static BOOL mc_is_tun_like_name(const char *name) {
-    if (!name) return NO;
-    return strncmp(name, "utun", 4) == 0 ||
-           strncmp(name, "ipsec", 5) == 0 ||
-           strncmp(name, "ppp", 3) == 0;
-}
-
-static BOOL mc_is_private_v4(uint32_t h) {
-    return (h & 0xFF000000u) == 0x0A000000u ||      /* 10.0.0.0/8 */
-           (h & 0xFFFF0000u) == 0xAC100000u ||      /* 172.16.0.0/12 */
-           (h & 0xFFFF0000u) == 0xC0A80000u ||      /* 192.168.0.0/16 */
-           (h & 0xFFFF0000u) == 0xA9FE0000u;        /* 169.254.0.0/16 */
-}
+#include "builtin_jit_utun.h"
 
 static NSString * _Nullable mc_find_active_utun_with_ipv4(const char *ipStr) {
     struct in_addr target;
     BOOL haveExact = (ipStr && ipStr[0] && inet_pton(AF_INET, ipStr, &target) == 1);
+    uint32_t exactHost = haveExact ? ntohl(target.s_addr) : 0u;
     struct ifaddrs *list = NULL;
     if (getifaddrs(&list) != 0 || !list) return nil;
-    NSString *exactMatch = nil;
-    NSString *subnetMatch = nil;
-    NSString *privateMatch = nil;
-    NSString *pointToPointMatch = nil;
-    NSString *runningMatch = nil;
-    NSString *upMatch = nil;
-    for (struct ifaddrs *cur = list; cur != NULL; cur = cur->ifa_next) {
-        if (!cur->ifa_name) continue;
-        if (!mc_is_tun_like_name(cur->ifa_name)) continue;
-        unsigned int flags = cur->ifa_flags;
-        if ((flags & IFF_UP) == 0) continue;
-        BOOL running = (flags & IFF_RUNNING) != 0;
-        BOOL pointToPoint = (flags & IFF_POINTOPOINT) != 0;
 
-        if (cur->ifa_addr && cur->ifa_addr->sa_family == AF_INET) {
+    MCUtunIfEntry entries[128];
+    size_t count = 0;
+    for (struct ifaddrs *cur = list; cur != NULL && count < 128; cur = cur->ifa_next) {
+        if (!cur->ifa_name) continue;
+        MCUtunIfEntry *e = &entries[count++];
+        e->name = cur->ifa_name;
+        e->flags = cur->ifa_flags;
+        e->family = cur->ifa_addr ? cur->ifa_addr->sa_family : -1;
+        e->ipv4_host = 0u;
+        if (e->family == AF_INET) {
             const struct sockaddr_in *sin = (const struct sockaddr_in *)cur->ifa_addr;
-            if (haveExact && sin->sin_addr.s_addr == target.s_addr && !exactMatch) {
-                exactMatch = [NSString stringWithUTF8String:cur->ifa_name];
-            }
-            uint32_t h = ntohl(sin->sin_addr.s_addr);
-            if (!subnetMatch && ((h & 0xFFFF0000u) == 0x0A070000u || (h & 0xFFFF0000u) == 0xAC120000u)) {
-                subnetMatch = [NSString stringWithUTF8String:cur->ifa_name];
-            }
-            if (!privateMatch && mc_is_private_v4(h)) {
-                privateMatch = [NSString stringWithUTF8String:cur->ifa_name];
-            }
-        }
-        /* A local loopback VPN can be IPv4, IPv6-only, or briefly address-less while
-         * WireGuard / LocalDevVPN / StikDebug brings the tunnel up. These fallbacks
-         * accept any UP point-to-point tunnel for the subsequent handshake attempt;
-         * the handshake itself is still the gate that enables JIT. */
-        if (pointToPoint && !pointToPointMatch) {
-            pointToPointMatch = [NSString stringWithUTF8String:cur->ifa_name];
-        }
-        if (running && !runningMatch) {
-            runningMatch = [NSString stringWithUTF8String:cur->ifa_name];
-        }
-        if (!upMatch) {
-            upMatch = [NSString stringWithUTF8String:cur->ifa_name];
+            e->ipv4_host = ntohl(sin->sin_addr.s_addr);
         }
     }
+
+    /* v0.7.0-fix4: strictly reject Shadowrocket/Clash 198.18.0.0/15 Fake-IP TUN,
+     * Tailscale/CGNAT 100.64.0.0/10, pure IPv6 link-local utun, and indiscriminate
+     * p2p/running/up blind fallbacks. Only exact configured IP or 10.7.0.0/24 /
+     * 172.18.0.0/16 StikJIT/LocalDevVPN subnets qualify as active loopback. */
+    MCUtunPickResult pick = mc_utun_pick_loopback_index(entries, count, haveExact ? 1 : 0, exactHost);
+    NSString *exactMatch = (pick.exact_idx >= 0) ? [NSString stringWithUTF8String:entries[pick.exact_idx].name] : nil;
+    NSString *subnetMatch = (pick.subnet_idx >= 0) ? [NSString stringWithUTF8String:entries[pick.subnet_idx].name] : nil;
+    NSString *found = (pick.picked_idx >= 0) ? [NSString stringWithUTF8String:entries[pick.picked_idx].name] : nil;
     freeifaddrs(list);
-    NSString *found = exactMatch ?: subnetMatch ?: privateMatch ?: pointToPointMatch ?: runningMatch ?: upMatch;
-    if (found.length) {
-        fprintf(stderr, "[JITDIAG] utun candidate: exact=%s subnet=%s private=%s p2p=%s running=%s up=%s -> picked=%s\n",
+
+    if (found.length || pick.skipped_proxy_count > 0 || pick.skipped_cgnat_count > 0) {
+        fprintf(stderr,
+                "[JITDIAG] utun candidate: exact=%s subnet=%s skipped_proxy=%d skipped_cgnat=%d skipped_nonv4=%d skipped_otherv4=%d -> picked=%s\n",
                 exactMatch ? exactMatch.UTF8String : "-",
                 subnetMatch ? subnetMatch.UTF8String : "-",
-                privateMatch ? privateMatch.UTF8String : "-",
-                pointToPointMatch ? pointToPointMatch.UTF8String : "-",
-                runningMatch ? runningMatch.UTF8String : "-",
-                upMatch ? upMatch.UTF8String : "-",
-                found.UTF8String);
+                pick.skipped_proxy_count,
+                pick.skipped_cgnat_count,
+                pick.skipped_non_v4_count,
+                pick.skipped_other_v4_count,
+                found ? found.UTF8String : "(none)");
         fflush(stderr);
     }
     return found;

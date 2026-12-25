@@ -267,7 +267,11 @@ pub const ANON_STEAM_ID: u64 = (1u64 << 56) | (10u64 << 52);
 pub const EMSG_MULTI: u32 = 1;
 pub const EMSG_CLIENT_HEARTBEAT: u32 = 703;
 pub const EMSG_CLIENT_LOGOFF: u32 = 706;
+pub const EMSG_CLIENT_CHANGE_STATUS: u32 = 716;
 pub const EMSG_CLIENT_LOGON_RESPONSE: u32 = 751;
+pub const EMSG_CLIENT_PERSONA_STATE: u32 = 766;
+pub const EMSG_CLIENT_FRIENDS_LIST: u32 = 767;
+pub const EMSG_CLIENT_REQUEST_FRIEND_DATA: u32 = 815;
 pub const EMSG_CLIENT_LOGON: u32 = 5514;
 pub const EMSG_CLIENT_REQUEST_FREE_LICENSE: u32 = 5594;
 pub const EMSG_CLIENT_REQUEST_FREE_LICENSE_RESP: u32 = 5595;
@@ -279,6 +283,8 @@ pub const EMSG_CLIENT_PICS_PRODUCT_INFO_RESP: u32 = 8904;
 pub const EMSG_CLIENT_GET_DEPOT_KEY: u32 = 5438;
 pub const EMSG_CLIENT_GET_DEPOT_KEY_RESP: u32 = 5439;
 pub const EMSG_CLIENT_LICENSE_LIST: u32 = 780;
+pub const EMSG_CLIENT_REQUEST_ENCRYPTED_APP_TICKET: u32 = 5526;
+pub const EMSG_CLIENT_REQUEST_ENCRYPTED_APP_TICKET_RESPONSE: u32 = 5527;
 pub const EMSG_SERVICE_METHOD_CALL_FROM_CLIENT: u32 = 151;
 pub const EMSG_SERVICE_METHOD_CALL_FROM_CLIENT_NON_AUTHED: u32 = 9804;
 pub const EMSG_SERVICE_METHOD_RESPONSE: u32 = 147;
@@ -520,6 +526,7 @@ pub struct PollAuthStatusResponse {
     pub access_token: String,
     pub had_remote_interaction: bool,
     pub account_name: String,
+    pub new_guard_data: String,
 }
 
 impl PollAuthStatusResponse {
@@ -534,6 +541,7 @@ impl PollAuthStatusResponse {
                 4 => out.access_token = val.as_str().unwrap_or_default(),
                 5 => out.had_remote_interaction = val.as_u64().unwrap_or(0) != 0,
                 6 => out.account_name = val.as_str().unwrap_or_default(),
+                7 => out.new_guard_data = val.as_str().unwrap_or_default(),
                 _ => {}
             }
         }
@@ -548,6 +556,9 @@ impl PollAuthStatusResponse {
         w.write_string(4, &self.access_token);
         w.write_bool(5, self.had_remote_interaction);
         w.write_string(6, &self.account_name);
+        if !self.new_guard_data.is_empty() {
+            w.write_string(7, &self.new_guard_data);
+        }
         w.into_bytes()
     }
 }
@@ -690,6 +701,22 @@ pub fn encode_begin_auth_credentials_req(
     encrypted_password_b64: &str,
     encryption_timestamp: u64,
 ) -> Vec<u8> {
+    encode_begin_auth_credentials_req_with_guard(
+        device_name,
+        account_name,
+        encrypted_password_b64,
+        encryption_timestamp,
+        None,
+    )
+}
+
+pub fn encode_begin_auth_credentials_req_with_guard(
+    device_name: &str,
+    account_name: &str,
+    encrypted_password_b64: &str,
+    encryption_timestamp: u64,
+    guard_data: Option<&str>,
+) -> Vec<u8> {
     let mut details = ProtoWriter::new();
     details.write_string(1, device_name); // device_friendly_name
     details.write_uint32_always(2, 1); // platform_type: k_EAuthTokenPlatformType_SteamClient
@@ -706,6 +733,9 @@ pub fn encode_begin_auth_credentials_req(
     w.write_uint32_always(7, 1); // Persistent
     w.write_string(8, "Client");
     w.write_message(9, &details.into_bytes());
+    if let Some(gd) = guard_data.map(str::trim).filter(|s| !s.is_empty()) {
+        w.write_string(10, gd); // guard_data
+    }
     w.into_bytes()
 }
 
@@ -1419,5 +1449,213 @@ impl ContentManifestMetadataProto {
             }
         }
         Ok(out)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Steam Friends / PersonaState CM protobuf codecs
+// ---------------------------------------------------------------------------
+
+/// `CMsgClientChangeStatus`: announces persona state so CM pushes `ClientFriendsList`.
+pub fn encode_client_change_status(persona_state: u32) -> Vec<u8> {
+    let mut w = ProtoWriter::new();
+    w.write_uint32_always(1, persona_state);
+    w.into_bytes()
+}
+
+/// Decodes `CMsgClientFriendsList` returning `(steam_id, efriendrelationship)` pairs.
+pub fn decode_client_friends_list(data: &[u8]) -> Result<Vec<(u64, u32)>, SteamError> {
+    let mut r = ProtoReader::new(data);
+    let mut friends = Vec::new();
+    while let Some((field, val)) = r.next_field()? {
+        if field == 3 {
+            if let Some(buf) = val.as_bytes() {
+                let mut fr = ProtoReader::new(buf);
+                let mut ulfriendid = 0u64;
+                let mut rel = 0u32;
+                while let Some((ff, fv)) = fr.next_field()? {
+                    match ff {
+                        1 => ulfriendid = fv.as_u64().unwrap_or(0),
+                        2 => rel = fv.as_u32().unwrap_or(0),
+                        _ => {}
+                    }
+                }
+                if ulfriendid != 0 {
+                    friends.push((ulfriendid, rel));
+                }
+            }
+        }
+    }
+    Ok(friends)
+}
+
+/// Encodes `CMsgClientRequestFriendData` for persona name/presence lookup.
+pub fn encode_client_request_friend_data(persona_state_requested: u32, friend_ids: &[u64]) -> Vec<u8> {
+    let mut w = ProtoWriter::new();
+    w.write_uint32_always(1, persona_state_requested);
+    for &fid in friend_ids {
+        w.write_fixed64_always(2, fid);
+    }
+    w.into_bytes()
+}
+
+/// Decoded entry from `CMsgClientPersonaState.friends`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct SteamFriendPersona {
+    pub steam_id: u64,
+    pub persona_state: u32,
+    pub game_app_id: u32,
+    pub player_name: String,
+    pub game_name: String,
+}
+
+/// Decodes `CMsgClientPersonaState`.
+pub fn decode_client_persona_state(data: &[u8]) -> Result<Vec<SteamFriendPersona>, SteamError> {
+    let mut r = ProtoReader::new(data);
+    let mut out = Vec::new();
+    while let Some((field, val)) = r.next_field()? {
+        if field == 2 {
+            if let Some(buf) = val.as_bytes() {
+                let mut fr = ProtoReader::new(buf);
+                let mut p = SteamFriendPersona::default();
+                while let Some((ff, fv)) = fr.next_field()? {
+                    match ff {
+                        1 => p.steam_id = fv.as_u64().unwrap_or(0),
+                        2 => p.persona_state = fv.as_u32().unwrap_or(0),
+                        3 => p.game_app_id = fv.as_u64().unwrap_or(0) as u32,
+                        15 => p.player_name = fv.as_str().unwrap_or_default(),
+                        55 => p.game_name = fv.as_str().unwrap_or_default(),
+                        56 => {
+                            if p.game_app_id == 0 {
+                                let gid = fv.as_u64().unwrap_or(0);
+                                let app = (gid & 0x00FF_FFFF) as u32;
+                                if app != 0 {
+                                    p.game_app_id = app;
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if p.steam_id != 0 {
+                    out.push(p);
+                }
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Encodes `CMsgClientRequestEncryptedAppTicket` (EMsg 5526).
+pub fn encode_request_encrypted_app_ticket_req(app_id: u32, userdata: &[u8]) -> Vec<u8> {
+    let mut w = ProtoWriter::new();
+    w.write_uint32_always(1, app_id);
+    if !userdata.is_empty() {
+        w.write_bytes(2, userdata);
+    }
+    w.into_bytes()
+}
+
+/// Decodes `CMsgClientRequestEncryptedAppTicketResponse` (EMsg 5527) -> `(eresult, app_id, ticket_bytes)`.
+pub fn decode_request_encrypted_app_ticket_resp(
+    data: &[u8],
+) -> Result<(i32, u32, Vec<u8>), SteamError> {
+    let mut app_id = 0u32;
+    let mut eresult = 0i32;
+    let mut ticket = Vec::new();
+    let mut r = ProtoReader::new(data);
+    while let Some((num, val)) = r.next_field()? {
+        match num {
+            1 => app_id = val.as_u64().unwrap_or(0) as u32,
+            2 => eresult = val.as_u64().unwrap_or(0) as i32,
+            3 => {
+                if let Some(b) = val.as_bytes() {
+                    ticket = b.to_vec();
+                }
+            }
+            _ => {}
+        }
+    }
+    Ok((eresult, app_id, ticket))
+}
+
+#[cfg(test)]
+mod friends_proto_tests {
+    use super::*;
+
+    #[test]
+    fn test_friends_list_and_persona_codec() {
+        let mut fl = ProtoWriter::new();
+        fl.write_bool(1, false);
+        let mut f1 = ProtoWriter::new();
+        f1.write_fixed64_always(1, 76561198000000042);
+        f1.write_uint32_always(2, 3);
+        fl.write_message(3, &f1.into_bytes());
+        let mut f2 = ProtoWriter::new();
+        f2.write_fixed64_always(1, 76561198000000099);
+        f2.write_uint32_always(2, 2);
+        fl.write_message(3, &f2.into_bytes());
+
+        let decoded = decode_client_friends_list(&fl.into_bytes()).unwrap();
+        assert_eq!(decoded.len(), 2);
+        assert_eq!(decoded[0], (76561198000000042, 3));
+        assert_eq!(decoded[1], (76561198000000099, 2));
+
+        let mut ps = ProtoWriter::new();
+        ps.write_uint32_always(1, 0x35F);
+        let mut p1 = ProtoWriter::new();
+        p1.write_fixed64_always(1, 76561198000000042);
+        p1.write_uint32_always(2, 1);
+        p1.write_uint64(3, 646570);
+        p1.write_string(15, "Alice");
+        p1.write_string(55, "Slay the Spire");
+        p1.write_fixed64_always(56, 646570);
+        ps.write_message(2, &p1.into_bytes());
+
+        let personas = decode_client_persona_state(&ps.into_bytes()).unwrap();
+        assert_eq!(personas.len(), 1);
+        assert_eq!(personas[0].player_name, "Alice");
+        assert_eq!(personas[0].game_app_id, 646570);
+        assert_eq!(personas[0].game_name, "Slay the Spire");
+
+        // Fallback to gameid (field 56) when game_played_app_id (field 3) is 0
+        let mut ps2 = ProtoWriter::new();
+        let mut p2 = ProtoWriter::new();
+        p2.write_fixed64_always(1, 76561198000000055);
+        p2.write_uint32_always(2, 1);
+        p2.write_string(15, "Bob");
+        p2.write_fixed64_always(56, 2106840);
+        ps2.write_message(2, &p2.into_bytes());
+        let personas2 = decode_client_persona_state(&ps2.into_bytes()).unwrap();
+        assert_eq!(personas2[0].player_name, "Bob");
+        assert_eq!(personas2[0].game_app_id, 2106840);
+    }
+
+    #[test]
+    fn test_encrypted_app_ticket_1030_1031_codec() {
+        let req = encode_request_encrypted_app_ticket_req(2106840, b"0123456789abcdef");
+        let mut r = ProtoReader::new(&req);
+        let mut app_id = 0u32;
+        let mut ud = Vec::new();
+        while let Some((num, val)) = r.next_field().unwrap() {
+            match num {
+                1 => app_id = val.as_u64().unwrap() as u32,
+                2 => ud = val.as_bytes().unwrap().to_vec(),
+                _ => {}
+            }
+        }
+        assert_eq!(app_id, 2106840);
+        assert_eq!(ud.as_slice(), b"0123456789abcdef");
+
+        let fake_ticket = vec![0xDE, 0xAD, 0xBE, 0xEF, 0x01, 0x02, 0x03, 0x04];
+        let mut resp = ProtoWriter::new();
+        resp.write_uint32_always(1, 2106840);
+        resp.write_int32_always(2, 1);
+        resp.write_bytes(3, &fake_ticket);
+        let (er, out_app, out_bytes) =
+            decode_request_encrypted_app_ticket_resp(&resp.into_bytes()).unwrap();
+        assert_eq!(er, 1);
+        assert_eq!(out_app, 2106840);
+        assert_eq!(out_bytes, fake_ticket);
     }
 }

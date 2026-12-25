@@ -21,6 +21,18 @@ HARNESS_OBJC = r"""
 #import <utime.h>
 #include <assert.h>
 #import "cloud_saves.h"
+#include <stdlib.h>
+#include <string.h>
+
+char *machbox_denuvo_vault_backup_json(const char *prefix_root, const char *vault_token_dir) {
+    (void)prefix_root;
+    (void)vault_token_dir;
+    return strdup("{\"ok\":true,\"copied_count\":0}");
+}
+
+void machbox_free_string(char *ptr) {
+    free(ptr);
+}
 
 static void WriteFileWithMtime(NSString *path, NSString *text, time_t mtime) {
     NSFileManager *fm = NSFileManager.defaultManager;

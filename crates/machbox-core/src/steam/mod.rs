@@ -5,6 +5,8 @@
 //! memory (`<= 32 MB`) with cross-platform `pwrite` in-place assembly and instant cancellation.
 
 pub mod auth;
+pub mod client_runtime;
+pub mod cloud;
 pub mod cm;
 pub mod crypto;
 pub mod downloader;
@@ -12,6 +14,7 @@ pub mod manifest;
 pub mod planner;
 pub mod proto;
 pub mod store;
+pub mod workshop;
 
 use std::collections::HashMap;
 use std::fmt;

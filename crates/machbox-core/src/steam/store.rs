@@ -325,41 +325,239 @@ async fn fetch_owned_games_webapi(
     }
 }
 
-/// Stale-while-revalidate backend: the WebAPI list is authoritative for names/icons, and the
-/// live CM `ClientLicenseList` -> PICS package -> AppID union fills in anything GetOwnedGames
-/// omits (new/unvetted purchases, free subscriptions, VR/tools). PICS `common.type` and VR
-/// flags then drive the keep filter and the `[VR] ` tag.
-pub async fn list_owned_steam_apps_complete(
+/// Returns true when the Web `access_token` should be proactively refreshed from `refresh_token`
+/// (empty, equal to `refresh_token`, or JWT `exp` within 300s of `now_unix`).
+pub fn access_token_needs_refresh(session: &SteamSession, now_unix: u64) -> bool {
+    let access = session.access_token.trim();
+    let refresh = session.refresh_token.trim();
+    if access.is_empty() {
+        return true;
+    }
+    if !refresh.is_empty() && access == refresh {
+        return true;
+    }
+    if let Ok(claims) = super::auth::parse_jwt_claims(access) {
+        if claims.exp > 0 && claims.exp <= now_unix.saturating_add(300) {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns true when an error represents an HTTP 401/403 or rejected-token auth failure.
+pub fn is_auth_401_403_error(err: &SteamError) -> bool {
+    match err {
+        SteamError::AuthRequired(_) => true,
+        other => {
+            let s = other.to_string().to_ascii_lowercase();
+            s.contains("http 401")
+                || s.contains("http 403")
+                || s.contains("401 unauthorized")
+                || s.contains("403 forbidden")
+                || s.contains("rejected token")
+        }
+    }
+}
+
+fn merge_refreshed_session(base: &SteamSession, mut updated: SteamSession) -> SteamSession {
+    if updated.steam_id == 0 {
+        updated.steam_id = base.steam_id;
+    }
+    if updated.client_id == 0 {
+        updated.client_id = base.client_id;
+    }
+    if updated.account_name.is_empty() {
+        updated.account_name = base.account_name.clone();
+    }
+    if updated.refresh_token.trim().is_empty() {
+        updated.refresh_token = base.refresh_token.clone();
+    }
+    updated
+}
+
+/// Attempts to mint a fresh short-lived Web `access_token` from `session.refresh_token`:
+/// Channel A: WebAPI `IAuthenticationService/GenerateAccessTokenForApp/v1`
+/// Channel B: Steam CM `Authentication.GenerateAccessTokenForApp#1`
+pub async fn try_refresh_web_access_token(
+    session: &SteamSession,
+) -> Result<SteamSession, SteamError> {
+    if session.refresh_token.trim().is_empty() {
+        return Err(SteamError::AuthRequired(
+            "missing refresh_token for automatic access_token renewal".to_string(),
+        ));
+    }
+    let hint = if session.account_name.trim().is_empty() {
+        None
+    } else {
+        Some(session.account_name.as_str())
+    };
+    let web_err = match super::auth::HttpAuthApiTransport::new() {
+        Ok(http) => match super::auth::restore_session_from_refresh_token(
+            &http,
+            &session.refresh_token,
+            hint,
+        )
+        .await
+        {
+            Ok(updated) => return Ok(merge_refreshed_session(session, updated)),
+            Err(e) => Some(e),
+        },
+        Err(e) => Some(e),
+    };
+    match super::cm::refresh_access_token_via_cm(session).await {
+        Ok(updated) => Ok(merge_refreshed_session(session, updated)),
+        Err(cm_err) => Err(web_err
+            .map(|we| {
+                SteamError::AuthRequired(format!(
+                    "token refresh failed (web: {}; cm: {})",
+                    super::sanitize_error_msg(&we.to_string(), &[&session.access_token, &session.refresh_token]),
+                    super::sanitize_error_msg(&cm_err.to_string(), &[&session.access_token, &session.refresh_token]),
+                ))
+            })
+            .unwrap_or(cm_err)),
+    }
+}
+
+async fn fetch_owned_web_with_auto_refresh<RF>(
     transport: &dyn StoreHttpTransport,
     session: &SteamSession,
     force_refresh: bool,
-) -> Result<OwnedLibrary, SteamError> {
-    let web = fetch_owned_games_webapi(transport, session, force_refresh).await?;
-    let web_ids: Vec<u32> = web.iter().map(|a| a.app_id).collect();
-
+    now_unix: u64,
+    refresh_fn: &RF,
+) -> (
+    Result<Vec<StoreAppSummary>, SteamError>,
+    SteamSession,
+    Option<SteamSession>,
+    Vec<String>,
+)
+where
+    RF: for<'a> Fn(&'a SteamSession) -> BoxFuture<'a, Result<SteamSession, SteamError>>,
+{
+    let mut effective = session.clone();
+    let mut refreshed: Option<SteamSession> = None;
     let mut warnings = Vec::new();
-    let mut license_ids: Vec<u32> = Vec::new();
-    let mut meta: std::collections::HashMap<u32, super::manifest::PicsAppInfo> =
-        std::collections::HashMap::new();
-    let mut updated_session = None;
-    let mut license_synced = false;
+    let has_refresh = !effective.refresh_token.trim().is_empty();
 
-    match super::cm::fetch_license_union(session, &web_ids).await {
+    if has_refresh && access_token_needs_refresh(&effective, now_unix) {
+        match refresh_fn(&effective).await {
+            Ok(updated) => {
+                let merged = merge_refreshed_session(&effective, updated);
+                effective = merged.clone();
+                refreshed = Some(merged);
+            }
+            Err(e) => {
+                warnings.push(format!(
+                    "access_token pre-refresh unavailable: {}",
+                    super::sanitize_error_msg(
+                        &e.to_string(),
+                        &[&effective.access_token, &effective.refresh_token],
+                    )
+                ));
+            }
+        }
+    }
+
+    let first = fetch_owned_games_webapi(transport, &effective, force_refresh).await;
+    match first {
+        Ok(items) => (Ok(items), effective, refreshed, warnings),
+        Err(e) if has_refresh && refreshed.is_none() && is_auth_401_403_error(&e) => {
+            match refresh_fn(&effective).await {
+                Ok(updated) => {
+                    let merged = merge_refreshed_session(&effective, updated);
+                    effective = merged.clone();
+                    refreshed = Some(merged);
+                    let retry =
+                        fetch_owned_games_webapi(transport, &effective, force_refresh).await;
+                    (retry, effective, refreshed, warnings)
+                }
+                Err(re) => {
+                    warnings.push(format!(
+                        "access_token refresh failed after 401: {}",
+                        super::sanitize_error_msg(
+                            &re.to_string(),
+                            &[&effective.access_token, &effective.refresh_token],
+                        )
+                    ));
+                    (Err(e), effective, refreshed, warnings)
+                }
+            }
+        }
+        Err(e) => (Err(e), effective, refreshed, warnings),
+    }
+}
+
+fn finalize_owned_library(
+    base_session: &SteamSession,
+    web_res: Result<Vec<StoreAppSummary>, SteamError>,
+    lic_res: Result<super::cm::LicenseUnion, SteamError>,
+    mut refreshed_session: Option<SteamSession>,
+    mut warnings: Vec<String>,
+) -> Result<OwnedLibrary, SteamError> {
+    let (web, web_err) = match web_res {
+        Ok(w) => (w, None),
+        Err(e) => {
+            let msg = super::sanitize_error_msg(
+                &e.to_string(),
+                &[&base_session.access_token, &base_session.refresh_token],
+            );
+            warnings.push(format!("webapi owned list unavailable: {msg}"));
+            (Vec::new(), Some(e))
+        }
+    };
+
+    let (license_ids, meta, license_synced, lic_err) = match lic_res {
         Ok(union) => {
-            license_ids = union.app_ids;
-            meta = union.meta;
-            updated_session = union.updated_session;
-            license_synced = true;
+            if let Some(cm_updated) = union.updated_session {
+                let merged = match refreshed_session.take() {
+                    Some(mut web_u) => {
+                        if web_u.access_token.trim().is_empty()
+                            && !cm_updated.access_token.trim().is_empty()
+                        {
+                            web_u.access_token = cm_updated.access_token;
+                        }
+                        if !cm_updated.refresh_token.trim().is_empty()
+                            && web_u.refresh_token.trim().is_empty()
+                        {
+                            web_u.refresh_token = cm_updated.refresh_token;
+                        }
+                        web_u
+                    }
+                    None => cm_updated,
+                };
+                refreshed_session = Some(merged);
+            }
+            (union.app_ids, union.meta, true, None)
         }
         Err(e) => {
             warnings.push(format!(
                 "license union unavailable: {}",
                 super::sanitize_error_msg(
                     &e.to_string(),
-                    &[&session.access_token, &session.refresh_token],
+                    &[&base_session.access_token, &base_session.refresh_token],
                 )
             ));
+            (Vec::new(), std::collections::HashMap::new(), false, Some(e))
         }
+    };
+
+    // Fail ONLY when both WebAPI and CM LicenseList failed. If CM LicenseList succeeded,
+    // return `ok: true` with the full PICS-enriched list so the UI never displays HTTP 401.
+    if web_err.is_some() && !license_synced {
+        let base_err = web_err
+            .or(lic_err)
+            .unwrap_or_else(|| SteamError::Network("owned library unavailable".to_string()));
+        if !warnings.is_empty() {
+            let joined = super::sanitize_error_msg(
+                &warnings.join("; "),
+                &[&base_session.access_token, &base_session.refresh_token],
+            );
+            let combined = format!("{base_err} [{joined}]");
+            return Err(match base_err {
+                SteamError::AuthRequired(_) => SteamError::AuthRequired(combined),
+                _ => SteamError::Network(combined),
+            });
+        }
+        return Err(base_err);
     }
 
     let items = merge_owned_library(web, &license_ids, &meta);
@@ -367,8 +565,69 @@ pub async fn list_owned_steam_apps_complete(
         items,
         license_synced,
         warnings,
-        updated_session,
+        updated_session: refreshed_session,
     })
+}
+
+/// Testable entry point for the 3-layer HTTP 401 self-healing owned library loader.
+pub async fn list_owned_steam_apps_complete_with_hooks<RF, LF>(
+    transport: &dyn StoreHttpTransport,
+    session: &SteamSession,
+    force_refresh: bool,
+    now_unix: u64,
+    refresh_fn: RF,
+    license_fn: LF,
+) -> Result<OwnedLibrary, SteamError>
+where
+    RF: for<'a> Fn(&'a SteamSession) -> BoxFuture<'a, Result<SteamSession, SteamError>>,
+    LF: for<'a> Fn(
+        &'a SteamSession,
+        &'a [u32],
+    ) -> BoxFuture<'a, Result<super::cm::LicenseUnion, SteamError>>,
+{
+    let (web_res, effective, refreshed_session, warnings) =
+        fetch_owned_web_with_auto_refresh(transport, session, force_refresh, now_unix, &refresh_fn)
+            .await;
+    let web_ids: Vec<u32> = web_res
+        .as_ref()
+        .map(|w| w.iter().map(|a| a.app_id).collect())
+        .unwrap_or_default();
+    let lic_res = license_fn(&effective, &web_ids).await;
+    finalize_owned_library(session, web_res, lic_res, refreshed_session, warnings)
+}
+
+/// Stale-while-revalidate backend: the WebAPI list is authoritative for names/icons, and the
+/// live CM `ClientLicenseList` -> PICS package -> AppID union fills in anything GetOwnedGames
+/// omits (new/unvetted purchases, free subscriptions, VR/tools). Automatically renews expired
+/// short-lived `access_token` from `refresh_token` and falls back to CM `ClientLicenseList`
+/// when WebAPI returns HTTP 401/403 so the user never sees a spurious auth banner.
+pub async fn list_owned_steam_apps_complete(
+    transport: &dyn StoreHttpTransport,
+    session: &SteamSession,
+    force_refresh: bool,
+) -> Result<OwnedLibrary, SteamError> {
+    let now_unix = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let (web_res, effective, refreshed_session, warnings) = fetch_owned_web_with_auto_refresh(
+        transport,
+        session,
+        force_refresh,
+        now_unix,
+        &|s| Box::pin(try_refresh_web_access_token(s)),
+    )
+    .await;
+    let web_ids: Vec<u32> = web_res
+        .as_ref()
+        .map(|w| w.iter().map(|a| a.app_id).collect())
+        .unwrap_or_default();
+    let lic_res = if refreshed_session.is_some() {
+        super::cm::fetch_license_union(&effective, &web_ids).await
+    } else {
+        super::cm::fetch_license_union(session, &web_ids).await
+    };
+    finalize_owned_library(session, web_res, lic_res, refreshed_session, warnings)
 }
 
 /// Pure union of the WebAPI list and the CM license-derived AppIDs, enriched with PICS

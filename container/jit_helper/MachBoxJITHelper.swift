@@ -158,11 +158,23 @@ private enum MachBoxJITWork {
         return nil
     }
 
+    private static func readLocalWgStats(_ handle: UnsafeMutableRawPointer?) -> (rx: UInt64, hsOk: UInt64, decErr: UInt64, reflected: UInt64)? {
+        guard let h = handle else { return nil }
+        var rx: UInt64 = 0
+        var hsOk: UInt64 = 0
+        var decErr: UInt64 = 0
+        var reflected: UInt64 = 0
+        guard machbox_wg_local_stats(h, &rx, &hsOk, &decErr, &reflected) == 0 else { return nil }
+        return (rx, hsOk, decErr, reflected)
+    }
+
     static func handle(_ request: MachBoxJITRequest, deadlineUptime: TimeInterval?) -> MachBoxJITResponse {
         let fm = FileManager.default
         let root = fm.urls(for: .libraryDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("StikJIT", isDirectory: true)
         let paths = DDIPaths.default(in: root)
+        var wgHandle: UnsafeMutableRawPointer? = nil
+        var boundWgPort: UInt16 = (request.localWgPort ?? 0) > 0 ? request.localWgPort! : 51821
 
         do {
             try fm.createDirectory(at: root, withIntermediateDirectories: true)
@@ -182,7 +194,6 @@ private enum MachBoxJITWork {
             try pairingData.write(to: pairingURL, options: .atomic)
             defer { try? fm.removeItem(at: pairingURL) }
 
-            var wgHandle: UnsafeMutableRawPointer? = nil
             if request.localWgEnabled == true {
                 guard let wgCfg = resolveLocalWgConfig(request) else {
                     throw NSError(domain: "MachBoxJITHelper", code: 5, userInfo: [
@@ -206,11 +217,17 @@ private enum MachBoxJITWork {
                     ])
                 }
                 let boundPort = machbox_wg_local_bound_port(wgHandle)
+                boundWgPort = boundPort
                 NSLog("[MachBoxJITHelper] local WG reflector bound on 127.0.0.1:%u", boundPort)
             }
             defer {
                 if let h = wgHandle {
+                    if let s = readLocalWgStats(h) {
+                        NSLog("[MachBoxJITHelper] local WG reflector stopping rx=%llu hs=%llu err=%llu ref=%llu",
+                              s.rx, s.hsOk, s.decErr, s.reflected)
+                    }
                     machbox_wg_local_stop(h)
+                    wgHandle = nil
                     NSLog("[MachBoxJITHelper] local WG reflector stopped cleanly")
                 }
             }
@@ -218,90 +235,132 @@ private enum MachBoxJITWork {
             let cfg = StikJIT.Configuration(
                 deviceAddress: (request.deviceAddress?.isEmpty == false) ? request.deviceAddress! : "10.7.0.1",
                 rsdPort: request.rsdPort ?? 49152,
-                connectionTimeout: 10
+                connectionTimeout: 6
             )
 
-            switch request.operation {
-            case .prepare:
-                let readiness = try retryInstalledCryptex(verifyMounted: {
-                    try StikJIT.isDDIMounted(pairingFile: pairingURL, configuration: cfg)
-                }) {
-                    let state = StikJIT.prepareDevice(pairingFile: pairingURL, paths: paths, configuration: cfg) { stage in
-                        NSLog("[MachBoxJITHelper] prepare: %@", String(describing: stage))
+            do {
+                switch request.operation {
+                case .prepare:
+                    let readiness = try retryInstalledCryptex(verifyMounted: {
+                        try StikJIT.isDDIMounted(pairingFile: pairingURL, configuration: cfg)
+                    }) {
+                        let state = StikJIT.prepareDevice(pairingFile: pairingURL, paths: paths, configuration: cfg) { stage in
+                            NSLog("[MachBoxJITHelper] prepare: %@", String(describing: stage))
+                        }
+                        if case .preparationFailed(let reason) = state {
+                            throw NSError(domain: "MachBoxJITHelper", code: 3, userInfo: [
+                                NSLocalizedDescriptionKey: reason
+                            ])
+                        }
+                        return state
                     }
-                    if case .preparationFailed(let reason) = state {
+                    switch readiness {
+                    case .ready(let sec):
+                        return MachBoxJITResponse(
+                            success: true,
+                            message: "Target device reachable and Developer Disk Image is ready.",
+                            txmPresent: sec.isTXMPresent
+                        )
+                    case .unreachable(let reason), .preparationFailed(let reason):
                         throw NSError(domain: "MachBoxJITHelper", code: 3, userInfo: [
                             NSLocalizedDescriptionKey: reason
                         ])
-                    }
-                    return state
-                }
-                switch readiness {
-                case .ready(let sec):
-                    return MachBoxJITResponse(
-                        success: true,
-                        message: "Target device reachable and Developer Disk Image is ready.",
-                        txmPresent: sec.isTXMPresent
-                    )
-                case .unreachable(let reason), .preparationFailed(let reason):
-                    return MachBoxJITResponse(
-                        success: false,
-                        message: reason,
-                        txmPresent: StikJIT.isTXMPresent
-                    )
-                @unknown default:
-                    return MachBoxJITResponse(
-                        success: false,
-                        message: "StikJIT returned an unknown preparation state.",
-                        txmPresent: StikJIT.isTXMPresent
-                    )
-                }
-
-            case .enable:
-                guard let targetPID = request.targetPID, targetPID > 0 else {
-                    throw NSError(domain: "MachBoxJITHelper", code: 2, userInfo: [
-                        NSLocalizedDescriptionKey: "Invalid target PID."
-                    ])
-                }
-                let script: StikJIT.Script
-                let forceScript: Bool
-                if let b64 = request.scriptBase64, !b64.isEmpty {
-                    script = .customBase64(b64)
-                    forceScript = true
-                } else {
-                    script = .universal
-                    forceScript = false
-                }
-                try withCleanAttachGuard(deadlineUptime: deadlineUptime) {
-                    try retryInstalledCryptex(verifyMounted: {
-                        try StikJIT.isDDIMounted(pairingFile: pairingURL, configuration: cfg)
-                    }) {
-                        try StikJIT.enableJIT(
-                            targetPID: targetPID,
-                            pairingFile: pairingURL,
-                            ddiPaths: paths,
-                            configuration: cfg,
-                            script: script,
-                            forceScript: forceScript,
-                            preparationProgress: { stage in
-                                NSLog("[MachBoxJITHelper] prepare: %@", String(describing: stage))
-                            },
-                            progress: { msg in
-                                NSLog("[MachBoxJITHelper] %@", msg)
-                            }
+                    @unknown default:
+                        return MachBoxJITResponse(
+                            success: false,
+                            message: "StikJIT returned an unknown preparation state.",
+                            txmPresent: StikJIT.isTXMPresent
                         )
                     }
+
+                case .enable:
+                    guard let targetPID = request.targetPID, targetPID > 0 else {
+                        throw NSError(domain: "MachBoxJITHelper", code: 2, userInfo: [
+                            NSLocalizedDescriptionKey: "Invalid target PID."
+                        ])
+                    }
+                    let script: StikJIT.Script
+                    let forceScript: Bool
+                    if let b64 = request.scriptBase64, !b64.isEmpty {
+                        script = .customBase64(b64)
+                        forceScript = true
+                    } else {
+                        script = .universal
+                        forceScript = false
+                    }
+                    try withCleanAttachGuard(deadlineUptime: deadlineUptime) {
+                        try retryInstalledCryptex(verifyMounted: {
+                            try StikJIT.isDDIMounted(pairingFile: pairingURL, configuration: cfg)
+                        }) {
+                            try StikJIT.enableJIT(
+                                targetPID: targetPID,
+                                pairingFile: pairingURL,
+                                ddiPaths: paths,
+                                configuration: cfg,
+                                script: script,
+                                forceScript: forceScript,
+                                preparationProgress: { stage in
+                                    NSLog("[MachBoxJITHelper] prepare: %@", String(describing: stage))
+                                },
+                                progress: { msg in
+                                    NSLog("[MachBoxJITHelper] %@", msg)
+                                }
+                            )
+                        }
+                    }
+                    return MachBoxJITResponse(
+                        success: true,
+                        message: "Built-in StikJIT detached cleanly.",
+                        txmPresent: StikJIT.isTXMPresent
+                    )
+
+                case .resetDDI:
+                    preconditionFailure("Handled above")
                 }
+            } catch {
+                let rawMsg = error.localizedDescription
+                if let s = readLocalWgStats(wgHandle) {
+                    NSLog("[MachBoxJITHelper] operation=%@ failed: %@ | localWG rx=%llu hs=%llu err=%llu ref=%llu",
+                          request.operation.rawValue, rawMsg, s.rx, s.hsOk, s.decErr, s.reflected)
+                    if s.rx > 0 && s.decErr > 0 && s.hsOk == 0 {
+                        return MachBoxJITResponse(
+                            success: false,
+                            message: "[WG_KEY_MISMATCH] WireGuard 隧道密钥与当前安装包不匹配（收到 \(s.rx) 个包，全部解密失败；常见于切换新 Apple ID 或重装后仍沿用旧 MachBox-LocalJIT 隧道）。请点击下方按钮重新导出最新 MachBox-LocalJIT.conf 覆盖 WireGuard 中的旧配置后重试。",
+                            txmPresent: StikJIT.isTXMPresent
+                        )
+                    }
+                    let lower = rawMsg.lowercased()
+                    let isPairingOrModeErr = lower.contains("pairing") || lower.contains("invalidhostid")
+                        || lower.contains("developermode") || lower.contains("developer mode")
+                        || lower.contains("ddi") || lower.contains("cryptex")
+                        || lower.contains("locked")
+                    let looksUnreachable = lower.contains("timeout") || lower.contains("timed out")
+                        || lower.contains("unreachable") || lower.contains("refused")
+                        || lower.contains("connect") || lower.contains("route")
+                        || lower.contains("rsd") || lower.contains("not ready")
+                        || lower.contains("reset") || lower.contains("broken")
+                    if s.rx == 0 && s.hsOk == 0 && looksUnreachable && !isPairingOrModeErr {
+                        return MachBoxJITResponse(
+                            success: false,
+                            message: "[WG_NO_TRAFFIC] 回环网卡 (10.7.0.2) 已开启，但 127.0.0.1:\(boundWgPort) 未收到任何 WireGuard 握手包（底层错误: \(rawMsg)）。请确认 WireGuard 中开启的是当前包导出的 MachBox-LocalJIT 隧道（而非旧局域网中继 51820 或其它隧道），或先关闭再重新开启 WireGuard 隧道。",
+                            txmPresent: StikJIT.isTXMPresent
+                        )
+                    }
+                    return MachBoxJITResponse(
+                        success: false,
+                        message: "\(rawMsg) [WG rx=\(s.rx) hs=\(s.hsOk) err=\(s.decErr) ref=\(s.reflected)]",
+                        txmPresent: StikJIT.isTXMPresent
+                    )
+                }
+                NSLog("[MachBoxJITHelper] operation=%@ failed: %@", request.operation.rawValue, rawMsg)
                 return MachBoxJITResponse(
-                    success: true,
-                    message: "Built-in StikJIT detached cleanly.",
+                    success: false,
+                    message: rawMsg,
                     txmPresent: StikJIT.isTXMPresent
                 )
-
-            case .resetDDI:
-                preconditionFailure("Handled above")
             }
         } catch {
+            NSLog("[MachBoxJITHelper] operation=%@ outer error: %@", request.operation.rawValue, error.localizedDescription)
             return MachBoxJITResponse(
                 success: false,
                 message: error.localizedDescription,

@@ -137,7 +137,7 @@ class SteamLibraryRefreshTests(unittest.TestCase):
         self.assertIn("if (filter == 1 && toolVr) continue;", ui)
         self.assertIn("if (filter == 2 && !toolVr) continue;", ui)
         self.assertIn("- (BOOL)ownedItemIsToolOrVR:", ui)
-        self.assertIn('MCLoc(@"共 %lu 款（含 %lu 款工具/VR）", @"%lu games (%lu tools/VR)")', ui)
+        self.assertIn('MCLoc(@"共 %lu 款（工具/VR %lu）", @"%lu (%lu tool/VR)")', ui)
 
     # ⑥ Lobby rescan on panel close and after install completion.
     def test_lobby_rescan_callbacks(self) -> None:

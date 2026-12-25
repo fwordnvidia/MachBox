@@ -18,7 +18,7 @@ use serde::de::Deserializer;
 use serde::{Deserialize, Serialize};
 
 use super::proto::{
-    decode_generate_access_token_resp, encode_begin_auth_credentials_req,
+    decode_generate_access_token_resp, encode_begin_auth_credentials_req_with_guard,
     encode_begin_auth_qr_req, encode_generate_access_token_req, encode_get_rsa_key_req,
     encode_poll_auth_req, encode_update_steam_guard_code_req, is_steam_china_challenge_url,
     BeginAuthViaCredentialsResponse, BeginAuthViaQrResponse, PasswordRsaPublicKey,
@@ -97,6 +97,8 @@ pub struct QrPollResult {
     pub new_client_id: Option<u64>,
     #[serde(default)]
     pub had_remote_interaction: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_data: Option<String>,
     pub session: Option<SteamSession>,
 }
 
@@ -119,6 +121,9 @@ pub struct CredentialsLoginRequest {
     pub request_id: Option<String>,
     #[serde(default, deserialize_with = "deserialize_opt_u64_from_str_or_num")]
     pub steam_id: Option<u64>,
+    /// Optional persisted `guard_data` returned from a previous authenticated session.
+    #[serde(default)]
+    pub guard_data: Option<String>,
 }
 
 impl fmt::Debug for CredentialsLoginRequest {
@@ -130,12 +135,13 @@ impl fmt::Debug for CredentialsLoginRequest {
             .field("guard_type", &self.guard_type)
             .field("client_id", &self.client_id)
             .field("steam_id", &self.steam_id)
+            .field("guard_data", &self.guard_data.as_deref().map(redact_secret))
             .finish()
     }
 }
 
 /// Result of a credentials login attempt.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct CredentialsLoginResult {
     /// `"authenticated"`, `"guard_required"`, or `"device_confirm_pending"`.
     pub status: String,
@@ -143,6 +149,20 @@ pub struct CredentialsLoginResult {
     pub client_id: Option<u64>,
     pub request_id: Option<String>,
     pub steam_id: Option<u64>,
+    #[serde(default)]
+    pub can_code_device: bool,
+    #[serde(default)]
+    pub can_code_email: bool,
+    #[serde(default)]
+    pub can_approve_device: bool,
+    #[serde(default)]
+    pub can_approve_email: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub email_hint: Option<String>,
+    #[serde(default)]
+    pub poll_interval_sec: f32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guard_data: Option<String>,
     pub session: Option<SteamSession>,
 }
 
@@ -649,6 +669,11 @@ pub async fn poll_qr_login(
             new_challenge_url: None,
             new_client_id: None,
             had_remote_interaction: true,
+            guard_data: if resp.new_guard_data.is_empty() {
+                None
+            } else {
+                Some(resp.new_guard_data)
+            },
             session: Some(SteamSession {
                 steam_id,
                 account_name: resp.account_name,
@@ -676,6 +701,11 @@ pub async fn poll_qr_login(
             None
         },
         had_remote_interaction: resp.had_remote_interaction,
+        guard_data: if resp.new_guard_data.is_empty() {
+            None
+        } else {
+            Some(resp.new_guard_data)
+        },
         session: None,
     })
 }
@@ -712,7 +742,9 @@ pub async fn login_with_credentials(
                 client_id: Some(cid),
                 request_id: Some(req_id_b64.to_string()),
                 steam_id: Some(session.steam_id),
+                guard_data: poll.guard_data,
                 session: Some(session),
+                ..Default::default()
             });
         }
         return Ok(CredentialsLoginResult {
@@ -721,7 +753,10 @@ pub async fn login_with_credentials(
             client_id: Some(cid),
             request_id: Some(req_id_b64.to_string()),
             steam_id: Some(steam_id),
+            can_approve_device: true,
+            guard_data: poll.guard_data,
             session: None,
+            ..Default::default()
         });
     }
 
@@ -741,11 +776,12 @@ pub async fn login_with_credentials(
         encrypt_steam_password(&req.password, &rsa_key.publickey_mod, &rsa_key.publickey_exp)?;
 
     // 2. Begin credentials session
-    let cred_req = encode_begin_auth_credentials_req(
+    let cred_req = encode_begin_auth_credentials_req_with_guard(
         "MachBox iOS",
         req.account_name.trim(),
         &encrypted_b64,
         rsa_key.timestamp,
+        req.guard_data.as_deref(),
     );
     let cred_resp_bytes = transport
         .call_service(
@@ -791,20 +827,68 @@ pub async fn login_with_credentials(
             client_id: Some(cred_resp.client_id),
             request_id: Some(req_id_b64),
             steam_id: Some(session.steam_id),
+            guard_data: poll.guard_data,
             session: Some(session),
+            ..Default::default()
         });
     }
 
-    let primary_conf = cred_resp
+    // Inspect ALL allowed confirmations (1:1 with upstream SwiftSteam SteamCredentialAuth.swift).
+    let can_code_email = cred_resp
         .allowed_confirmations
-        .first()
-        .map(|c| c.confirmation_type)
-        .unwrap_or(3);
-    let label = confirmation_label(primary_conf).to_string();
-    let status = if primary_conf == 4 {
-        "device_confirm_pending".to_string()
+        .iter()
+        .any(|c| c.confirmation_type == 2);
+    let can_code_device = cred_resp
+        .allowed_confirmations
+        .iter()
+        .any(|c| c.confirmation_type == 3);
+    let can_approve_device = cred_resp
+        .allowed_confirmations
+        .iter()
+        .any(|c| c.confirmation_type == 4);
+    let can_approve_email = cred_resp
+        .allowed_confirmations
+        .iter()
+        .any(|c| c.confirmation_type == 5);
+    let email_hint = cred_resp
+        .allowed_confirmations
+        .iter()
+        .find(|c| c.confirmation_type == 2 && !c.associated_message.trim().is_empty())
+        .map(|c| c.associated_message.trim().to_string());
+    let poll_interval_sec = if cred_resp.interval.is_finite() && cred_resp.interval > 0.0 {
+        cred_resp.interval.clamp(1.0, 15.0)
     } else {
-        "guard_required".to_string()
+        3.0
+    };
+
+    let (status, label) = if can_code_device {
+        ("guard_required".to_string(), confirmation_label(3).to_string())
+    } else if can_code_email {
+        ("guard_required".to_string(), confirmation_label(2).to_string())
+    } else if can_approve_device {
+        (
+            "device_confirm_pending".to_string(),
+            confirmation_label(4).to_string(),
+        )
+    } else if can_approve_email {
+        (
+            "device_confirm_pending".to_string(),
+            confirmation_label(5).to_string(),
+        )
+    } else {
+        let primary_conf = cred_resp
+            .allowed_confirmations
+            .first()
+            .map(|c| c.confirmation_type)
+            .unwrap_or(3);
+        (
+            if primary_conf == 4 {
+                "device_confirm_pending".to_string()
+            } else {
+                "guard_required".to_string()
+            },
+            confirmation_label(primary_conf).to_string(),
+        )
     };
 
     Ok(CredentialsLoginResult {
@@ -813,8 +897,130 @@ pub async fn login_with_credentials(
         client_id: Some(cred_resp.client_id),
         request_id: Some(req_id_b64),
         steam_id: Some(cred_resp.steamid),
+        can_code_device,
+        can_code_email,
+        can_approve_device,
+        can_approve_email,
+        email_hint,
+        poll_interval_sec,
+        guard_data: poll.guard_data,
         session: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Mutex;
+
+    struct MockCredTransport {
+        calls: Mutex<Vec<(String, bool, Vec<u8>)>>,
+        rsa_resp: Vec<u8>,
+        begin_resp: Vec<u8>,
+        poll_resp: Vec<u8>,
+    }
+
+    impl AuthApiTransport for MockCredTransport {
+        fn call_service<'a>(
+            &'a self,
+            method: &'a str,
+            use_post: bool,
+            input: &'a [u8],
+        ) -> BoxFuture<'a, Result<Vec<u8>, SteamError>> {
+            let m = method.to_string();
+            let data = input.to_vec();
+            Box::pin(async move {
+                self.calls.lock().unwrap().push((m.clone(), use_post, data));
+                if m.contains("GetPasswordRSAPublicKey") {
+                    Ok(self.rsa_resp.clone())
+                } else if m.contains("BeginAuthSessionViaCredentials") {
+                    Ok(self.begin_resp.clone())
+                } else if m.contains("PollAuthSessionStatus") {
+                    Ok(self.poll_resp.clone())
+                } else {
+                    Ok(vec![])
+                }
+            })
+        }
+    }
+
+    #[tokio::test]
+    async fn test_credentials_multi_confirmation_and_guard_data_roundtrip() {
+        let rsa_priv = rsa::RsaPrivateKey::new(&mut OsRng, 1024).unwrap();
+        let rsa_key = rsa_priv.to_public_key();
+        use rsa::traits::PublicKeyParts as _;
+        let rsa_resp = PasswordRsaPublicKey {
+            publickey_mod: hex::encode(rsa_key.n().to_bytes_be()),
+            publickey_exp: hex::encode(rsa_key.e().to_bytes_be()),
+            timestamp: 123456789,
+        }
+        .encode();
+        let begin_resp = BeginAuthViaCredentialsResponse {
+            client_id: 987654321,
+            request_id: vec![1, 2, 3, 4],
+            interval: 2.5,
+            allowed_confirmations: vec![
+                super::super::proto::AllowedConfirmation {
+                    confirmation_type: 4,
+                    associated_message: String::new(),
+                },
+                super::super::proto::AllowedConfirmation {
+                    confirmation_type: 3,
+                    associated_message: String::new(),
+                },
+                super::super::proto::AllowedConfirmation {
+                    confirmation_type: 2,
+                    associated_message: "example.com".to_string(),
+                },
+            ],
+            steamid: 76561198000000001,
+        }
+        .encode();
+        let poll_resp = PollAuthStatusResponse {
+            new_client_id: 0,
+            new_challenge_url: String::new(),
+            refresh_token: String::new(),
+            access_token: String::new(),
+            had_remote_interaction: false,
+            account_name: String::new(),
+            new_guard_data: "GD_PREV_TOKEN".to_string(),
+        }
+        .encode();
+        let mock = MockCredTransport {
+            calls: Mutex::new(vec![]),
+            rsa_resp,
+            begin_resp,
+            poll_resp,
+        };
+        let req = CredentialsLoginRequest {
+            account_name: "alice".to_string(),
+            password: "secret-password".to_string(),
+            guard_data: Some("GD_SAVED_TOKEN".to_string()),
+            ..Default::default()
+        };
+        let res = login_with_credentials(&mock, &req).await.unwrap();
+        assert_eq!(res.status, "guard_required");
+        assert!(res.can_code_device);
+        assert!(res.can_code_email);
+        assert!(res.can_approve_device);
+        assert_eq!(res.email_hint.as_deref(), Some("example.com"));
+        assert!((res.poll_interval_sec - 2.5).abs() < 0.01);
+        assert_eq!(res.guard_data.as_deref(), Some("GD_PREV_TOKEN"));
+
+        // Verify field 10 (guard_data) was sent on BeginAuthSessionViaCredentials via POST.
+        let calls = mock.calls.lock().unwrap();
+        assert_eq!(calls[0].1, false); // GET for GetPasswordRSAPublicKey
+        assert_eq!(calls[1].1, true); // POST for BeginAuthSessionViaCredentials
+        assert_eq!(calls[2].1, true); // POST for PollAuthSessionStatus
+        let mut r = super::super::proto::ProtoReader::new(&calls[1].2);
+        let mut found_guard = None;
+        while let Some((num, val)) = r.next_field().unwrap() {
+            if num == 10 {
+                found_guard = val.as_str();
+            }
+        }
+        assert_eq!(found_guard.as_deref(), Some("GD_SAVED_TOKEN"));
+    }
 }
 
 /// Restores a session from a persisted `refresh_token` by validating JWT expiry and minting a fresh `access_token`.

@@ -291,3 +291,178 @@ fn effective_union_adds_new_license_app_and_filters_metadata() {
     assert!(!ids.contains(&3000004));
     assert!(!ids.contains(&228980));
 }
+
+fn make_jwt_with_exp(steam_id: u64, exp: u64) -> String {
+    use base64::Engine as _;
+    let hdr = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .encode(br#"{"alg":"EdDSA","typ":"JWT"}"#);
+    let payload_json = format!(r#"{{"sub":"{steam_id}","exp":{exp},"aud":["web"]}}"#);
+    let pay = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(payload_json.as_bytes());
+    format!("{hdr}.{pay}.sig")
+}
+
+struct TokenSwitchMock {
+    valid_token: String,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl StoreHttpTransport for TokenSwitchMock {
+    fn get_json<'a>(
+        &'a self,
+        url: &'a str,
+    ) -> StoreBoxFuture<'a, Result<serde_json::Value, SteamError>> {
+        Box::pin(async move {
+            self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if url.contains(&format!("access_token={}", self.valid_token)) {
+                Ok(json!({
+                    "response": { "games": [
+                        { "appid": 2106840, "name": "PARANORMASIGHT" }
+                    ] }
+                }))
+            } else {
+                Err(SteamError::AuthRequired(
+                    "Steam API rejected token (HTTP 401 Unauthorized)".to_string(),
+                ))
+            }
+        })
+    }
+}
+
+struct Always401Mock;
+
+impl StoreHttpTransport for Always401Mock {
+    fn get_json<'a>(
+        &'a self,
+        _url: &'a str,
+    ) -> StoreBoxFuture<'a, Result<serde_json::Value, SteamError>> {
+        Box::pin(async move {
+            Err(SteamError::AuthRequired(
+                "Steam API rejected token (HTTP 401 Unauthorized)".to_string(),
+            ))
+        })
+    }
+}
+
+#[test]
+fn access_token_refresh_heuristic_detects_empty_same_and_expiring_jwt() {
+    let now = 1_700_000_000u64;
+    let mut s = session();
+    s.access_token = String::new();
+    assert!(machbox_core::steam::store::access_token_needs_refresh(&s, now));
+
+    s.access_token = s.refresh_token.clone();
+    assert!(machbox_core::steam::store::access_token_needs_refresh(&s, now));
+
+    s.access_token = make_jwt_with_exp(s.steam_id, now + 120);
+    assert!(machbox_core::steam::store::access_token_needs_refresh(&s, now));
+
+    s.access_token = make_jwt_with_exp(s.steam_id, now + 3600);
+    assert!(!machbox_core::steam::store::access_token_needs_refresh(&s, now));
+}
+
+#[test]
+fn owned_library_auto_refreshes_on_401_and_retries_webapi() {
+    let now = 1_700_000_000u64;
+    let fresh_tok = make_jwt_with_exp(76561198000000123, now + 7200);
+    let mock = TokenSwitchMock {
+        valid_token: fresh_tok.clone(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    };
+    let stale_session = SteamSession {
+        steam_id: 76561198000000123,
+        account_name: "player".to_string(),
+        refresh_token: make_jwt_with_exp(76561198000000123, now + 86400),
+        access_token: make_jwt_with_exp(76561198000000123, now + 3600), // not pre-expired, fails 401
+        client_id: 1,
+    };
+    let refresh_calls = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let rc = refresh_calls.clone();
+    let ft = fresh_tok.clone();
+    let lib = machbox_core::steam::shared_runtime()
+        .unwrap()
+        .block_on(machbox_core::steam::store::list_owned_steam_apps_complete_with_hooks(
+            &mock,
+            &stale_session,
+            false,
+            now,
+            move |s| {
+                rc.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                let mut u = s.clone();
+                u.access_token = ft.clone();
+                Box::pin(async move { Ok(u) })
+            },
+            |_s, _ids| {
+                Box::pin(async move {
+                    Ok(machbox_core::steam::cm::LicenseUnion {
+                        app_ids: vec![2106840],
+                        meta: HashMap::new(),
+                        updated_session: None,
+                    })
+                })
+            },
+        ))
+        .unwrap();
+    assert_eq!(refresh_calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(mock.calls.load(std::sync::atomic::Ordering::SeqCst), 2);
+    assert!(lib.license_synced);
+    assert_eq!(lib.items.len(), 1);
+    assert_eq!(lib.items[0].app_id, 2106840);
+    assert_eq!(
+        lib.updated_session.as_ref().map(|s| s.access_token.as_str()),
+        Some(fresh_tok.as_str())
+    );
+}
+
+#[test]
+fn owned_library_falls_back_to_cm_license_list_on_persistent_401() {
+    let now = 1_700_000_000u64;
+    let stale_session = session();
+    let lib = machbox_core::steam::shared_runtime()
+        .unwrap()
+        .block_on(machbox_core::steam::store::list_owned_steam_apps_complete_with_hooks(
+            &Always401Mock,
+            &stale_session,
+            false,
+            now,
+            |_s| Box::pin(async move { Err(SteamError::AuthRequired("web refresh down".to_string())) }),
+            |_s, _ids| {
+                let mut meta = HashMap::new();
+                meta.insert(
+                    2106840,
+                    parse_pics_appinfo_vdf(
+                        2106840,
+                        r#""appinfo" { "common" { "name" "PARANORMASIGHT" "type" "Game" } }"#,
+                    ),
+                );
+                Box::pin(async move {
+                    Ok(machbox_core::steam::cm::LicenseUnion {
+                        app_ids: vec![2106840],
+                        meta,
+                        updated_session: None,
+                    })
+                })
+            },
+        ))
+        .unwrap();
+    assert!(lib.license_synced);
+    assert_eq!(lib.items.len(), 1);
+    assert_eq!(lib.items[0].app_id, 2106840);
+    assert_eq!(lib.items[0].name, "PARANORMASIGHT");
+}
+
+#[test]
+fn owned_library_returns_err_only_when_both_webapi_and_cm_fail() {
+    let now = 1_700_000_000u64;
+    let stale_session = session();
+    let res = machbox_core::steam::shared_runtime()
+        .unwrap()
+        .block_on(machbox_core::steam::store::list_owned_steam_apps_complete_with_hooks(
+            &Always401Mock,
+            &stale_session,
+            false,
+            now,
+            |_s| Box::pin(async move { Err(SteamError::Network("offline".to_string())) }),
+            |_s, _ids| Box::pin(async move { Err(SteamError::Network("cm offline".to_string())) }),
+        ));
+    assert!(res.is_err());
+}

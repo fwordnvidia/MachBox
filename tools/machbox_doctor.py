@@ -65,21 +65,38 @@ def check_launch_paths_and_keyboard(repo_root: str) -> List[CheckResult]:
     has_cold_x86 = "gBootMode == BOOT_MODE_X86" in src
     has_same_pid_arm = "- (void)launchArmInCurrentPIDForGame:" in src
     has_cold_arm = "gBootMode == BOOT_MODE_ARM" in src
+    has_same_pid_bb = "- (void)launchBBInCurrentPIDForGame:" in src
+    has_cold_bb = "gBootMode == BOOT_MODE_BB" in src
+    has_bb_early_va = "MCReserveHostEarlyBBVA(" in src and "MCReleaseHostEarlyBBVA(" in src
+    has_bb_shared_loader = "MCBBLoadEngineAndPreloadRecomp(" in src and "MCBBPopulateLaunchConfig(" in src
     hud_attach_count = src.count("attachToWindowScene:")
 
-    if has_same_pid_x86 and has_cold_x86 and has_same_pid_arm and has_cold_arm and hud_attach_count >= 2:
+    if (
+        has_same_pid_x86
+        and has_cold_x86
+        and has_same_pid_arm
+        and has_cold_arm
+        and has_same_pid_bb
+        and has_cold_bb
+        and has_bb_early_va
+        and has_bb_shared_loader
+        and hud_attach_count >= 2
+    ):
         results.append(CheckResult(
             id="launch_symmetry",
             title="Multi-launch-path symmetry (cold-boot vs same-PID)",
             status="OK",
-            detail=f"ARM/x86 cold-boot & same-PID routes present; MCUnifiedHUDController attached {hud_attach_count} times",
+            detail=(
+                f"ARM/x86/BB cold-boot & same-PID routes present with BB 6GiB early-VA guard "
+                f"and shared loader/config; MCUnifiedHUDController attached {hud_attach_count} times"
+            ),
         ))
     else:
         results.append(CheckResult(
             id="launch_symmetry",
             title="Multi-launch-path symmetry (cold-boot vs same-PID)",
             status="FAIL",
-            detail="Missing ARM or x86 launch route or HUD attachment in container/main.m",
+            detail="Missing ARM/x86/BB launch route, BB early-VA guard, shared loader, or HUD attachment in container/main.m",
         ))
 
     kf_bad = re.search(r"kf\.userInteractionEnabled\s*=\s*NO\b", src) is not None
@@ -668,7 +685,7 @@ def check_desktop_ipc_and_isolation(repo_root: str) -> List[CheckResult]:
                 continue
             fpath = os.path.join(root, fn)
             txt = read_text(fpath)
-            if re.search(r"upstream/madeira|libMadeiraEngine", txt):
+            if re.search(r"upstream/madeira|libMadeiraEngine|steam_bridge|madeira-dock", txt):
                 desktop_leaks.append(os.path.relpath(fpath, repo_root))
 
     if not desktop_leaks:
@@ -676,7 +693,7 @@ def check_desktop_ipc_and_isolation(repo_root: str) -> List[CheckResult]:
             id="desktop_mit_isolation",
             title="Desktop MIT license isolation from Madeira GPL runtime",
             status="OK",
-            detail="0 references to upstream/madeira or libMadeiraEngine in desktop/",
+            detail="0 references to upstream/madeira, libMadeiraEngine, steam_bridge, or madeira-dock in desktop/",
         ))
     else:
         results.append(CheckResult(
@@ -789,12 +806,270 @@ def check_container_source_wiring(repo_root: str) -> CheckResult:
     )
 
 
+def check_v070_arch_invariants(repo_root: str) -> List[CheckResult]:
+    results: List[CheckResult] = []
+    main_src = read_text(os.path.join(repo_root, "container", "main.m"))
+    utun_src = read_text(os.path.join(repo_root, "container", "builtin_jit_utun.h"))
+    hud_src = read_text(os.path.join(repo_root, "container", "unified_hud.m"))
+    bb_hud_src = read_text(os.path.join(repo_root, "container", "bb_hud_overlay.m"))
+
+    missing_host: List[str] = []
+    if "MCReserveHostEarlyBBVA(" not in main_src or "MCReleaseHostEarlyBBVA(" not in main_src:
+        missing_host.append("6GiB early-VA guard")
+    if "mc_utun_is_proxy_fakeip_v4" not in utun_src or "mc_utun_is_cgnat_v4" not in utun_src:
+        missing_host.append("Shadowrocket/CGNAT fake-loopback filter")
+    if '"pure_static"' not in bb_hud_src and '@"pure_static"' not in bb_hud_src:
+        missing_host.append("pure_static AOT default profile")
+    if "selftestSuppressProfileDiskWrite" not in hud_src or "auto_hide_vpad" not in bb_hud_src:
+        missing_host.append("non-destructive vpad autohide state machine")
+    if "capBlur.hidden = YES;" not in hud_src or "colorWithRed:0.06 green:0.07 blue:0.10 alpha:0.82" not in hud_src:
+        missing_host.append("solid dark collapsed capsule (no live blur)")
+
+    if not missing_host:
+        results.append(CheckResult(
+            id="v070_host_invariants",
+            title="v0.7.0 host container architecture invariants",
+            status="OK",
+            detail="Early 6GiB VA, proxy/CGNAT UTUN filter, pure_static default, non-destructive vpad selftest, and solid collapsed capsule verified",
+        ))
+    else:
+        results.append(CheckResult(
+            id="v070_host_invariants",
+            title="v0.7.0 host container architecture invariants",
+            status="FAIL",
+            detail="Missing host invariants: " + ", ".join(missing_host),
+        ))
+
+    rt_root = "/Volumes/2tb（游戏）/kurosaki/Developer/_research/bloodborne-native/bloodborne-runtime"
+    if os.path.isdir(rt_root):
+        missing_rt: List[str] = []
+        bc_src = read_text(os.path.join(rt_root, "gpu", "shadps4", "video_core", "buffer_cache", "buffer_cache.cpp"))
+        present_src = read_text(os.path.join(rt_root, "gpu", "shadps4", "video_core", "renderer_metal", "mtl_present.mm"))
+        driver_src = read_text(os.path.join(rt_root, "gpu", "shadps4", "core", "libraries", "videoout", "driver.cpp"))
+        bridge_src = read_text(os.path.join(rt_root, "ios", "machbox_bridge", "bb_machbox_bridge.m"))
+        arch_hdr = os.path.join(rt_root, "gpu", "shadps4", "video_core", "renderer_metal", "mtl_archive_policy.h")
+        pool_hdr = os.path.join(rt_root, "gpu", "shadps4", "video_core", "renderer_vulkan", "vk_staging_pool_policy.h")
+
+        if "RecordOrderedSnapshotCopyBatchEntry" not in bc_src:
+            missing_rt.append("SnapshotCopyBatcher")
+        if "UpdateTargetFrameRate" not in present_src or "24.0f" not in present_src:
+            missing_rt.append("ProMotion 24Hz UpdateTargetFrameRate")
+        if "hooks_unlocked" not in driver_src:
+            missing_rt.append("driver immediate_flips under hooks_unlocked")
+        if "BB_METAL_ARCHIVE" not in bridge_src or not os.path.isfile(arch_hdr):
+            missing_rt.append("MTLBinaryArchive hardening")
+        if "BB_FREE_SPIRV_AFTER_PSO" not in bridge_src:
+            missing_rt.append("BB_FREE_SPIRV_AFTER_PSO default")
+        if not os.path.isfile(pool_hdr):
+            missing_rt.append("BB_WC_POOL_LAZY policy header")
+
+        if not missing_rt:
+            results.append(CheckResult(
+                id="v070_engine_invariants",
+                title="v0.7.0 engine runtime invariants (cross-repo)",
+                status="OK",
+                detail="SnapshotCopyBatcher, ProMotion 24Hz pacing, MTLBinaryArchive, SPIR-V release, and lazy WC staging pool verified",
+            ))
+        else:
+            results.append(CheckResult(
+                id="v070_engine_invariants",
+                title="v0.7.0 engine runtime invariants (cross-repo)",
+                status="FAIL",
+                detail="Missing engine invariants: " + ", ".join(missing_rt),
+            ))
+
+    return results
+
+
+def check_20261224_regression_gates(repo_root: str) -> List[CheckResult]:
+    results: List[CheckResult] = []
+    # Gate 1: 0 external Steam jump-login buttons/schemes under container/
+    jump_tokens = ("跳转登录", "跳转本机 Steam", "steammobile://")
+    jump_hits: List[str] = []
+    container_dir = os.path.join(repo_root, "container")
+    for fname in sorted(os.listdir(container_dir)):
+        if not (fname.endswith(".m") or fname.endswith(".mm")):
+            continue
+        if fname == "usermode_auditor.m":
+            continue
+        txt = read_text(os.path.join(container_dir, fname))
+        for tok in jump_tokens:
+            if tok in txt:
+                jump_hits.append(f"{fname}:{tok}")
+    if not jump_hits:
+        results.append(CheckResult(
+            id="no_external_steam_jump",
+            title="Zero external Steam jump-login buttons/schemes in container/",
+            status="OK",
+            detail="0 occurrences of 跳转登录 / 跳转本机 Steam / steammobile:// in container/*.{m,mm}",
+        ))
+    else:
+        results.append(CheckResult(
+            id="no_external_steam_jump",
+            title="Zero external Steam jump-login buttons/schemes in container/",
+            status="FAIL",
+            detail="Forbidden external Steam jump tokens found: " + ", ".join(jump_hits),
+        ))
+
+    # Gate 2: Real call sites + machbox_free_string pairing for Denuvo/Steam FFI bridges
+    madeira_mm = read_text(os.path.join(container_dir, "madeira_full_plugin.mm"))
+    hud_m = read_text(os.path.join(container_dir, "unified_hud.m"))
+    cloud_m = read_text(os.path.join(container_dir, "cloud_saves.m"))
+    ffi_issues: List[str] = []
+    if "machbox_steam_request_encrypted_app_ticket_json" not in madeira_mm or "mbFree(" not in madeira_mm:
+        ffi_issues.append("madeira_full_plugin.mm missing EncryptedAppTicket call or mbFree pairing")
+    if "machbox_denuvo_vault_backup_json" not in madeira_mm or "mbFree(" not in madeira_mm:
+        ffi_issues.append("madeira_full_plugin.mm missing DenuvoTokenVault backup call or mbFree pairing")
+    if "machbox_denuvo_vault_backup_json" not in hud_m or "machbox_free_string(" not in hud_m:
+        ffi_issues.append("unified_hud.m missing DenuvoTokenVault backup call or machbox_free_string pairing")
+    if "machbox_denuvo_vault_backup_json" not in cloud_m or "machbox_free_string(" not in cloud_m:
+        ffi_issues.append("cloud_saves.m missing DenuvoTokenVault backup call or machbox_free_string pairing")
+    if not ffi_issues:
+        results.append(CheckResult(
+            id="denuvo_ffi_wired_and_freed",
+            title="EncryptedAppTicket & DenuvoTokenVault FFIs wired with free pairing",
+            status="OK",
+            detail="Real call sites + machbox_free_string/mbFree pairing verified in madeira_full_plugin.mm, unified_hud.m, cloud_saves.m",
+        ))
+    else:
+        results.append(CheckResult(
+            id="denuvo_ffi_wired_and_freed",
+            title="EncryptedAppTicket & DenuvoTokenVault FFIs wired with free pairing",
+            status="FAIL",
+            detail="; ".join(ffi_issues),
+        ))
+
+    # Gate 3: Real unified diff patch + auto-apply hook in build_madeira_prebuilt.py
+    patch_path = os.path.join(repo_root, "patches", "madeira_denuvo_ntdll_antidebug.patch")
+    build_py = read_text(os.path.join(repo_root, "tools", "build_madeira_prebuilt.py"))
+    patch_txt = read_text(patch_path) if os.path.isfile(patch_path) else ""
+    hunk_count = sum(1 for ln in patch_txt.splitlines() if ln.startswith("@@"))
+    has_headers = ("--- a/" in patch_txt and "+++ b/" in patch_txt)
+    if hunk_count > 0 and has_headers and "ensure_denuvo_antidebug_patch(" in build_py:
+        results.append(CheckResult(
+            id="madeira_denuvo_patch_real",
+            title="Madeira Denuvo ntdll anti-debug patch is real unified diff + auto-applied",
+            status="OK",
+            detail=f"patches/madeira_denuvo_ntdll_antidebug.patch has {hunk_count} real @@ hunks and auto-applies in build_madeira_prebuilt.py",
+        ))
+    else:
+        results.append(CheckResult(
+            id="madeira_denuvo_patch_real",
+            title="Madeira Denuvo ntdll anti-debug patch is real unified diff + auto-applied",
+            status="FAIL",
+            detail=f"patch_exists={os.path.isfile(patch_path)} headers={has_headers} hunks={hunk_count} auto_apply={'ensure_denuvo_antidebug_patch(' in build_py}",
+        ))
+
+    # Gate 4 (Check 18): Force-exported Rust FFI anchor + -Wl,-u + nm -gU + CoreText/minScale auditor check
+    anchor_path = os.path.join(container_dir, "ffi_plugin_exports.m")
+    anchor_txt = read_text(anchor_path) if os.path.isfile(anchor_path) else ""
+    build_container_txt = read_text(os.path.join(repo_root, "tools", "build_container.py"))
+    auditor_txt = read_text(os.path.join(container_dir, "usermode_auditor.m"))
+    req_ffi_syms = (
+        "machbox_steam_request_encrypted_app_ticket_json",
+        "machbox_denuvo_vault_backup_json",
+        "machbox_denuvo_vault_restore_json",
+        "machbox_denuvo_derive_hwfp_json",
+        "machbox_steam_cloud_sync_execute_json",
+        "machbox_steam_friends_list_json",
+        "machbox_x86_resolve_compat_profile_json",
+        "machbox_free_string",
+    )
+    g18_issues: List[str] = []
+    if "kMachBoxExportedRustFFISymbols" not in anchor_txt:
+        g18_issues.append("container/ffi_plugin_exports.m missing kMachBoxExportedRustFFISymbols")
+    for sym in req_ffi_syms:
+        if f"&{sym}" not in anchor_txt:
+            g18_issues.append(f"ffi_plugin_exports.m missing &{sym}")
+        if f"-Wl,-u,_{sym}" not in build_container_txt:
+            g18_issues.append(f"build_container.py missing -Wl,-u,_{sym}")
+    if "CTFramesetterCreateWithAttributedString" not in auditor_txt or "minimumScaleFactor" not in auditor_txt:
+        g18_issues.append("usermode_auditor.m missing CoreText/minimumScaleFactor truncation check")
+    hkb_bin = os.path.join(repo_root, "build", "ios_iphone_hkb", "MacContainer.app", "MacContainer")
+    if os.path.isfile(hkb_bin):
+        nm_proc = subprocess.run(["nm", "-gU", hkb_bin], capture_output=True, text=True, timeout=15)
+        nm_out = nm_proc.stdout if nm_proc.returncode == 0 else ""
+        for sym in req_ffi_syms:
+            if f"_{sym}" not in nm_out:
+                g18_issues.append(f"nm -gU missing _{sym} in {os.path.relpath(hkb_bin, repo_root)}")
+    if not g18_issues:
+        results.append(CheckResult(
+            id="ffi_export_anchor_and_auditor_floor",
+            title="Rust FFI force-export anchor, -Wl,-u flags & CoreText clipping auditor",
+            status="OK",
+            detail=f"{len(req_ffi_syms)} Rust FFI symbols anchored + -Wl,-u retained (+ nm -gU verified); usermode_auditor enforces minimumScaleFactor/CoreText clipping",
+        ))
+    else:
+        results.append(CheckResult(
+            id="ffi_export_anchor_and_auditor_floor",
+            title="Rust FFI force-export anchor, -Wl,-u flags & CoreText clipping auditor",
+            status="FAIL",
+            detail="; ".join(g18_issues),
+        ))
+
+    # Gate 5 (Check 19): v0.7.0 release version parity + x86 2x FG default OFF + release artifacts
+    g19_issues: List[str] = []
+    ver_val = read_text(os.path.join(repo_root, "VERSION")).strip()
+    if ver_val != "0.7.0":
+        g19_issues.append(f"VERSION={ver_val!r} (expected '0.7.0')")
+    for rel_json in ("desktop/package.json", "desktop/src-tauri/tauri.conf.json"):
+        jp = os.path.join(repo_root, rel_json)
+        if not os.path.isfile(jp):
+            g19_issues.append(f"missing {rel_json}")
+        else:
+            try:
+                jv = json.loads(read_text(jp))
+                if jv.get("version") != "0.7.0":
+                    g19_issues.append(f"{rel_json} version={jv.get('version')!r} (expected '0.7.0')")
+            except Exception as exc:
+                g19_issues.append(f"{rel_json} invalid JSON: {exc}")
+    prof_path = os.path.join(repo_root, "resources", "x86_compat_profiles.json")
+    if not os.path.isfile(prof_path):
+        g19_issues.append("missing resources/x86_compat_profiles.json")
+    else:
+        try:
+            pf = json.loads(read_text(prof_path))
+            fam_map = {f.get("id"): f for f in pf.get("family_profiles", [])}
+            for fk in ("general_x64_fast", "denuvo_d3d11_perf"):
+                fgv = (fam_map.get(fk, {}).get("env") or {}).get("MADEIRA_FRAMEGEN")
+                if fgv != "0":
+                    g19_issues.append(f"family {fk} MADEIRA_FRAMEGEN={fgv!r} (expected '0')")
+            p5r_fg = ((pf.get("app_overrides") or {}).get("1687950", {}).get("env") or {}).get("MADEIRA_FRAMEGEN")
+            if p5r_fg != "0":
+                g19_issues.append(f"app 1687950 MADEIRA_FRAMEGEN={p5r_fg!r} (expected '0')")
+        except Exception as exc:
+            g19_issues.append(f"x86_compat_profiles.json invalid JSON: {exc}")
+    rn_path = os.path.join(repo_root, "docs", "RELEASE_NOTES_v0.7.0.md")
+    pub_path = os.path.join(repo_root, "tools", "release_v070_publish.sh")
+    if not os.path.isfile(rn_path):
+        g19_issues.append("missing docs/RELEASE_NOTES_v0.7.0.md")
+    if not (os.path.isfile(pub_path) and os.access(pub_path, os.X_OK)):
+        g19_issues.append("missing or non-executable tools/release_v070_publish.sh")
+    if not g19_issues:
+        results.append(CheckResult(
+            id="v070_release_version_and_x86_fg_default",
+            title="v0.7.0 version parity, x86 2x FG default OFF & release artifacts",
+            status="OK",
+            detail="VERSION/package.json/tauri.conf.json=0.7.0; MADEIRA_FRAMEGEN=0 default; RELEASE_NOTES_v0.7.0.md & release_v070_publish.sh ready",
+        ))
+    else:
+        results.append(CheckResult(
+            id="v070_release_version_and_x86_fg_default",
+            title="v0.7.0 version parity, x86 2x FG default OFF & release artifacts",
+            status="FAIL",
+            detail="; ".join(g19_issues),
+        ))
+    return results
+
+
 def run_offline_audit(repo_root: str, app_path: Optional[str]) -> Dict[str, object]:
     checks: List[CheckResult] = []
     checks.extend(check_launch_paths_and_keyboard(repo_root))
     checks.append(check_hud_passthrough_and_gestures(repo_root))
     checks.extend(check_ffi_memory_and_threads(repo_root))
     checks.append(check_container_source_wiring(repo_root))
+    checks.extend(check_v070_arch_invariants(repo_root))
+    checks.extend(check_20261224_regression_gates(repo_root))
     checks.extend(check_app_bundle_hygiene(repo_root, app_path))
     checks.extend(check_desktop_ipc_and_isolation(repo_root))
 

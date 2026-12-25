@@ -239,14 +239,17 @@ class TestBBStage2CMergeGuards(unittest.TestCase):
         calls = [m.start() for m in re.finditer(r"bb_bridge_apply_working_set_policy\(\)", main_txt)]
         self.assertEqual(len(calls), 2, f"Expected exactly 2 policy callsites, got {len(calls)}")
 
-        # First callsite must be inside #if TARGET_OS_SIMULATOR BB_SIM_STAGE2C_DIAG
-        ctx0 = main_txt[max(0, calls[0] - 250):calls[0]]
-        self.assertIn("#if TARGET_OS_SIMULATOR", ctx0)
-        self.assertIn("BB_SIM_STAGE2C_DIAG", ctx0)
-
-        # Second callsite must be inside if (gBootMode == BOOT_MODE_BB) before dlopen
-        ctx1 = main_txt[max(0, calls[1] - 350):calls[1]]
-        self.assertIn("if (gBootMode == BOOT_MODE_BB)", ctx1)
+        # One callsite must be inside #if TARGET_OS_SIMULATOR BB_SIM_STAGE2C_DIAG,
+        # and the other inside MCMainLoadAndStartBloodborne (or if (gBootMode == BOOT_MODE_BB)) before dlopen.
+        ctxs = [main_txt[max(0, pos - 800):pos] for pos in calls]
+        sim_ctxs = [c for c in ctxs if "#if TARGET_OS_SIMULATOR" in c and "BB_SIM_STAGE2C_DIAG" in c]
+        bb_ctxs = [
+            c for c in ctxs
+            if ("MCBBLoadEngineAndPreloadRecomp" in c or "if (gBootMode == BOOT_MODE_BB)" in c)
+            and "dlopen" in c
+        ]
+        self.assertEqual(len(sim_ctxs), 1, f"Expected 1 simulator diag callsite, got {len(sim_ctxs)}")
+        self.assertEqual(len(bb_ctxs), 1, f"Expected 1 BB launch helper callsite, got {len(bb_ctxs)}")
 
         # Verify resignGame: refuses bb_native to avoid 294 MB librecomp OOM
         resign_m = re.search(r"- \(void\)resignGame:[\s\S]{0,600}", main_txt)

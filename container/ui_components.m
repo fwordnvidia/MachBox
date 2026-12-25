@@ -608,19 +608,20 @@ void MCAttachKeyboardDismissAccessory(UITextField *textField) {
         lbl.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
         lbl.textColor = [UIColor colorWithWhite:0.93 alpha:1.0];
         lbl.lineBreakMode = NSLineBreakByTruncatingMiddle;
+        [lbl setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
         _label = lbl;
 
         UIStackView *st = [[UIStackView alloc] initWithArrangedSubviews:@[dot, iv, lbl]];
         st.axis = UILayoutConstraintAxisHorizontal;
         st.alignment = UIStackViewAlignmentCenter;
-        st.spacing = 6;
+        st.spacing = 5;
         st.translatesAutoresizingMaskIntoConstraints = NO;
         [self addSubview:st];
         [NSLayoutConstraint activateConstraints:@[
             [st.topAnchor constraintEqualToAnchor:self.topAnchor constant:5.0],
             [self.bottomAnchor constraintEqualToAnchor:st.bottomAnchor constant:5.0],
-            [st.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:11],
-            [self.trailingAnchor constraintEqualToAnchor:st.trailingAnchor constant:11],
+            [st.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:9],
+            [self.trailingAnchor constraintEqualToAnchor:st.trailingAnchor constant:9],
         ]];
         [self updateWithDotColor:dotColor symbolName:symbol text:text textColor:nil];
     }
@@ -786,9 +787,11 @@ void MCAttachKeyboardDismissAccessory(UITextField *textField) {
 
         UILabel *titleLbl = [UILabel new];
         titleLbl.translatesAutoresizingMaskIntoConstraints = NO;
-        titleLbl.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightBold];
+        titleLbl.font = [UIFont systemFontOfSize:10.5 weight:UIFontWeightBold];
         titleLbl.textColor = UIColor.whiteColor;
-        titleLbl.numberOfLines = 1;
+        titleLbl.numberOfLines = 3;
+        titleLbl.adjustsFontSizeToFitWidth = YES;
+        titleLbl.minimumScaleFactor = 0.68;
         titleLbl.lineBreakMode = NSLineBreakByTruncatingTail;
         titleLbl.layer.shadowColor = UIColor.blackColor.CGColor;
         titleLbl.layer.shadowOpacity = 0.85;
@@ -858,8 +861,8 @@ void MCAttachKeyboardDismissAccessory(UITextField *textField) {
             [pill.bottomAnchor constraintEqualToAnchor:box.bottomAnchor constant:-7],
             [pill.trailingAnchor constraintLessThanOrEqualToAnchor:box.trailingAnchor constant:-7],
 
-            [titleLbl.leadingAnchor constraintEqualToAnchor:box.leadingAnchor constant:8],
-            [titleLbl.trailingAnchor constraintEqualToAnchor:box.trailingAnchor constant:-8],
+            [titleLbl.leadingAnchor constraintEqualToAnchor:box.leadingAnchor constant:6],
+            [titleLbl.trailingAnchor constraintEqualToAnchor:box.trailingAnchor constant:-6],
             [titleLbl.bottomAnchor constraintEqualToAnchor:pill.topAnchor constant:-4],
 
             [impSt.centerXAnchor constraintEqualToAnchor:box.centerXAnchor],
@@ -934,7 +937,7 @@ void MCAttachKeyboardDismissAccessory(UITextField *textField) {
     }
 
     self.titleLabel.text = title ?: @"Untitled";
-    self.titleLabel.font = [UIFont systemFontOfSize:(self.compactGridMode ? 12.5 : 11.0) weight:UIFontWeightBold];
+    self.titleLabel.font = [UIFont systemFontOfSize:(self.compactGridMode ? 11.5 : 10.5) weight:UIFontWeightBold];
     self.titleLabel.hidden = fullBleed && !self.compactGridMode;
 
     NSString *tag = badgeText.length ? badgeText : (needsResign ? MCLoc(@"待签", @"Sign") : @"ARM64");
@@ -1565,6 +1568,7 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
 @property (nonatomic, strong) UISwitch *headTrackingSwitch;
 @property (nonatomic, strong) UILabel *headTrackingDescLabel;
 @property (nonatomic, strong) UISwitch *gamepadControlSwitch;
+@property (nonatomic, strong) UISwitch *autoHideVPadSwitch;
 @property (nonatomic, strong) UISegmentedControl *gamepadWorkModeSeg;
 @property (nonatomic, strong) UISwitch *ns2BleSwitch;
 @property (nonatomic, strong) UILabel *ns2StatusLabel;
@@ -1608,6 +1612,7 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
 @property (nonatomic, strong) UISegmentedControl *bbLodSeg;
 @property (nonatomic, strong) UISwitch *bbFiSwitch;
 @property (nonatomic, strong) UISwitch *bbTouchSwitch;
+@property (nonatomic, strong) UISwitch *bbAutoHideVPadSwitch;
 @property (nonatomic, strong) UISwitch *bbSwapOxSwitch;
 @property (nonatomic, strong) NSMutableArray<UISwitch *> *bbFxSwitches;
 @property (nonatomic, strong) NSArray<UIView *> *tabPages;
@@ -1745,7 +1750,7 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
         MCLoc(@"画质帧率", @"Graphics"),
         MCLoc(@"显示音频", @"Display"),
         MCLoc(@"震动系统", @"System"),
-        MCLoc(@"🩸 血源引擎与补丁", @"🩸 Bloodborne"),
+        MCLoc(@"🩸 血源与补丁", @"🩸 Bloodborne"),
     ]];
     tSeg.translatesAutoresizingMaskIntoConstraints = NO;
     tSeg.selectedSegmentTintColor = [self effectiveAccent];
@@ -2221,6 +2226,22 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
     gpTop.alignment = UIStackViewAlignmentCenter;
     gpTop.spacing = 8;
 
+    UILabel *autoHideTitle = [UILabel new];
+    autoHideTitle.text = MCLoc(@"连上手柄自动隐藏虚拟按键", @"Auto-Hide Virtual Pad With Controller");
+    autoHideTitle.font = [UIFont systemFontOfSize:13.5 weight:UIFontWeightMedium];
+    autoHideTitle.textColor = [UIColor colorWithWhite:0.92 alpha:1.0];
+    autoHideTitle.numberOfLines = 0;
+    UISwitch *autoHideSw = [UISwitch new];
+    autoHideSw.on = MCAutoHideVirtualPadEnabled();
+    autoHideSw.onTintColor = [self effectiveAccent];
+    autoHideSw.accessibilityIdentifier = @"settings_auto_hide_vpad";
+    [autoHideSw addTarget:self action:@selector(settingsChanged) forControlEvents:UIControlEventValueChanged];
+    self.autoHideVPadSwitch = autoHideSw;
+    UIStackView *autoHideRow = [[UIStackView alloc] initWithArrangedSubviews:@[autoHideTitle, autoHideSw]];
+    autoHideRow.axis = UILayoutConstraintAxisHorizontal;
+    autoHideRow.alignment = UIStackViewAlignmentCenter;
+    autoHideRow.spacing = 8;
+
     UISegmentedControl *gpModeSeg = [[UISegmentedControl alloc] initWithItems:@[
         MCLoc(@"原生手柄 (XInput+DInput)", @"Native (XInput+DInput)"),
         MCLoc(@"手柄映射键鼠", @"Map to KBM"),
@@ -2238,7 +2259,7 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
     gpDesc.font = [UIFont systemFontOfSize:11.5];
     gpDesc.textColor = [UIColor colorWithWhite:0.70 alpha:1.0];
     gpDesc.numberOfLines = 0;
-    UIStackView *gpStack = [[UIStackView alloc] initWithArrangedSubviews:@[gpTop, gpModeSeg, gpDesc]];
+    UIStackView *gpStack = [[UIStackView alloc] initWithArrangedSubviews:@[gpTop, autoHideRow, gpModeSeg, gpDesc]];
     gpStack.axis = UILayoutConstraintAxisVertical;
     gpStack.spacing = 7;
     UIView *gpRow = [self wrapGlassRow:gpStack];
@@ -3682,6 +3703,10 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
     [self.bbTouchSwitch addTarget:self action:@selector(bbControlChanged:) forControlEvents:UIControlEventValueChanged];
     self.bbTouchSwitch.accessibilityIdentifier = @"bb_settings_touch_controls";
     [g3 addArrangedSubview:[self bbSwitchRow:MCLoc(@"屏幕虚拟触控手柄默认显示", @"Show On-Screen Virtual Gamepad") toggle:self.bbTouchSwitch]];
+    self.bbAutoHideVPadSwitch = [UISwitch new];
+    [self.bbAutoHideVPadSwitch addTarget:self action:@selector(bbControlChanged:) forControlEvents:UIControlEventValueChanged];
+    self.bbAutoHideVPadSwitch.accessibilityIdentifier = @"bb_settings_auto_hide_vpad";
+    [g3 addArrangedSubview:[self bbSwitchRow:MCLoc(@"连上手柄自动隐藏虚拟手柄", @"Auto-Hide When Controller Connected") toggle:self.bbAutoHideVPadSwitch]];
 
     UILabel *padLbl = [UILabel new];
     padLbl.font = [UIFont systemFontOfSize:12.5];
@@ -3806,6 +3831,8 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
     }
     self.bbLodSeg.selectedSegmentIndex = lodIdx;
     self.bbTouchSwitch.on = (p.touch_controls != 0);
+    if (self.bbAutoHideVPadSwitch) self.bbAutoHideVPadSwitch.on = (p.auto_hide_vpad != 0);
+    if (self.autoHideVPadSwitch) self.autoHideVPadSwitch.on = MCAutoHideVirtualPadEnabled();
     self.bbHapSeg.selectedSegmentIndex = (p.haptics_mode <= BBHapticsModeOff) ? (NSInteger)p.haptics_mode : 0;
     NSString *sRaw = ([NSUserDefaults.standardUserDefaults stringForKey:@"MCHapticsStrength"] ?: @"medium").lowercaseString;
     self.bbHapStrengthSeg.selectedSegmentIndex =
@@ -3841,6 +3868,8 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
     static const int kLodVals[] = {-2, 0, 1, 2};
     p.model_lod = kLodVals[MAX(0, MIN(3, self.bbLodSeg.selectedSegmentIndex))];
     p.touch_controls = self.bbTouchSwitch.isOn ? 1 : 0;
+    if (self.bbAutoHideVPadSwitch) p.auto_hide_vpad = self.bbAutoHideVPadSwitch.isOn ? 1 : 0;
+    if (self.autoHideVPadSwitch) self.autoHideVPadSwitch.on = (p.auto_hide_vpad != 0);
     p.haptics_mode = (uint32_t)MAX(0, MIN(3, self.bbHapSeg.selectedSegmentIndex));
     p.haptics_enabled = (p.haptics_mode != BBHapticsModeOff) ? 1 : 0;
     BBMachBoxComputeDimensions(p.preset, p.aspect_mode, &p.render_width, &p.render_height, &p.output_width, &p.output_height);
@@ -3944,6 +3973,10 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
     [ud setObject:hkKeys[(NSUInteger)hki] forKey:@"MCHudGamepadHotkey"];
     [ud synchronize];
     [MCGamepadBus shared].controlEnabled = self.gamepadControlSwitch.isOn;
+    if (self.autoHideVPadSwitch) {
+        MCSetAutoHideVirtualPadEnabled(self.autoHideVPadSwitch.isOn);
+        if (self.bbAutoHideVPadSwitch) self.bbAutoHideVPadSwitch.on = self.autoHideVPadSwitch.isOn;
+    }
     [MCGamepadBus shared].workMode = (self.gamepadWorkModeSeg.selectedSegmentIndex == 1)
         ? MCGamepadWorkModeKBM
         : MCGamepadWorkModeNative;
@@ -4362,6 +4395,7 @@ static NSString *MCSaveFormatByteCount(unsigned long long bytes) {
     hdrTitle.textColor = UIColor.whiteColor;
     hdrTitle.adjustsFontSizeToFitWidth = YES;
     hdrTitle.minimumScaleFactor = 0.78;
+    [hdrTitle setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     [sc addSubview:hdrTitle];
 
     NSString *gDisplay = self.gameName.length ? self.gameName : (self.gameId.length ? self.gameId : @"MachBox");
@@ -4403,13 +4437,15 @@ static NSString *MCSaveFormatByteCount(unsigned long long bytes) {
 
         [hdrTitle.topAnchor constraintEqualToAnchor:sc.topAnchor constant:14],
         [hdrTitle.leadingAnchor constraintEqualToAnchor:sc.leadingAnchor constant:16],
-        [gChip.centerYAnchor constraintEqualToAnchor:hdrTitle.centerYAnchor],
-        [gChip.leadingAnchor constraintEqualToAnchor:hdrTitle.trailingAnchor constant:8],
-        [gChip.trailingAnchor constraintLessThanOrEqualToAnchor:doneBtn.leadingAnchor constant:-8],
+        [hdrTitle.trailingAnchor constraintLessThanOrEqualToAnchor:doneBtn.leadingAnchor constant:-10],
         [doneBtn.centerYAnchor constraintEqualToAnchor:hdrTitle.centerYAnchor],
         [doneBtn.trailingAnchor constraintEqualToAnchor:sc.trailingAnchor constant:-16],
 
-        [scroll.topAnchor constraintEqualToAnchor:hdrTitle.bottomAnchor constant:10],
+        [gChip.topAnchor constraintEqualToAnchor:hdrTitle.bottomAnchor constant:6],
+        [gChip.leadingAnchor constraintEqualToAnchor:sc.leadingAnchor constant:16],
+        [gChip.trailingAnchor constraintLessThanOrEqualToAnchor:sc.trailingAnchor constant:-16],
+
+        [scroll.topAnchor constraintEqualToAnchor:gChip.bottomAnchor constant:8],
         [scroll.leadingAnchor constraintEqualToAnchor:sc.leadingAnchor],
         [scroll.trailingAnchor constraintEqualToAnchor:sc.trailingAnchor],
         [scroll.bottomAnchor constraintEqualToAnchor:sc.bottomAnchor constant:-6],

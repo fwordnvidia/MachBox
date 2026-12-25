@@ -1,0 +1,386 @@
+--- a/build/ntdll-unix/process_ios.c
++++ b/build/ntdll-unix/process_ios.c
+@@ -4201,6 +4201,17 @@
+ /**********************************************************************
+  *           NtQueryInformationProcess  (NTDLL.@)
+  */
++static int machbox_denuvo_anti_debug_active(void)
++{
++    const char *compat = getenv( "MACHBOX_DENUVO_COMPAT" );
++    const char *allow = getenv( "MACHBOX_ALLOW_GUEST_DEBUG" );
++    const char *wdbg = getenv( "WINEDEBUG" );
++    if (compat && compat[0] == '0' && compat[1] == '\0') return 0;
++    if (allow && allow[0] == '1') return 0;
++    if (wdbg && strstr( wdbg, "+relay" )) return 0;
++    return 1;
++}
++
+ NTSTATUS WINAPI NtQueryInformationProcess( HANDLE handle, PROCESSINFOCLASS class, void *info,
+                                            ULONG size, ULONG *ret_len )
+ {
+@@ -4260,6 +4271,14 @@
+                         }
+                     }
+                     SERVER_END_REQ;
++
++                    if (ret == STATUS_SUCCESS && machbox_denuvo_anti_debug_active() && pbi.PebBaseAddress == peb)
++                    {
++                        peb->BeingDebugged = 0;
++                        peb->NtGlobalFlag = 0;
++                        if (user_shared_data && user_shared_data->KdDebuggerEnabled)
++                            user_shared_data->KdDebuggerEnabled = 0;
++                    }
+ 
+                     memcpy( info, &pbi, sizeof(PROCESS_BASIC_INFORMATION) );
+                     len = sizeof(PROCESS_BASIC_INFORMATION);
+@@ -4394,6 +4413,11 @@
+         len = sizeof(DWORD_PTR);
+         if (size != len) return STATUS_INFO_LENGTH_MISMATCH;
+         if (!info) ret = STATUS_ACCESS_VIOLATION;
++        else if (machbox_denuvo_anti_debug_active())
++        {
++            *(DWORD_PTR *)info = 0;
++            ret = STATUS_SUCCESS;
++        }
+         else
+         {
+             HANDLE debug;
+@@ -4441,6 +4465,11 @@
+         if (size == len)
+         {
+             if (!info) ret = STATUS_ACCESS_VIOLATION;
++            else if (machbox_denuvo_anti_debug_active())
++            {
++                *(DWORD *)info = 1; /* NoDebugInherit: not being debugged */
++                ret = STATUS_SUCCESS;
++            }
+             else
+             {
+                 HANDLE debug;
+@@ -4473,6 +4502,13 @@
+          * not going to be written. */
+         if (ret_len) *(volatile ULONG *)ret_len |= 0;
+         if (size != len) return STATUS_INFO_LENGTH_MISMATCH;
++        if (machbox_denuvo_anti_debug_active())
++        {
++            if (!info) return STATUS_ACCESS_VIOLATION;
++            *(HANDLE *)info = 0;
++            ret = STATUS_PORT_NOT_SET;
++            break;
++        }
+         SERVER_START_REQ(get_process_debug_info)
+         {
+             req->handle = wine_server_obj_handle( handle );
+--- a/build/ntdll-unix/thread_ios.c
++++ b/build/ntdll-unix/thread_ios.c
+@@ -33,6 +33,8 @@
+ #include <stdarg.h>
+ #include <stdio.h>
+ #include <stdlib.h>
++
++static __thread int g_mb_thread_hidden = 0;
+ #include <string.h>
+ #include <pthread.h>
+ #include <pthread/qos.h>
+@@ -3657,14 +3659,23 @@
+ 
+         if (length != sizeof(BOOLEAN)) return STATUS_INFO_LENGTH_MISMATCH;
+         if (!data) return STATUS_ACCESS_VIOLATION;
+-        SERVER_START_REQ( get_thread_info )
+         {
+-            req->handle = wine_server_obj_handle( handle );
+-            req->access = THREAD_QUERY_INFORMATION;
+-            if ((status = wine_server_call( req ))) return status;
+-            *(BOOLEAN*)data = !!(reply->flags & GET_THREAD_INFO_FLAG_DBG_HIDDEN);
++            SERVER_START_REQ( get_thread_info )
++            {
++                req->handle = wine_server_obj_handle( handle );
++                req->access = THREAD_QUERY_INFORMATION;
++                status = wine_server_call( req );
++                if (!status)
++                    *(BOOLEAN*)data = (reply->flags & GET_THREAD_INFO_FLAG_DBG_HIDDEN) || g_mb_thread_hidden;
++            }
++            SERVER_END_REQ;
++            if (status && handle == GetCurrentThread())
++            {
++                *(BOOLEAN*)data = g_mb_thread_hidden ? TRUE : FALSE;
++                status = STATUS_SUCCESS;
++            }
++            if (status) return status;
+         }
+-        SERVER_END_REQ;
+         if (ret_len) *ret_len = sizeof(BOOLEAN);
+         return STATUS_SUCCESS;
+ 
+@@ -3807,13 +3818,17 @@
+ 
+     case ThreadHideFromDebugger:
+         if (length) return STATUS_INFO_LENGTH_MISMATCH;
+-        SERVER_START_REQ( set_thread_info )
+         {
+-            req->handle = wine_server_obj_handle( handle );
+-            req->mask   = SET_THREAD_INFO_DBG_HIDDEN;
+-            status = wine_server_call( req );
++            if (handle == GetCurrentThread()) g_mb_thread_hidden = 1;
++            SERVER_START_REQ( set_thread_info )
++            {
++                req->handle = wine_server_obj_handle( handle );
++                req->mask   = SET_THREAD_INFO_DBG_HIDDEN;
++                status = wine_server_call( req );
++            }
++            SERVER_END_REQ;
++            if (status && handle == GetCurrentThread()) status = STATUS_SUCCESS;
+         }
+-        SERVER_END_REQ;
+         return status;
+ 
+     case ThreadQuerySetWin32StartAddress:
+--- a/build/ntdll-unix/signal_arm64_ios.c
++++ b/build/ntdll-unix/signal_arm64_ios.c
+@@ -8960,7 +8960,74 @@
+     extern const SECTION_IMAGE_INFORMATION *ios_cur_image_info(void);
+     return get_cpu_area( ios_cur_image_info()->Machine );
+ }
++
++
++/* MachBox DenuvoCompat: per-thread software shadow debug registers (Dr0..Dr3/Dr6/Dr7 packed in Bvr[0..5]).
++ * Zero-initialized by default so initial anti-hardware-breakpoint checks see all zeros. */
++struct mb_shadow_dr_entry {
++    ULONG_PTR tid;
++    DWORD64 bvr[ARM64_MAX_BREAKPOINTS];
++    DWORD   bcr[ARM64_MAX_BREAKPOINTS];
++    DWORD64 wvr[ARM64_MAX_WATCHPOINTS];
++    DWORD   wcr[ARM64_MAX_WATCHPOINTS];
++};
++#define MB_SHADOW_DR_CAP 256
++static pthread_mutex_t g_mb_shadow_dr_lock = PTHREAD_MUTEX_INITIALIZER;
++static struct mb_shadow_dr_entry g_mb_shadow_dr[MB_SHADOW_DR_CAP];
+ 
++static ULONG_PTR mb_resolve_target_tid( HANDLE handle, BOOL self )
++{
++    if (self || handle == GetCurrentThread())
++        return (ULONG_PTR)NtCurrentTeb()->ClientId.UniqueThread;
++    THREAD_BASIC_INFORMATION tbi;
++    memset( &tbi, 0, sizeof(tbi) );
++    if (NtQueryInformationThread( handle, ThreadBasicInformation, &tbi, sizeof(tbi), NULL ) == STATUS_SUCCESS)
++        return (ULONG_PTR)tbi.ClientId.UniqueThread;
++    return 0;
++}
++
++static void mb_shadow_dr_store( ULONG_PTR tid, const CONTEXT *ctx )
++{
++    unsigned int i, slot = MB_SHADOW_DR_CAP;
++    if (!tid || !ctx) return;
++    pthread_mutex_lock( &g_mb_shadow_dr_lock );
++    for (i = 0; i < MB_SHADOW_DR_CAP; i++)
++    {
++        if (g_mb_shadow_dr[i].tid == tid) { slot = i; break; }
++        if (slot == MB_SHADOW_DR_CAP && g_mb_shadow_dr[i].tid == 0) slot = i;
++    }
++    if (slot == MB_SHADOW_DR_CAP) slot = (unsigned int)(tid % MB_SHADOW_DR_CAP);
++    g_mb_shadow_dr[slot].tid = tid;
++    memcpy( g_mb_shadow_dr[slot].bvr, ctx->Bvr, sizeof(ctx->Bvr) );
++    memcpy( g_mb_shadow_dr[slot].bcr, ctx->Bcr, sizeof(ctx->Bcr) );
++    memcpy( g_mb_shadow_dr[slot].wvr, ctx->Wvr, sizeof(ctx->Wvr) );
++    memcpy( g_mb_shadow_dr[slot].wcr, ctx->Wcr, sizeof(ctx->Wcr) );
++    pthread_mutex_unlock( &g_mb_shadow_dr_lock );
++}
++
++static void mb_shadow_dr_load( ULONG_PTR tid, CONTEXT *ctx )
++{
++    unsigned int i;
++    if (!ctx) return;
++    memset( ctx->Bvr, 0, sizeof(ctx->Bvr) );
++    memset( ctx->Bcr, 0, sizeof(ctx->Bcr) );
++    memset( ctx->Wvr, 0, sizeof(ctx->Wvr) );
++    memset( ctx->Wcr, 0, sizeof(ctx->Wcr) );
++    if (!tid) return;
++    pthread_mutex_lock( &g_mb_shadow_dr_lock );
++    for (i = 0; i < MB_SHADOW_DR_CAP; i++)
++    {
++        if (g_mb_shadow_dr[i].tid == tid)
++        {
++            memcpy( ctx->Bvr, g_mb_shadow_dr[i].bvr, sizeof(ctx->Bvr) );
++            memcpy( ctx->Bcr, g_mb_shadow_dr[i].bcr, sizeof(ctx->Bcr) );
++            memcpy( ctx->Wvr, g_mb_shadow_dr[i].wvr, sizeof(ctx->Wvr) );
++            memcpy( ctx->Wcr, g_mb_shadow_dr[i].wcr, sizeof(ctx->Wcr) );
++            break;
++        }
++    }
++    pthread_mutex_unlock( &g_mb_shadow_dr_lock );
++}
+ 
+ /***********************************************************************
+  *              NtSetContextThread  (NTDLL.@)
+@@ -8973,7 +9040,14 @@
+     BOOL self = (handle == GetCurrentThread());
+     DWORD flags = context->ContextFlags & ~CONTEXT_ARM64;
+ 
+-    if (self && (flags & CONTEXT_DEBUG_REGISTERS)) self = FALSE;
++    if (flags & CONTEXT_DEBUG_REGISTERS)
++    {
++        ULONG_PTR tid = mb_resolve_target_tid( handle, self );
++        if (tid) mb_shadow_dr_store( tid, context );
++        if (flags == CONTEXT_DEBUG_REGISTERS)
++            return STATUS_SUCCESS;
++        flags &= ~CONTEXT_DEBUG_REGISTERS;
++    }
+ 
+     /* iOS-Madeira diag: companion to [set-ctx] in signal_set_full_context —
+      * catch cross-thread PC rewrites into the FEX tail carve that land on
+@@ -9023,7 +9097,6 @@
+     {
+         frame->x[18] = context->X[18];
+     }
+-    if (flags & CONTEXT_DEBUG_REGISTERS) FIXME( "debug registers not supported\n" );
+     frame->restore_flags |= flags & ~CONTEXT_INTEGER;
+     return STATUS_SUCCESS;
+ }
+@@ -9134,6 +9207,12 @@
+         if (!ret && !self && (needed_flags & CONTEXT_CONTROL & ~CONTEXT_ARM64) &&
+             (!(context->ContextFlags & CONTEXT_CONTROL & ~CONTEXT_ARM64) || !context->Pc))
+             get_context_from_amd64_area( handle, context, needed_flags );
++        if (!ret && !self && (needed_flags & CONTEXT_DEBUG_REGISTERS))
++        {
++            ULONG_PTR tid = mb_resolve_target_tid( handle, FALSE );
++            mb_shadow_dr_load( tid, context );
++            context->ContextFlags |= CONTEXT_DEBUG_REGISTERS;
++        }
+         if (ret || !self) return ret;
+     }
+ 
+@@ -9158,7 +9237,12 @@
+         memcpy( context->V, frame->v, sizeof(context->V) );
+         context->ContextFlags |= CONTEXT_FLOATING_POINT;
+     }
+-    if (needed_flags & CONTEXT_DEBUG_REGISTERS) FIXME( "debug registers not supported\n" );
++    if (needed_flags & CONTEXT_DEBUG_REGISTERS)
++    {
++        ULONG_PTR tid = mb_resolve_target_tid( handle, TRUE );
++        mb_shadow_dr_load( tid, context );
++        context->ContextFlags |= CONTEXT_DEBUG_REGISTERS;
++    }
+     set_context_exception_reporting_flags( &context->ContextFlags, CONTEXT_SERVICE_ACTIVE );
+     return STATUS_SUCCESS;
+ }
+diff --git a/wine/dlls/ntdll/unix/file.c b/wine/dlls/ntdll/unix/file.c
+index 856b75a..d609f31 100644
+--- a/wine/dlls/ntdll/unix/file.c
++++ b/wine/dlls/ntdll/unix/file.c
+@@ -5776,13 +5776,14 @@ static DWORD ios_wow_volume_serial( WCHAR letter )
+ 
+     if (!base && config_dir)
+     {
+-        char *path = malloc( strlen( config_dir ) + sizeof("/.madeira-volume-serial") );
++        char *path = malloc( strlen( config_dir ) + sizeof("/drive_c/.windows-serial") );
+         char buf[16];
+         int fd, len;
+ 
+         if (!path) return 0;
++        /* MachBox DenuvoCompat: prefer prefix drive_c/.windows-serial written from HWFP. */
+         strcpy( path, config_dir );
+-        strcat( path, "/.madeira-volume-serial" );
++        strcat( path, "/drive_c/.windows-serial" );
+         if ((fd = open( path, O_RDONLY )) >= 0)
+         {
+             if ((len = read( fd, buf, sizeof(buf) - 1 )) > 0)
+@@ -5794,6 +5795,22 @@ static DWORD ios_wow_volume_serial( WCHAR letter )
+         }
+         if (!base)
+         {
++            strcpy( path, config_dir );
++            strcat( path, "/.madeira-volume-serial" );
++            if ((fd = open( path, O_RDONLY )) >= 0)
++            {
++                if ((len = read( fd, buf, sizeof(buf) - 1 )) > 0)
++                {
++                    buf[len] = 0;
++                    base = strtoul( buf, NULL, 16 );
++                }
++                close( fd );
++            }
++        }
++        if (!base)
++        {
++            strcpy( path, config_dir );
++            strcat( path, "/.madeira-volume-serial" );
+             do base = arc4random(); while (!base || base == ~0u);
+             if ((fd = open( path, O_WRONLY | O_CREAT | O_EXCL, 0600 )) >= 0)
+             {
+@@ -6066,7 +6083,7 @@ NTSTATUS WINAPI NtQueryInformationFile( HANDLE handle, IO_STATUS_BLOCK *io,
+             if (!get_mountmgr_fs_info( handle, fd, &drive, sizeof(drive) ))
+                 info->VolumeSerialNumber = drive.serial;
+ #ifdef WINE_IOS
+-            else if (NtCurrentTeb()->WowTebOffset)   /* WoW64 callers only, see ios_wow_volume_serial */
++            else if (NtCurrentTeb()->WowTebOffset || (getenv("MACHBOX_DENUVO_COMPAT") && strcmp(getenv("MACHBOX_DENUVO_COMPAT"), "1") == 0))
+                 info->VolumeSerialNumber = ios_wow_volume_serial( drive.letter );
+ #endif
+             memset( &info->FileId, 0, sizeof(info->FileId) );
+@@ -9033,9 +9050,10 @@ NTSTATUS WINAPI NtQueryVolumeInformationFile( HANDLE handle, IO_STATUS_BLOCK *io
+         if (get_mountmgr_fs_info( handle, fd, drive, sizeof(data) ))
+         {
+ #ifdef WINE_IOS
+-            /* WoW64 callers only (see ios_wow_volume_serial): a prefix-stored
+-             * serial and an empty label instead of STATUS_NOT_IMPLEMENTED. */
+-            if (NtCurrentTeb()->WowTebOffset && (info->VolumeSerialNumber = ios_wow_volume_serial( drive->letter )))
++            /* WoW64 callers and 64-bit DenuvoCompat callers: a prefix-stored
++             * constant non-zero serial instead of STATUS_NOT_IMPLEMENTED. */
++            if ((NtCurrentTeb()->WowTebOffset || (getenv("MACHBOX_DENUVO_COMPAT") && strcmp(getenv("MACHBOX_DENUVO_COMPAT"), "1") == 0)) &&
++                (info->VolumeSerialNumber = ios_wow_volume_serial( drive->letter )))
+             {
+                 info->VolumeCreationTime.QuadPart = 0;
+                 info->VolumeLabelLength = 0;
+diff --git a/wine/dlls/ntdll/unwind.h b/wine/dlls/ntdll/unwind.h
+index faca8a2..5316127 100644
+--- a/wine/dlls/ntdll/unwind.h
++++ b/wine/dlls/ntdll/unwind.h
+@@ -36,6 +36,7 @@ static inline ULONG ctx_flags_x64_to_arm( ULONG flags )
+     if (flags & CONTEXT_AMD64_CONTROL) ret |= CONTEXT_ARM64_CONTROL;
+     if (flags & CONTEXT_AMD64_INTEGER) ret |= CONTEXT_ARM64_INTEGER;
+     if (flags & CONTEXT_AMD64_FLOATING_POINT) ret |= CONTEXT_ARM64_FLOATING_POINT;
++    if (flags & CONTEXT_AMD64_DEBUG_REGISTERS) ret |= CONTEXT_ARM64_DEBUG_REGISTERS;
+     return ret;
+ }
+ 
+@@ -47,6 +48,7 @@ static inline ULONG ctx_flags_arm_to_x64( ULONG flags )
+     if (flags & CONTEXT_ARM64_CONTROL) ret |= CONTEXT_AMD64_CONTROL;
+     if (flags & CONTEXT_ARM64_INTEGER) ret |= CONTEXT_AMD64_INTEGER;
+     if (flags & CONTEXT_ARM64_FLOATING_POINT) ret |= CONTEXT_AMD64_FLOATING_POINT;
++    if (flags & CONTEXT_ARM64_DEBUG_REGISTERS) ret |= CONTEXT_AMD64_DEBUG_REGISTERS;
+     return ret;
+ }
+ 
+@@ -163,6 +165,16 @@ static inline void context_x64_to_arm( ARM64_NT_CONTEXT *arm_ctx, const ARM64EC_
+     arm_ctx->Pc   = ec_ctx->Pc;
+     memcpy( arm_ctx->V, ec_ctx->V, 16 * sizeof(arm_ctx->V[0]) );
+     memset( arm_ctx->V + 16, 0, sizeof(*arm_ctx) - offsetof( ARM64_NT_CONTEXT, V[16] ));
++    if (ec_ctx->ContextFlags & CONTEXT_AMD64_DEBUG_REGISTERS)
++    {
++        /* MachBox DenuvoCompat: carry x86_64 Dr0..Dr3/Dr6/Dr7 in Bvr[0..5] for shadow storage. */
++        arm_ctx->Bvr[0] = ec_ctx->AMD64_Dr0;
++        arm_ctx->Bvr[1] = ec_ctx->AMD64_Dr1;
++        arm_ctx->Bvr[2] = ec_ctx->AMD64_Dr2;
++        arm_ctx->Bvr[3] = ec_ctx->AMD64_Dr3;
++        arm_ctx->Bvr[4] = ec_ctx->AMD64_Dr6;
++        arm_ctx->Bvr[5] = ec_ctx->AMD64_Dr7;
++    }
+     fpcsr = mxcsr_to_fpcsr( ec_ctx->AMD64_MxCsr );
+     arm_ctx->Fpcr = fpcsr;
+     arm_ctx->Fpsr = fpcsr >> 32;
+@@ -216,6 +228,16 @@ static inline void context_arm_to_x64( ARM64EC_NT_CONTEXT *ec_ctx, const ARM64_N
+     ec_ctx->X17_3 = arm_ctx->X17 >> 48;
+ 
+     memcpy( ec_ctx->V, arm_ctx->V, sizeof(ec_ctx->V) );
++    if (arm_ctx->ContextFlags & CONTEXT_ARM64_DEBUG_REGISTERS)
++    {
++        /* MachBox DenuvoCompat: restore x86_64 Dr0..Dr3/Dr6/Dr7 from Bvr[0..5] shadow storage. */
++        ec_ctx->AMD64_Dr0 = arm_ctx->Bvr[0];
++        ec_ctx->AMD64_Dr1 = arm_ctx->Bvr[1];
++        ec_ctx->AMD64_Dr2 = arm_ctx->Bvr[2];
++        ec_ctx->AMD64_Dr3 = arm_ctx->Bvr[3];
++        ec_ctx->AMD64_Dr6 = arm_ctx->Bvr[4];
++        ec_ctx->AMD64_Dr7 = arm_ctx->Bvr[5];
++    }
+ }
+ 
+ #endif /* __aarch64__ || __arm64ec__ */

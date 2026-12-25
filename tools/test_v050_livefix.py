@@ -43,12 +43,16 @@ class LiveFixTests(unittest.TestCase):
         self.assertIn("MACHBOX_CS_DEBUGGED", self.probe)
 
     def test_utun_detection_accepts_real_local_loopback_candidates(self) -> None:
-        fn = self.builtin[self.builtin.index("static BOOL mc_is_tun_like_name"):self.builtin.index("BOOL MCBuiltinJITHasActiveLoopbackUtun")]
-        for needle in ("utun", "ipsec", "ppp", "IFF_UP", "IFF_RUNNING", "IFF_POINTOPOINT",
-                       "0x0A070000u", "0xAC120000u", "0xAC100000u", "0xC0A80000u", "0xA9FE0000u"):
-            self.assertIn(needle, fn)
-        self.assertNotIn('if ((flags & (IFF_UP | IFF_RUNNING)) != (IFF_UP | IFF_RUNNING)) continue;', fn)
-        self.assertIn("exactMatch ?: subnetMatch ?: privateMatch ?: pointToPointMatch ?: runningMatch ?: upMatch", fn)
+        utun_h = (ROOT / "container" / "builtin_jit_utun.h").read_text()
+        for needle in ("utun", "ipsec", "ppp", "IFF_UP", "AF_INET",
+                       "0xC6120000u", "0x64400000u", "0x0A070000u", "0xAC120000u"):
+            self.assertIn(needle, utun_h)
+        # v0.7.0-fix4: Shadowrocket 198.18.0.0/15, Tailscale 100.64.0.0/10, and blind
+        # p2p/running/up fallbacks must NOT be picked as StikJIT loopback tunnels.
+        self.assertNotIn("pointToPointMatch", self.builtin)
+        self.assertNotIn("runningMatch", self.builtin)
+        self.assertNotIn("privateMatch", self.builtin)
+        self.assertIn("mc_utun_pick_loopback_index", self.builtin)
 
     def test_dlopen_error_redaction_and_full_raw_log(self) -> None:
         self.assertIn("static NSString *MCRedactDyldPaths(NSString *s)", self.main)

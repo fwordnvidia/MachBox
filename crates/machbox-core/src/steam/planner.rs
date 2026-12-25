@@ -24,6 +24,16 @@ pub struct AuxiliaryFilePlan {
     pub reason: String,
 }
 
+/// Companion depot (e.g. required language pack like `SC.CPK` / `EN.CPK`) installed alongside the primary depot.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompanionDepotPlan {
+    pub depot_id: u32,
+    pub manifest_id: u64,
+    pub language: Option<String>,
+    pub estimated_download_bytes: u64,
+    pub estimated_disk_bytes: u64,
+}
+
 /// Complete install routing plan produced before downloading full game payloads.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InstallPlan {
@@ -42,6 +52,8 @@ pub struct InstallPlan {
     pub engine: String,
     pub fmod_dependency: bool,
     pub auxiliary_extractions: Vec<AuxiliaryFilePlan>,
+    #[serde(default)]
+    pub companion_depots: Vec<CompanionDepotPlan>,
     pub first_chunk_probed: bool,
     pub mac_arm64_verified: Option<bool>,
     pub block_reason: Option<String>,
@@ -365,6 +377,52 @@ pub async fn plan_install(
         manifest: DepotManifest,
     }
 
+    fn collect_companion_depots(
+        depots: &[LoadedDepot],
+        primary_id: u32,
+    ) -> (Vec<CompanionDepotPlan>, u64, u64) {
+        let mut out = Vec::new();
+        let mut extra_dl = 0u64;
+        let mut extra_disk = 0u64;
+        let mut best_lang: Option<&LoadedDepot> = None;
+
+        for d in depots {
+            if d.info.depot_id == primary_id {
+                continue;
+            }
+            let lang = d.info.language.as_deref().unwrap_or("").trim();
+            if lang.is_empty() {
+                let (dl, disk) = manifest_disk_sizes(&d.manifest);
+                extra_dl = extra_dl.saturating_add(dl);
+                extra_disk = extra_disk.saturating_add(disk);
+                out.push(CompanionDepotPlan {
+                    depot_id: d.info.depot_id,
+                    manifest_id: d.manifest.manifest_id,
+                    language: None,
+                    estimated_download_bytes: dl,
+                    estimated_disk_bytes: disk,
+                });
+            } else if lang.eq_ignore_ascii_case("schinese") {
+                best_lang = Some(d);
+            } else if lang.eq_ignore_ascii_case("english") && best_lang.is_none() {
+                best_lang = Some(d);
+            }
+        }
+        if let Some(ld) = best_lang {
+            let (dl, disk) = manifest_disk_sizes(&ld.manifest);
+            extra_dl = extra_dl.saturating_add(dl);
+            extra_disk = extra_disk.saturating_add(disk);
+            out.push(CompanionDepotPlan {
+                depot_id: ld.info.depot_id,
+                manifest_id: ld.manifest.manifest_id,
+                language: ld.info.language.clone(),
+                estimated_download_bytes: dl,
+                estimated_disk_bytes: disk,
+            });
+        }
+        (out, extra_dl, extra_disk)
+    }
+
     let mut mac_depots: Vec<LoadedDepot> = Vec::new();
     let mut win_depots: Vec<LoadedDepot> = Vec::new();
     let mut notes = Vec::new();
@@ -385,7 +443,10 @@ pub async fn plan_install(
             continue;
         }
         if let Some(lang) = d.language.as_deref() {
-            if !lang.is_empty() && !lang.eq_ignore_ascii_case("english") {
+            if !lang.is_empty()
+                && !lang.eq_ignore_ascii_case("schinese")
+                && !lang.eq_ignore_ascii_case("english")
+            {
                 continue;
             }
         }
@@ -510,6 +571,7 @@ pub async fn plan_install(
                 engine: "anti_cheat_blocked".to_string(),
                 fmod_dependency: false,
                 auxiliary_extractions: Vec::new(),
+                companion_depots: Vec::new(),
                 first_chunk_probed: false,
                 mac_arm64_verified: None,
                 block_reason: Some(format!(
@@ -563,6 +625,15 @@ pub async fn plan_install(
             let has_arm64 = arches.iter().any(|a| a.starts_with("arm64"));
             if has_arm64 {
                 let (dl, disk) = manifest_disk_sizes(&md.manifest);
+                let (companions, extra_dl, extra_disk) =
+                    collect_companion_depots(&mac_depots, md.info.depot_id);
+                if !companions.is_empty() {
+                    notes.push(format!(
+                        "Included {} companion depot(s): {:?}",
+                        companions.len(),
+                        companions.iter().map(|c| (c.depot_id, c.language.as_deref().unwrap_or("shared"))).collect::<Vec<_>>()
+                    ));
+                }
                 notes.push(format!(
                     "First-chunk probe verified ARM64 slice ({}) in {}",
                     arches.join("+"),
@@ -579,14 +650,15 @@ pub async fn plan_install(
                     selected_depot_id: Some(md.info.depot_id),
                     selected_manifest_id: Some(md.manifest.manifest_id),
                     selected_os: md.os_tag.to_string(),
-                    estimated_download_bytes: dl,
-                    estimated_disk_bytes: disk,
+                    estimated_download_bytes: dl.saturating_add(extra_dl),
+                    estimated_disk_bytes: disk.saturating_add(extra_disk),
                     engine: "macos_arm64_native".to_string(),
                     fmod_dependency: md.manifest.files.iter().any(|f| {
                         let b = f.filename.rsplit('/').next().unwrap_or("");
                         b.to_ascii_lowercase().starts_with("libfmod")
                     }),
                     auxiliary_extractions: Vec::new(),
+                    companion_depots: companions,
                     first_chunk_probed: true,
                     mac_arm64_verified: Some(true),
                     block_reason: None,
@@ -630,6 +702,9 @@ pub async fn plan_install(
         let (dl, disk) = manifest_disk_sizes(&d.manifest);
         match hit {
             RepackHit::L1 { engine } => {
+                let bucket = if d.os_tag == "macos" { &mac_depots } else { &win_depots };
+                let (companions, extra_dl, extra_disk) =
+                    collect_companion_depots(bucket, d.info.depot_id);
                 notes.push(format!(
                     "Matched L1 zero-JIT cross-platform data repack ({engine}) in depot {}",
                     d.info.depot_id
@@ -645,11 +720,12 @@ pub async fn plan_install(
                     selected_depot_id: Some(d.info.depot_id),
                     selected_manifest_id: Some(d.manifest.manifest_id),
                     selected_os: d.os_tag.to_string(),
-                    estimated_download_bytes: dl,
-                    estimated_disk_bytes: disk,
+                    estimated_download_bytes: dl.saturating_add(extra_dl),
+                    estimated_disk_bytes: disk.saturating_add(extra_disk),
                     engine: engine.to_string(),
                     fmod_dependency: false,
                     auxiliary_extractions: Vec::new(),
+                    companion_depots: companions,
                     first_chunk_probed,
                     mac_arm64_verified,
                     block_reason: None,
@@ -662,6 +738,9 @@ pub async fn plan_install(
             RepackHit::L2 { engine, fmod_dlls } => {
                 let fmod_dep = !fmod_dlls.is_empty();
                 let aux = if fmod_dep { mac_fmod_aux.clone() } else { Vec::new() };
+                let bucket = if d.os_tag == "macos" { &mac_depots } else { &win_depots };
+                let (companions, extra_dl, extra_disk) =
+                    collect_companion_depots(bucket, d.info.depot_id);
                 notes.push(format!(
                     "Matched L2 zero-JIT managed repack ({engine}, fmod_dependency={fmod_dep}) in depot {}",
                     d.info.depot_id
@@ -677,11 +756,12 @@ pub async fn plan_install(
                     selected_depot_id: Some(d.info.depot_id),
                     selected_manifest_id: Some(d.manifest.manifest_id),
                     selected_os: d.os_tag.to_string(),
-                    estimated_download_bytes: dl,
-                    estimated_disk_bytes: disk,
+                    estimated_download_bytes: dl.saturating_add(extra_dl),
+                    estimated_disk_bytes: disk.saturating_add(extra_disk),
                     engine: engine.to_string(),
                     fmod_dependency: fmod_dep,
                     auxiliary_extractions: aux,
+                    companion_depots: companions,
                     first_chunk_probed,
                     mac_arm64_verified,
                     block_reason: None,
@@ -731,6 +811,7 @@ pub async fn plan_install(
                             engine: "gamemaker_vm".to_string(),
                             fmod_dependency: false,
                             auxiliary_extractions: Vec::new(),
+                            companion_depots: Vec::new(),
                             first_chunk_probed: true,
                             mac_arm64_verified,
                             block_reason: None,
@@ -754,10 +835,22 @@ pub async fn plan_install(
     // 4. L4 Windows x86/x86_64 Madeira fallback
     if let Some(wd) = win_depots.first() {
         let (dl, disk) = manifest_disk_sizes(&wd.manifest);
+        let (companions, extra_dl, extra_disk) =
+            collect_companion_depots(&win_depots, wd.info.depot_id);
         notes.push(format!(
             "Selected Windows depot {} for L4 x86 Madeira (FEX+Wine+DXMT)",
             wd.info.depot_id
         ));
+        if !companions.is_empty() {
+            notes.push(format!(
+                "Included {} companion depot(s): {:?}",
+                companions.len(),
+                companions
+                    .iter()
+                    .map(|c| (c.depot_id, c.language.as_deref().unwrap_or("shared")))
+                    .collect::<Vec<_>>()
+            ));
+        }
         return Ok(InstallPlan {
             app_id,
             app_name: app_info.name,
@@ -769,8 +862,8 @@ pub async fn plan_install(
             selected_depot_id: Some(wd.info.depot_id),
             selected_manifest_id: Some(wd.manifest.manifest_id),
             selected_os: "windows".to_string(),
-            estimated_download_bytes: dl,
-            estimated_disk_bytes: disk,
+            estimated_download_bytes: dl.saturating_add(extra_dl),
+            estimated_disk_bytes: disk.saturating_add(extra_disk),
             engine: if yyc_detected {
                 "gamemaker_yyc".to_string()
             } else {
@@ -778,6 +871,7 @@ pub async fn plan_install(
             },
             fmod_dependency: false,
             auxiliary_extractions: Vec::new(),
+            companion_depots: companions,
             first_chunk_probed,
             mac_arm64_verified,
             block_reason: None,
@@ -791,10 +885,22 @@ pub async fn plan_install(
     // 5. L3 Intel-only Mac fallback
     if let Some(md) = mac_depots.first() {
         let (dl, disk) = manifest_disk_sizes(&md.manifest);
+        let (companions, extra_dl, extra_disk) =
+            collect_companion_depots(&mac_depots, md.info.depot_id);
         notes.push(format!(
             "No Windows depot found and Mac depot {} is x86_64-only; routing to L3 JIT",
             md.info.depot_id
         ));
+        if !companions.is_empty() {
+            notes.push(format!(
+                "Included {} companion depot(s): {:?}",
+                companions.len(),
+                companions
+                    .iter()
+                    .map(|c| (c.depot_id, c.language.as_deref().unwrap_or("shared")))
+                    .collect::<Vec<_>>()
+            ));
+        }
         return Ok(InstallPlan {
             app_id,
             app_name: app_info.name,
@@ -806,8 +912,8 @@ pub async fn plan_install(
             selected_depot_id: Some(md.info.depot_id),
             selected_manifest_id: Some(md.manifest.manifest_id),
             selected_os: "macos".to_string(),
-            estimated_download_bytes: dl,
-            estimated_disk_bytes: disk,
+            estimated_download_bytes: dl.saturating_add(extra_dl),
+            estimated_disk_bytes: disk.saturating_add(extra_disk),
             engine: if yyc_detected {
                 "gamemaker_yyc".to_string()
             } else {
@@ -815,6 +921,7 @@ pub async fn plan_install(
             },
             fmod_dependency: false,
             auxiliary_extractions: Vec::new(),
+            companion_depots: companions,
             first_chunk_probed,
             mac_arm64_verified,
             block_reason: None,

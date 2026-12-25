@@ -419,6 +419,11 @@ def main():
     if os.path.isfile(madeira_jit_js):
         shutil.copy2(madeira_jit_js, os.path.join(out, "madeira-jit.js"))
 
+    x86_profiles_json = os.path.join(ROOT, "resources", "x86_compat_profiles.json")
+    if os.path.isfile(x86_profiles_json):
+        shutil.copy2(x86_profiles_json, os.path.join(out, "x86_compat_profiles.json"))
+        print(f"bundled x86_compat_profiles.json -> {out}")
+
     madeira_info = build_madeira_engine.build_madeira_engine(
         out_dylib=os.path.join(fw_dir, "libMadeiraEngine.dylib"),
         sdk_name=sdk_name,
@@ -582,6 +587,9 @@ def main():
         os.path.join(CONTAINER_DIR, "keychain_vault.m"),
         os.path.join(CONTAINER_DIR, "ondevice_packager.m"),
         os.path.join(CONTAINER_DIR, "steam_store_ui.m"),
+        os.path.join(CONTAINER_DIR, "steam_cloud_manager.m"),
+        os.path.join(CONTAINER_DIR, "steam_workshop_ui.m"),
+        os.path.join(CONTAINER_DIR, "steam_online_host.m"),
         os.path.join(CONTAINER_DIR, "storage_manager.m"),
         os.path.join(CONTAINER_DIR, "shim_loader.m"),
         os.path.join(CONTAINER_DIR, "builtin_jit.m"),
@@ -595,6 +603,7 @@ def main():
         os.path.join(CONTAINER_DIR, "bb_haptics.m"),
         os.path.join(CONTAINER_DIR, "builtin_soft_kbd.m"),
         os.path.join(CONTAINER_DIR, "runtime_doctor.m"),
+        os.path.join(CONTAINER_DIR, "usermode_auditor.m"),
         os.path.join(CONTAINER_DIR, "touch_mouse_controller.m"),
         os.path.join(CONTAINER_DIR, "moonlight_absolute_touch_handler.m"),
         os.path.join(CONTAINER_DIR, "moonlight_relative_touch_handler.m"),
@@ -607,16 +616,25 @@ def main():
         os.path.join(CONTAINER_DIR, "crash_blackbox.c"),
         os.path.join(CONTAINER_DIR, "jit_probe.c"),
         os.path.join(CONTAINER_DIR, "selfsign.c"),
+        os.path.join(CONTAINER_DIR, "ffi_plugin_exports.m"),
         *([f"-DMACHBOX_QA_BUILD=1", os.path.join(CONTAINER_DIR, "qa_harness.m")] if a.qa_build else []),
         cxx_alloc_o,
         machbox_core_lib,
+        "-Wl,-u,_machbox_steam_request_encrypted_app_ticket_json",
+        "-Wl,-u,_machbox_denuvo_vault_backup_json",
+        "-Wl,-u,_machbox_denuvo_vault_restore_json",
+        "-Wl,-u,_machbox_denuvo_derive_hwfp_json",
+        "-Wl,-u,_machbox_steam_cloud_sync_execute_json",
+        "-Wl,-u,_machbox_steam_friends_list_json",
+        "-Wl,-u,_machbox_x86_resolve_compat_profile_json",
+        "-Wl,-u,_machbox_free_string",
         "-Wl,-export_dynamic",
         "-Wl,-rpath,@executable_path/Frameworks",
         "-lc++",
         "-lz",
         "-lSystem",
         "-lresolv",
-        "-framework", "Foundation", "-framework", "UIKit", "-framework", "CoreGraphics", "-framework", "Security", "-framework", "CFNetwork",
+        "-framework", "Foundation", "-framework", "UIKit", "-framework", "CoreGraphics", "-framework", "CoreText", "-framework", "Security", "-framework", "CFNetwork",
         "-framework", "UniformTypeIdentifiers", "-framework", "QuartzCore",
         "-framework", "AVFoundation", "-framework", "CoreImage",
         "-framework", "UserNotifications", "-framework", "BackgroundTasks", "-framework", "Network",

@@ -34,6 +34,12 @@
 
 @property (nonatomic, copy) NSArray<NSDictionary *> *appResults;
 @property (nonatomic, copy) NSArray<NSDictionary *> *allOwnedApps;
+@property (nonatomic) BOOL ownedSessionRefreshed;
+@property (nonatomic) BOOL ownedLicenseSynced;
+@property (nonatomic) BOOL ownedSyncCompleted;
+@property (nonatomic, copy, nullable) NSString *ownedLastError;
+@property (nonatomic, copy) NSArray<NSString *> *ownedLastWarnings;
+@property (nonatomic, strong, nullable) UILabel *headerTitleLabel;
 @property (nonatomic, strong, nullable) NSDictionary *pendingPlan;
 @property (nonatomic, copy, nullable) NSString *pendingRawDir;
 @property (nonatomic, copy, nullable) NSString *pendingStagedDir;
@@ -45,24 +51,39 @@
 @property (nonatomic, strong, nullable) AVAudioPlayer *silentPlayer;
 @property (nonatomic, strong) UISwitch *keepaliveSwitch;
 
-// Auth views
+// Auth views (0 external jump buttons — 1:1 native on-device login + secondary QR)
 @property (nonatomic, strong) UIView *authContainer;
+@property (nonatomic, strong) UISegmentedControl *authModeSegment;
+@property (nonatomic, strong) UIScrollView *authScrollView;
+@property (nonatomic, strong) UIView *credFormCard;
+@property (nonatomic, strong) UIView *guardConfirmCard;
+@property (nonatomic, strong) UILabel *guardPromptLabel;
+@property (nonatomic, strong) UIActivityIndicatorView *guardSpinner;
+@property (nonatomic, strong) MCGlassButton *loginSubmitBtn;
+@property (nonatomic, strong) MCGlassButton *guardVerifyBtn;
+@property (nonatomic, strong) UIButton *passEyeBtn;
+@property (nonatomic, strong) UIView *qrCardView;
 @property (nonatomic, strong) UIImageView *qrImageView;
 @property (nonatomic, strong) UIActivityIndicatorView *qrSpinner;
 @property (nonatomic, strong) UILabel *qrStatusLabel;
-@property (nonatomic, strong) MCGlassButton *qrOpenSteamBtn;
-@property (nonatomic, strong) MCGlassButton *qrCopyLinkBtn;
 @property (nonatomic, strong) MCGlassButton *qrGenerateBtn;
 @property (nonatomic) BOOL isFetchingQr;
 @property (nonatomic) BOOL isPollingQr;
+@property (nonatomic) BOOL isSubmittingCred;
 @property (nonatomic) BOOL viewDismissed;
 @property (nonatomic) NSInteger qrPollConsecutiveErrors;
+@property (nonatomic) NSInteger foregroundPollCount;
 @property (nonatomic, strong) UITextField *userField;
 @property (nonatomic, strong) UITextField *passField;
 @property (nonatomic, strong) UITextField *guardField;
 @property (nonatomic, copy, nullable) NSString *credClientId;
 @property (nonatomic, copy, nullable) NSString *credRequestId;
 @property (nonatomic, copy, nullable) NSString *credSteamId;
+@property (nonatomic, copy, nullable) NSString *credGuardType;
+@property (nonatomic, copy, nullable) NSString *credAccountName;
+@property (nonatomic, strong, nullable) NSTimer *credPollTimer;
+@property (nonatomic) BOOL isPollingCred;
+@property (nonatomic) BOOL credNeedsImmediateForegroundPoll;
 
 // Store / Library views
 @property (nonatomic, strong) UIView *storeContainer;
@@ -104,6 +125,23 @@
 @end
 
 static NSDictionary *sMCRecentSteamSession = nil;
+static NSMutableDictionary *sMCPendingAuthState = nil;
+
+static NSString *mc_guard_data_key(NSString *accountName) {
+    NSString *norm = [[accountName ?: @"" stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] lowercaseString];
+    return [NSString stringWithFormat:@"mc.steam.guard_data.%@", norm];
+}
+
+static NSString * _Nullable mc_load_guard_data(NSString *accountName) {
+    if (!accountName.length) return nil;
+    NSString *v = [NSUserDefaults.standardUserDefaults stringForKey:mc_guard_data_key(accountName)];
+    return v.length ? v : nil;
+}
+
+static void mc_save_guard_data(NSString *accountName, NSString * _Nullable guardData) {
+    if (!accountName.length || !guardData.length) return;
+    [NSUserDefaults.standardUserDefaults setObject:guardData forKey:mc_guard_data_key(accountName)];
+}
 
 static dispatch_queue_t mc_steam_audio_queue(void) {
     static dispatch_queue_t q;
@@ -417,12 +455,15 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     [nc addObserver:self selector:@selector(onAppDidEnterBackgroundForQr:) name:UIApplicationDidEnterBackgroundNotification object:nil];
     [nc addObserver:self selector:@selector(onAppWillEnterForegroundForQr:) name:UIApplicationWillEnterForegroundNotification object:nil];
     [nc addObserver:self selector:@selector(onAppWillEnterForegroundForQr:) name:UIApplicationDidBecomeActiveNotification object:nil];
+    [nc addObserver:self selector:@selector(onKeyboardWillChangeFrame:) name:UIKeyboardWillChangeFrameNotification object:nil];
+    [nc addObserver:self selector:@selector(onKeyboardWillHide:) name:UIKeyboardWillHideNotification object:nil];
 }
 
 - (void)viewWillAppear:(BOOL)animated {
     [super viewWillAppear:animated];
     self.viewDismissed = NO;
     [[MCGamepadNavigator shared] pushTarget:self];
+    [self restorePendingAuthStateIfNeeded];
 }
 
 - (void)viewWillDisappear:(BOOL)animated {
@@ -435,6 +476,8 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     [[MCGamepadNavigator shared] popTarget:self];
     [self.qrPollTimer invalidate];
     self.qrPollTimer = nil;
+    [self.credPollTimer invalidate];
+    self.credPollTimer = nil;
     [self endQrBackgroundTask];
 }
 
@@ -444,6 +487,8 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     [self.view endEditing:YES];
     [self.qrPollTimer invalidate];
     self.qrPollTimer = nil;
+    [self.credPollTimer invalidate];
+    self.credPollTimer = nil;
     if (self.isBeingDismissed || self.movingFromParentViewController) {
         self.resultsTable.dataSource = nil;
         self.resultsTable.delegate = nil;
@@ -462,6 +507,8 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     [NSNotificationCenter.defaultCenter removeObserver:self];
     [_qrPollTimer invalidate];
     _qrPollTimer = nil;
+    [_credPollTimer invalidate];
+    _credPollTimer = nil;
     [self endQrBackgroundTask];
     [self stopSilentAudioKeepalive];
 }
@@ -482,7 +529,10 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     titleLbl.translatesAutoresizingMaskIntoConstraints = NO;
     titleLbl.font = [UIFont systemFontOfSize:19 weight:UIFontWeightBold];
     titleLbl.textColor = UIColor.whiteColor;
-    titleLbl.text = MCLoc(@"Steam 端侧直装 (v0.4.0)", @"On-Device Steam Installer (v0.4.0)");
+    NSString *appVer = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
+    if (![appVer isKindOfClass:NSString.class] || !appVer.length) appVer = @"0.7.0";
+    titleLbl.text = [NSString stringWithFormat:MCLoc(@"Steam 端侧直装 (v%@)", @"On-Device Steam Installer (v%@)"), appVer];
+    self.headerTitleLabel = titleLbl;
     [titleLbl setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
 
     UILabel *accLbl = [UILabel new];
@@ -648,15 +698,223 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
         [wrap.bottomAnchor constraintEqualToAnchor:parent.bottomAnchor],
     ]];
 
-    // Left: QR Card
+    // Top 2-mode segmented control (default 0: On-Device Direct Password Login; 0 external jump buttons)
+    UISegmentedControl *modeSeg = [[UISegmentedControl alloc] initWithItems:@[
+        MCLoc(@"📱 本机账号直登", @"This Device Login"),
+        MCLoc(@"📷 另一台手机扫码", @"Scan From Other Phone"),
+    ]];
+    modeSeg.translatesAutoresizingMaskIntoConstraints = NO;
+    modeSeg.accessibilityIdentifier = @"steam_auth_mode_segment";
+    modeSeg.selectedSegmentIndex = 0;
+    modeSeg.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.08];
+    modeSeg.selectedSegmentTintColor = accent;
+    [modeSeg setTitleTextAttributes:@{
+        NSForegroundColorAttributeName: [UIColor colorWithWhite:0.90 alpha:1.0],
+        NSFontAttributeName: [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold],
+    } forState:UIControlStateNormal];
+    [modeSeg setTitleTextAttributes:@{
+        NSForegroundColorAttributeName: UIColor.blackColor,
+        NSFontAttributeName: [UIFont systemFontOfSize:13 weight:UIFontWeightBold],
+    } forState:UIControlStateSelected];
+    [modeSeg addTarget:self action:@selector(authModeChanged:) forControlEvents:UIControlEventValueChanged];
+    [wrap addSubview:modeSeg];
+    self.authModeSegment = modeSeg;
+
+    // Keyboard-avoiding scroll container (keeps focused field & primary button visible in iPhone Air landscape)
+    UIScrollView *scroll = [UIScrollView new];
+    scroll.translatesAutoresizingMaskIntoConstraints = NO;
+    scroll.alwaysBounceVertical = YES;
+    scroll.keyboardDismissMode = UIScrollViewKeyboardDismissModeInteractive;
+    scroll.showsVerticalScrollIndicator = YES;
+    [wrap addSubview:scroll];
+    self.authScrollView = scroll;
+
+    UIView *content = [UIView new];
+    content.translatesAutoresizingMaskIntoConstraints = NO;
+    [scroll addSubview:content];
+
+    [NSLayoutConstraint activateConstraints:@[
+        [modeSeg.topAnchor constraintEqualToAnchor:wrap.topAnchor constant:2],
+        [modeSeg.centerXAnchor constraintEqualToAnchor:wrap.centerXAnchor],
+        [modeSeg.widthAnchor constraintLessThanOrEqualToConstant:440],
+        [modeSeg.leadingAnchor constraintGreaterThanOrEqualToAnchor:wrap.leadingAnchor constant:16],
+        [modeSeg.trailingAnchor constraintLessThanOrEqualToAnchor:wrap.trailingAnchor constant:-16],
+        [modeSeg.heightAnchor constraintEqualToConstant:32],
+        [scroll.topAnchor constraintEqualToAnchor:modeSeg.bottomAnchor constant:10],
+        [scroll.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor],
+        [scroll.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor],
+        [scroll.bottomAnchor constraintEqualToAnchor:wrap.bottomAnchor],
+        [content.topAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.topAnchor],
+        [content.leadingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.leadingAnchor],
+        [content.trailingAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.trailingAnchor],
+        [content.bottomAnchor constraintEqualToAnchor:scroll.contentLayoutGuide.bottomAnchor],
+        [content.widthAnchor constraintEqualToAnchor:scroll.frameLayoutGuide.widthAnchor],
+    ]];
+
+    // Mode 0A: Direct Credentials Form (iOS AutoFill Username + Password)
+    MCGlassSurfaceView *credCard = [[MCGlassSurfaceView alloc] initWithBlurStyle:UIBlurEffectStyleSystemThinMaterialDark cornerRadius:16];
+    credCard.translatesAutoresizingMaskIntoConstraints = NO;
+    [credCard setBorderColor:[UIColor colorWithWhite:1.0 alpha:0.16] width:0.75];
+    self.credFormCard = credCard;
+
+    UILabel *credTitle = [UILabel new];
+    credTitle.font = [UIFont systemFontOfSize:15.5 weight:UIFontWeightBold];
+    credTitle.textColor = UIColor.whiteColor;
+    credTitle.text = MCLoc(@"本机 Steam 账号直登", @"Sign In Directly With Steam Account");
+
+    UILabel *credSub = [UILabel new];
+    credSub.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightRegular];
+    credSub.textColor = [UIColor colorWithWhite:0.76 alpha:0.95];
+    credSub.numberOfLines = 2;
+    credSub.text = MCLoc(@"使用 Steam 账号名（非邮箱），密码仅在本地经 Valve RSA 公钥加密发送，支持 iOS 系统密码自动填充。",
+                         @"Use your Steam account name (not email). Password is encrypted locally with Valve RSA and never stored.");
+
+    UITextField *userTf = [self makeStyledFieldWithPlaceholder:MCLoc(@"Steam 账号名", @"Steam Account Name") secure:NO];
+    userTf.accessibilityIdentifier = @"steam_username_field";
+    userTf.textContentType = UITextContentTypeUsername;
+    userTf.keyboardType = UIKeyboardTypeASCIICapable;
+    userTf.autocorrectionType = UITextAutocorrectionTypeNo;
+    userTf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    userTf.returnKeyType = UIReturnKeyNext;
+    [userTf addTarget:self action:@selector(onAuthFieldEditingDidBegin:) forControlEvents:UIControlEventEditingDidBegin];
+    [userTf.heightAnchor constraintEqualToConstant:38].active = YES;
+    self.userField = userTf;
+
+    UITextField *passTf = [self makeStyledFieldWithPlaceholder:MCLoc(@"Steam 密码 (RSA 加密传输)", @"Password (encrypted with Valve RSA)") secure:YES];
+    passTf.accessibilityIdentifier = @"steam_password_field";
+    passTf.textContentType = UITextContentTypePassword;
+    passTf.secureTextEntry = YES;
+    passTf.autocorrectionType = UITextAutocorrectionTypeNo;
+    passTf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+    passTf.returnKeyType = UIReturnKeyGo;
+    [passTf addTarget:self action:@selector(onAuthFieldEditingDidBegin:) forControlEvents:UIControlEventEditingDidBegin];
+    [passTf.heightAnchor constraintEqualToConstant:38].active = YES;
+
+    UIButton *eyeBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    eyeBtn.frame = CGRectMake(0, 0, 36, 36);
+    eyeBtn.tintColor = [UIColor colorWithWhite:0.8 alpha:0.9];
+    [eyeBtn setImage:[UIImage systemImageNamed:@"eye"] forState:UIControlStateNormal];
+    [eyeBtn addTarget:self action:@selector(togglePasswordVisibility) forControlEvents:UIControlEventTouchUpInside];
+    passTf.rightView = eyeBtn;
+    passTf.rightViewMode = UITextFieldViewModeAlways;
+    self.passEyeBtn = eyeBtn;
+    self.passField = passTf;
+
+    MCGlassButton *loginBtn = [MCGlassButton buttonWithTitle:MCLoc(@"立即登录", @"Sign In")
+                                                  symbolName:@"person.badge.key.fill"
+                                                       style:MCGlassButtonStylePrimary];
+    loginBtn.accessibilityIdentifier = @"steam_login_submit_btn";
+    loginBtn.accentColor = accent;
+    [loginBtn addTarget:self action:@selector(loginCredTapped) forControlEvents:UIControlEventTouchUpInside];
+    self.loginSubmitBtn = loginBtn;
+
+    UIStackView *credStack = [[UIStackView alloc] initWithArrangedSubviews:@[credTitle, credSub, userTf, passTf, loginBtn]];
+    credStack.axis = UILayoutConstraintAxisVertical;
+    credStack.spacing = 9;
+    credStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [credCard.contentContainer addSubview:credStack];
+    [NSLayoutConstraint activateConstraints:@[
+        [loginBtn.heightAnchor constraintEqualToConstant:40],
+        [credStack.topAnchor constraintEqualToAnchor:credCard.contentContainer.topAnchor constant:14],
+        [credStack.leadingAnchor constraintEqualToAnchor:credCard.contentContainer.leadingAnchor constant:18],
+        [credStack.trailingAnchor constraintEqualToAnchor:credCard.contentContainer.trailingAnchor constant:-18],
+        [credStack.bottomAnchor constraintEqualToAnchor:credCard.contentContainer.bottomAnchor constant:-14],
+    ]];
+
+    // Mode 0B: In-place Steam Guard Confirmation Card (NO external jump button!)
+    MCGlassSurfaceView *guardCard = [[MCGlassSurfaceView alloc] initWithBlurStyle:UIBlurEffectStyleSystemThinMaterialDark cornerRadius:16];
+    guardCard.translatesAutoresizingMaskIntoConstraints = NO;
+    [guardCard setBorderColor:[accent colorWithAlphaComponent:0.45] width:1.0];
+    guardCard.hidden = YES;
+    self.guardConfirmCard = guardCard;
+
+    UILabel *gTitle = [UILabel new];
+    gTitle.font = [UIFont systemFontOfSize:15.5 weight:UIFontWeightBold];
+    gTitle.textColor = UIColor.whiteColor;
+    gTitle.text = MCLoc(@"Steam Guard 登录确认", @"Steam Guard Confirmation");
+
+    UIActivityIndicatorView *gSpin = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+    gSpin.color = accent;
+    gSpin.hidesWhenStopped = NO;
+    [gSpin startAnimating];
+    self.guardSpinner = gSpin;
+
+    UILabel *gPrompt = [UILabel new];
+    gPrompt.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightMedium];
+    gPrompt.textColor = [UIColor colorWithWhite:0.90 alpha:1.0];
+    gPrompt.numberOfLines = 0;
+    gPrompt.text = MCLoc(@"已向你的 Steam 手机令牌发送登录确认通知：直接下拉屏幕顶部系统推送横幅点『批准』，或在下方输入 5 位验证码",
+                         @"A Steam Guard notification was sent. Pull down the notification banner to Approve, or enter your 5-character code below.");
+    self.guardPromptLabel = gPrompt;
+
+    UIStackView *gStatusRow = [[UIStackView alloc] initWithArrangedSubviews:@[gSpin, gPrompt]];
+    gStatusRow.axis = UILayoutConstraintAxisHorizontal;
+    gStatusRow.alignment = UIStackViewAlignmentTop;
+    gStatusRow.spacing = 10;
+
+    UITextField *guardTf = [self makeStyledFieldWithPlaceholder:MCLoc(@"5 位令牌码 / 邮箱验证码", @"5-char Guard / Email Code") secure:NO];
+    guardTf.accessibilityIdentifier = @"steam_guard_code_field";
+    guardTf.textContentType = UITextContentTypeOneTimeCode;
+    guardTf.keyboardType = UIKeyboardTypeASCIICapable;
+    guardTf.autocapitalizationType = UITextAutocapitalizationTypeAllCharacters;
+    guardTf.autocorrectionType = UITextAutocorrectionTypeNo;
+    guardTf.font = [UIFont monospacedSystemFontOfSize:18 weight:UIFontWeightBold];
+    guardTf.textAlignment = NSTextAlignmentCenter;
+    guardTf.returnKeyType = UIReturnKeyGo;
+    [guardTf addTarget:self action:@selector(onAuthFieldEditingDidBegin:) forControlEvents:UIControlEventEditingDidBegin];
+    [guardTf addTarget:self action:@selector(guardCodeTextChanged:) forControlEvents:UIControlEventEditingChanged];
+    [guardTf.heightAnchor constraintEqualToConstant:42].active = YES;
+    self.guardField = guardTf;
+
+    MCGlassButton *pasteCodeBtn = [MCGlassButton buttonWithTitle:MCLoc(@"粘贴验证码", @"Paste Code")
+                                                      symbolName:@"doc.on.clipboard"
+                                                           style:MCGlassButtonStyleGlass];
+    pasteCodeBtn.accentColor = accent;
+    [pasteCodeBtn addTarget:self action:@selector(pasteGuardCodeTapped) forControlEvents:UIControlEventTouchUpInside];
+
+    MCGlassButton *verifyBtn = [MCGlassButton buttonWithTitle:MCLoc(@"验证令牌", @"Verify Code")
+                                                   symbolName:@"checkmark.shield.fill"
+                                                        style:MCGlassButtonStylePrimary];
+    verifyBtn.accentColor = accent;
+    [verifyBtn addTarget:self action:@selector(submitGuardCodeTapped) forControlEvents:UIControlEventTouchUpInside];
+    self.guardVerifyBtn = verifyBtn;
+
+    UIStackView *gActionRow = [[UIStackView alloc] initWithArrangedSubviews:@[pasteCodeBtn, verifyBtn]];
+    gActionRow.axis = UILayoutConstraintAxisHorizontal;
+    gActionRow.distribution = UIStackViewDistributionFillEqually;
+    gActionRow.spacing = 10;
+
+    MCGlassButton *resetAuthBtn = [MCGlassButton buttonWithTitle:MCLoc(@"返回重填", @"Start Over")
+                                                      symbolName:@"arrow.uturn.backward"
+                                                           style:MCGlassButtonStyleGlass];
+    [resetAuthBtn addTarget:self action:@selector(cancelPendingAuthTapped) forControlEvents:UIControlEventTouchUpInside];
+
+    UIStackView *gStack = [[UIStackView alloc] initWithArrangedSubviews:@[gTitle, gStatusRow, guardTf, gActionRow, resetAuthBtn]];
+    gStack.axis = UILayoutConstraintAxisVertical;
+    gStack.spacing = 10;
+    gStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [guardCard.contentContainer addSubview:gStack];
+    [NSLayoutConstraint activateConstraints:@[
+        [pasteCodeBtn.heightAnchor constraintEqualToConstant:38],
+        [verifyBtn.heightAnchor constraintEqualToConstant:38],
+        [resetAuthBtn.heightAnchor constraintEqualToConstant:34],
+        [gStack.topAnchor constraintEqualToAnchor:guardCard.contentContainer.topAnchor constant:14],
+        [gStack.leadingAnchor constraintEqualToAnchor:guardCard.contentContainer.leadingAnchor constant:18],
+        [gStack.trailingAnchor constraintEqualToAnchor:guardCard.contentContainer.trailingAnchor constant:-18],
+        [gStack.bottomAnchor constraintEqualToAnchor:guardCard.contentContainer.bottomAnchor constant:-14],
+    ]];
+
+    // Mode 1: Secondary QR Card (other device camera only; ZERO jump buttons!)
     MCGlassSurfaceView *qrCard = [[MCGlassSurfaceView alloc] initWithBlurStyle:UIBlurEffectStyleSystemThinMaterialDark cornerRadius:16];
     qrCard.translatesAutoresizingMaskIntoConstraints = NO;
     [qrCard setBorderColor:[UIColor colorWithWhite:1.0 alpha:0.16] width:0.75];
+    qrCard.hidden = YES;
+    self.qrCardView = qrCard;
 
     UIImageView *qrImg = [UIImageView new];
     qrImg.translatesAutoresizingMaskIntoConstraints = NO;
     qrImg.backgroundColor = UIColor.whiteColor;
-    qrImg.layer.cornerRadius = 10;
+    qrImg.layer.cornerRadius = 12;
     qrImg.clipsToBounds = YES;
     qrImg.contentMode = UIViewContentModeScaleAspectFit;
     self.qrImageView = qrImg;
@@ -674,115 +932,56 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
 
     UILabel *qrLbl = [UILabel new];
     qrLbl.translatesAutoresizingMaskIntoConstraints = NO;
-    qrLbl.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+    qrLbl.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightMedium];
     qrLbl.textColor = [UIColor colorWithWhite:0.88 alpha:1.0];
-    qrLbl.numberOfLines = 4;
+    qrLbl.numberOfLines = 3;
     qrLbl.adjustsFontSizeToFitWidth = YES;
     qrLbl.minimumScaleFactor = 0.8;
     qrLbl.textAlignment = NSTextAlignmentCenter;
-    qrLbl.text = MCLoc(@"点击“生成二维码”后，用手机 Steam App 扫码一键登录", @"Tap Generate QR, then scan with the Steam mobile app");
+    qrLbl.text = MCLoc(@"请使用另一台手机上的 Steam 相机扫码（单机游玩请切回左侧『本机账号直登』）",
+                       @"Scan with the Steam app on another device (use This Device Login for single-device sign-in).");
     self.qrStatusLabel = qrLbl;
-
-    MCGlassButton *openSteamBtn = [MCGlassButton buttonWithTitle:MCLoc(@"📱 跳转本机 Steam App 确认", @"Open Steam App to Confirm")
-                                                      symbolName:@"arrow.up.forward.app.fill"
-                                                           style:MCGlassButtonStylePrimary];
-    openSteamBtn.accentColor = accent;
-    openSteamBtn.enabled = NO;
-    openSteamBtn.alpha = 0.5;
-    [openSteamBtn addTarget:self action:@selector(openSteamAppTapped) forControlEvents:UIControlEventTouchUpInside];
-    self.qrOpenSteamBtn = openSteamBtn;
 
     MCGlassButton *qrBtn = [MCGlassButton buttonWithTitle:MCLoc(@"刷新二维码", @"Refresh QR")
                                                symbolName:@"qrcode"
-                                                    style:MCGlassButtonStyleGlass];
+                                                    style:MCGlassButtonStylePrimary];
     qrBtn.accentColor = accent;
     [qrBtn addTarget:self action:@selector(startQrTapped) forControlEvents:UIControlEventTouchUpInside];
     self.qrGenerateBtn = qrBtn;
 
-    MCGlassButton *copyBtn = [MCGlassButton buttonWithTitle:MCLoc(@"复制链接", @"Copy Link")
-                                                 symbolName:@"doc.on.doc"
-                                                      style:MCGlassButtonStyleGlass];
-    copyBtn.accentColor = accent;
-    copyBtn.enabled = NO;
-    copyBtn.alpha = 0.5;
-    [copyBtn addTarget:self action:@selector(copyQrLinkTapped) forControlEvents:UIControlEventTouchUpInside];
-    self.qrCopyLinkBtn = copyBtn;
-
-    UIStackView *qrSecondaryRow = [[UIStackView alloc] initWithArrangedSubviews:@[qrBtn, copyBtn]];
-    qrSecondaryRow.axis = UILayoutConstraintAxisHorizontal;
-    qrSecondaryRow.distribution = UIStackViewDistributionFillEqually;
-    qrSecondaryRow.spacing = 8;
-
-    UIStackView *qrStack = [[UIStackView alloc] initWithArrangedSubviews:@[qrImg, qrLbl, openSteamBtn, qrSecondaryRow]];
+    UIStackView *qrStack = [[UIStackView alloc] initWithArrangedSubviews:@[qrImg, qrLbl, qrBtn]];
     qrStack.axis = UILayoutConstraintAxisVertical;
     qrStack.alignment = UIStackViewAlignmentCenter;
-    qrStack.spacing = 7;
+    qrStack.spacing = 10;
     qrStack.translatesAutoresizingMaskIntoConstraints = NO;
     [qrCard.contentContainer addSubview:qrStack];
-
-    NSLayoutConstraint *prefQrH = [qrImg.heightAnchor constraintEqualToConstant:118];
-    prefQrH.priority = UILayoutPriorityDefaultHigh;
     [NSLayoutConstraint activateConstraints:@[
-        [qrImg.widthAnchor constraintEqualToAnchor:qrImg.heightAnchor],
-        [qrImg.heightAnchor constraintLessThanOrEqualToConstant:128],
-        [qrImg.heightAnchor constraintGreaterThanOrEqualToConstant:88],
-        prefQrH,
-        [openSteamBtn.widthAnchor constraintEqualToAnchor:qrStack.widthAnchor],
-        [openSteamBtn.heightAnchor constraintEqualToConstant:34],
-        [qrSecondaryRow.widthAnchor constraintEqualToAnchor:qrStack.widthAnchor],
-        [qrBtn.heightAnchor constraintEqualToConstant:30],
-        [copyBtn.heightAnchor constraintEqualToConstant:30],
-        [qrStack.topAnchor constraintEqualToAnchor:qrCard.contentContainer.topAnchor constant:8],
-        [qrStack.leadingAnchor constraintEqualToAnchor:qrCard.contentContainer.leadingAnchor constant:12],
-        [qrStack.trailingAnchor constraintEqualToAnchor:qrCard.contentContainer.trailingAnchor constant:-12],
-        [qrStack.bottomAnchor constraintLessThanOrEqualToAnchor:qrCard.contentContainer.bottomAnchor constant:-8],
+        [qrImg.widthAnchor constraintEqualToConstant:156],
+        [qrImg.heightAnchor constraintEqualToConstant:156],
+        [qrBtn.widthAnchor constraintEqualToConstant:180],
+        [qrBtn.heightAnchor constraintEqualToConstant:36],
+        [qrStack.topAnchor constraintEqualToAnchor:qrCard.contentContainer.topAnchor constant:14],
+        [qrStack.leadingAnchor constraintEqualToAnchor:qrCard.contentContainer.leadingAnchor constant:18],
+        [qrStack.trailingAnchor constraintEqualToAnchor:qrCard.contentContainer.trailingAnchor constant:-18],
+        [qrStack.bottomAnchor constraintEqualToAnchor:qrCard.contentContainer.bottomAnchor constant:-14],
     ]];
 
-    // Right: Credentials + 2FA Card
-    MCGlassSurfaceView *credCard = [[MCGlassSurfaceView alloc] initWithBlurStyle:UIBlurEffectStyleSystemThinMaterialDark cornerRadius:16];
-    credCard.translatesAutoresizingMaskIntoConstraints = NO;
-    [credCard setBorderColor:[UIColor colorWithWhite:1.0 alpha:0.16] width:0.75];
+    UIStackView *cardStack = [[UIStackView alloc] initWithArrangedSubviews:@[credCard, guardCard, qrCard]];
+    cardStack.axis = UILayoutConstraintAxisVertical;
+    cardStack.spacing = 10;
+    cardStack.translatesAutoresizingMaskIntoConstraints = NO;
+    [content addSubview:cardStack];
 
-    UILabel *credTitle = [UILabel new];
-    credTitle.font = [UIFont systemFontOfSize:14.5 weight:UIFontWeightBold];
-    credTitle.textColor = UIColor.whiteColor;
-    credTitle.text = MCLoc(@"账号密码 + 2FA 登录", @"Credentials + Steam Guard Login");
-
-    self.userField = [self makeStyledFieldWithPlaceholder:MCLoc(@"Steam 账号名", @"Steam Account Name") secure:NO];
-    self.passField = [self makeStyledFieldWithPlaceholder:MCLoc(@"Steam 密码 (本地 RSA 加密)", @"Password (encrypted with Valve RSA)") secure:YES];
-    self.guardField = [self makeStyledFieldWithPlaceholder:MCLoc(@"令牌 / 邮箱验证码 (如需要)", @"Steam Guard 2FA Code (if required)") secure:NO];
-
-    MCGlassButton *loginBtn = [MCGlassButton buttonWithTitle:MCLoc(@"登录并保存会话到钥匙串", @"Sign In & Save to Keychain")
-                                                  symbolName:@"person.badge.key.fill"
-                                                       style:MCGlassButtonStylePrimary];
-    loginBtn.accentColor = accent;
-    [loginBtn addTarget:self action:@selector(loginCredTapped) forControlEvents:UIControlEventTouchUpInside];
-
-    UIStackView *credStack = [[UIStackView alloc] initWithArrangedSubviews:@[credTitle, self.userField, self.passField, self.guardField, loginBtn]];
-    credStack.axis = UILayoutConstraintAxisVertical;
-    credStack.spacing = 8;
-    credStack.translatesAutoresizingMaskIntoConstraints = NO;
-    [credCard.contentContainer addSubview:credStack];
     [NSLayoutConstraint activateConstraints:@[
-        [loginBtn.heightAnchor constraintEqualToConstant:34],
-        [credStack.topAnchor constraintEqualToAnchor:credCard.contentContainer.topAnchor constant:12],
-        [credStack.leadingAnchor constraintEqualToAnchor:credCard.contentContainer.leadingAnchor constant:16],
-        [credStack.trailingAnchor constraintEqualToAnchor:credCard.contentContainer.trailingAnchor constant:-16],
-        [credStack.bottomAnchor constraintLessThanOrEqualToAnchor:credCard.contentContainer.bottomAnchor constant:-12],
+        [cardStack.topAnchor constraintEqualToAnchor:content.topAnchor constant:2],
+        [cardStack.centerXAnchor constraintEqualToAnchor:content.centerXAnchor],
+        [cardStack.widthAnchor constraintLessThanOrEqualToConstant:480],
+        [cardStack.widthAnchor constraintLessThanOrEqualToAnchor:content.widthAnchor constant:-16],
+        [cardStack.bottomAnchor constraintEqualToAnchor:content.bottomAnchor constant:-12],
     ]];
-
-    UIStackView *row = [[UIStackView alloc] initWithArrangedSubviews:@[qrCard, credCard]];
-    row.axis = UILayoutConstraintAxisHorizontal;
-    row.distribution = UIStackViewDistributionFillEqually;
-    row.spacing = 14;
-    row.translatesAutoresizingMaskIntoConstraints = NO;
-    [wrap addSubview:row];
-    [NSLayoutConstraint activateConstraints:@[
-        [row.topAnchor constraintEqualToAnchor:wrap.topAnchor],
-        [row.leadingAnchor constraintEqualToAnchor:wrap.leadingAnchor],
-        [row.trailingAnchor constraintEqualToAnchor:wrap.trailingAnchor],
-        [row.bottomAnchor constraintEqualToAnchor:wrap.bottomAnchor],
-    ]];
+    NSLayoutConstraint *prefW = [cardStack.widthAnchor constraintEqualToConstant:460];
+    prefW.priority = UILayoutPriorityDefaultHigh;
+    prefW.active = YES;
 }
 
 - (void)buildStoreViewIn:(UIView *)parent accent:(UIColor *)accent {
@@ -884,12 +1083,13 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     syncBar.layer.cornerRadius = 8;
     syncBar.backgroundColor = [UIColor colorWithRed:0.42 green:0.28 blue:0.05 alpha:0.95];
     syncBar.titleLabel.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
-    syncBar.titleLabel.numberOfLines = 0;
+    syncBar.titleLabel.numberOfLines = 2;
+    syncBar.titleLabel.lineBreakMode = NSLineBreakByTruncatingTail;
     if (@available(iOS 15.0, *)) {
         UIButtonConfiguration *scfg = [UIButtonConfiguration plainButtonConfiguration];
         scfg.contentInsets = NSDirectionalEdgeInsetsMake(4, 8, 4, 8);
         scfg.baseForegroundColor = [UIColor colorWithRed:1.0 green:0.82 blue:0.38 alpha:1.0];
-        scfg.titleLineBreakMode = NSLineBreakByWordWrapping;
+        scfg.titleLineBreakMode = NSLineBreakByTruncatingTail;
         scfg.titleTextAttributesTransformer = ^NSDictionary<NSAttributedStringKey, id> *(NSDictionary<NSAttributedStringKey, id> *incoming) {
             NSMutableDictionary<NSAttributedStringKey, id> *out = [incoming mutableCopy];
             out[NSFontAttributeName] = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
@@ -909,6 +1109,8 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     cntLbl.translatesAutoresizingMaskIntoConstraints = NO;
     cntLbl.font = [UIFont monospacedDigitSystemFontOfSize:11.5 weight:UIFontWeightMedium];
     cntLbl.textColor = [UIColor colorWithWhite:0.74 alpha:0.9];
+    cntLbl.adjustsFontSizeToFitWidth = YES;
+    cntLbl.minimumScaleFactor = 0.72;
     cntLbl.text = MCLoc(@"共 0 款", @"0 games");
     self.listCountLabel = cntLbl;
 
@@ -1088,7 +1290,7 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     }
     NSString *savedJSON = MCKeychainLoadSteamSessionJSON();
     if (!savedJSON.length) {
-        [self startQrTapped];
+        [self updateAuthModeUI];
         return;
     }
     NSDictionary *saved = [NSJSONSerialization JSONObjectWithData:[savedJSON dataUsingEncoding:NSUTF8StringEncoding]
@@ -1096,7 +1298,7 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
                                                             error:nil];
     NSString *refresh = [saved isKindOfClass:NSDictionary.class] ? saved[@"refresh_token"] : nil;
     if (![refresh isKindOfClass:NSString.class] || !refresh.length) {
-        [self startQrTapped];
+        [self updateAuthModeUI];
         return;
     }
 
@@ -1128,8 +1330,8 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
                 NSString *acct = [merged[@"account_name"] description];
                 if (!acct.length) acct = [merged[@"steam_id"] description] ?: @"Steam User";
                 ss.accountStatusLabel.text = [NSString stringWithFormat:MCLoc(@"已登录: %@", @"Signed In: %@"), acct];
-                if (ss.allOwnedApps.count == 0) {
-                    [ss fetchOwnedApps];
+                if (ss.allOwnedApps.count == 0 && !ss.ownedSyncInFlight) {
+                    [ss fetchOwnedAppsForce:YES];
                 }
             }
         });
@@ -1139,7 +1341,7 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
 - (void)beginQrBackgroundTask {
     if (self.qrBgTaskId != UIBackgroundTaskInvalid) return;
     __weak typeof(self) weakSelf = self;
-    self.qrBgTaskId = [UIApplication.sharedApplication beginBackgroundTaskWithName:@"MachBoxSteamQR"
+    self.qrBgTaskId = [UIApplication.sharedApplication beginBackgroundTaskWithName:@"MachBoxSteamAuth"
                                                                   expirationHandler:^{
         dispatch_async(dispatch_get_main_queue(), ^{
             [weakSelf endQrBackgroundTask];
@@ -1155,17 +1357,61 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     }
 }
 
+- (void)persistPendingAuthState {
+    if (!self.credClientId.length || !self.credRequestId.length) {
+        sMCPendingAuthState = nil;
+        return;
+    }
+    sMCPendingAuthState = [@{
+        @"client_id": self.credClientId,
+        @"request_id": self.credRequestId,
+        @"steam_id": self.credSteamId ?: @"",
+        @"guard_type": self.credGuardType ?: @"totp",
+        @"account_name": self.credAccountName ?: @"",
+    } mutableCopy];
+}
+
+- (void)restorePendingAuthStateIfNeeded {
+    if (self.activeSession != nil) return;
+    if (!sMCPendingAuthState) return;
+    if (!self.credClientId.length) {
+        self.credClientId = sMCPendingAuthState[@"client_id"];
+        self.credRequestId = sMCPendingAuthState[@"request_id"];
+        self.credSteamId = sMCPendingAuthState[@"steam_id"];
+        self.credGuardType = sMCPendingAuthState[@"guard_type"];
+        self.credAccountName = sMCPendingAuthState[@"account_name"];
+    }
+    if (self.credClientId.length && self.credRequestId.length) {
+        [self updateAuthModeUI];
+        [self startCredPollingWithInterval:2.5];
+    }
+}
+
 - (void)onAppDidEnterBackgroundForQr:(NSNotification *)n {
     (void)n;
-    if (!self.viewDismissed && !self.activeSession && self.qrClientId.length && self.qrRequestId.length) {
+    BOOL hasPendingQr = (!self.viewDismissed && !self.activeSession && self.qrClientId.length && self.qrRequestId.length);
+    BOOL hasPendingCred = (!self.viewDismissed && !self.activeSession && self.credClientId.length && self.credRequestId.length);
+    if (hasPendingQr || hasPendingCred) {
         [self beginQrBackgroundTask];
-        machbox_diag_log(MB_DIAG_INFO, "STEAM_QR", "background keepalive started during active QR session");
+        machbox_diag_log(MB_DIAG_INFO, "STEAM_AUTH", "background keepalive started during pending auth (qr=%d cred=%d)",
+                         hasPendingQr ? 1 : 0, hasPendingCred ? 1 : 0);
     }
 }
 
 - (void)triggerImmediateForegroundQrPoll {
     if (self.viewDismissed || self.activeSession != nil) return;
+    if (self.credClientId.length && self.credRequestId.length) {
+        self.foregroundPollCount += 1;
+        if (self.isPollingCred) {
+            self.credNeedsImmediateForegroundPoll = YES;
+            return;
+        }
+        self.credNeedsImmediateForegroundPoll = NO;
+        [self pollCredTick];
+        return;
+    }
     if (!self.qrClientId.length || !self.qrRequestId.length) return;
+    self.foregroundPollCount += 1;
     if (self.isFetchingQr || self.isPollingQr) {
         self.qrNeedsImmediateForegroundPoll = YES;
         return;
@@ -1177,17 +1423,57 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
 - (void)onAppWillEnterForegroundForQr:(NSNotification *)n {
     (void)n;
     [self endQrBackgroundTask];
-    if (!self.viewDismissed && !self.activeSession && self.qrClientId.length && self.qrRequestId.length) {
-        machbox_diag_log(MB_DIAG_INFO, "STEAM_QR", "foreground resume -> immediate PollAuthSessionStatus");
-        [self triggerImmediateForegroundQrPoll];
+    if (self.viewDismissed || self.activeSession != nil) return;
+    if ((self.credClientId.length && self.credRequestId.length) ||
+        (self.qrClientId.length && self.qrRequestId.length)) {
+        machbox_diag_log(MB_DIAG_INFO, "STEAM_AUTH", "foreground resume -> 0.05s immediate stateless HTTPS PollAuthSessionStatus");
+        __weak typeof(self) weakSelf = self;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.05 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [weakSelf triggerImmediateForegroundQrPoll];
+        });
     }
+}
+
+- (NSDictionary *)auditSimulatePendingAuthForegroundResume {
+    BOOL origDismissed = self.viewDismissed;
+    NSDictionary *origSess = self.activeSession;
+    NSString *origCid = self.credClientId;
+    NSString *origRid = self.credRequestId;
+    NSInteger beforeCount = self.foregroundPollCount;
+    self.viewDismissed = NO;
+    self.activeSession = nil;
+    self.credClientId = @"999999999999";
+    self.credRequestId = @"AAAA";
+    [self onAppWillEnterForegroundForQr:nil];
+    [self triggerImmediateForegroundQrPoll];
+    NSInteger afterCount = self.foregroundPollCount;
+    [self.credPollTimer invalidate];
+    self.credPollTimer = nil;
+    self.isPollingCred = NO;
+    self.credClientId = origCid;
+    self.credRequestId = origRid;
+    self.activeSession = origSess;
+    self.viewDismissed = origDismissed;
+    sMCPendingAuthState = nil;
+    return @{
+        @"ok": @(afterCount > beforeCount),
+        @"before": @(beforeCount),
+        @"after": @(afterCount),
+        @"timer_leaked": @(self.credPollTimer != nil),
+    };
 }
 
 - (void)activateSession:(NSDictionary *)session {
     self.activeSession = session;
     sMCRecentSteamSession = session;
+    sMCPendingAuthState = nil;
     [self.qrPollTimer invalidate];
     self.qrPollTimer = nil;
+    [self.credPollTimer invalidate];
+    self.credPollTimer = nil;
+    self.credClientId = nil;
+    self.credRequestId = nil;
+    self.credSteamId = nil;
     self.qrChallengeUrl = nil;
     [self endQrBackgroundTask];
 
@@ -1236,49 +1522,88 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     return img;
 }
 
-- (void)setQrActionButtonsReady:(BOOL)ready {
-    self.qrOpenSteamBtn.enabled = ready;
-    self.qrOpenSteamBtn.alpha = ready ? 1.0 : 0.5;
-    self.qrCopyLinkBtn.enabled = ready;
-    self.qrCopyLinkBtn.alpha = ready ? 1.0 : 0.5;
-}
-
-- (void)openSteamAppTapped {
-    NSString *rawUrl = [self.qrChallengeUrl stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    NSURL *url = rawUrl.length ? [NSURL URLWithString:rawUrl] : nil;
-    if (!url) {
-        [self showAlert:MCLoc(@"二维码尚未就绪", @"QR Challenge Not Ready")
-              message:MCLoc(@"请先等待二维码生成完成后再跳转本机 Steam App。", @"Wait until the QR challenge finishes loading before opening the Steam App.")];
+- (void)updateAuthModeUI {
+    BOOL hasPendingCred = (self.credClientId.length > 0 && self.credRequestId.length > 0);
+    if (hasPendingCred) {
+        self.authModeSegment.hidden = YES;
+        self.credFormCard.hidden = YES;
+        self.guardConfirmCard.hidden = NO;
+        self.qrCardView.hidden = YES;
         return;
     }
-    [self beginQrBackgroundTask];
-    machbox_diag_log(MB_DIAG_INFO, "STEAM_QR", "openURL to Steam Mobile url=%s", rawUrl.UTF8String ?: "");
-    __weak typeof(self) weakSelf = self;
-    [UIApplication.sharedApplication openURL:url
-                                   options:@{}
-                         completionHandler:^(BOOL success) {
-        dispatch_async(dispatch_get_main_queue(), ^{
-            __strong typeof(weakSelf) ss = weakSelf;
-            if (!ss) return;
-            if (success) {
-                ss.qrStatusLabel.text = MCLoc(@"已唤起本机 Steam App，请点击确认后切回 MachBox...",
-                                              @"Opened Steam Mobile App; approve login then return to MachBox...");
-            } else {
-                UIPasteboard.generalPasteboard.string = rawUrl;
-                ss.qrStatusLabel.text = MCLoc(@"未检测到本机 Steam 唤起支持，已复制确认链接；可直接用另台设备扫码或粘贴打开",
-                                              @"Could not open Steam App directly; confirmation link copied to clipboard");
-                machbox_diag_log(MB_DIAG_WARN, "STEAM_QR", "openURL failed for %s; copied link fallback", rawUrl.UTF8String ?: "");
-            }
-        });
-    }];
+    self.authModeSegment.hidden = NO;
+    BOOL qrMode = (self.authModeSegment.selectedSegmentIndex == 1);
+    self.credFormCard.hidden = qrMode;
+    self.guardConfirmCard.hidden = YES;
+    self.qrCardView.hidden = !qrMode;
 }
 
-- (void)copyQrLinkTapped {
-    NSString *rawUrl = [self.qrChallengeUrl stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
-    if (!rawUrl.length) return;
-    UIPasteboard.generalPasteboard.string = rawUrl;
-    self.qrStatusLabel.text = MCLoc(@"已复制登录确认链接到剪贴板，可在浏览器/Steam 内打开确认",
-                                    @"Copied Steam sign-in URL to clipboard");
+- (void)authModeChanged:(UISegmentedControl *)seg {
+    [self.view endEditing:YES];
+    [self updateAuthModeUI];
+    if (seg.selectedSegmentIndex == 1) {
+        [self startQrTapped];
+    } else {
+        [self.qrPollTimer invalidate];
+        self.qrPollTimer = nil;
+    }
+}
+
+- (void)togglePasswordVisibility {
+    BOOL nowSecure = !self.passField.secureTextEntry;
+    self.passField.secureTextEntry = nowSecure;
+    NSString *sym = nowSecure ? @"eye" : @"eye.slash";
+    [self.passEyeBtn setImage:[UIImage systemImageNamed:sym] forState:UIControlStateNormal];
+}
+
+- (void)scrollActiveAuthFieldIntoView {
+    if (!self.authScrollView || self.authContainer.hidden) return;
+    UIView *active = nil;
+    if (self.userField.isFirstResponder) active = self.userField;
+    else if (self.passField.isFirstResponder) active = self.passField;
+    else if (self.guardField.isFirstResponder) active = self.guardField;
+    UIView *target = active ?: (self.loginSubmitBtn.hidden ? self.guardVerifyBtn : self.loginSubmitBtn);
+    if (!target || target.hidden || !target.window) return;
+    [self.authScrollView.superview layoutIfNeeded];
+    [self.authScrollView layoutIfNeeded];
+    CGRect r = [target convertRect:target.bounds toView:self.authScrollView];
+    CGFloat bottomInset = self.authScrollView.contentInset.bottom;
+    CGFloat visibleH = MAX(56.0, self.authScrollView.bounds.size.height - bottomInset);
+    CGFloat maxOffY = MAX(0.0, self.authScrollView.contentSize.height + bottomInset - self.authScrollView.bounds.size.height);
+    CGFloat desiredY = active
+        ? (CGRectGetMinY(r) - MAX(8.0, (visibleH - r.size.height) * 0.25))
+        : (CGRectGetMaxY(r) - visibleH + 10.0);
+    CGFloat clampedY = MIN(maxOffY, MAX(0.0, desiredY));
+    [self.authScrollView setContentOffset:CGPointMake(self.authScrollView.contentOffset.x, clampedY) animated:NO];
+}
+
+- (void)onAuthFieldEditingDidBegin:(UITextField *)sender {
+    (void)sender;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self scrollActiveAuthFieldIntoView];
+    });
+}
+
+- (void)onKeyboardWillChangeFrame:(NSNotification *)n {
+    if (!self.authScrollView || self.authContainer.hidden) return;
+    CGRect kbEnd = [n.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
+    CGRect kbInView = [self.authScrollView convertRect:kbEnd fromView:nil];
+    CGRect overlap = CGRectIntersection(self.authScrollView.bounds, kbInView);
+    CGFloat bottomInset = CGRectIsNull(overlap) ? 0.0 : overlap.size.height + 16.0;
+    UIEdgeInsets ins = self.authScrollView.contentInset;
+    ins.bottom = bottomInset;
+    self.authScrollView.contentInset = ins;
+    self.authScrollView.scrollIndicatorInsets = ins;
+    [self scrollActiveAuthFieldIntoView];
+}
+
+- (void)onKeyboardWillHide:(NSNotification *)n {
+    (void)n;
+    if (!self.authScrollView) return;
+    UIEdgeInsets ins = self.authScrollView.contentInset;
+    ins.bottom = 0.0;
+    self.authScrollView.contentInset = ins;
+    self.authScrollView.scrollIndicatorInsets = ins;
 }
 
 - (void)startQrTapped {
@@ -1289,7 +1614,6 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     self.qrNeedsImmediateForegroundPoll = NO;
     self.qrPollConsecutiveErrors = 0;
     self.qrChallengeUrl = nil;
-    [self setQrActionButtonsReady:NO];
     self.qrGenerateBtn.enabled = NO;
     [self.qrSpinner startAnimating];
     self.qrStatusLabel.text = MCLoc(@"正在连接国际服 Steam CM 申请二维码...", @"Requesting international Steam QR challenge...");
@@ -1317,9 +1641,9 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
             NSString *url = [[res[@"challenge_url"] description] stringByTrimmingCharactersInSet:[NSCharacterSet whitespaceAndNewlineCharacterSet]];
             ss.qrChallengeUrl = url;
             ss.qrImageView.image = [ss renderQRCodeImage:url size:352.0];
-            [ss setQrActionButtonsReady:(url.length > 0)];
-            machbox_diag_log(MB_DIAG_INFO, "STEAM_QR", "startQr ok cid=%s url=%s", cidStr.UTF8String ?: "", url.UTF8String ?: "");
-            ss.qrStatusLabel.text = MCLoc(@"请用手机 Steam 扫码，或点上方「跳转本机 Steam App 确认」", @"Scan with Steam Mobile App or tap Open Steam App above");
+            machbox_diag_log(MB_DIAG_INFO, "STEAM_QR", "startQr ok cid=%s", cidStr.UTF8String ?: "");
+            ss.qrStatusLabel.text = MCLoc(@"请使用另一台手机上的 Steam 相机扫码（单机游玩请切回左侧『本机账号直登』）",
+                                          @"Scan with the Steam app on another device (use This Device Login for single-device sign-in).");
             [ss.qrPollTimer invalidate];
             ss.qrPollTimer = [NSTimer scheduledTimerWithTimeInterval:2.5 repeats:YES block:^(__unused NSTimer *t) {
                 [weakSelf pollQrTick];
@@ -1387,7 +1711,6 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
                 if (newUrl.length) {
                     ss.qrChallengeUrl = newUrl;
                     ss.qrImageView.image = [ss renderQRCodeImage:newUrl size:352.0];
-                    [ss setQrActionButtonsReady:YES];
                 }
             }
             if ([res[@"had_remote_interaction"] boolValue]) {
@@ -1401,23 +1724,185 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     });
 }
 
-- (void)loginCredTapped {
+- (void)startCredPollingWithInterval:(NSTimeInterval)interval {
+    [self.credPollTimer invalidate];
+    NSTimeInterval iv = MAX(1.5, MIN(10.0, interval));
+    __weak typeof(self) weakSelf = self;
+    self.credPollTimer = [NSTimer scheduledTimerWithTimeInterval:iv repeats:YES block:^(__unused NSTimer *t) {
+        [weakSelf pollCredTick];
+    }];
+    if (self.credPollTimer) {
+        [[NSRunLoop mainRunLoop] addTimer:self.credPollTimer forMode:NSRunLoopCommonModes];
+    }
+    [self beginQrBackgroundTask];
+}
+
+- (void)pollCredTick {
+    if (self.viewDismissed || self.activeSession != nil || self.isPollingCred) return;
+    if (!self.credClientId.length || !self.credRequestId.length) return;
+    mc_sync_system_proxy_env();
+    self.isPollingCred = YES;
+    NSString *cidStr = [self.credClientId copy];
+    NSString *reqId = [self.credRequestId copy];
+    NSString *acctName = [self.credAccountName copy] ?: @"";
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        NSDictionary *res = mc_parse_rust_json(machbox_steam_auth_poll_https_json(cidStr.UTF8String, reqId.UTF8String));
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) ss = weakSelf;
+            if (!ss) return;
+            ss.isPollingCred = NO;
+            if (ss.viewDismissed || ss.activeSession != nil) return;
+            if (![res[@"ok"] boolValue]) {
+                NSString *err = [res[@"error"] isKindOfClass:NSString.class] ? res[@"error"] : @"";
+                if ([err rangeOfString:@"expired" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                    [err rangeOfString:@"EResult=27" options:NSCaseInsensitiveSearch].location != NSNotFound ||
+                    [err rangeOfString:@"EResult=42" options:NSCaseInsensitiveSearch].location != NSNotFound) {
+                    [ss cancelPendingAuthTapped];
+                    [ss showAlert:MCLoc(@"登录会话已过期", @"Sign-In Session Expired")
+                          message:MCLoc(@"等待确认超时，请重新输入密码登录。", @"Confirmation timed out. Please sign in again.")];
+                }
+                return;
+            }
+            NSString *gd = [res[@"guard_data"] isKindOfClass:NSString.class] ? res[@"guard_data"] : nil;
+            if (gd.length && acctName.length) {
+                mc_save_guard_data(acctName, gd);
+            }
+            NSString *newCid = [res[@"new_client_id_str"] isKindOfClass:NSString.class] ? res[@"new_client_id_str"] : nil;
+            if (newCid.length && ![newCid isEqualToString:@"0"]) {
+                ss.credClientId = newCid;
+                [ss persistPendingAuthState];
+            }
+            if ([res[@"session"] isKindOfClass:NSDictionary.class]) {
+                NSMutableDictionary *sess = [res[@"session"] mutableCopy];
+                if (![sess[@"account_name"] description].length && acctName.length) {
+                    sess[@"account_name"] = acctName;
+                }
+                [ss activateSession:sess];
+                return;
+            }
+            if (ss.credNeedsImmediateForegroundPoll) {
+                ss.credNeedsImmediateForegroundPoll = NO;
+                [ss triggerImmediateForegroundQrPoll];
+            }
+        });
+    });
+}
+
+- (void)guardCodeTextChanged:(UITextField *)tf {
+    NSString *raw = tf.text ?: @"";
+    NSCharacterSet *alnum = NSCharacterSet.alphanumericCharacterSet;
+    NSMutableString *clean = [NSMutableString stringWithCapacity:8];
+    for (NSUInteger i = 0; i < raw.length && clean.length < 5; i++) {
+        unichar ch = [raw characterAtIndex:i];
+        if ([alnum characterIsMember:ch]) {
+            [clean appendString:[[NSString stringWithCharacters:&ch length:1] uppercaseString]];
+        }
+    }
+    if (![clean isEqualToString:raw]) {
+        tf.text = clean;
+    }
+    if (clean.length == 5 && !self.isSubmittingCred && self.credClientId.length && self.credRequestId.length) {
+        [self submitGuardCodeTapped];
+    }
+}
+
+- (void)pasteGuardCodeTapped {
+    // Only reads clipboard when the user explicitly taps this button.
+    NSString *clip = UIPasteboard.generalPasteboard.string ?: @"";
+    self.guardField.text = clip;
+    [self guardCodeTextChanged:self.guardField];
+}
+
+- (void)cancelPendingAuthTapped {
     [self.view endEditing:YES];
-    NSMutableDictionary *payload = [@{
-        @"account_name": self.userField.text ?: @"",
-        @"password": self.passField.text ?: @"",
-    } mutableCopy];
-    if (self.guardField.text.length) {
-        payload[@"guard_code"] = self.guardField.text;
-    }
-    if (self.credClientId.length && self.credRequestId.length && self.credSteamId.length) {
-        payload[@"client_id"] = self.credClientId;
-        payload[@"request_id"] = self.credRequestId;
-        payload[@"steam_id"] = self.credSteamId;
-    }
+    [self.credPollTimer invalidate];
+    self.credPollTimer = nil;
+    self.isPollingCred = NO;
+    self.isSubmittingCred = NO;
+    self.credClientId = nil;
+    self.credRequestId = nil;
+    self.credSteamId = nil;
+    self.credGuardType = nil;
+    self.guardField.text = @"";
+    sMCPendingAuthState = nil;
+    [self endQrBackgroundTask];
+    self.accountStatusLabel.text = MCLoc(@"未登录", @"Not Signed In");
+    [self updateAuthModeUI];
+}
+
+- (void)submitGuardCodeTapped {
+    NSString *code = [[self.guardField.text ?: @"" stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet] uppercaseString];
+    if (code.length < 5 || self.isSubmittingCred || !self.credClientId.length || !self.credRequestId.length) return;
+    [self.view endEditing:YES];
+    self.isSubmittingCred = YES;
+    self.guardVerifyBtn.enabled = NO;
+    NSDictionary *payload = @{
+        @"account_name": self.credAccountName ?: @"",
+        @"password": @"",
+        @"guard_code": code,
+        @"guard_type": self.credGuardType ?: @"totp",
+        @"client_id": self.credClientId,
+        @"request_id": self.credRequestId,
+        @"steam_id": self.credSteamId ?: @"0",
+    };
     NSData *d = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
     NSString *reqJSON = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
-    self.accountStatusLabel.text = MCLoc(@"正在验证凭据...", @"Authenticating with Steam...");
+    self.accountStatusLabel.text = MCLoc(@"正在验证 Steam Guard 令牌...", @"Verifying Steam Guard code...");
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
+        NSDictionary *res = mc_parse_rust_json(machbox_steam_login_credentials_json(reqJSON.UTF8String));
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) ss = weakSelf;
+            if (!ss || ss.viewDismissed) return;
+            ss.isSubmittingCred = NO;
+            ss.guardVerifyBtn.enabled = YES;
+            if (![res[@"ok"] boolValue]) {
+                ss.accountStatusLabel.text = MCLoc(@"验证码校验失败", @"Guard Verification Failed");
+                ss.guardField.text = @"";
+                [ss showAlert:MCLoc(@"令牌校验失败", @"Steam Guard Verification Failed")
+                      message:res[@"error"] ?: @"Invalid code"];
+                return;
+            }
+            NSString *gd = [res[@"guard_data"] isKindOfClass:NSString.class] ? res[@"guard_data"] : nil;
+            if (gd.length && ss.credAccountName.length) {
+                mc_save_guard_data(ss.credAccountName, gd);
+            }
+            if ([res[@"session"] isKindOfClass:NSDictionary.class]) {
+                [ss activateSession:res[@"session"]];
+                return;
+            }
+            [ss pollCredTick];
+        });
+    });
+}
+
+- (void)loginCredTapped {
+    if (self.isSubmittingCred) return;
+    NSString *acct = [self.userField.text ?: @"" stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    NSString *pw = self.passField.text ?: @"";
+    if (!acct.length || !pw.length) {
+        [self showAlert:MCLoc(@"请输入账号与密码", @"Account & Password Required")
+              message:MCLoc(@"请填写 Steam 账号名（非邮箱）和密码后登录。", @"Enter your Steam account name (not email) and password.")];
+        return;
+    }
+    [self.view endEditing:YES];
+    self.isSubmittingCred = YES;
+    self.loginSubmitBtn.enabled = NO;
+    self.credAccountName = acct;
+    NSMutableDictionary *payload = [@{
+        @"account_name": acct,
+        @"password": pw,
+    } mutableCopy];
+    NSString *savedGuard = mc_load_guard_data(acct);
+    if (savedGuard.length) {
+        payload[@"guard_data"] = savedGuard;
+    }
+    // Never retain plaintext password in UI after submitting to local RSA encryption.
+    self.passField.text = @"";
+    NSData *d = [NSJSONSerialization dataWithJSONObject:payload options:0 error:nil];
+    NSString *reqJSON = [[NSString alloc] initWithData:d encoding:NSUTF8StringEncoding];
+    self.accountStatusLabel.text = MCLoc(@"正在 RSA 加密并验证凭据...", @"Encrypting credentials with Valve RSA...");
 
     __weak typeof(self) weakSelf = self;
     dispatch_async(dispatch_get_global_queue(DISPATCH_QUEUE_PRIORITY_DEFAULT, 0), ^{
@@ -1425,16 +1910,19 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
         dispatch_async(dispatch_get_main_queue(), ^{
             __strong typeof(weakSelf) ss = weakSelf;
             if (!ss || ss.viewDismissed) return;
+            ss.isSubmittingCred = NO;
+            ss.loginSubmitBtn.enabled = YES;
             if (![res[@"ok"] boolValue]) {
                 ss.accountStatusLabel.text = MCLoc(@"登录失败", @"Sign-in Failed");
                 [ss showAlert:MCLoc(@"Steam 登录失败", @"Steam Sign-In Failed")
                       message:res[@"error"] ?: @"Unknown error"];
                 return;
             }
+            NSString *gd = [res[@"guard_data"] isKindOfClass:NSString.class] ? res[@"guard_data"] : nil;
+            if (gd.length && acct.length) {
+                mc_save_guard_data(acct, gd);
+            }
             if ([res[@"session"] isKindOfClass:NSDictionary.class]) {
-                ss.credClientId = nil;
-                ss.credRequestId = nil;
-                ss.credSteamId = nil;
                 [ss activateSession:res[@"session"]];
                 return;
             }
@@ -1445,9 +1933,23 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
             ss.credSteamId = [res[@"steam_id_str"] isKindOfClass:NSString.class]
                 ? res[@"steam_id_str"]
                 : [res[@"steam_id"] description];
-            NSString *gt = [res[@"guard_type"] description] ?: @"2FA";
-            [ss showAlert:MCLoc(@"需要 Steam Guard 验证", @"Steam Guard Verification Required")
-                  message:[NSString stringWithFormat:MCLoc(@"请在输入框填入 %@ 验证码后再次点击登录。", @"Enter your %@ verification code and tap Sign In again."), gt]];
+            ss.credGuardType = [res[@"guard_type"] description] ?: @"totp";
+            NSString *emailHint = [res[@"email_hint"] isKindOfClass:NSString.class] ? res[@"email_hint"] : @"";
+            if ([res[@"can_code_email"] boolValue] && ![res[@"can_code_device"] boolValue]) {
+                ss.guardPromptLabel.text = emailHint.length
+                    ? [NSString stringWithFormat:MCLoc(@"已向邮箱 (%@) 发送 5 位验证码，请在下方输入并点『验证令牌』：", @"Enter the 5-character code sent to %@:"), emailHint]
+                    : MCLoc(@"已向绑定邮箱发送 5 位验证码，请在下方输入并点『验证令牌』：", @"Enter the 5-character code sent to your email:");
+            } else {
+                ss.guardPromptLabel.text = MCLoc(@"已向你的 Steam 手机令牌发送登录确认通知：直接下拉屏幕顶部系统推送横幅点『批准』，或在下方输入 5 位验证码",
+                                                 @"A Steam Guard notification was sent. Pull down the notification banner to Approve, or enter your 5-character code below.");
+            }
+            ss.guardField.text = @"";
+            [ss persistPendingAuthState];
+            [ss updateAuthModeUI];
+            NSTimeInterval iv = [res[@"poll_interval_sec"] doubleValue];
+            if (iv <= 0.0) iv = 2.5;
+            [ss startCredPollingWithInterval:iv];
+            ss.accountStatusLabel.text = MCLoc(@"等待 Steam Guard 批准或 5 位令牌...", @"Waiting for Steam Guard approval or code...");
         });
     });
 }
@@ -1456,15 +1958,21 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     [self.view endEditing:YES];
     [self.qrPollTimer invalidate];
     self.qrPollTimer = nil;
+    [self.credPollTimer invalidate];
+    self.credPollTimer = nil;
+    sMCPendingAuthState = nil;
+    self.credClientId = nil;
+    self.credRequestId = nil;
+    self.credSteamId = nil;
     MCKeychainClearSteamSession();
     sMCRecentSteamSession = nil;
     self.activeSession = nil;
     self.qrChallengeUrl = nil;
-    [self setQrActionButtonsReady:NO];
     self.authContainer.hidden = NO;
     self.storeContainer.hidden = YES;
+    self.authModeSegment.selectedSegmentIndex = 0;
+    [self updateAuthModeUI];
     self.accountStatusLabel.text = MCLoc(@"未登录", @"Not Signed In");
-    [self startQrTapped];
 }
 
 - (void)closeTapped {
@@ -1499,7 +2007,7 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
         NSUInteger total = self.appResults.count;
         NSUInteger toolVr = [self ownedToolOrVRCountIn:self.appResults];
         self.listCountLabel.text = [NSString stringWithFormat:
-            MCLoc(@"共 %lu 款（含 %lu 款工具/VR）", @"%lu games (%lu tools/VR)"),
+            MCLoc(@"共 %lu 款（工具/VR %lu）", @"%lu (%lu tool/VR)"),
             (unsigned long)total, (unsigned long)toolVr];
     }
 }
@@ -1574,13 +2082,36 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     }
 }
 
-- (NSString *)ownedAppsCachePath {
+- (NSString *)legacyOwnedAppsCachePath {
     return [[self effectiveAppSupportDir] stringByAppendingPathComponent:@"owned_apps_cache.json"];
+}
+
+- (NSString *)ownedAppsCachePath {
+    NSString *sidStr = @"";
+    id sidObj = self.activeSession[@"steam_id"];
+    if ([sidObj isKindOfClass:NSString.class]) {
+        sidStr = [(NSString *)sidObj stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+    } else if ([sidObj isKindOfClass:NSNumber.class] && [sidObj unsignedLongLongValue] > 0) {
+        sidStr = [NSString stringWithFormat:@"%llu", [sidObj unsignedLongLongValue]];
+    }
+    if (sidStr.length > 0 && ![sidStr isEqualToString:@"0"]) {
+        NSString *safe = [[sidStr componentsSeparatedByCharactersInSet:[[NSCharacterSet decimalDigitCharacterSet] invertedSet]] componentsJoinedByString:@""];
+        if (safe.length > 0) {
+            return [[self effectiveAppSupportDir] stringByAppendingPathComponent:[NSString stringWithFormat:@"steam_owned_library_%@.json", safe]];
+        }
+    }
+    return [self legacyOwnedAppsCachePath];
 }
 
 - (void)loadOwnedAppsFromCacheIfEmpty {
     if (self.allOwnedApps.count > 0) return;
     NSData *d = [NSData dataWithContentsOfFile:[self ownedAppsCachePath]];
+    if (!d.length) {
+        NSString *legacy = [self legacyOwnedAppsCachePath];
+        if (![legacy isEqualToString:[self ownedAppsCachePath]]) {
+            d = [NSData dataWithContentsOfFile:legacy];
+        }
+    }
     if (!d.length) return;
     NSArray *arr = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
     if ([arr isKindOfClass:NSArray.class] && arr.count > 0) {
@@ -1605,7 +2136,7 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     if (!self.syncStatusButton || !self.syncStatusHeightConstraint) return;
     if (message.length) {
         self.syncStatusButton.hidden = NO;
-        self.syncStatusHeightConstraint.constant = 32.0;
+        self.syncStatusHeightConstraint.constant = 44.0;
         if (@available(iOS 15.0, *)) {
             UIButtonConfiguration *cfg = self.syncStatusButton.configuration;
             cfg.title = message;
@@ -1702,6 +2233,7 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
                 if (changed) ss.libraryDirty = YES;
 
                 if ([res[@"updated_session"] isKindOfClass:NSDictionary.class]) {
+                    ss.ownedSessionRefreshed = YES;
                     NSMutableDictionary *merged = [res[@"updated_session"] mutableCopy];
                     NSString *oldAcct = [ss.activeSession[@"account_name"] isKindOfClass:NSString.class] ? ss.activeSession[@"account_name"] : @"";
                     if (![merged[@"account_name"] isKindOfClass:NSString.class] || ![merged[@"account_name"] length]) {
@@ -1718,6 +2250,10 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
 
                 NSArray *warnings = [res[@"warnings"] isKindOfClass:NSArray.class] ? res[@"warnings"] : @[];
                 BOOL licenseSynced = [res[@"license_synced"] boolValue];
+                ss.ownedLicenseSynced = licenseSynced;
+                ss.ownedLastWarnings = warnings;
+                ss.ownedLastError = nil;
+                ss.ownedSyncCompleted = YES;
                 if (ss.allOwnedApps.count == 0) {
                     ss.planDetailsLabel.text = MCLoc(@"未读取到公开已购列表（Steam 个人资料可能为私密）。可直接在上方输入游戏名搜索商店。",
                                                      @"No owned games returned (profile may be private). Enter any game title above to search the Steam Store.");
@@ -1736,19 +2272,35 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
                 }
             } else {
                 NSString *err = [res[@"error"] isKindOfClass:NSString.class] ? res[@"error"] : @"Network error";
+                BOOL revoked = [err containsString:@"EResult=15"] || [err containsString:@"EResult=42"];
+                NSString *displayErr = revoked
+                    ? MCLoc(@"Steam 登录凭证已在服务端失效/吊销 (EResult=15)，请点右上角「切换账号」重新扫码登录",
+                            @"Steam session was revoked server-side (EResult=15); tap Switch Account to sign in again")
+                    : err;
+                ss.ownedLastError = err;
+                ss.ownedSyncCompleted = YES;
+                if (ss.allOwnedApps.count == 0) {
+                    [ss loadOwnedAppsFromCacheIfEmpty];
+                }
                 if (ss.allOwnedApps.count > 0) {
-                    [ss setOwnedSyncStatusMessage:MCLoc(@"⚠️ 同步最新 Steam 库失败（当前显示本地缓存），点击重试",
-                                                        @"⚠️ Failed to sync the latest Steam library (showing local cache). Tap to retry")];
+                    [ss setOwnedSyncStatusMessage:revoked
+                        ? displayErr
+                        : MCLoc(@"⚠️ 同步最新 Steam 库失败（当前显示本地缓存），点击重试",
+                                @"⚠️ Failed to sync the latest Steam library (showing local cache). Tap to retry")];
                     ss.planDetailsLabel.text = [NSString stringWithFormat:
                         MCLoc(@"已加载缓存库 %lu 款游戏（本次在线刷新失败：%@）。可直接选中预检或点击上方状态条重试。",
                               @"Using %lu cached owned games (online refresh failed: %@). Tap a game to inspect or the status bar to retry."),
-                        (unsigned long)ss.allOwnedApps.count, err];
+                        (unsigned long)ss.allOwnedApps.count, displayErr];
                 } else {
-                    [ss setOwnedSyncStatusMessage:[NSString stringWithFormat:
-                        MCLoc(@"⚠️ 同步最新 Steam 库失败，点击重试（%@）",
-                              @"⚠️ Failed to sync the latest Steam library. Tap to retry (%@)"), err]];
-                    ss.planDetailsLabel.text = [NSString stringWithFormat:MCLoc(@"已购库同步失败：%@\n可直接输入游戏名搜索商店。",
-                                                                                @"Failed to load owned library: %@\nType a game name above to search."), err];
+                    [ss setOwnedSyncStatusMessage:revoked
+                        ? [NSString stringWithFormat:@"⚠️ %@", displayErr]
+                        : [NSString stringWithFormat:
+                            MCLoc(@"⚠️ 同步最新 Steam 库失败，点击重试（%@）",
+                                  @"⚠️ Failed to sync the latest Steam library. Tap to retry (%@)"), displayErr]];
+                    ss.planDetailsLabel.text = revoked
+                        ? [NSString stringWithFormat:@"%@\n%@", displayErr, MCLoc(@"也可直接输入游戏名搜索商店。", @"You can still search the Steam Store above.")]
+                        : [NSString stringWithFormat:MCLoc(@"已购库同步失败：%@\n可直接输入游戏名搜索商店。",
+                                                           @"Failed to load owned library: %@\nType a game name above to search."), displayErr];
                 }
             }
         });
@@ -2105,6 +2657,46 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
                                                        &errOut);
         NSString *errMsg = mc_consume_rust_str(errOut);
         if (outJson) machbox_free_string(outJson);
+
+        // Download required companion depots (e.g. Simplified Chinese / English language CPKs) into the same rawDir.
+        NSArray *companions = [self.pendingPlan[@"companion_depots"] isKindOfClass:NSArray.class]
+            ? self.pendingPlan[@"companion_depots"]
+            : @[];
+        if (rc == MACHBOX_OK && companions.count > 0) {
+            NSUInteger cidx = 0;
+            for (NSDictionary *comp in companions) {
+                if (![comp isKindOfClass:NSDictionary.class]) continue;
+                uint32_t cDepot = [comp[@"depot_id"] isKindOfClass:NSNumber.class] ? [comp[@"depot_id"] unsignedIntValue] : 0;
+                uint64_t cManifest = [comp[@"manifest_id"] isKindOfClass:NSNumber.class] ? [comp[@"manifest_id"] unsignedLongLongValue] : 0;
+                if (!cDepot || !cManifest) continue;
+                cidx++;
+                NSDictionary *cReq = @{
+                    @"session": self.activeSession,
+                    @"app_id": @(appId),
+                    @"depot_id": @(cDepot),
+                    @"manifest_id": @(cManifest),
+                    @"output_dir": rawDir,
+                    @"max_concurrency": @8,
+                };
+                NSData *cReqData = [NSJSONSerialization dataWithJSONObject:cReq options:0 error:nil];
+                NSString *cReqJSON = [[NSString alloc] initWithData:cReqData encoding:NSUTF8StringEncoding];
+                char *cOutJson = NULL;
+                char *cErrOut = NULL;
+                int32_t crc = machbox_steam_download_depot_json(taskId + cidx,
+                                                                cReqJSON.UTF8String,
+                                                                mc_steam_progress_trampoline,
+                                                                ctx,
+                                                                &cOutJson,
+                                                                &cErrOut);
+                NSString *cErrMsg = mc_consume_rust_str(cErrOut);
+                if (cOutJson) machbox_free_string(cOutJson);
+                if (crc != MACHBOX_OK) {
+                    rc = crc;
+                    errMsg = cErrMsg ?: [NSString stringWithFormat:@"Companion depot %u download failed (rc=%d)", cDepot, crc];
+                    break;
+                }
+            }
+        }
         free(ctx);
 
         dispatch_async(dispatch_get_main_queue(), ^{
@@ -2284,6 +2876,18 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
 }
 
 - (BOOL)textFieldShouldReturn:(UITextField *)textField {
+    if (textField == self.userField) {
+        [self.passField becomeFirstResponder];
+        return NO;
+    }
+    if (textField == self.passField) {
+        [self loginCredTapped];
+        return YES;
+    }
+    if (textField == self.guardField) {
+        [self submitGuardCodeTapped];
+        return YES;
+    }
     [textField resignFirstResponder];
     if (textField == self.searchField) {
         [self searchOrInspectTapped];

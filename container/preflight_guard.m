@@ -85,8 +85,19 @@ void MCPresentMemoryGuardAlertOnVC(UIViewController *vc,
 @property (nonatomic, strong) UILabel *statusBadge;
 @property (nonatomic, strong) UILabel *metaLabel;
 @property (nonatomic, strong) UIButton *builtinJitBtn;
+@property (nonatomic, strong) UIButton *localWgBtn;
 @property (nonatomic, strong) UIButton *vpnBtn;
 @property (nonatomic, strong) UIButton *usbCmdCopyBtn;
+@property (nonatomic, strong) UILabel *step1NumLabel;
+@property (nonatomic, strong) UILabel *step1TitleLabel;
+@property (nonatomic, strong) UILabel *step1DetailLabel;
+@property (nonatomic, copy) NSString *step1DefaultTitle;
+@property (nonatomic, copy) NSString *step1DefaultDetail;
+@property (nonatomic, strong) UILabel *step2NumLabel;
+@property (nonatomic, strong) UILabel *step2TitleLabel;
+@property (nonatomic, strong) UILabel *step2DetailLabel;
+@property (nonatomic, copy) NSString *step2DefaultTitle;
+@property (nonatomic, copy) NSString *step2DefaultDetail;
 @property (nonatomic, strong) UIView *pairingBanner;
 @property (nonatomic, strong) UILabel *pairingBannerTitle;
 @property (nonatomic, strong) UILabel *pairingBannerDetail;
@@ -108,7 +119,12 @@ static NSString *const kMCLastWgConfKey = @"mc_last_wg_conf_text";
 
 @implementation MCJitWizardViewController
 
-- (UIView *)mcBuildStepRowWithNum:(NSString *)num title:(NSString *)title detail:(NSString *)detail {
+- (UIView *)mcBuildStepRowWithNum:(NSString *)num
+                            title:(NSString *)title
+                           detail:(NSString *)detail
+                       outNumLbl:(UILabel * __autoreleasing *)outNumLbl
+                     outTitleLbl:(UILabel * __autoreleasing *)outTitleLbl
+                    outDetailLbl:(UILabel * __autoreleasing *)outDetailLbl {
     UIView *row = [UIView new];
     row.translatesAutoresizingMaskIntoConstraints = NO;
     row.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.05];
@@ -160,7 +176,14 @@ static NSString *const kMCLastWgConfKey = @"mc_last_wg_conf_text";
         [dLbl.topAnchor constraintEqualToAnchor:tLbl.bottomAnchor constant:3],
         [dLbl.bottomAnchor constraintEqualToAnchor:row.bottomAnchor constant:-10],
     ]];
+    if (outNumLbl) *outNumLbl = numLbl;
+    if (outTitleLbl) *outTitleLbl = tLbl;
+    if (outDetailLbl) *outDetailLbl = dLbl;
     return row;
+}
+
+- (UIView *)mcBuildStepRowWithNum:(NSString *)num title:(NSString *)title detail:(NSString *)detail {
+    return [self mcBuildStepRowWithNum:num title:title detail:detail outNumLbl:NULL outTitleLbl:NULL outDetailLbl:NULL];
 }
 
 - (UIButton *)mcBuildSecondaryPillWithTitle:(NSString *)title action:(SEL)sel {
@@ -271,8 +294,9 @@ static NSString *const kMCLastWgConfKey = @"mc_last_wg_conf_text";
                                @"⚡ Offline Local WireGuard (127.0.0.1:51821 · Export/Setup)")
                 forState:UIControlStateNormal];
     [localWgBtn setTitleColor:[UIColor colorWithRed:0.56 green:0.92 blue:1.0 alpha:1.0] forState:UIControlStateNormal];
-    [localWgBtn addTarget:self action:@selector(tapSetupLocalOfflineWireGuard) forControlEvents:UIControlEventTouchUpInside];
+    [localWgBtn addTarget:self action:@selector(tapLocalWgPrimaryButton) forControlEvents:UIControlEventTouchUpInside];
     [localWgBtn.heightAnchor constraintEqualToConstant:38].active = YES;
+    self.localWgBtn = localWgBtn;
     [bodyStack addArrangedSubview:localWgBtn];
 
     // Live on-device pairing banner (hidden until active/paired/failed)
@@ -367,8 +391,14 @@ static NSString *const kMCLastWgConfKey = @"mc_last_wg_conf_text";
     // Concise 3-step visual cards (Built-in StikJIT + WireGuard / P2P)
     NSInteger major = NSProcessInfo.processInfo.operatingSystemVersion.majorVersion;
     NSString *step1Detail = (major >= 27)
-        ? MCLoc(@"首次使用点「📱 iOS 27 本机配对」，按提示前往系统设置 › 开发者模式点击「与 MachBox 配对」即可免电脑保存配对文件；也支持「📂 导入配对文件」。",
-                @"Once per device: tap '📱 On-Device Pair' and confirm in Settings › Privacy & Security › Developer Mode (or import a pairingFile.plist).")
+        ? MCLoc(@"⚠️ 注意：不是去「通用 › VPN与设备管理」点信任！\n"
+                @"① 点「📱 iOS 27 本机配对」，弹出「本地网络」与「通知」请点允许（配对瞬间若开着 Shadowrocket 等全局代理请先暂关，配完再开 WireGuard 回环）；\n"
+                @"② 保持本配对广播开启（切勿上滑关闭 MachBox），切到系统「设置 › 隐私与安全性 › 最底部『开发者模式』」；\n"
+                @"③ 点击底部动态刷出的「与 MachBox 配对 (Pair with MachBox)」并输入 6 位 PIN 码；也支持「📂 导入配对文件」。",
+                @"⚠️ NOT in General › VPN & Device Management › Trust!\n"
+                @"(1) Tap '📱 On-Device Pair' and allow Local Network & Notifications (temporarily pause global proxy VPNs like Shadowrocket while pairing).\n"
+                @"(2) Keep MachBox advertising open (do NOT swipe it closed) and go to Settings › Privacy & Security › Developer Mode (bottom).\n"
+                @"(3) Tap 'Pair with MachBox' and enter the 6-digit PIN (or import pairingFile.plist).")
         : MCLoc(@"iOS 26 及以下或需要手工导入时，点「📂 导入配对文件」选取 pairingFile.plist / .mobiledevicepairing，将安全加密存入系统钥匙串。",
                 @"Tap '📂 Import Pairing' to pick your pairingFile.plist (stored encrypted in iOS Keychain).");
     NSString *step2Detail = MCLoc(
@@ -378,14 +408,33 @@ static NSString *const kMCLastWgConfKey = @"mc_last_wg_conf_text";
         @"点击上方绿色「⚡ 一键内置开启 JIT」，无需切出 App，MachBox 会通过内置 StikJIT 扩展原地激活 CS_DEBUGGED=1 并自动启动游戏！",
         @"Tap '⚡ Enable Built-in StikJIT' above to attach in-app via MachBoxJITHelper and auto-launch the game!");
 
+    self.step1DefaultTitle = MCLoc(@"首次配对（仅需一次，加密存钥匙串）",
+                                   @"Pair Device Once (Saved in Keychain)");
+    self.step1DefaultDetail = step1Detail;
+    self.step2DefaultTitle = MCLoc(@"开启本地回环 VPN（重启手机后开一次）",
+                                   @"Enable Loopback VPN (Once per Reboot)");
+    self.step2DefaultDetail = step2Detail;
+
+    UILabel *s1Num = nil, *s1Title = nil, *s1Detail = nil;
+    UILabel *s2Num = nil, *s2Title = nil, *s2Detail = nil;
     [bodyStack addArrangedSubview:[self mcBuildStepRowWithNum:@"1"
-                                                        title:MCLoc(@"首次配对（仅需一次，加密存钥匙串）",
-                                                                    @"Pair Device Once (Saved in Keychain)")
-                                                       detail:step1Detail]];
+                                                        title:self.step1DefaultTitle
+                                                       detail:self.step1DefaultDetail
+                                                    outNumLbl:&s1Num
+                                                  outTitleLbl:&s1Title
+                                                 outDetailLbl:&s1Detail]];
+    self.step1NumLabel = s1Num;
+    self.step1TitleLabel = s1Title;
+    self.step1DetailLabel = s1Detail;
     [bodyStack addArrangedSubview:[self mcBuildStepRowWithNum:@"2"
-                                                        title:MCLoc(@"开启本地回环 VPN（重启手机后开一次）",
-                                                                    @"Enable Loopback VPN (Once per Reboot)")
-                                                       detail:step2Detail]];
+                                                        title:self.step2DefaultTitle
+                                                       detail:self.step2DefaultDetail
+                                                    outNumLbl:&s2Num
+                                                  outTitleLbl:&s2Title
+                                                 outDetailLbl:&s2Detail]];
+    self.step2NumLabel = s2Num;
+    self.step2TitleLabel = s2Title;
+    self.step2DetailLabel = s2Detail;
     [bodyStack addArrangedSubview:[self mcBuildStepRowWithNum:@"3"
                                                         title:MCLoc(@"点击内置一键开启 JIT 并自动入游",
                                                                     @"Enable Built-in StikJIT & Auto-Launch")
@@ -544,6 +593,9 @@ static NSString *const kMCLastWgConfKey = @"mc_last_wg_conf_text";
 - (void)refreshMetaLabel {
     BOOL hasPair = MCKeychainHasJitPairingData();
     BOOL hasExt = MCBuiltinJITHelperIsEmbedded();
+    BOOL vpnReady = (self.loopbackStatus == MCLoopbackStatusConnected);
+    BOOL hasSavedWg = MCBuiltinJITHasLocalWireGuardConfig() ||
+        ([NSUserDefaults.standardUserDefaults stringForKey:kMCLastWgConfKey].length > 0);
     NSString *pairStr = hasPair ? MCLoc(@"🟢 已配对", @"🟢 Paired") : MCLoc(@"🟡 未配对", @"🟡 Unpaired");
     NSString *vpnStr;
     switch (self.loopbackStatus) {
@@ -569,6 +621,57 @@ static NSString *const kMCLastWgConfKey = @"mc_last_wg_conf_text";
     NSString *lanStr = lanIP.length ? [NSString stringWithFormat:@" · LAN %@", lanIP] : @"";
     self.metaLabel.text = [NSString stringWithFormat:@"PID %d%@ · %@ · %@ · %@", (int)getpid(), lanStr, pairStr, vpnStr, extStr];
 
+    // Hide the redundant WireGuard setup/export button once the loopback VPN is connected or JIT is active.
+    self.localWgBtn.hidden = (vpnReady || self.jitReady);
+    if (!self.localWgBtn.hidden) {
+        NSString *wgTitle = (hasSavedWg && MCWireGuardIsInstalled())
+            ? MCLoc(@"🌐 打开 WireGuard 开启已有回环隧道", @"🌐 Open WireGuard to Enable Saved Tunnel")
+            : MCLoc(@"⚡ 本机单机 WireGuard 回环 (127.0.0.1:51821 · 导出/配置)",
+                    @"⚡ Offline Local WireGuard (127.0.0.1:51821 · Export/Setup)");
+        [self.localWgBtn setTitle:wgTitle forState:UIControlStateNormal];
+    }
+
+    if (self.builtinJitBtn && !self.builtinBusy) {
+        NSInteger major = NSProcessInfo.processInfo.operatingSystemVersion.majorVersion;
+        if (self.jitReady) {
+            [self.builtinJitBtn setTitle:MCLoc(@"✅ JIT 已激活 (CS_DEBUGGED=1)", @"✅ JIT Active (CS_DEBUGGED=1)")
+                                forState:UIControlStateNormal];
+        } else if (!hasPair && vpnReady) {
+            NSString *cta = (major >= 27)
+                ? MCLoc(@"📱 VPN 已通 · 点此完成一次性本机配对", @"📱 VPN Ready · Tap to Pair Once")
+                : MCLoc(@"📂 VPN 已通 · 点此导入配对文件", @"📂 VPN Ready · Import Pairing File");
+            [self.builtinJitBtn setTitle:cta forState:UIControlStateNormal];
+        } else {
+            [self.builtinJitBtn setTitle:MCLoc(@"⚡ 一键内置开启 JIT (Built-in StikJIT)", @"⚡ Enable Built-in StikJIT")
+                                forState:UIControlStateNormal];
+        }
+    }
+
+    if (self.step1NumLabel) {
+        if (hasPair) {
+            self.step1NumLabel.text = @"✓";
+            self.step1TitleLabel.text = MCLoc(@"已完成：设备配对已保存", @"Done: Device Paired");
+            self.step1DetailLabel.text = MCLoc(@"配对凭证已加密存入钥匙串，无需重复配对。", @"Pairing saved in Keychain.");
+        } else {
+            self.step1NumLabel.text = @"1";
+            self.step1TitleLabel.text = self.step1DefaultTitle;
+            self.step1DetailLabel.text = self.step1DefaultDetail;
+        }
+    }
+    if (self.step2NumLabel) {
+        if (vpnReady) {
+            self.step2NumLabel.text = @"✓";
+            self.step2TitleLabel.text = MCLoc(@"已完成：回环 VPN 已连通 (10.7.0.2)", @"Done: Loopback VPN Connected (10.7.0.2)");
+            self.step2DetailLabel.text = self.loopbackDetail.length
+                ? [NSString stringWithFormat:@"%@ · %@", self.loopbackDetail, MCLoc(@"无需重新配置 VPN。", @"No VPN re-setup needed.")]
+                : MCLoc(@"回环隧道已就绪，无需重新配置或导出 WireGuard。", @"Loopback tunnel active; no re-setup needed.");
+        } else {
+            self.step2NumLabel.text = @"2";
+            self.step2TitleLabel.text = self.step2DefaultTitle;
+            self.step2DetailLabel.text = self.step2DefaultDetail;
+        }
+    }
+
     if (self.vpnBtn) {
         if (self.loopbackStatus == MCLoopbackStatusConnected) {
             [self.vpnBtn setTitle:MCLoc(@"🟢 VPN 已连通", @"🟢 VPN Ready") forState:UIControlStateNormal];
@@ -580,6 +683,20 @@ static NSString *const kMCLastWgConfKey = @"mc_last_wg_conf_text";
             [self.vpnBtn setTitle:MCLoc(@"🛡️ WireGuard 回环", @"🛡️ WireGuard VPN") forState:UIControlStateNormal];
         }
     }
+}
+
+- (void)tapLocalWgPrimaryButton {
+    BOOL vpnReady = (self.loopbackStatus == MCLoopbackStatusConnected);
+    BOOL hasSavedWg = MCBuiltinJITHasLocalWireGuardConfig() ||
+        ([NSUserDefaults.standardUserDefaults stringForKey:kMCLastWgConfKey].length > 0);
+    if (!vpnReady && hasSavedWg && MCWireGuardIsInstalled()) {
+        NSURL *u = [NSURL URLWithString:@"wireguard://"];
+        if (u) {
+            [UIApplication.sharedApplication openURL:u options:@{} completionHandler:nil];
+            return;
+        }
+    }
+    [self tapSetupLocalOfflineWireGuard];
 }
 
 - (void)refreshLoopbackStatus {
@@ -622,7 +739,55 @@ static NSString *const kMCLastWgConfKey = @"mc_last_wg_conf_text";
                           forState:UIControlStateNormal];
         [ss refreshJitStatus];
         if (!ok) {
-            [ss showWizardAlertTitle:MCLoc(@"内置开启 JIT 未成功", @"Built-in StikJIT Notice") message:message];
+            NSString *lower = (message ?: @"").lowercaseString;
+            BOOL isWgErr = ([lower containsString:@"[wg_key_mismatch]"] ||
+                            [lower containsString:@"[wg_no_traffic]"] ||
+                            [lower containsString:@"127.0.0.1:51821"] ||
+                            [lower containsString:@"unreachable"] ||
+                            [lower containsString:@"超时"] ||
+                            [lower containsString:@"timed out"]);
+            BOOL isPairErr = (!isWgErr &&
+                              ([lower containsString:@"pairing"] ||
+                               [lower containsString:@"配对"] ||
+                               [lower containsString:@"invalidhostid"] ||
+                               [lower containsString:@"pairingrejected"]));
+            if (isWgErr) {
+                UIAlertController *ac = [UIAlertController alertControllerWithTitle:MCLoc(@"内置开启 JIT 未成功", @"Built-in StikJIT Notice")
+                                                                            message:message
+                                                                     preferredStyle:UIAlertControllerStyleAlert];
+                [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"📤 导出最新 MachBox-LocalJIT.conf 到 WireGuard",
+                                                                   @"📤 Export Latest MachBox-LocalJIT.conf")
+                                                       style:UIAlertActionStyleDefault
+                                                     handler:^(__unused UIAlertAction *a) {
+                    [ss tapSetupLocalOfflineWireGuard];
+                }]];
+                [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"⚙️ 切换 VPN / 局域网中继配置",
+                                                                   @"⚙️ Switch VPN / LAN Relay")
+                                                       style:UIAlertActionStyleDefault
+                                                     handler:^(__unused UIAlertAction *a) {
+                    [ss presentWireGuardSetupMenu];
+                }]];
+                [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"确定", @"OK")
+                                                       style:UIAlertActionStyleCancel
+                                                     handler:nil]];
+                [ss presentViewController:ac animated:YES completion:nil];
+            } else if (isPairErr) {
+                UIAlertController *ac = [UIAlertController alertControllerWithTitle:MCLoc(@"内置开启 JIT 未成功", @"Built-in StikJIT Notice")
+                                                                            message:message
+                                                                     preferredStyle:UIAlertControllerStyleAlert];
+                [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"📱 重新进行 iOS 27 本机配对",
+                                                                   @"📱 Re-pair On-Device (iOS 27)")
+                                                       style:UIAlertActionStyleDefault
+                                                     handler:^(__unused UIAlertAction *a) {
+                    [ss tapStartOnDevicePairing];
+                }]];
+                [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"确定", @"OK")
+                                                       style:UIAlertActionStyleCancel
+                                                     handler:nil]];
+                [ss presentViewController:ac animated:YES completion:nil];
+            } else {
+                [ss showWizardAlertTitle:MCLoc(@"内置开启 JIT 未成功", @"Built-in StikJIT Notice") message:message];
+            }
         }
     }];
 }
@@ -637,9 +802,13 @@ static NSString *const kMCLastWgConfKey = @"mc_last_wg_conf_text";
     }
     if (!MCKeychainHasJitPairingData()) {
         __weak typeof(self) weakSelf = self;
+        NSString *pairMsg = (self.loopbackStatus == MCLoopbackStatusConnected)
+            ? MCLoc(@"🟢 回环 VPN 已连通（无需重配 VPN）。\n\n仅因当前安装包（或新签名账号）的钥匙串中尚无配对凭证，完成一次本机配对或导入 pairingFile.plist 后将自动激活 JIT。",
+                    @"🟢 Loopback VPN is already connected (no VPN re-setup needed).\n\nThis bundle/Team ID just needs a one-time device pairing file in Keychain; JIT will activate automatically right after pairing.")
+            : MCLoc(@"内置 StikJIT 需要先完成一次本机配对或导入 pairingFile.plist（配对后将加密存储在系统钥匙串中，无需再次导入）。",
+                    @"Built-in StikJIT needs a device pairing file once (stored securely in Keychain).");
         UIAlertController *ac = [UIAlertController alertControllerWithTitle:MCLoc(@"尚未保存设备配对文件", @"Pairing File Required")
-                                                                    message:MCLoc(@"内置 StikJIT 需要先完成一次本机配对或导入 pairingFile.plist（配对后将加密存储在系统钥匙串中，无需再次导入）。",
-                                                                                  @"Built-in StikJIT needs a device pairing file once (stored securely in Keychain).")
+                                                                    message:pairMsg
                                                              preferredStyle:UIAlertControllerStyleAlert];
         [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"📱 iOS 27 本机免电脑配对", @"📱 On-Device Pair (iOS 27)")
                                                style:UIAlertActionStyleDefault
@@ -741,8 +910,16 @@ static NSString *const kMCLastWgConfKey = @"mc_last_wg_conf_text";
         }
         ss.pairingBanner.hidden = NO;
         if (state == MCPairingStateWaiting) {
-            ss.pairingBannerTitle.text = MCLoc(@"📡 等待手机在设置中发起配对...", @"📡 Advertising _remotepairing host...");
-            ss.pairingBannerDetail.text = detail ?: @"";
+            ss.pairingBannerTitle.text = MCLoc(@"📡 配对广播已开启（切勿划掉 MachBox）", @"📡 Pairing Broadcast Active (Keep App Open)");
+            ss.pairingBannerDetail.text = detail.length ? detail
+                : MCLoc(@"⚠️ 不是去「通用 › VPN与设备管理」点信任！\n"
+                        @"① 若弹出「本地网络 / 通知」请点允许，并暂关 Shadowrocket 等全局代理；\n"
+                        @"② 保持本窗口广播开启，切到「设置 › 隐私与安全性 › 最底部『开发者模式』」；\n"
+                        @"③ 点击「与 MachBox 配对 (Pair with MachBox)」并输入 6 位 PIN 码。",
+                        @"⚠️ NOT General › VPN & Device Management › Trust!\n"
+                        @"(1) Allow Local Network & Notifications; pause global proxy VPNs.\n"
+                        @"(2) Keep MachBox open and go to Settings › Privacy & Security › Developer Mode.\n"
+                        @"(3) Tap 'Pair with MachBox' and enter the 6-digit PIN.");
             ss.pairingPinLabel.hidden = YES;
         } else if (state == MCPairingStatePin) {
             ss.pairingBannerTitle.text = MCLoc(@"🔑 请输入以下 6 位配对 PIN 码", @"🔑 Enter 6-Digit Pairing PIN");
@@ -753,6 +930,14 @@ static NSString *const kMCLastWgConfKey = @"mc_last_wg_conf_text";
             ss.pairingBannerTitle.text = MCLoc(@"✅ 本机配对成功（已存钥匙串）", @"✅ Paired & Saved to Keychain");
             ss.pairingBannerDetail.text = detail ?: @"";
             ss.pairingPinLabel.hidden = YES;
+            if (ss.loopbackStatus == MCLoopbackStatusConnected && !ss.jitReady && !ss.builtinBusy) {
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.4 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    MCJitWizardViewController *strongSelf = weakSelf;
+                    if (strongSelf && strongSelf.loopbackStatus == MCLoopbackStatusConnected && !strongSelf.jitReady && !strongSelf.builtinBusy) {
+                        [strongSelf performBuiltinJITAttach];
+                    }
+                });
+            }
         } else if (state == MCPairingStateFailed) {
             ss.pairingBannerTitle.text = MCLoc(@"⚠️ 本机配对未完成", @"⚠️ On-Device Pairing");
             ss.pairingBannerDetail.text = detail ?: @"";
@@ -783,9 +968,13 @@ static NSString *const kMCLastWgConfKey = @"mc_last_wg_conf_text";
     NSError *err = nil;
     if ([[MCBuiltinJITManager shared] importPairingFileFromURL:url error:&err]) {
         [self refreshMetaLabel];
-        [self showWizardAlertTitle:MCLoc(@"✅ 配对文件已导入钥匙串", @"✅ Pairing File Imported")
-                           message:MCLoc(@"已安全保存配对文件！现在只需打开「🌐 回环 VPN」，再点击「⚡ 一键内置开启 JIT」即可。",
-                                         @"Pairing file saved in Keychain. Enable Loopback VPN and tap Enable Built-in StikJIT.")];
+        if (self.loopbackStatus == MCLoopbackStatusConnected && !self.jitReady && !self.builtinBusy) {
+            [self performBuiltinJITAttach];
+        } else {
+            [self showWizardAlertTitle:MCLoc(@"✅ 配对文件已导入钥匙串", @"✅ Pairing File Imported")
+                               message:MCLoc(@"已安全保存配对文件！现在只需打开「🌐 回环 VPN」，再点击「⚡ 一键内置开启 JIT」即可。",
+                                             @"Pairing file saved in Keychain. Enable Loopback VPN and tap Enable Built-in StikJIT.")];
+        }
     } else {
         [self showWizardAlertTitle:MCLoc(@"导入失败", @"Import Failed")
                            message:err.localizedDescription ?: @"Unknown error"];
@@ -1080,6 +1269,41 @@ static NSString *const kMCLastWgConfKey = @"mc_last_wg_conf_text";
 }
 
 - (void)tapOpenWireGuardRelay {
+    if (self.loopbackStatus == MCLoopbackStatusConnected) {
+        __weak typeof(self) weakSelf = self;
+        NSString *msg = [NSString stringWithFormat:
+            MCLoc(@"%@\n\n当前本地回环隧道工作正常，无需重新配置或导出 WireGuard 文件。",
+                  @"%@\n\nLoopback tunnel is working normally; no re-configuration needed."),
+            self.loopbackDetail.length ? self.loopbackDetail : @"10.7.0.2"];
+        UIAlertController *statusAc = [UIAlertController alertControllerWithTitle:MCLoc(@"🟢 回环 VPN 已连通", @"🟢 Loopback VPN Connected")
+                                                                          message:msg
+                                                                   preferredStyle:UIAlertControllerStyleAlert];
+        if (MCKeychainHasJitPairingData()) {
+            [statusAc addAction:[UIAlertAction actionWithTitle:MCLoc(@"⚡ 立即内置开启 JIT", @"⚡ Enable Built-in StikJIT")
+                                                         style:UIAlertActionStyleDefault
+                                                       handler:^(__unused UIAlertAction *a) {
+                [weakSelf tapEnableBuiltinJIT];
+            }]];
+        } else {
+            [statusAc addAction:[UIAlertAction actionWithTitle:MCLoc(@"📱 去完成一次性本机配对", @"📱 Complete One-Time Pairing")
+                                                         style:UIAlertActionStyleDefault
+                                                       handler:^(__unused UIAlertAction *a) {
+                [weakSelf tapStartOnDevicePairing];
+            }]];
+        }
+        [statusAc addAction:[UIAlertAction actionWithTitle:MCLoc(@"⚙️ 高级：重新导出 / 切换 VPN 配置", @"⚙️ Advanced: Re-export / Switch VPN")
+                                                     style:UIAlertActionStyleDefault
+                                                   handler:^(__unused UIAlertAction *a) {
+            [weakSelf presentWireGuardSetupMenu];
+        }]];
+        [statusAc addAction:[UIAlertAction actionWithTitle:MCLoc(@"知道了", @"OK") style:UIAlertActionStyleCancel handler:nil]];
+        [self presentViewController:statusAc animated:YES completion:nil];
+        return;
+    }
+    [self presentWireGuardSetupMenu];
+}
+
+- (void)presentWireGuardSetupMenu {
     UIApplication *app = [UIApplication sharedApplication];
     BOOL localMode = [MCBuiltinJITManager shared].isLocalWireGuardEnabled;
     NSString *savedConf = [NSUserDefaults.standardUserDefaults stringForKey:kMCLastWgConfKey];

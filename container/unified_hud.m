@@ -14,6 +14,9 @@
 #import "touch_mouse_controller.h"
 #import "touch_mouse_core.h"
 #import "bb_haptics.h"
+#import "steam_cloud_manager.h"
+#import "steam_workshop_ui.h"
+#import "steam_online_host.h"
 
 #import <GameController/GameController.h>
 #import <QuartzCore/QuartzCore.h>
@@ -38,6 +41,29 @@ static NSString *const kMCPerfOverlayModeKey = @"MCPerfOverlayMode";
 static NSString *const kMCHudGamepadHotkeyKey = @"MCHudGamepadHotkey";
 static NSString *const kMCX86VirtualPadAlphaKey = @"MCX86VirtualPadAlpha";
 static NSString *const kMCX86VirtualPadOffsetsKey = @"MCX86VirtualPadOffsets";
+static NSString *const kMCX86VirtualPadLayoutPadKey = @"MCX86VirtualPadLayout_iPad_v2";
+static NSString *const kMCX86VirtualPadLayoutPhoneKey = @"MCX86VirtualPadLayout_iPhone_v2";
+static NSString *const kMCX86VirtualPadChangedNotification = @"MCX86VirtualPadChangedNotification";
+
+static inline NSString *MCX86VirtualPadIdiomKey(void) {
+    return (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad)
+        ? kMCX86VirtualPadLayoutPadKey
+        : kMCX86VirtualPadLayoutPhoneKey;
+}
+
+static inline CGFloat MCX86ClampVPadOpacity(double v) {
+    if (isnan(v)) return 0.75;
+    if (v < 0.0) return 0.0;
+    if (v > 1.0) return 1.0;
+    return (CGFloat)v;
+}
+
+static inline CGFloat MCX86ClampVPadScale(double v, CGFloat minS, CGFloat maxS) {
+    if (isnan(v) || v <= 0.0) return 1.0;
+    if (v < minS) return minS;
+    if (v > maxS) return maxS;
+    return (CGFloat)v;
+}
 static NSString *const kMCPerGameArmTouchModesKey = @"MCPerGameArmTouchModes";
 
 typedef NS_ENUM(NSInteger, MCArmTouchMode) {
@@ -54,11 +80,20 @@ typedef NS_ENUM(NSInteger, MCPerfOverlayMode) {
 
 @interface MCX86VirtualPadView : UIView
 @property (nonatomic, assign) BOOL editingLayout;
+@property (nonatomic, assign) BOOL previewOnly;
 @property (nonatomic, assign, readonly) BOOL bloodborneLayout;
+@property (nonatomic, assign, readonly) CGFloat padOpacity;
+@property (nonatomic, assign, readonly) CGFloat globalScale;
+@property (nonatomic, copy, nullable) void (^onSettingsChanged)(void);
 - (instancetype)initWithFrame:(CGRect)frame bloodborneLayout:(BOOL)bloodborne;
 - (void)reloadLabelsForLayout:(NSString *)layout;
 - (void)applySavedAlpha;
 - (void)cyclePadAlpha;
+- (void)setPadOpacityValue:(CGFloat)opacity persist:(BOOL)persist;
+- (void)setGlobalScaleValue:(CGFloat)scale persist:(BOOL)persist;
+- (void)resetAllLayoutAndPersist;
+- (nullable UIView *)controlForKey:(NSString *)key;
+- (NSArray<NSString *> *)allControlKeys;
 /// Clears every button and returns both sticks to exact center, then emits a
 /// neutral connected host pad through MCGamepadBus.
 - (void)resetToNeutralAndEmit;
@@ -109,6 +144,9 @@ typedef NS_ENUM(NSInteger, MCPerfOverlayMode) {
         return nil;
     }
     if (!self.hudExpanded && self.x86VirtualPadView && !self.x86VirtualPadView.hidden) {
+        if (self.x86VirtualPadView.previewOnly) {
+            return [super hitTest:point withEvent:event];
+        }
         if (self.x86VirtualPadView.editingLayout) {
             UIView *vpadHit = [self.x86VirtualPadView hitTest:[self convertPoint:point toView:self.x86VirtualPadView] withEvent:event];
             if (vpadHit) return vpadHit;
@@ -379,24 +417,181 @@ typedef NS_ENUM(NSInteger, MCPerfOverlayMode) {
 }
 @end
 
+@interface MCX86PadButton : UIButton
+@property (nonatomic, strong) UIView *visualContainer;
+@property (nonatomic, strong) UIView *bgView;
+@property (nonatomic, strong) UILabel *glyphLabel;
+@property (nonatomic, assign) CGFloat visualOpacity;
+@property (nonatomic, assign) BOOL pressedHighlight;
+@property (nonatomic, assign) NSInteger editHighlightState; /* 0=normal, 1=editing, 2=selected */
+@property (nonatomic, assign) CGSize baseSize;
+- (void)refreshVisualAppearance;
+@end
+
+@implementation MCX86PadButton
+- (instancetype)initWithTitle:(NSString *)title size:(CGSize)sz tag:(NSInteger)tag {
+    self = [super initWithFrame:CGRectMake(0, 0, sz.width, sz.height)];
+    if (self) {
+        self.translatesAutoresizingMaskIntoConstraints = NO;
+        self.tag = tag;
+        self.baseSize = sz;
+        self.backgroundColor = UIColor.clearColor;
+        self.alpha = 1.0;
+        _visualOpacity = 0.75;
+
+        UIView *vis = [[UIView alloc] initWithFrame:self.bounds];
+        vis.translatesAutoresizingMaskIntoConstraints = NO;
+        vis.userInteractionEnabled = NO;
+        vis.backgroundColor = UIColor.clearColor;
+        [self addSubview:vis];
+        _visualContainer = vis;
+
+        UIView *bg = [[UIView alloc] initWithFrame:self.bounds];
+        bg.translatesAutoresizingMaskIntoConstraints = NO;
+        bg.userInteractionEnabled = NO;
+        bg.layer.cornerRadius = MIN(sz.width, sz.height) * 0.5;
+        bg.layer.cornerCurve = kCACornerCurveContinuous;
+        bg.layer.borderWidth = 1.2;
+        [vis addSubview:bg];
+        _bgView = bg;
+
+        UILabel *lbl = [[UILabel alloc] initWithFrame:self.bounds];
+        lbl.translatesAutoresizingMaskIntoConstraints = NO;
+        lbl.userInteractionEnabled = NO;
+        lbl.textAlignment = NSTextAlignmentCenter;
+        lbl.textColor = UIColor.whiteColor;
+        lbl.font = [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
+        lbl.numberOfLines = 1;
+        lbl.lineBreakMode = NSLineBreakByClipping;
+        lbl.adjustsFontSizeToFitWidth = YES;
+        lbl.minimumScaleFactor = 0.7;
+        lbl.text = title;
+        [vis addSubview:lbl];
+        _glyphLabel = lbl;
+
+        [NSLayoutConstraint activateConstraints:@[
+            [vis.topAnchor constraintEqualToAnchor:self.topAnchor],
+            [vis.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
+            [vis.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
+            [vis.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
+            [bg.topAnchor constraintEqualToAnchor:vis.topAnchor],
+            [bg.bottomAnchor constraintEqualToAnchor:vis.bottomAnchor],
+            [bg.leadingAnchor constraintEqualToAnchor:vis.leadingAnchor],
+            [bg.trailingAnchor constraintEqualToAnchor:vis.trailingAnchor],
+            [lbl.centerXAnchor constraintEqualToAnchor:vis.centerXAnchor],
+            [lbl.centerYAnchor constraintEqualToAnchor:vis.centerYAnchor],
+            [lbl.leadingAnchor constraintGreaterThanOrEqualToAnchor:vis.leadingAnchor constant:2],
+            [lbl.trailingAnchor constraintLessThanOrEqualToAnchor:vis.trailingAnchor constant:-2],
+            [self.widthAnchor constraintEqualToConstant:sz.width],
+            [self.heightAnchor constraintEqualToConstant:sz.height],
+        ]];
+        [self refreshVisualAppearance];
+    }
+    return self;
+}
+- (void)setTitle:(NSString *)title forState:(UIControlState)state {
+    if (state == UIControlStateNormal) {
+        self.glyphLabel.text = title ?: @"";
+        self.accessibilityLabel = title ?: @"";
+    }
+    // Keep UIButton's native title empty so UIKit never flashes text outside visualContainer at 0%.
+    [super setTitle:@"" forState:state];
+}
+- (NSString *)titleForState:(UIControlState)state {
+    if (state == UIControlStateNormal) return self.glyphLabel.text;
+    return [super titleForState:state];
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat r = MIN(self.bounds.size.width, self.bounds.size.height) * 0.5;
+    self.bgView.layer.cornerRadius = r;
+}
+- (void)setVisualOpacity:(CGFloat)visualOpacity {
+    _visualOpacity = MCX86ClampVPadOpacity(visualOpacity);
+    [self refreshVisualAppearance];
+}
+- (void)setPressedHighlight:(BOOL)pressedHighlight {
+    if (_pressedHighlight == pressedHighlight) return;
+    _pressedHighlight = pressedHighlight;
+    [self refreshVisualAppearance];
+}
+- (void)setEditHighlightState:(NSInteger)editHighlightState {
+    if (_editHighlightState == editHighlightState) return;
+    _editHighlightState = editHighlightState;
+    [self refreshVisualAppearance];
+}
+- (void)refreshVisualAppearance {
+    // True 0% blind-touch guarantee: control root stays alpha=1.0 & clearColor so hitTest
+    // always succeeds, while visualContainer is hidden & alpha=0 even while pressed!
+    self.alpha = 1.0;
+    self.backgroundColor = UIColor.clearColor;
+    CGFloat eff = self.visualOpacity;
+    BOOL hiddenVis = (eff <= 0.001 && self.editHighlightState == 0);
+    self.visualContainer.hidden = hiddenVis;
+    self.visualContainer.alpha = hiddenVis ? 0.0 : eff;
+    if (self.editHighlightState == 2) {
+        self.bgView.backgroundColor = [UIColor colorWithRed:0.14 green:0.42 blue:0.62 alpha:0.80];
+        self.bgView.layer.borderColor = [UIColor colorWithRed:0.35 green:0.90 blue:1.0 alpha:1.0].CGColor;
+        self.bgView.layer.borderWidth = 2.5;
+    } else if (self.editHighlightState == 1) {
+        self.bgView.backgroundColor = [UIColor colorWithRed:0.08 green:0.14 blue:0.22 alpha:0.65];
+        self.bgView.layer.borderColor = [UIColor colorWithRed:0.35 green:0.85 blue:1.0 alpha:0.85].CGColor;
+        self.bgView.layer.borderWidth = 1.6;
+    } else if (self.pressedHighlight && !hiddenVis) {
+        self.bgView.backgroundColor = [UIColor colorWithRed:0.20 green:0.65 blue:0.85 alpha:0.78];
+        self.bgView.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.72].CGColor;
+        self.bgView.layer.borderWidth = 1.6;
+    } else {
+        self.bgView.backgroundColor = [UIColor colorWithRed:0.08 green:0.12 blue:0.18 alpha:0.58];
+        self.bgView.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.32].CGColor;
+        self.bgView.layer.borderWidth = 1.2;
+    }
+}
+@end
+
 @interface MCX86StickPadView : UIView
+@property (nonatomic, strong) UIView *visualContainer;
+@property (nonatomic, strong) UIView *ringView;
 @property (nonatomic, strong) UIView *knobView;
+@property (nonatomic, assign) CGFloat visualOpacity;
+@property (nonatomic, assign) NSInteger editHighlightState; /* 0=normal, 1=editing, 2=selected */
+@property (nonatomic, assign) BOOL engaged;
 @property (nonatomic, assign) float normX;
 @property (nonatomic, assign) float normY;
 @property (nonatomic, strong, nullable) UITouch *trackingTouch;
+@property (nonatomic, assign) CGPoint floatingOrigin;
 @property (nonatomic, copy, nullable) void (^onAxisChanged)(float x, float y);
 - (void)setNormalizedX:(float)x y:(float)y emit:(BOOL)emit;
+- (void)refreshVisualAppearance;
 @end
 
 @implementation MCX86StickPadView
 - (instancetype)initWithLabel:(NSString *)label {
-    self = [super initWithFrame:CGRectMake(0, 0, 108, 108)];
+    CGFloat initSz = (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad) ? 144.0 : 128.0;
+    self = [super initWithFrame:CGRectMake(0, 0, initSz, initSz)];
     if (self) {
         self.multipleTouchEnabled = YES;
-        self.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.42];
-        self.layer.cornerRadius = 54;
-        self.layer.borderWidth = 1.25;
-        self.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.28].CGColor;
+        self.backgroundColor = UIColor.clearColor;
+        self.alpha = 1.0;
+        _visualOpacity = 0.75;
+
+        UIView *vis = [[UIView alloc] initWithFrame:self.bounds];
+        vis.translatesAutoresizingMaskIntoConstraints = NO;
+        vis.userInteractionEnabled = NO;
+        vis.backgroundColor = UIColor.clearColor;
+        [self addSubview:vis];
+        _visualContainer = vis;
+
+        UIView *ring = [[UIView alloc] initWithFrame:self.bounds];
+        ring.translatesAutoresizingMaskIntoConstraints = NO;
+        ring.userInteractionEnabled = NO;
+        ring.backgroundColor = [UIColor colorWithWhite:0.08 alpha:0.42];
+        ring.layer.cornerRadius = 54;
+        ring.layer.borderWidth = 1.25;
+        ring.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.28].CGColor;
+        [vis addSubview:ring];
+        _ringView = ring;
+
         UIView *knob = [[UIView alloc] initWithFrame:CGRectMake(33, 33, 42, 42)];
         knob.userInteractionEnabled = NO;
         knob.backgroundColor = [UIColor colorWithRed:0.35 green:0.85 blue:1.0 alpha:0.55];
@@ -408,26 +603,106 @@ typedef NS_ENUM(NSInteger, MCPerfOverlayMode) {
         l.textAlignment = NSTextAlignmentCenter;
         l.font = [UIFont systemFontOfSize:11 weight:UIFontWeightBold];
         l.textColor = UIColor.whiteColor;
+        l.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
         [knob addSubview:l];
-        [self addSubview:knob];
+        [vis addSubview:knob];
         _knobView = knob;
+
+        [NSLayoutConstraint activateConstraints:@[
+            [vis.topAnchor constraintEqualToAnchor:self.topAnchor],
+            [vis.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
+            [vis.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
+            [vis.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
+            [ring.topAnchor constraintEqualToAnchor:vis.topAnchor],
+            [ring.bottomAnchor constraintEqualToAnchor:vis.bottomAnchor],
+            [ring.leadingAnchor constraintEqualToAnchor:vis.leadingAnchor],
+            [ring.trailingAnchor constraintEqualToAnchor:vis.trailingAnchor],
+        ]];
+        [self refreshVisualAppearance];
     }
     return self;
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat w = self.bounds.size.width;
+    CGFloat h = self.bounds.size.height;
+    self.ringView.layer.cornerRadius = MIN(w, h) * 0.5;
+    CGFloat kw = MAX(28.0, MIN(w, h) * (42.0 / 108.0));
+    self.knobView.bounds = CGRectMake(0, 0, kw, kw);
+    self.knobView.layer.cornerRadius = kw * 0.5;
+    CGFloat cx = w * 0.5;
+    CGFloat cy = h * 0.5;
+    CGFloat r = MAX(20.0, MIN(cx, cy) - kw * 0.5);
+    self.knobView.center = CGPointMake(cx + (CGFloat)self.normX * r, cy - (CGFloat)self.normY * r);
+}
+- (void)setVisualOpacity:(CGFloat)visualOpacity {
+    _visualOpacity = MCX86ClampVPadOpacity(visualOpacity);
+    [self refreshVisualAppearance];
+}
+- (void)setEditHighlightState:(NSInteger)editHighlightState {
+    if (_editHighlightState == editHighlightState) return;
+    _editHighlightState = editHighlightState;
+    [self refreshVisualAppearance];
+}
+- (void)setEngaged:(BOOL)engaged {
+    if (_engaged == engaged) return;
+    _engaged = engaged;
+    [self refreshVisualAppearance];
+}
+- (void)refreshVisualAppearance {
+    self.alpha = 1.0;
+    self.backgroundColor = UIColor.clearColor;
+    CGFloat eff = self.visualOpacity;
+    BOOL hiddenVis = (eff <= 0.001 && self.editHighlightState == 0);
+    self.visualContainer.hidden = hiddenVis;
+    self.visualContainer.alpha = hiddenVis ? 0.0 : eff;
+    if (self.editHighlightState == 2) {
+        self.ringView.layer.borderColor = [UIColor colorWithRed:0.35 green:0.90 blue:1.0 alpha:1.0].CGColor;
+        self.ringView.layer.borderWidth = 2.6;
+        self.knobView.backgroundColor = [UIColor colorWithRed:0.25 green:0.78 blue:1.0 alpha:0.75];
+    } else if (self.editHighlightState == 1) {
+        self.ringView.layer.borderColor = [UIColor colorWithRed:0.35 green:0.85 blue:1.0 alpha:0.85].CGColor;
+        self.ringView.layer.borderWidth = 1.8;
+        self.knobView.backgroundColor = [UIColor colorWithRed:0.35 green:0.85 blue:1.0 alpha:0.55];
+    } else if (self.engaged && !hiddenVis) {
+        self.ringView.layer.borderColor = [UIColor colorWithRed:0.35 green:0.90 blue:1.0 alpha:0.75].CGColor;
+        self.ringView.layer.borderWidth = 1.8;
+        self.knobView.backgroundColor = [UIColor colorWithRed:0.20 green:0.72 blue:0.95 alpha:0.82];
+    } else {
+        self.ringView.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.28].CGColor;
+        self.ringView.layer.borderWidth = 1.25;
+        self.knobView.backgroundColor = [UIColor colorWithRed:0.35 green:0.85 blue:1.0 alpha:0.55];
+    }
 }
 - (void)updateForPoint:(CGPoint)pt {
     CGFloat cx = self.bounds.size.width * 0.5;
     CGFloat cy = self.bounds.size.height * 0.5;
-    CGFloat r = MAX(20.0, MIN(cx, cy) - 21.0);
-    CGFloat dx = pt.x - cx;
-    CGFloat dy = pt.y - cy;
+    CGFloat kw = self.knobView.bounds.size.width > 1.0 ? self.knobView.bounds.size.width : 48.0;
+    CGFloat visualR = MAX(24.0, MIN(cx, cy) - kw * 0.5);
+    // Smooth outer-rim saturation (~88% travel hits 1.0) so players sprint without dragging off-screen.
+    CGFloat effR = visualR * 0.88;
+    CGFloat ocx = cx + self.floatingOrigin.x;
+    CGFloat ocy = cy + self.floatingOrigin.y;
+    CGFloat dx = pt.x - ocx;
+    CGFloat dy = pt.y - ocy;
     CGFloat dist = hypot(dx, dy);
-    if (dist > r && dist > 0.001) {
-        dx = dx * r / dist;
-        dy = dy * r / dist;
+    CGFloat visDist = dist;
+    if (dist > visualR && dist > 0.001) {
+        visDist = visualR;
     }
-    self.knobView.center = CGPointMake(cx + dx, cy + dy);
-    self.normX = (float)(dx / r);
-    self.normY = (float)(-dy / r);
+    CGFloat vx = (dist > 0.001) ? (dx * visDist / dist) : 0.0;
+    CGFloat vy = (dist > 0.001) ? (dy * visDist / dist) : 0.0;
+    self.knobView.center = CGPointMake(cx + vx, cy + vy);
+    float rawMag = (float)fmin(1.0, dist / fmax(1.0, effR));
+    static const float kDeadzone = 0.08f;
+    if (rawMag <= kDeadzone || dist <= 0.001) {
+        self.normX = 0.0f;
+        self.normY = 0.0f;
+    } else {
+        float scaled = (rawMag - kDeadzone) / (1.0f - kDeadzone);
+        self.normX = (float)(dx / dist) * scaled;
+        self.normY = (float)(-dy / dist) * scaled;
+    }
     if (self.onAxisChanged) self.onAxisChanged(self.normX, self.normY);
 }
 - (void)setNormalizedX:(float)x y:(float)y emit:(BOOL)emit {
@@ -435,24 +710,40 @@ typedef NS_ENUM(NSInteger, MCPerfOverlayMode) {
     y = fmaxf(-1.0f, fminf(1.0f, y));
     CGFloat cx = self.bounds.size.width * 0.5;
     CGFloat cy = self.bounds.size.height * 0.5;
-    CGFloat r = MAX(20.0, MIN(cx, cy) - 21.0);
+    CGFloat kw = self.knobView.bounds.size.width > 1.0 ? self.knobView.bounds.size.width : 48.0;
+    CGFloat r = MAX(24.0, MIN(cx, cy) - kw * 0.5);
     self.knobView.center = CGPointMake(cx + (CGFloat)x * r, cy - (CGFloat)y * r);
     self.normX = x;
     self.normY = y;
+    self.engaged = (fabsf(x) > 0.01f || fabsf(y) > 0.01f);
     if (emit && self.onAxisChanged) self.onAxisChanged(x, y);
 }
 - (void)resetStick {
     self.trackingTouch = nil;
+    self.floatingOrigin = CGPointZero;
+    self.engaged = NO;
     [self setNormalizedX:0.0f y:0.0f emit:YES];
 }
 - (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     (void)event;
-    if ([self.superview isKindOfClass:MCX86VirtualPadView.class] && ((MCX86VirtualPadView *)self.superview).editingLayout) {
+    if ([self.superview isKindOfClass:MCX86VirtualPadView.class] &&
+        (((MCX86VirtualPadView *)self.superview).editingLayout || ((MCX86VirtualPadView *)self.superview).previewOnly)) {
         return;
     }
     if (!self.trackingTouch) {
         self.trackingTouch = touches.anyObject;
-        [self updateForPoint:[self.trackingTouch locationInView:self]];
+        CGPoint p = [self.trackingTouch locationInView:self];
+        CGFloat cx = self.bounds.size.width * 0.5;
+        CGFloat cy = self.bounds.size.height * 0.5;
+        CGFloat ox = p.x - cx, oy = p.y - cy;
+        CGFloat od = hypot(ox, oy);
+        if (od > 18.0 && od > 0.001) {
+            ox = ox * 18.0 / od;
+            oy = oy * 18.0 / od;
+        }
+        self.floatingOrigin = CGPointMake(ox, oy);
+        self.engaged = YES;
+        [self updateForPoint:p];
     }
 }
 - (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
@@ -464,41 +755,336 @@ typedef NS_ENUM(NSInteger, MCPerfOverlayMode) {
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     (void)event;
     if (self.trackingTouch && [touches containsObject:self.trackingTouch]) {
-        self.trackingTouch = nil;
-        if ([self.superview isKindOfClass:MCX86VirtualPadView.class]) {
-            [(MCX86VirtualPadView *)self.superview resetToNeutralAndEmit];
-        } else {
-            [self resetStick];
-        }
+        // v0.7.0-fix1: only reset THIS stick so dual-stick dragging and held buttons keep working.
+        [self resetStick];
     }
 }
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     (void)event;
     if (self.trackingTouch && [touches containsObject:self.trackingTouch]) {
-        self.trackingTouch = nil;
-        if ([self.superview isKindOfClass:MCX86VirtualPadView.class]) {
-            [(MCX86VirtualPadView *)self.superview resetToNeutralAndEmit];
-        } else {
-            [self resetStick];
-        }
+        [self resetStick];
     }
+}
+@end
+
+// v0.7.0-fix1: Sculpted 8-way slide D-Pad ported from BOOT_MODE_ARM AppKit_InputOverlay.m
+// (ShimVirtualDPadView). Supports continuous thumb sliding across U/D/L/R + diagonals and
+// full 0% blind-play opacity via visualContainer separation.
+@interface MCX86DPadView : UIView
+@property (nonatomic, strong) UIView *visualContainer;
+@property (nonatomic, strong) UIView *basePlate;
+@property (nonatomic, strong) UIView *crossGlassHost;
+@property (nonatomic, strong) CAShapeLayer *crossMaskLayer;
+@property (nonatomic, strong) CAShapeLayer *crossStrokeLayer;
+@property (nonatomic, strong) UIView *centerDimple;
+@property (nonatomic, strong) UIImageView *upIv;
+@property (nonatomic, strong) UIImageView *downIv;
+@property (nonatomic, strong) UIImageView *leftIv;
+@property (nonatomic, strong) UIImageView *rightIv;
+@property (nonatomic, strong, nullable) UITouch *trackedTouch;
+@property (nonatomic, assign) CGFloat visualOpacity;
+@property (nonatomic, assign) NSInteger editHighlightState;
+@property (nonatomic, assign) uint32_t directionMask;
+@property (nonatomic, copy, nullable) void (^onDirectionMaskChanged)(uint32_t mask);
+- (void)resetDPad;
+- (void)refreshVisualAppearance;
+@end
+
+@implementation MCX86DPadView
+- (instancetype)initWithFrame:(CGRect)frame {
+    if ((self = [super initWithFrame:frame])) {
+        self.multipleTouchEnabled = YES;
+        _visualOpacity = 0.75;
+        self.backgroundColor = UIColor.clearColor;
+        self.alpha = 1.0;
+
+        UIView *vis = [UIView new];
+        vis.translatesAutoresizingMaskIntoConstraints = NO;
+        vis.userInteractionEnabled = NO;
+        vis.backgroundColor = UIColor.clearColor;
+        [self addSubview:vis];
+        _visualContainer = vis;
+
+        UIView *plate = [UIView new];
+        plate.translatesAutoresizingMaskIntoConstraints = NO;
+        plate.userInteractionEnabled = NO;
+        plate.backgroundColor = [UIColor colorWithRed:0.04 green:0.06 blue:0.10 alpha:0.32];
+        plate.layer.borderWidth = 1.0;
+        plate.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.18].CGColor;
+        [vis addSubview:plate];
+        _basePlate = plate;
+
+        UIView *host = [UIView new];
+        host.translatesAutoresizingMaskIntoConstraints = NO;
+        host.userInteractionEnabled = NO;
+        host.backgroundColor = [UIColor colorWithRed:0.06 green:0.09 blue:0.14 alpha:(UIAccessibilityIsReduceTransparencyEnabled() ? 0.88 : 0.62)];
+        [vis addSubview:host];
+        _crossGlassHost = host;
+
+        CAShapeLayer *mask = [CAShapeLayer layer];
+        host.layer.mask = mask;
+        _crossMaskLayer = mask;
+
+        CAShapeLayer *stroke = [CAShapeLayer layer];
+        stroke.fillColor = UIColor.clearColor.CGColor;
+        stroke.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.28].CGColor;
+        stroke.lineWidth = 1.0;
+        [vis.layer addSublayer:stroke];
+        _crossStrokeLayer = stroke;
+
+        UIView *dimple = [UIView new];
+        dimple.translatesAutoresizingMaskIntoConstraints = NO;
+        dimple.backgroundColor = [UIColor colorWithRed:0.03 green:0.04 blue:0.07 alpha:0.44];
+        dimple.layer.cornerRadius = 6.0;
+        dimple.layer.borderWidth = 0.75;
+        dimple.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.16].CGColor;
+        dimple.userInteractionEnabled = NO;
+        [vis addSubview:dimple];
+        _centerDimple = dimple;
+
+        _upIv = [self makeChevron:@"chevron.up"];
+        _downIv = [self makeChevron:@"chevron.down"];
+        _leftIv = [self makeChevron:@"chevron.left"];
+        _rightIv = [self makeChevron:@"chevron.right"];
+        [vis addSubview:_upIv];
+        [vis addSubview:_downIv];
+        [vis addSubview:_leftIv];
+        [vis addSubview:_rightIv];
+
+        [NSLayoutConstraint activateConstraints:@[
+            [vis.topAnchor constraintEqualToAnchor:self.topAnchor],
+            [vis.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
+            [vis.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
+            [vis.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
+            [plate.topAnchor constraintEqualToAnchor:vis.topAnchor],
+            [plate.bottomAnchor constraintEqualToAnchor:vis.bottomAnchor],
+            [plate.leadingAnchor constraintEqualToAnchor:vis.leadingAnchor],
+            [plate.trailingAnchor constraintEqualToAnchor:vis.trailingAnchor],
+            [host.topAnchor constraintEqualToAnchor:vis.topAnchor],
+            [host.bottomAnchor constraintEqualToAnchor:vis.bottomAnchor],
+            [host.leadingAnchor constraintEqualToAnchor:vis.leadingAnchor],
+            [host.trailingAnchor constraintEqualToAnchor:vis.trailingAnchor],
+            [dimple.centerXAnchor constraintEqualToAnchor:vis.centerXAnchor],
+            [dimple.centerYAnchor constraintEqualToAnchor:vis.centerYAnchor],
+            [dimple.widthAnchor constraintEqualToConstant:12],
+            [dimple.heightAnchor constraintEqualToConstant:12],
+            [_upIv.topAnchor constraintEqualToAnchor:vis.topAnchor constant:9],
+            [_upIv.centerXAnchor constraintEqualToAnchor:vis.centerXAnchor],
+            [_downIv.bottomAnchor constraintEqualToAnchor:vis.bottomAnchor constant:-9],
+            [_downIv.centerXAnchor constraintEqualToAnchor:vis.centerXAnchor],
+            [_leftIv.leadingAnchor constraintEqualToAnchor:vis.leadingAnchor constant:9],
+            [_leftIv.centerYAnchor constraintEqualToAnchor:vis.centerYAnchor],
+            [_rightIv.trailingAnchor constraintEqualToAnchor:vis.trailingAnchor constant:-9],
+            [_rightIv.centerYAnchor constraintEqualToAnchor:vis.centerYAnchor],
+        ]];
+        [self refreshVisualAppearance];
+    }
+    return self;
+}
+- (UIImageView *)makeChevron:(NSString *)sym {
+    UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:12.0 weight:UIImageSymbolWeightBold];
+    UIImageView *iv = [[UIImageView alloc] initWithImage:[[UIImage systemImageNamed:sym withConfiguration:cfg] imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate]];
+    iv.translatesAutoresizingMaskIntoConstraints = NO;
+    iv.tintColor = [UIColor colorWithWhite:0.92 alpha:0.80];
+    iv.userInteractionEnabled = NO;
+    return iv;
+}
+- (void)setVisualOpacity:(CGFloat)visualOpacity {
+    _visualOpacity = MCX86ClampVPadOpacity(visualOpacity);
+    [self refreshVisualAppearance];
+}
+- (void)setEditHighlightState:(NSInteger)editHighlightState {
+    if (_editHighlightState == editHighlightState) return;
+    _editHighlightState = editHighlightState;
+    [self refreshVisualAppearance];
+}
+- (void)refreshVisualAppearance {
+    self.alpha = 1.0;
+    self.backgroundColor = UIColor.clearColor;
+    BOOL hiddenVis = (self.visualOpacity <= 0.001 && self.editHighlightState == 0);
+    self.visualContainer.hidden = hiddenVis;
+    self.visualContainer.alpha = hiddenVis ? 0.0 : self.visualOpacity;
+    if (self.editHighlightState == 2) {
+        _basePlate.layer.borderColor = [UIColor colorWithRed:0.35 green:0.90 blue:1.0 alpha:1.0].CGColor;
+        _basePlate.layer.borderWidth = 2.6;
+    } else if (self.editHighlightState == 1) {
+        _basePlate.layer.borderColor = [UIColor colorWithRed:0.35 green:0.85 blue:1.0 alpha:0.85].CGColor;
+        _basePlate.layer.borderWidth = 1.8;
+    } else {
+        _basePlate.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.18].CGColor;
+        _basePlate.layer.borderWidth = 1.0;
+    }
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    CGFloat w = self.bounds.size.width;
+    CGFloat h = self.bounds.size.height;
+    self.layer.cornerRadius = MIN(w, h) * 0.5;
+    _basePlate.layer.cornerRadius = MIN(w, h) * 0.5;
+    _crossMaskLayer.frame = _crossGlassHost.bounds;
+    _crossStrokeLayer.frame = self.visualContainer.bounds;
+    CGFloat pad = 5.0;
+    CGFloat arm = round(w * 0.34);
+    CGFloat x0 = pad, x3 = w - pad;
+    CGFloat x1 = (w - arm) * 0.5, x2 = (w + arm) * 0.5;
+    CGFloat y0 = pad, y3 = h - pad;
+    CGFloat y1 = (h - arm) * 0.5, y2 = (h + arm) * 0.5;
+    CGFloat cr = 6.0;
+    UIBezierPath *p = [UIBezierPath bezierPath];
+    [p moveToPoint:CGPointMake(x1 + cr, y0)];
+    [p addLineToPoint:CGPointMake(x2 - cr, y0)];
+    [p addQuadCurveToPoint:CGPointMake(x2, y0 + cr) controlPoint:CGPointMake(x2, y0)];
+    [p addLineToPoint:CGPointMake(x2, y1)];
+    [p addLineToPoint:CGPointMake(x3 - cr, y1)];
+    [p addQuadCurveToPoint:CGPointMake(x3, y1 + cr) controlPoint:CGPointMake(x3, y1)];
+    [p addLineToPoint:CGPointMake(x3, y2 - cr)];
+    [p addQuadCurveToPoint:CGPointMake(x3 - cr, y2) controlPoint:CGPointMake(x3, y2)];
+    [p addLineToPoint:CGPointMake(x2, y2)];
+    [p addLineToPoint:CGPointMake(x2, y3 - cr)];
+    [p addQuadCurveToPoint:CGPointMake(x2 - cr, y3) controlPoint:CGPointMake(x2, y3)];
+    [p addLineToPoint:CGPointMake(x1 + cr, y3)];
+    [p addQuadCurveToPoint:CGPointMake(x1, y3 - cr) controlPoint:CGPointMake(x1, y3)];
+    [p addLineToPoint:CGPointMake(x1, y2)];
+    [p addLineToPoint:CGPointMake(x0 + cr, y2)];
+    [p addQuadCurveToPoint:CGPointMake(x0, y2 - cr) controlPoint:CGPointMake(x0, y2)];
+    [p addLineToPoint:CGPointMake(x0, y1 + cr)];
+    [p addQuadCurveToPoint:CGPointMake(x0 + cr, y1) controlPoint:CGPointMake(x0, y1)];
+    [p addLineToPoint:CGPointMake(x1, y1)];
+    [p addLineToPoint:CGPointMake(x1, y0 + cr)];
+    [p addQuadCurveToPoint:CGPointMake(x1 + cr, y0) controlPoint:CGPointMake(x1, y0)];
+    [p closePath];
+    _crossMaskLayer.path = p.CGPath;
+    _crossStrokeLayer.path = p.CGPath;
+}
+- (void)updateDirectionForPoint:(CGPoint)pt {
+    CGPoint c = CGPointMake(self.bounds.size.width * 0.5, self.bounds.size.height * 0.5);
+    CGFloat dx = pt.x - c.x, dy = pt.y - c.y;
+    CGFloat r = MAX(10.0, self.bounds.size.width * 0.14);
+    uint32_t m = 0;
+    if (dx > r) m |= 0x0008u;       /* Right */
+    else if (dx < -r) m |= 0x0004u; /* Left */
+    if (dy < -r) m |= 0x0001u;      /* Up */
+    else if (dy > r) m |= 0x0002u;  /* Down */
+    if (m == 0) {
+        if (fabs(dx) >= fabs(dy)) m = (dx >= 0 ? 0x0008u : 0x0004u);
+        else m = (dy <= 0 ? 0x0001u : 0x0002u);
+    }
+    if (m != self.directionMask) {
+        self.directionMask = m;
+        UIColor *hi = [UIColor colorWithRed:0.35 green:0.90 blue:1.0 alpha:1.0];
+        UIColor *dim = [UIColor colorWithWhite:0.92 alpha:0.80];
+        _upIv.tintColor = (m & 0x0001u) ? hi : dim;
+        _downIv.tintColor = (m & 0x0002u) ? hi : dim;
+        _leftIv.tintColor = (m & 0x0004u) ? hi : dim;
+        _rightIv.tintColor = (m & 0x0008u) ? hi : dim;
+        _crossStrokeLayer.strokeColor = [hi colorWithAlphaComponent:0.80].CGColor;
+        if (self.onDirectionMaskChanged) self.onDirectionMaskChanged(m);
+    }
+}
+- (void)resetDPad {
+    self.trackedTouch = nil;
+    if (self.directionMask != 0) {
+        self.directionMask = 0;
+        UIColor *dim = [UIColor colorWithWhite:0.92 alpha:0.80];
+        _upIv.tintColor = dim; _downIv.tintColor = dim;
+        _leftIv.tintColor = dim; _rightIv.tintColor = dim;
+        _crossStrokeLayer.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.28].CGColor;
+        if (self.onDirectionMaskChanged) self.onDirectionMaskChanged(0);
+    }
+}
+- (void)touchesBegan:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    (void)event;
+    if ([self.superview isKindOfClass:MCX86VirtualPadView.class] &&
+        (((MCX86VirtualPadView *)self.superview).editingLayout || ((MCX86VirtualPadView *)self.superview).previewOnly)) {
+        return;
+    }
+    if (!self.trackedTouch) {
+        self.trackedTouch = touches.anyObject;
+        [self updateDirectionForPoint:[self.trackedTouch locationInView:self]];
+    }
+}
+- (void)touchesMoved:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    (void)event;
+    if (self.trackedTouch && [touches containsObject:self.trackedTouch]) {
+        [self updateDirectionForPoint:[self.trackedTouch locationInView:self]];
+    }
+}
+- (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    (void)event;
+    if (self.trackedTouch && [touches containsObject:self.trackedTouch]) {
+        [self resetDPad];
+    }
+}
+- (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
+    (void)event;
+    if (self.trackedTouch && [touches containsObject:self.trackedTouch]) {
+        [self resetDPad];
+    }
+}
+@end
+
+@interface MCX86VirtualPadGuideView : UIView
+@end
+@implementation MCX86VirtualPadGuideView
+- (instancetype)initWithFrame:(CGRect)frame {
+    self = [super initWithFrame:frame];
+    if (self) {
+        self.backgroundColor = [UIColor colorWithWhite:0.0 alpha:0.12];
+        self.userInteractionEnabled = NO;
+        self.opaque = NO;
+    }
+    return self;
+}
+- (void)drawRect:(CGRect)rect {
+    (void)rect;
+    CGRect safe = self.safeAreaLayoutGuide.layoutFrame;
+    if (CGRectIsEmpty(safe)) safe = self.bounds;
+    CGContextRef ctx = UIGraphicsGetCurrentContext();
+    if (!ctx) return;
+    CGContextSaveGState(ctx);
+    CGFloat dash[] = {6.0, 6.0};
+    CGContextSetLineDash(ctx, 0, dash, 2);
+    CGContextSetLineWidth(ctx, 1.0);
+    CGContextSetStrokeColorWithColor(ctx, [UIColor colorWithRed:0.35 green:0.88 blue:1.0 alpha:0.42].CGColor);
+    CGFloat midX = CGRectGetMidX(safe);
+    CGFloat midY = CGRectGetMidY(safe);
+    CGContextMoveToPoint(ctx, midX, CGRectGetMinY(safe));
+    CGContextAddLineToPoint(ctx, midX, CGRectGetMaxY(safe));
+    CGContextMoveToPoint(ctx, CGRectGetMinX(safe), midY);
+    CGContextAddLineToPoint(ctx, CGRectGetMaxX(safe), midY);
+    CGContextStrokePath(ctx);
+    CGContextRestoreGState(ctx);
 }
 @end
 
 @interface MCX86VirtualPadView ()
 @property (nonatomic, assign) BOOL bloodborneLayout;
 @property (nonatomic, assign) uint32_t buttonMask;
+@property (nonatomic, assign) uint32_t dpadMask;
 @property (nonatomic, assign) BOOL ltDown;
 @property (nonatomic, assign) BOOL rtDown;
+@property (nonatomic, assign) CGFloat padOpacity;
+@property (nonatomic, assign) CGFloat globalScale;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSMutableDictionary *> *controlConfigs;
+@property (nonatomic, strong, nullable) NSDictionary *editSnapshotDict;
+@property (nonatomic, copy, nullable) NSString *selectedEditKey;
 @property (nonatomic, strong) MCX86StickPadView *leftStick;
 @property (nonatomic, strong) MCX86StickPadView *rightStick;
+@property (nonatomic, strong) MCX86DPadView *dpadView;
 @property (nonatomic, strong) UIButton *btnA;
 @property (nonatomic, strong) UIButton *btnB;
 @property (nonatomic, strong) UIButton *btnX;
 @property (nonatomic, strong) UIButton *btnY;
 @property (nonatomic, strong) NSMutableDictionary<NSString *, UIView *> *editableControls;
+@property (nonatomic, strong) NSMutableDictionary<NSString *, NSString *> *controlDisplayNames;
+@property (nonatomic, strong) NSMutableArray<UIGestureRecognizer *> *editGestureRecognizers;
+@property (nonatomic, strong) MCX86VirtualPadGuideView *guideOverlayView;
 @property (nonatomic, strong) UIView *editTopBar;
+@property (nonatomic, strong) UILabel *editSelectedLabel;
+@property (nonatomic, strong) UISlider *editScaleSlider;
+@property (nonatomic, strong) UILabel *editScaleValueLabel;
 @property (nonatomic, strong) UIButton *editAlphaBtn;
+@property (nonatomic, assign) CGFloat pinchBaseScale;
 @end
 
 @implementation MCX86VirtualPadView
@@ -511,14 +1097,47 @@ typedef NS_ENUM(NSInteger, MCPerfOverlayMode) {
         self.multipleTouchEnabled = YES;
         self.backgroundColor = UIColor.clearColor;
         _bloodborneLayout = bloodborne;
+        _padOpacity = 0.75;
+        _globalScale = 1.0;
+        _controlConfigs = [NSMutableDictionary dictionary];
         _editableControls = [NSMutableDictionary dictionary];
+        _controlDisplayNames = [NSMutableDictionary dictionary];
+        _editGestureRecognizers = [NSMutableArray array];
+        const char *resetEnv = getenv("MC_RESET_VPAD_LAYOUT");
+        if (resetEnv && resetEnv[0] == '1') {
+            NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+            [ud removeObjectForKey:MCX86VirtualPadIdiomKey()];
+            [ud removeObjectForKey:kMCX86VirtualPadOffsetsKey];
+            [ud setDouble:0.75 forKey:kMCX86VirtualPadAlphaKey];
+            [ud synchronize];
+        }
+        [self loadSavedLayoutConfig];
         [self buildControls];
+        UIPinchGestureRecognizer *pinch = [[UIPinchGestureRecognizer alloc] initWithTarget:self action:@selector(onEditPinch:)];
+        pinch.enabled = NO;
+        [self addGestureRecognizer:pinch];
+        [_editGestureRecognizers addObject:pinch];
         [self applySavedOffsets];
         [self applySavedAlpha];
     }
     return self;
 }
+- (UIView *)controlForKey:(NSString *)key {
+    return key.length ? self.editableControls[key] : nil;
+}
+- (NSArray<NSString *> *)allControlKeys {
+    return self.editableControls.allKeys;
+}
+- (void)layoutSubviews {
+    [super layoutSubviews];
+    [self applySavedOffsets];
+    if (self.guideOverlayView && !self.guideOverlayView.hidden) {
+        self.guideOverlayView.frame = self.bounds;
+        [self.guideOverlayView setNeedsDisplay];
+    }
+}
 - (UIView *)hitTest:(CGPoint)point withEvent:(UIEvent *)event {
+    if (self.previewOnly) return nil;
     UIView *v = [super hitTest:point withEvent:event];
     return (v == self) ? nil : v;
 }
@@ -530,7 +1149,7 @@ typedef NS_ENUM(NSInteger, MCPerfOverlayMode) {
     }
     MachBoxGamepadState st;
     memset(&st, 0, sizeof(st));
-    st.buttons = (uint16_t)(self.buttonMask & 0xFFFFu);
+    st.buttons = (uint16_t)((self.buttonMask | self.dpadMask) & 0xFFFFu);
     st.host_buttons = 0;
     if (self.buttonMask & 0x40000000u) st.host_buttons |= MACHBOX_HOST_PAD_TOUCHPAD_LEFT;
     if (self.buttonMask & 0x20000000u) st.host_buttons |= MACHBOX_HOST_PAD_TOUCHPAD_RIGHT;
@@ -545,8 +1164,15 @@ typedef NS_ENUM(NSInteger, MCPerfOverlayMode) {
 }
 - (void)resetToNeutralAndEmit {
     self.buttonMask = 0;
+    self.dpadMask = 0;
     self.ltDown = NO;
     self.rtDown = NO;
+    for (UIView *v in self.editableControls.allValues) {
+        if ([v isKindOfClass:MCX86PadButton.class]) {
+            ((MCX86PadButton *)v).pressedHighlight = NO;
+        }
+    }
+    [self.dpadView resetDPad];
     [self.leftStick resetStick];
     [self.rightStick resetStick];
     MachBoxGamepadState neutral;
@@ -574,135 +1200,385 @@ typedef NS_ENUM(NSInteger, MCPerfOverlayMode) {
 }
 - (void)touchesEnded:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     (void)touches; (void)event;
-    [self resetToNeutralAndEmit];
+    /* v0.7.0-fix1: never cancel active sticks/buttons when a stray touch ends on background. */
 }
 - (void)touchesCancelled:(NSSet<UITouch *> *)touches withEvent:(UIEvent *)event {
     (void)touches; (void)event;
-    [self resetToNeutralAndEmit];
+}
+- (NSDictionary *)serializedLayoutDict {
+    NSMutableDictionary *ctrls = [NSMutableDictionary dictionary];
+    for (NSString *k in self.controlConfigs) {
+        NSDictionary *entry = self.controlConfigs[k];
+        if ([entry isKindOfClass:NSDictionary.class] && entry.count > 0) {
+            ctrls[k] = [entry copy];
+        }
+    }
+    return @{
+        @"version": @1,
+        @"opacity": @(round((double)self.padOpacity * 1000.0) / 1000.0),
+        @"globalScale": @(round((double)self.globalScale * 1000.0) / 1000.0),
+        @"controls": ctrls,
+    };
+}
+- (void)loadSavedLayoutConfig {
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    NSDictionary *saved = [ud dictionaryForKey:MCX86VirtualPadIdiomKey()];
+    [_controlConfigs removeAllObjects];
+    if ([saved isKindOfClass:NSDictionary.class]) {
+        if ([saved[@"opacity"] isKindOfClass:NSNumber.class]) {
+            _padOpacity = MCX86ClampVPadOpacity([saved[@"opacity"] doubleValue]);
+        } else if ([ud objectForKey:kMCX86VirtualPadAlphaKey] != nil) {
+            _padOpacity = MCX86ClampVPadOpacity([ud doubleForKey:kMCX86VirtualPadAlphaKey]);
+        } else {
+            _padOpacity = 0.75;
+        }
+        if ([saved[@"globalScale"] isKindOfClass:NSNumber.class]) {
+            _globalScale = MCX86ClampVPadScale([saved[@"globalScale"] doubleValue], 0.60, 1.50);
+        } else {
+            _globalScale = 1.0;
+        }
+        NSDictionary *ctrls = saved[@"controls"];
+        if ([ctrls isKindOfClass:NSDictionary.class]) {
+            [ctrls enumerateKeysAndObjectsUsingBlock:^(id k, id obj, __unused BOOL *stop) {
+                if ([k isKindOfClass:NSString.class] && [obj isKindOfClass:NSDictionary.class]) {
+                    NSMutableDictionary *m = [NSMutableDictionary dictionary];
+                    NSDictionary *d = (NSDictionary *)obj;
+                    if ([d[@"normX"] isKindOfClass:NSNumber.class] && [d[@"normY"] isKindOfClass:NSNumber.class]) {
+                        m[@"normX"] = @(fmin(1.0, fmax(0.0, [d[@"normX"] doubleValue])));
+                        m[@"normY"] = @(fmin(1.0, fmax(0.0, [d[@"normY"] doubleValue])));
+                    }
+                    if ([d[@"scale"] isKindOfClass:NSNumber.class]) {
+                        m[@"scale"] = @(MCX86ClampVPadScale([d[@"scale"] doubleValue], 0.50, 1.80));
+                    }
+                    if (m.count > 0) _controlConfigs[(NSString *)k] = m;
+                }
+            }];
+        }
+    } else if ([ud objectForKey:kMCX86VirtualPadAlphaKey] != nil) {
+        _padOpacity = MCX86ClampVPadOpacity([ud doubleForKey:kMCX86VirtualPadAlphaKey]);
+        _globalScale = 1.0;
+    } else {
+        _padOpacity = 0.75;
+        _globalScale = 1.0;
+    }
+}
+- (void)persistLayoutConfig {
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    [ud setObject:[self serializedLayoutDict] forKey:MCX86VirtualPadIdiomKey()];
+    [ud setDouble:(double)self.padOpacity forKey:kMCX86VirtualPadAlphaKey];
+    [ud synchronize];
+    [NSNotificationCenter.defaultCenter postNotificationName:kMCX86VirtualPadChangedNotification object:self];
 }
 - (CGFloat)savedPadAlpha {
-    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
-    if ([ud objectForKey:kMCX86VirtualPadAlphaKey] == nil) return 1.0;
-    CGFloat a = (CGFloat)[ud doubleForKey:kMCX86VirtualPadAlphaKey];
-    if (a < 0.25 || a > 1.0) return 1.0;
-    return a;
+    return self.padOpacity;
+}
+- (CGFloat)effectiveVisualOpacity {
+    if (self.editingLayout && self.padOpacity < 0.40) {
+        return 0.70;
+    }
+    return self.padOpacity;
 }
 - (void)applySavedAlpha {
-    CGFloat a = [self savedPadAlpha];
-    for (UIView *v in self.editableControls.allValues) {
-        v.alpha = a;
+    CGFloat eff = [self effectiveVisualOpacity];
+    for (NSString *key in self.editableControls) {
+        UIView *v = self.editableControls[key];
+        NSInteger hl = 0;
+        if (self.editingLayout) {
+            hl = [key isEqualToString:self.selectedEditKey] ? 2 : 1;
+        }
+        v.alpha = 1.0;
+        if ([v isKindOfClass:MCX86PadButton.class]) {
+            MCX86PadButton *btn = (MCX86PadButton *)v;
+            btn.editHighlightState = hl;
+            btn.visualOpacity = eff;
+        } else if ([v isKindOfClass:MCX86StickPadView.class]) {
+            MCX86StickPadView *stk = (MCX86StickPadView *)v;
+            stk.editHighlightState = hl;
+            stk.visualOpacity = eff;
+        } else if ([v isKindOfClass:MCX86DPadView.class]) {
+            MCX86DPadView *dp = (MCX86DPadView *)v;
+            dp.editHighlightState = hl;
+            dp.visualOpacity = eff;
+        }
     }
     if (self.editAlphaBtn) {
-        [self.editAlphaBtn setTitle:[NSString stringWithFormat:MCLoc(@"透明 %.0f%%", @"Alpha %.0f%%"), a * 100.0]
-                           forState:UIControlStateNormal];
+        NSString *pctStr = (self.padOpacity <= 0.001)
+            ? MCLoc(@"全透 0%", @"0%")
+            : [NSString stringWithFormat:MCLoc(@"透明 %.0f%%", @"Alpha %.0f%%"), self.padOpacity * 100.0];
+        [self.editAlphaBtn setTitle:pctStr forState:UIControlStateNormal];
     }
+}
+- (void)setPadOpacityValue:(CGFloat)opacity persist:(BOOL)persist {
+    _padOpacity = MCX86ClampVPadOpacity(opacity);
+    [self applySavedAlpha];
+    if (persist) [self persistLayoutConfig];
+    if (self.onSettingsChanged) self.onSettingsChanged();
+}
+- (void)setGlobalScaleValue:(CGFloat)scale persist:(BOOL)persist {
+    _globalScale = MCX86ClampVPadScale(scale, 0.60, 1.50);
+    [self applySavedOffsets];
+    if (persist) [self persistLayoutConfig];
+    if (self.onSettingsChanged) self.onSettingsChanged();
 }
 - (void)cyclePadAlpha {
-    CGFloat cur = [self savedPadAlpha];
-    CGFloat next = 1.0;
-    if (cur > 0.85) next = 0.75;
-    else if (cur > 0.60) next = 0.50;
-    else if (cur > 0.40) next = 0.30;
+    CGFloat cur = self.padOpacity;
+    CGFloat next = 0.70;
+    if (cur > 0.85) next = 0.70;
+    else if (cur > 0.50) next = 0.35;
+    else if (cur > 0.15) next = 0.0;
     else next = 1.0;
-    [NSUserDefaults.standardUserDefaults setDouble:next forKey:kMCX86VirtualPadAlphaKey];
-    [NSUserDefaults.standardUserDefaults synchronize];
-    [self applySavedAlpha];
+    [self setPadOpacityValue:next persist:YES];
+}
+- (CGFloat)scaleForControlKey:(NSString *)key {
+    NSNumber *s = self.controlConfigs[key][@"scale"];
+    return [s isKindOfClass:NSNumber.class] ? MCX86ClampVPadScale(s.doubleValue, 0.50, 1.80) : 1.0;
+}
+- (CGRect)safeLayoutBounds {
+    CGRect safe = self.safeAreaLayoutGuide.layoutFrame;
+    if (CGRectIsEmpty(safe) || safe.size.width < 100.0 || safe.size.height < 100.0) {
+        safe = self.bounds;
+    }
+    return safe;
+}
+- (CGPoint)baseCenterForView:(UIView *)v {
+    CGAffineTransform saved = v.transform;
+    v.transform = CGAffineTransformIdentity;
+    CGPoint c = v.center;
+    v.transform = saved;
+    return c;
 }
 - (void)applySavedOffsets {
-    NSDictionary *offsets = [NSUserDefaults.standardUserDefaults dictionaryForKey:kMCX86VirtualPadOffsetsKey];
+    CGRect safe = [self safeLayoutBounds];
+    if (CGRectIsEmpty(safe) || safe.size.width < 100.0 || safe.size.height < 100.0) return;
+    NSDictionary *legacyOffsets = [NSUserDefaults.standardUserDefaults dictionaryForKey:kMCX86VirtualPadOffsetsKey];
     for (NSString *key in self.editableControls) {
         UIView *v = self.editableControls[key];
-        NSArray *arr = [offsets[key] isKindOfClass:NSArray.class] ? offsets[key] : nil;
-        if (arr.count >= 2) {
-            CGFloat dx = [arr[0] doubleValue];
-            CGFloat dy = [arr[1] doubleValue];
-            v.transform = CGAffineTransformMakeTranslation(dx, dy);
+        NSDictionary *cfg = self.controlConfigs[key];
+        CGFloat ctrlScale = [self scaleForControlKey:key];
+        CGFloat effScale = MCX86ClampVPadScale((double)self.globalScale * (double)ctrlScale, 0.40, 2.20);
+        CGSize baseSz = v.bounds.size;
+        if (baseSz.width < 1.0 || baseSz.height < 1.0) continue;
+        CGFloat halfW = baseSz.width * effScale * 0.5;
+        CGFloat halfH = baseSz.height * effScale * 0.5;
+
+        v.transform = CGAffineTransformIdentity;
+        CGPoint baseC = v.center;
+        CGPoint targetC = baseC;
+        if ([cfg[@"normX"] isKindOfClass:NSNumber.class] && [cfg[@"normY"] isKindOfClass:NSNumber.class]) {
+            targetC.x = safe.origin.x + [cfg[@"normX"] doubleValue] * safe.size.width;
+            targetC.y = safe.origin.y + [cfg[@"normY"] doubleValue] * safe.size.height;
         } else {
-            v.transform = CGAffineTransformIdentity;
+            NSArray *arr = [legacyOffsets[key] isKindOfClass:NSArray.class] ? legacyOffsets[key] : nil;
+            if (arr.count >= 2) {
+                targetC.x = baseC.x + [arr[0] doubleValue];
+                targetC.y = baseC.y + [arr[1] doubleValue];
+            }
         }
+        CGFloat minX = MIN(safe.origin.x + halfW, CGRectGetMidX(safe));
+        CGFloat maxX = MAX(CGRectGetMaxX(safe) - halfW, CGRectGetMidX(safe));
+        CGFloat minY = MIN(safe.origin.y + halfH, CGRectGetMidY(safe));
+        CGFloat maxY = MAX(CGRectGetMaxY(safe) - halfH, CGRectGetMidY(safe));
+        targetC.x = fmin(maxX, fmax(minX, targetC.x));
+        targetC.y = fmin(maxY, fmax(minY, targetC.y));
+
+        CGAffineTransform t = CGAffineTransformConcat(
+            CGAffineTransformMakeScale(effScale, effScale),
+            CGAffineTransformMakeTranslation(targetC.x - baseC.x, targetC.y - baseC.y)
+        );
+        v.transform = t;
     }
+}
+- (void)refreshEditToolbar {
+    if (!self.editTopBar) return;
+    NSString *key = self.selectedEditKey ?: @"rs";
+    NSString *name = self.controlDisplayNames[key] ?: key.uppercaseString;
+    CGFloat s = [self scaleForControlKey:key];
+    self.editSelectedLabel.text = name;
+    self.editScaleSlider.value = (float)s;
+    self.editScaleValueLabel.text = [NSString stringWithFormat:@"%d%%", (int)llround(s * 100.0)];
+}
+- (void)selectEditControlKey:(NSString *)key {
+    if (!key.length || !self.editableControls[key]) return;
+    self.selectedEditKey = key;
+    [self applySavedAlpha];
+    [self refreshEditToolbar];
 }
 - (void)setEditingLayout:(BOOL)editingLayout {
+    if (_editingLayout == editingLayout) return;
     _editingLayout = editingLayout;
-    self.editTopBar.hidden = !editingLayout;
-    for (NSString *key in self.editableControls) {
-        UIView *v = self.editableControls[key];
-        v.layer.borderColor = editingLayout
-            ? [UIColor colorWithRed:0.35 green:0.85 blue:1.0 alpha:0.95].CGColor
-            : [UIColor colorWithWhite:1.0 alpha:0.32].CGColor;
-        v.layer.borderWidth = editingLayout ? 2.0 : 1.2;
-        if ([v isKindOfClass:MCX86StickPadView.class]) {
-            ((MCX86StickPadView *)v).userInteractionEnabled = YES;
-        }
+    for (UIGestureRecognizer *gr in self.editGestureRecognizers) {
+        gr.enabled = editingLayout;
     }
     if (editingLayout) {
+        [self resetToNeutralAndEmit];
+        self.editSnapshotDict = [self serializedLayoutDict];
+        if (!self.selectedEditKey.length || !self.editableControls[self.selectedEditKey]) {
+            self.selectedEditKey = self.editableControls[@"rs"] ? @"rs" : self.editableControls.allKeys.firstObject;
+        }
+        self.guideOverlayView.hidden = NO;
+        self.guideOverlayView.frame = self.bounds;
+        [self.guideOverlayView setNeedsDisplay];
+        self.editTopBar.hidden = NO;
+        [self bringSubviewToFront:self.guideOverlayView];
+        for (NSString *k in [self.editableControls.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+            [self bringSubviewToFront:self.editableControls[k]];
+        }
         [self bringSubviewToFront:self.editTopBar];
+        [self applySavedOffsets];
+        [self applySavedAlpha];
+        [self refreshEditToolbar];
+    } else {
+        self.guideOverlayView.hidden = YES;
+        self.editTopBar.hidden = YES;
+        self.editSnapshotDict = nil;
+        [self applySavedOffsets];
+        [self applySavedAlpha];
     }
+    if (self.onSettingsChanged) self.onSettingsChanged();
 }
-- (void)registerEditable:(UIView *)v key:(NSString *)key {
+- (void)registerEditable:(UIView *)v key:(NSString *)key displayName:(NSString *)name {
     self.editableControls[key] = v;
+    self.controlDisplayNames[key] = name ?: key.uppercaseString;
     v.accessibilityIdentifier = key;
     UIPanGestureRecognizer *pan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onEditPan:)];
+    pan.maximumNumberOfTouches = 1;
+    pan.enabled = self.editingLayout;
     [v addGestureRecognizer:pan];
+    [self.editGestureRecognizers addObject:pan];
+    UITapGestureRecognizer *tap = [[UITapGestureRecognizer alloc] initWithTarget:self action:@selector(onEditTap:)];
+    tap.enabled = self.editingLayout;
+    [v addGestureRecognizer:tap];
+    [self.editGestureRecognizers addObject:tap];
+}
+- (void)onEditTap:(UITapGestureRecognizer *)gr {
+    if (!self.editingLayout) return;
+    NSString *key = gr.view.accessibilityIdentifier;
+    if (key.length) [self selectEditControlKey:key];
 }
 - (void)onEditPan:(UIPanGestureRecognizer *)gr {
     if (!self.editingLayout) return;
     UIView *v = gr.view;
     NSString *key = v.accessibilityIdentifier;
     if (!v || !key.length) return;
+    if (gr.state == UIGestureRecognizerStateBegan) {
+        [self selectEditControlKey:key];
+    }
+    CGRect safe = [self safeLayoutBounds];
+    if (CGRectIsEmpty(safe) || safe.size.width < 100.0 || safe.size.height < 100.0) return;
     CGPoint tr = [gr translationInView:self];
     [gr setTranslation:CGPointZero inView:self];
-    CGAffineTransform t = v.transform;
-    t.tx += tr.x;
-    t.ty += tr.y;
-    v.transform = t;
-    if (gr.state == UIGestureRecognizerStateEnded || gr.state == UIGestureRecognizerStateCancelled) {
-        NSMutableDictionary *map = [[NSUserDefaults.standardUserDefaults dictionaryForKey:kMCX86VirtualPadOffsetsKey] mutableCopy]
-            ?: [NSMutableDictionary dictionary];
-        map[key] = @[@(t.tx), @(t.ty)];
-        [NSUserDefaults.standardUserDefaults setObject:map forKey:kMCX86VirtualPadOffsetsKey];
-        [NSUserDefaults.standardUserDefaults synchronize];
+
+    CGFloat ctrlScale = [self scaleForControlKey:key];
+    CGFloat effScale = MCX86ClampVPadScale((double)self.globalScale * (double)ctrlScale, 0.40, 2.20);
+    CGFloat halfW = v.bounds.size.width * effScale * 0.5;
+    CGFloat halfH = v.bounds.size.height * effScale * 0.5;
+    CGPoint curC = CGPointMake(CGRectGetMidX(v.frame), CGRectGetMidY(v.frame));
+    CGFloat nextX = curC.x + tr.x;
+    CGFloat nextY = curC.y + tr.y;
+    CGFloat minX = MIN(safe.origin.x + halfW, CGRectGetMidX(safe));
+    CGFloat maxX = MAX(CGRectGetMaxX(safe) - halfW, CGRectGetMidX(safe));
+    CGFloat minY = MIN(safe.origin.y + halfH, CGRectGetMidY(safe));
+    CGFloat maxY = MAX(CGRectGetMaxY(safe) - halfH, CGRectGetMidY(safe));
+    nextX = fmin(maxX, fmax(minX, nextX));
+    nextY = fmin(maxY, fmax(minY, nextY));
+
+    CGFloat normX = (safe.size.width > 1.0) ? ((nextX - safe.origin.x) / safe.size.width) : 0.5;
+    CGFloat normY = (safe.size.height > 1.0) ? ((nextY - safe.origin.y) / safe.size.height) : 0.5;
+    NSMutableDictionary *entry = self.controlConfigs[key] ?: [NSMutableDictionary dictionary];
+    entry[@"normX"] = @(fmin(1.0, fmax(0.0, normX)));
+    entry[@"normY"] = @(fmin(1.0, fmax(0.0, normY)));
+    self.controlConfigs[key] = entry;
+    [self applySavedOffsets];
+}
+- (void)onEditPinch:(UIPinchGestureRecognizer *)gr {
+    if (!self.editingLayout) return;
+    NSString *key = self.selectedEditKey;
+    if (!key.length || !self.editableControls[key]) return;
+    if (gr.state == UIGestureRecognizerStateBegan) {
+        self.pinchBaseScale = [self scaleForControlKey:key];
+    } else if (gr.state == UIGestureRecognizerStateChanged || gr.state == UIGestureRecognizerStateEnded) {
+        CGFloat next = MCX86ClampVPadScale((double)self.pinchBaseScale * (double)gr.scale, 0.50, 1.80);
+        NSMutableDictionary *entry = self.controlConfigs[key] ?: [NSMutableDictionary dictionary];
+        entry[@"scale"] = @(round((double)next * 100.0) / 100.0);
+        self.controlConfigs[key] = entry;
+        [self applySavedOffsets];
+        [self refreshEditToolbar];
     }
 }
-- (void)onResetLayoutTapped {
-    [NSUserDefaults.standardUserDefaults removeObjectForKey:kMCX86VirtualPadOffsetsKey];
-    [NSUserDefaults.standardUserDefaults setDouble:1.0 forKey:kMCX86VirtualPadAlphaKey];
-    [NSUserDefaults.standardUserDefaults synchronize];
+- (void)onEditScaleSliderChanged:(UISlider *)slider {
+    if (!self.editingLayout) return;
+    NSString *key = self.selectedEditKey;
+    if (!key.length || !self.editableControls[key]) return;
+    CGFloat next = MCX86ClampVPadScale((double)slider.value, 0.50, 1.80);
+    NSMutableDictionary *entry = self.controlConfigs[key] ?: [NSMutableDictionary dictionary];
+    entry[@"scale"] = @(round((double)next * 100.0) / 100.0);
+    self.controlConfigs[key] = entry;
+    self.editScaleValueLabel.text = [NSString stringWithFormat:@"%d%%", (int)llround(next * 100.0)];
+    [self applySavedOffsets];
+}
+- (void)onCancelEditTapped {
+    NSDictionary *snap = self.editSnapshotDict;
+    if (snap) {
+        [_controlConfigs removeAllObjects];
+        if ([snap[@"opacity"] isKindOfClass:NSNumber.class]) {
+            _padOpacity = MCX86ClampVPadOpacity([snap[@"opacity"] doubleValue]);
+        }
+        if ([snap[@"globalScale"] isKindOfClass:NSNumber.class]) {
+            _globalScale = MCX86ClampVPadScale([snap[@"globalScale"] doubleValue], 0.60, 1.50);
+        }
+        NSDictionary *ctrls = snap[@"controls"];
+        if ([ctrls isKindOfClass:NSDictionary.class]) {
+            [ctrls enumerateKeysAndObjectsUsingBlock:^(id k, id obj, __unused BOOL *stop) {
+                if ([k isKindOfClass:NSString.class] && [obj isKindOfClass:NSDictionary.class]) {
+                    _controlConfigs[(NSString *)k] = [(NSDictionary *)obj mutableCopy];
+                }
+            }];
+        }
+    }
+    self.editingLayout = NO;
+}
+- (void)resetAllLayoutAndPersist {
+    [self.controlConfigs removeAllObjects];
+    _globalScale = 1.0;
+    _padOpacity = 0.75;
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    [ud removeObjectForKey:kMCX86VirtualPadOffsetsKey];
+    [ud removeObjectForKey:MCX86VirtualPadIdiomKey()];
+    [ud setDouble:0.75 forKey:kMCX86VirtualPadAlphaKey];
+    [ud synchronize];
     [self applySavedOffsets];
     [self applySavedAlpha];
+    [self refreshEditToolbar];
+    [NSNotificationCenter.defaultCenter postNotificationName:kMCX86VirtualPadChangedNotification object:self];
+    if (self.onSettingsChanged) self.onSettingsChanged();
+}
+- (void)onResetLayoutTapped {
+    [self resetAllLayoutAndPersist];
 }
 - (void)onDoneEditTapped {
+    [self persistLayoutConfig];
     self.editingLayout = NO;
 }
 - (UIButton *)makePadButton:(NSString *)title size:(CGSize)sz tag:(NSInteger)tag {
-    UIButton *b = [UIButton buttonWithType:UIButtonTypeCustom];
-    b.translatesAutoresizingMaskIntoConstraints = NO;
-    b.tag = tag;
-    b.backgroundColor = [UIColor colorWithRed:0.08 green:0.12 blue:0.18 alpha:0.58];
-    b.layer.cornerRadius = MIN(sz.width, sz.height) * 0.5;
-    b.layer.borderWidth = 1.2;
-    b.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.32].CGColor;
-    [b setTitle:title forState:UIControlStateNormal];
-    [b setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    b.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightBold];
-    b.titleLabel.numberOfLines = 1;
-    b.titleLabel.lineBreakMode = NSLineBreakByClipping;
-    [b.widthAnchor constraintEqualToConstant:sz.width].active = YES;
-    [b.heightAnchor constraintEqualToConstant:sz.height].active = YES;
+    MCX86PadButton *b = [[MCX86PadButton alloc] initWithTitle:title size:sz tag:tag];
     [b addTarget:self action:@selector(padBtnDown:) forControlEvents:UIControlEventTouchDown];
     [b addTarget:self action:@selector(padBtnUp:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
     return b;
 }
 - (void)padBtnDown:(UIButton *)b {
-    if (self.editingLayout) return;
-    b.backgroundColor = [UIColor colorWithRed:0.20 green:0.65 blue:0.85 alpha:0.78];
+    if (self.editingLayout || self.previewOnly) return;
+    if ([b isKindOfClass:MCX86PadButton.class]) {
+        ((MCX86PadButton *)b).pressedHighlight = YES;
+    }
     if (b.tag == -2) self.ltDown = YES;
     else if (b.tag == -3) self.rtDown = YES;
     else self.buttonMask |= (uint32_t)b.tag;
     [self emitCurrentState];
 }
 - (void)padBtnUp:(UIButton *)b {
-    b.backgroundColor = [UIColor colorWithRed:0.08 green:0.12 blue:0.18 alpha:0.58];
+    if ([b isKindOfClass:MCX86PadButton.class]) {
+        ((MCX86PadButton *)b).pressedHighlight = NO;
+    }
     if (b.tag == -2) self.ltDown = NO;
     else if (b.tag == -3) self.rtDown = NO;
     else self.buttonMask &= ~((uint32_t)b.tag);
@@ -711,175 +1587,225 @@ typedef NS_ENUM(NSInteger, MCPerfOverlayMode) {
 - (void)buildControls {
     __weak typeof(self) weakSelf = self;
     BOOL isBBPad = self.bloodborneLayout;
+    BOOL isPad = (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad);
+    CGFloat stickSz = isPad ? 144.0 : 128.0;
+    CGFloat dpadSz = isPad ? 132.0 : 116.0;
+    CGFloat faceSz = isPad ? 58.0 : 52.0;
+    CGFloat shW = isPad ? 72.0 : 64.0;
+    CGFloat shH = isPad ? 40.0 : 36.0;
+
+    MCX86VirtualPadGuideView *guide = [[MCX86VirtualPadGuideView alloc] initWithFrame:self.bounds];
+    guide.hidden = YES;
+    guide.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+    [self addSubview:guide];
+    self.guideOverlayView = guide;
+
     MCX86StickPadView *ls = [[MCX86StickPadView alloc] initWithLabel:@"LS"];
     ls.translatesAutoresizingMaskIntoConstraints = NO;
     ls.onAxisChanged = ^(__unused float x, __unused float y) {
-        if (!weakSelf.editingLayout) [weakSelf emitCurrentState];
+        if (!weakSelf.editingLayout && !weakSelf.previewOnly) [weakSelf emitCurrentState];
     };
     [self addSubview:ls];
     self.leftStick = ls;
-    [self registerEditable:ls key:@"ls"];
+    [self registerEditable:ls key:@"ls" displayName:MCLoc(@"左摇杆 LS", @"Left Stick")];
 
     MCX86StickPadView *rs = [[MCX86StickPadView alloc] initWithLabel:@"RS"];
     rs.translatesAutoresizingMaskIntoConstraints = NO;
     rs.onAxisChanged = ^(__unused float x, __unused float y) {
-        if (!weakSelf.editingLayout) [weakSelf emitCurrentState];
+        if (!weakSelf.editingLayout && !weakSelf.previewOnly) [weakSelf emitCurrentState];
     };
     [self addSubview:rs];
     self.rightStick = rs;
-    [self registerEditable:rs key:@"rs"];
+    [self registerEditable:rs key:@"rs" displayName:MCLoc(@"右摇杆 RS", @"Right Stick")];
 
-    UIButton *l2 = [self makePadButton:@"L2" size:CGSizeMake(48, 32) tag:-2];
-    UIButton *l1 = [self makePadButton:@"L1" size:CGSizeMake(48, 32) tag:0x0100];
-    UIButton *r1 = [self makePadButton:@"R1" size:CGSizeMake(48, 32) tag:0x0200];
-    UIButton *r2 = [self makePadButton:@"R2" size:CGSizeMake(48, 32) tag:-3];
+    MCX86DPadView *dpad = [[MCX86DPadView alloc] initWithFrame:CGRectMake(0, 0, dpadSz, dpadSz)];
+    dpad.translatesAutoresizingMaskIntoConstraints = NO;
+    dpad.onDirectionMaskChanged = ^(uint32_t mask) {
+        if (!weakSelf || weakSelf.editingLayout || weakSelf.previewOnly) return;
+        weakSelf.dpadMask = mask;
+        [weakSelf emitCurrentState];
+    };
+    [self addSubview:dpad];
+    self.dpadView = dpad;
+    [self registerEditable:dpad key:@"dpad" displayName:MCLoc(@"十字键 D-Pad", @"D-Pad")];
+
+    UIButton *l2 = [self makePadButton:@"L2" size:CGSizeMake(shW, shH) tag:-2];
+    UIButton *l1 = [self makePadButton:@"L1" size:CGSizeMake(shW, shH) tag:0x0100];
+    UIButton *r1 = [self makePadButton:@"R1" size:CGSizeMake(shW, shH) tag:0x0200];
+    UIButton *r2 = [self makePadButton:@"R2" size:CGSizeMake(shW, shH) tag:-3];
     UIButton *sel = isBBPad
-        ? [self makePadButton:@"TP-L" size:CGSizeMake(62, 30) tag:0x40000000]
+        ? [self makePadButton:@"TP-L" size:CGSizeMake(60, 30) tag:0x40000000]
         : [self makePadButton:@"Select" size:CGSizeMake(62, 28) tag:0x0020];
     UIButton *sta = isBBPad
-        ? [self makePadButton:@"TP-R" size:CGSizeMake(62, 30) tag:0x20000000]
+        ? [self makePadButton:@"TP-R" size:CGSizeMake(60, 30) tag:0x20000000]
         : [self makePadButton:@"Start" size:CGSizeMake(62, 28) tag:0x0010];
 
-    UIButton *du = [self makePadButton:@"▲" size:CGSizeMake(38, 38) tag:0x0001];
-    UIButton *dd = [self makePadButton:@"▼" size:CGSizeMake(38, 38) tag:0x0002];
-    UIButton *dl = [self makePadButton:@"◀" size:CGSizeMake(38, 38) tag:0x0004];
-    UIButton *dr = [self makePadButton:@"▶" size:CGSizeMake(38, 38) tag:0x0008];
-
-    UIButton *ba = [self makePadButton:@"A" size:CGSizeMake(44, 44) tag:0x1000];
-    UIButton *bb = [self makePadButton:@"B" size:CGSizeMake(44, 44) tag:0x2000];
-    UIButton *bx = [self makePadButton:@"X" size:CGSizeMake(44, 44) tag:0x4000];
-    UIButton *by = [self makePadButton:@"Y" size:CGSizeMake(44, 44) tag:0x8000];
+    UIButton *ba = [self makePadButton:@"A" size:CGSizeMake(faceSz, faceSz) tag:0x1000];
+    UIButton *bb = [self makePadButton:@"B" size:CGSizeMake(faceSz, faceSz) tag:0x2000];
+    UIButton *bx = [self makePadButton:@"X" size:CGSizeMake(faceSz, faceSz) tag:0x4000];
+    UIButton *by = [self makePadButton:@"Y" size:CGSizeMake(faceSz, faceSz) tag:0x8000];
     self.btnA = ba; self.btnB = bb; self.btnX = bx; self.btnY = by;
 
     NSMutableDictionary<NSString *, UIView *> *named = [@{
         @"l2": l2, @"l1": l1, @"r1": r1, @"r2": r2, @"sel": sel, @"sta": sta,
-        @"du": du, @"dd": dd, @"dl": dl, @"dr": dr,
         @"ba": ba, @"bb": bb, @"bx": bx, @"by": by,
+    } mutableCopy];
+    NSMutableDictionary<NSString *, NSString *> *names = [@{
+        @"l2": @"L2", @"l1": @"L1", @"r1": @"R1", @"r2": @"R2",
+        @"sel": isBBPad ? @"TP-L" : @"Select",
+        @"sta": isBBPad ? @"TP-R" : @"Start",
+        @"ba": isBBPad ? @"✕" : @"A", @"bb": isBBPad ? @"○" : @"B",
+        @"bx": isBBPad ? @"□" : @"X", @"by": isBBPad ? @"△" : @"Y",
     } mutableCopy];
     UIButton *l3 = nil, *r3 = nil, *options = nil;
     if (isBBPad) {
-        l3 = [self makePadButton:@"L3" size:CGSizeMake(42, 34) tag:0x0040];
-        r3 = [self makePadButton:@"R3" size:CGSizeMake(42, 34) tag:0x0080];
+        l3 = [self makePadButton:@"L3" size:CGSizeMake(44, 34) tag:0x0040];
+        r3 = [self makePadButton:@"R3" size:CGSizeMake(44, 34) tag:0x0080];
         options = [self makePadButton:@"Options" size:CGSizeMake(68, 30) tag:0x0010];
         named[@"l3"] = l3;
         named[@"r3"] = r3;
         named[@"options"] = options;
+        names[@"l3"] = @"L3";
+        names[@"r3"] = @"R3";
+        names[@"options"] = @"Options";
     }
     for (NSString *k in named) {
         UIView *v = named[k];
         [self addSubview:v];
-        [self registerEditable:v key:k];
+        [self registerEditable:v key:k displayName:names[k]];
     }
 
-    UIView *eb = [UIView new];
+    UIBlurEffect *ebBlur = [UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemUltraThinMaterialDark];
+    UIVisualEffectView *eb = [[UIVisualEffectView alloc] initWithEffect:ebBlur];
     eb.translatesAutoresizingMaskIntoConstraints = NO;
-    eb.backgroundColor = [UIColor colorWithRed:0.06 green:0.10 blue:0.16 alpha:0.92];
-    eb.layer.cornerRadius = 14;
+    eb.clipsToBounds = YES;
+    eb.layer.cornerRadius = 16;
+    eb.layer.cornerCurve = kCACornerCurveContinuous;
     eb.layer.borderWidth = 1.0;
-    eb.layer.borderColor = [UIColor colorWithRed:0.35 green:0.85 blue:1.0 alpha:0.45].CGColor;
+    eb.layer.borderColor = [UIColor colorWithRed:0.35 green:0.88 blue:1.0 alpha:0.48].CGColor;
     eb.hidden = YES;
     [self addSubview:eb];
     self.editTopBar = eb;
 
-    UILabel *eLbl = [UILabel new];
-    eLbl.text = MCLoc(@"拖动任意按键调位置", @"Drag controls to move");
-    eLbl.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
-    eLbl.textColor = UIColor.whiteColor;
+    UILabel *selLbl = [UILabel new];
+    selLbl.text = MCLoc(@"右摇杆 RS", @"Right Stick");
+    selLbl.font = [UIFont systemFontOfSize:12 weight:UIFontWeightBold];
+    selLbl.textColor = [UIColor colorWithRed:0.55 green:0.92 blue:1.0 alpha:1.0];
+    [selLbl setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [selLbl setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    self.editSelectedLabel = selLbl;
 
-    UIButton *aBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    [aBtn setTitle:MCLoc(@"透明 100%", @"Alpha 100%") forState:UIControlStateNormal];
-    [aBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
-    aBtn.titleLabel.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
-    [aBtn addTarget:self action:@selector(cyclePadAlpha) forControlEvents:UIControlEventTouchUpInside];
-    self.editAlphaBtn = aBtn;
+    UISlider *scaleSl = [UISlider new];
+    scaleSl.minimumValue = 0.50f;
+    scaleSl.maximumValue = 1.80f;
+    scaleSl.value = 1.0f;
+    scaleSl.minimumTrackTintColor = [UIColor colorWithRed:0.25 green:0.82 blue:1.0 alpha:1.0];
+    [scaleSl.widthAnchor constraintEqualToConstant:118].active = YES;
+    [scaleSl addTarget:self action:@selector(onEditScaleSliderChanged:) forControlEvents:UIControlEventValueChanged];
+    self.editScaleSlider = scaleSl;
+
+    UILabel *scaleVal = [UILabel new];
+    scaleVal.text = @"100%";
+    scaleVal.font = [UIFont monospacedDigitSystemFontOfSize:11.5 weight:UIFontWeightSemibold];
+    scaleVal.textColor = UIColor.whiteColor;
+    [scaleVal.widthAnchor constraintEqualToConstant:40].active = YES;
+    scaleVal.textAlignment = NSTextAlignmentRight;
+    self.editScaleValueLabel = scaleVal;
 
     UIButton *rBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    [rBtn setTitle:MCLoc(@"重置", @"Reset") forState:UIControlStateNormal];
+    [rBtn setTitle:MCLoc(@"重置全部", @"Reset All") forState:UIControlStateNormal];
     [rBtn setTitleColor:[UIColor colorWithRed:1.0 green:0.65 blue:0.45 alpha:1.0] forState:UIControlStateNormal];
-    rBtn.titleLabel.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
+    rBtn.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
     [rBtn addTarget:self action:@selector(onResetLayoutTapped) forControlEvents:UIControlEventTouchUpInside];
 
+    UIButton *cBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    [cBtn setTitle:MCLoc(@"取消", @"Cancel") forState:UIControlStateNormal];
+    [cBtn setTitleColor:[UIColor colorWithWhite:0.88 alpha:0.95] forState:UIControlStateNormal];
+    cBtn.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightSemibold];
+    [cBtn addTarget:self action:@selector(onCancelEditTapped) forControlEvents:UIControlEventTouchUpInside];
+
     UIButton *dBtn = [UIButton buttonWithType:UIButtonTypeSystem];
-    [dBtn setTitle:MCLoc(@"完成", @"Done") forState:UIControlStateNormal];
-    [dBtn setTitleColor:[UIColor colorWithRed:0.35 green:0.92 blue:0.75 alpha:1.0] forState:UIControlStateNormal];
-    dBtn.titleLabel.font = [UIFont systemFontOfSize:12 weight:UIFontWeightBold];
+    [dBtn setTitle:MCLoc(@"保存完成", @"Done") forState:UIControlStateNormal];
+    [dBtn setTitleColor:[UIColor colorWithRed:0.35 green:0.95 blue:0.75 alpha:1.0] forState:UIControlStateNormal];
+    dBtn.titleLabel.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightBold];
     [dBtn addTarget:self action:@selector(onDoneEditTapped) forControlEvents:UIControlEventTouchUpInside];
 
-    UIStackView *ebRow = [[UIStackView alloc] initWithArrangedSubviews:@[eLbl, aBtn, rBtn, dBtn]];
+    UIStackView *ebRow = [[UIStackView alloc] initWithArrangedSubviews:@[selLbl, scaleSl, scaleVal, rBtn, cBtn, dBtn]];
     ebRow.translatesAutoresizingMaskIntoConstraints = NO;
     ebRow.axis = UILayoutConstraintAxisHorizontal;
-    ebRow.spacing = 10;
+    ebRow.spacing = 12;
     ebRow.alignment = UIStackViewAlignmentCenter;
-    [eb addSubview:ebRow];
+    [eb.contentView addSubview:ebRow];
 
     UILayoutGuide *sg = self.safeAreaLayoutGuide;
     [NSLayoutConstraint activateConstraints:@[
         [eb.topAnchor constraintEqualToAnchor:sg.topAnchor constant:8],
         [eb.centerXAnchor constraintEqualToAnchor:sg.centerXAnchor],
-        [ebRow.topAnchor constraintEqualToAnchor:eb.topAnchor constant:6],
-        [ebRow.bottomAnchor constraintEqualToAnchor:eb.bottomAnchor constant:-6],
-        [ebRow.leadingAnchor constraintEqualToAnchor:eb.leadingAnchor constant:12],
-        [ebRow.trailingAnchor constraintEqualToAnchor:eb.trailingAnchor constant:-12],
+        [ebRow.topAnchor constraintEqualToAnchor:eb.contentView.topAnchor constant:6],
+        [ebRow.bottomAnchor constraintEqualToAnchor:eb.contentView.bottomAnchor constant:-6],
+        [ebRow.leadingAnchor constraintEqualToAnchor:eb.contentView.leadingAnchor constant:12],
+        [ebRow.trailingAnchor constraintEqualToAnchor:eb.contentView.trailingAnchor constant:-12],
 
-        [l2.leadingAnchor constraintEqualToAnchor:sg.leadingAnchor constant:16],
-        [l2.bottomAnchor constraintEqualToAnchor:du.topAnchor constant:-18],
-        [l1.leadingAnchor constraintEqualToAnchor:l2.trailingAnchor constant:10],
-        [l1.centerYAnchor constraintEqualToAnchor:l2.centerYAnchor],
+        // Ergonomic DualShock stepped shoulders (L2 top / L1 inset below, mirrored R2/R1)
+        [l2.leadingAnchor constraintEqualToAnchor:sg.leadingAnchor constant:(isPad ? 28 : 16)],
+        [l2.topAnchor constraintEqualToAnchor:sg.topAnchor constant:(isPad ? 28 : 10)],
+        [l1.leadingAnchor constraintEqualToAnchor:l2.leadingAnchor constant:16],
+        [l1.topAnchor constraintEqualToAnchor:l2.bottomAnchor constant:10],
 
-        [r2.trailingAnchor constraintEqualToAnchor:sg.trailingAnchor constant:-16],
-        [r2.bottomAnchor constraintEqualToAnchor:by.topAnchor constant:-18],
-        [r1.trailingAnchor constraintEqualToAnchor:r2.leadingAnchor constant:-10],
-        [r1.centerYAnchor constraintEqualToAnchor:r2.centerYAnchor],
+        [r2.trailingAnchor constraintEqualToAnchor:sg.trailingAnchor constant:(isPad ? -28 : -16)],
+        [r2.topAnchor constraintEqualToAnchor:sg.topAnchor constant:(isPad ? 48 : 38)],
+        [r1.trailingAnchor constraintEqualToAnchor:r2.trailingAnchor constant:-16],
+        [r1.topAnchor constraintEqualToAnchor:r2.bottomAnchor constant:10],
 
-        [ls.widthAnchor constraintEqualToConstant:108],
-        [ls.heightAnchor constraintEqualToConstant:108],
-        [ls.leadingAnchor constraintEqualToAnchor:sg.leadingAnchor constant:140],
-        [ls.bottomAnchor constraintEqualToAnchor:sg.bottomAnchor constant:-16],
+        // Left thumb natural arc: sculpted D-pad mid-upper, larger LS lower-left inset
+        [dpad.widthAnchor constraintEqualToConstant:dpadSz],
+        [dpad.heightAnchor constraintEqualToConstant:dpadSz],
+        [dpad.leadingAnchor constraintEqualToAnchor:sg.leadingAnchor constant:(isPad ? 32 : 16)],
+        [dpad.centerYAnchor constraintEqualToAnchor:sg.centerYAnchor constant:(isPad ? 18 : 6)],
 
-        [rs.widthAnchor constraintEqualToConstant:108],
-        [rs.heightAnchor constraintEqualToConstant:108],
-        [rs.trailingAnchor constraintEqualToAnchor:sg.trailingAnchor constant:-148],
-        [rs.bottomAnchor constraintEqualToAnchor:sg.bottomAnchor constant:-16],
+        [ls.widthAnchor constraintEqualToConstant:stickSz],
+        [ls.heightAnchor constraintEqualToConstant:stickSz],
+        [ls.leadingAnchor constraintEqualToAnchor:sg.leadingAnchor constant:(isPad ? 174 : 138)],
+        [ls.bottomAnchor constraintEqualToAnchor:sg.bottomAnchor constant:(isPad ? -36 : -22)],
 
-        [dl.leadingAnchor constraintEqualToAnchor:sg.leadingAnchor constant:16],
-        [dl.bottomAnchor constraintEqualToAnchor:dd.topAnchor constant:-2],
-        [du.leadingAnchor constraintEqualToAnchor:dl.trailingAnchor constant:2],
-        [du.bottomAnchor constraintEqualToAnchor:dl.topAnchor constant:-2],
-        [dd.leadingAnchor constraintEqualToAnchor:du.leadingAnchor],
-        [dd.bottomAnchor constraintEqualToAnchor:sg.bottomAnchor constant:-20],
-        [dr.leadingAnchor constraintEqualToAnchor:du.trailingAnchor constant:2],
-        [dr.centerYAnchor constraintEqualToAnchor:dl.centerYAnchor],
+        // Right thumb symmetric arc: generous diamond face buttons mid-upper, larger RS lower-right inset
+        [rs.widthAnchor constraintEqualToConstant:stickSz],
+        [rs.heightAnchor constraintEqualToConstant:stickSz],
+        [rs.trailingAnchor constraintEqualToAnchor:sg.trailingAnchor constant:(isPad ? -174 : -138)],
+        [rs.bottomAnchor constraintEqualToAnchor:sg.bottomAnchor constant:(isPad ? -36 : -22)],
 
-        [bb.trailingAnchor constraintEqualToAnchor:sg.trailingAnchor constant:-16],
-        [bb.bottomAnchor constraintEqualToAnchor:ba.topAnchor constant:-2],
-        [by.trailingAnchor constraintEqualToAnchor:bb.leadingAnchor constant:-2],
-        [by.bottomAnchor constraintEqualToAnchor:bb.topAnchor constant:-2],
+        [bb.trailingAnchor constraintEqualToAnchor:sg.trailingAnchor constant:(isPad ? -30 : -16)],
+        [bb.centerYAnchor constraintEqualToAnchor:dpad.centerYAnchor],
+        [by.trailingAnchor constraintEqualToAnchor:bb.leadingAnchor constant:(isPad ? -4 : -2)],
+        [by.bottomAnchor constraintEqualToAnchor:bb.topAnchor constant:(isPad ? 4 : 4)],
         [ba.centerXAnchor constraintEqualToAnchor:by.centerXAnchor],
-        [ba.bottomAnchor constraintEqualToAnchor:sg.bottomAnchor constant:-20],
-        [bx.trailingAnchor constraintEqualToAnchor:by.leadingAnchor constant:-2],
+        [ba.topAnchor constraintEqualToAnchor:bb.bottomAnchor constant:(isPad ? -4 : -4)],
+        [bx.trailingAnchor constraintEqualToAnchor:by.leadingAnchor constant:(isPad ? -4 : -2)],
         [bx.centerYAnchor constraintEqualToAnchor:bb.centerYAnchor],
 
     ]];
     if (isBBPad) {
         [NSLayoutConstraint activateConstraints:@[
-            [sel.centerXAnchor constraintEqualToAnchor:sg.centerXAnchor constant:-92],
-            [sel.bottomAnchor constraintEqualToAnchor:sg.bottomAnchor constant:-14],
-            [sta.centerXAnchor constraintEqualToAnchor:sg.centerXAnchor constant:92],
-            [sta.bottomAnchor constraintEqualToAnchor:sg.bottomAnchor constant:-14],
+            // Top safe-area aux bar (clear of Dynamic Island & top-right HUD capsule)
             [options.centerXAnchor constraintEqualToAnchor:sg.centerXAnchor],
-            [options.bottomAnchor constraintEqualToAnchor:sg.bottomAnchor constant:-8],
+            [options.topAnchor constraintEqualToAnchor:sg.topAnchor constant:8],
+            [sel.trailingAnchor constraintEqualToAnchor:options.leadingAnchor constant:-10],
+            [sel.centerYAnchor constraintEqualToAnchor:options.centerYAnchor],
+            [sta.leadingAnchor constraintEqualToAnchor:options.trailingAnchor constant:10],
+            [sta.centerYAnchor constraintEqualToAnchor:options.centerYAnchor],
 
-            [l3.leadingAnchor constraintEqualToAnchor:sg.leadingAnchor constant:54],
-            [l3.centerYAnchor constraintEqualToAnchor:ls.centerYAnchor],
-            [r3.trailingAnchor constraintEqualToAnchor:sg.trailingAnchor constant:-54],
-            [r3.centerYAnchor constraintEqualToAnchor:rs.centerYAnchor],
+            // L3 / R3 tucked along lower-inner edge of LS / RS (clear of thumb arc)
+            [l3.leadingAnchor constraintEqualToAnchor:ls.trailingAnchor constant:8],
+            [l3.bottomAnchor constraintEqualToAnchor:ls.bottomAnchor constant:-4],
+            [r3.trailingAnchor constraintEqualToAnchor:rs.leadingAnchor constant:-8],
+            [r3.bottomAnchor constraintEqualToAnchor:rs.bottomAnchor constant:-4],
         ]];
     } else {
         [NSLayoutConstraint activateConstraints:@[
             [sel.centerXAnchor constraintEqualToAnchor:sg.centerXAnchor constant:-42],
-            [sel.bottomAnchor constraintEqualToAnchor:sg.bottomAnchor constant:-14],
+            [sel.topAnchor constraintEqualToAnchor:sg.topAnchor constant:8],
             [sta.centerXAnchor constraintEqualToAnchor:sg.centerXAnchor constant:42],
-            [sta.bottomAnchor constraintEqualToAnchor:sg.bottomAnchor constant:-14],
+            [sta.topAnchor constraintEqualToAnchor:sg.topAnchor constant:8],
         ]];
     }
     [self reloadLabelsForLayout:(isBBPad ? @"ps" : ShimVirtualPadGetGlobalLayout())];
@@ -968,6 +1894,7 @@ typedef NS_ENUM(NSInteger, MCPerfOverlayMode) {
 @property (nonatomic, strong) UIButton *hudVirtualPadBtn;
 @property (nonatomic, strong) UILabel *touchMouseHintLabel;
 @property (nonatomic, strong) UISwitch *gamepadControlSwitch;
+@property (nonatomic, strong) UISwitch *autoHideVPadSwitch;
 @property (nonatomic, strong) UISegmentedControl *gamepadModeSeg;
 @property (nonatomic, strong) UISegmentedControl *hudHotkeySeg;
 @property (nonatomic, strong) UILabel *connectedPadLabel;
@@ -983,6 +1910,11 @@ typedef NS_ENUM(NSInteger, MCPerfOverlayMode) {
 @property (nonatomic, strong) UISegmentedControl *vpadLayoutSeg;
 @property (nonatomic, strong) UIButton *vpadAlphaBtn;
 @property (nonatomic, strong) UIButton *vpadEditBtn;
+@property (nonatomic, strong) NSMutableArray<UISlider *> *vpadOpacitySliders;
+@property (nonatomic, strong) NSMutableArray<UILabel *> *vpadOpacityValueLabels;
+@property (nonatomic, strong) NSMutableArray<UISlider *> *vpadScaleSliders;
+@property (nonatomic, strong) NSMutableArray<UILabel *> *vpadScaleValueLabels;
+@property (nonatomic, strong) NSMutableArray<NSArray<UIButton *> *> *vpadOpacityPillGroups;
 @property (nonatomic, strong) UIView *x86TouchTogglesContainer;
 @property (nonatomic, strong) UISwitch *showTouchPillSwitch;
 @property (nonatomic, strong) UISwitch *crosshairSwitch;
@@ -998,7 +1930,9 @@ typedef NS_ENUM(NSInteger, MCPerfOverlayMode) {
 @property (nonatomic, strong) UILabel *hdrTelemetryLabel;
 @property (nonatomic, strong) UISegmentedControl *debandSeg;
 @property (nonatomic, strong) UISegmentedControl *rcasSeg;
+@property (nonatomic, strong) UISegmentedControl *x86ResSeg;
 @property (nonatomic, strong) UISegmentedControl *x86UpscaleSeg;
+@property (nonatomic, strong) UISwitch *x86FrameGenSwitch;
 @property (nonatomic, strong) UISegmentedControl *x86RcasSeg;
 @property (nonatomic, strong) UISegmentedControl *x86HdrSeg;
 @property (nonatomic, strong) UISwitch *frameGenSwitch;
@@ -1011,8 +1945,17 @@ typedef NS_ENUM(NSInteger, MCPerfOverlayMode) {
 @property (nonatomic, strong) UIButton *dockEdgeBtn;
 @property (nonatomic, strong) UIButton *hideHudBtn;
 @property (nonatomic, strong) UIButton *snapshotBtn;
+@property (nonatomic, strong) UIButton *workshopBtn;
 @property (nonatomic, strong) UIButton *exitBtn;
 @property (nonatomic, strong) UIButton *doctorBtn;
+@property (nonatomic, strong) UILabel *steamModeBadgeLabel;
+@property (nonatomic, strong) UISegmentedControl *x86PerfTierSeg;
+@property (nonatomic, strong) UILabel *x86ProfileBadgeLabel;
+@property (nonatomic, strong) UIStackView *steamFriendsListStack;
+@property (nonatomic, strong) UILabel *steamFriendsStatusLabel;
+@property (nonatomic, strong) UITextField *steamChatReplyField;
+@property (nonatomic, copy, nullable) NSString *pendingInviteLobbyId;
+@property (nonatomic, copy, nullable) NSString *pendingInviteSender;
 @property (nonatomic, strong) MCBuiltinFloatingKeyboardView *builtinKbdView;
 @property (nonatomic, strong, nullable) MCX86VirtualPadView *x86VirtualPadView;
 @property (nonatomic, assign) uint64_t x86PrevFrames;
@@ -1038,6 +1981,12 @@ typedef NS_ENUM(NSInteger, MCPerfOverlayMode) {
 @property (nonatomic, strong) NSMutableArray<UISwitch *> *bbFxSwitches;
 @property (nonatomic, strong) UISegmentedControl *bbLodSeg;
 @property (nonatomic, strong) UISwitch *bbTouchSwitch;
+@property (nonatomic, strong) UISwitch *bbAutoHideVPadSwitch;
+@property (nonatomic) BOOL vpadSuppressedByPhysicalController;
+@property (nonatomic) BOOL vpadManualOverrideWhileControllerConnected;
+@property (nonatomic) BOOL vpadDesiredByUser;
+@property (nonatomic) BOOL lastObservedPhysicalPadConnected;
+@property (nonatomic) BOOL selftestSuppressProfileDiskWrite;
 @property (nonatomic, strong) UISegmentedControl *bbCpuSeg;
 @property (nonatomic, strong) UISegmentedControl *bbAudioSeg;
 @property (nonatomic, strong) UISwitch *bbSwapOxSwitch;
@@ -1274,8 +2223,20 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
                                                name:MCBuiltinKeyboardSetVisibleNotification
                                              object:nil];
     [NSNotificationCenter.defaultCenter addObserver:self
+                                           selector:@selector(onSteamOnlineIncomingNotification:)
+                                               name:MCSteamOnlineIncomingNotification
+                                             object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self
                                            selector:@selector(onGamepadBusChangedNotification:)
                                                name:MCGamepadBusDidChangeNotification
+                                             object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self
+                                           selector:@selector(onPhysicalControllerChangedNotification:)
+                                               name:GCControllerDidConnectNotification
+                                             object:nil];
+    [NSNotificationCenter.defaultCenter addObserver:self
+                                           selector:@selector(onPhysicalControllerChangedNotification:)
+                                               name:GCControllerDidDisconnectNotification
                                              object:nil];
 
     BOOL isX86 = [self isX86Engine];
@@ -1289,13 +2250,15 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
 
     // Collapsed state: one frosted-glass mini capsule (dot · FPS · gear). It is hidden
     // while the right-side drawer is expanded.
+    // v0.7.0-fix5: solid translucent dark fill instead of UIVisualEffectView (CABackdropLayer)
+    // to eliminate 60-120 Hz cross-window blur readback; drawer panelBlurView retains frosted glass.
     UIView *capsule = [UIView new];
     capsule.translatesAutoresizingMaskIntoConstraints = NO;
-    capsule.backgroundColor = UIColor.clearColor;
+    capsule.backgroundColor = [UIColor colorWithRed:0.06 green:0.07 blue:0.10 alpha:0.82];
     capsule.layer.cornerRadius = 15;
     capsule.layer.cornerCurve = kCACornerCurveContinuous;
     capsule.layer.borderWidth = 1.0;
-    capsule.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.12].CGColor;
+    capsule.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.14].CGColor;
     capsule.layer.masksToBounds = YES;
     UIPanGestureRecognizer *pillPan = [[UIPanGestureRecognizer alloc] initWithTarget:self action:@selector(onPanTouchPill:)];
     pillPan.cancelsTouchesInView = NO;
@@ -1310,6 +2273,7 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     UIVisualEffectView *capBlur = [[UIVisualEffectView alloc] initWithEffect:[UIBlurEffect effectWithStyle:UIBlurEffectStyleSystemThinMaterialDark]];
     capBlur.translatesAutoresizingMaskIntoConstraints = NO;
     capBlur.userInteractionEnabled = NO;
+    capBlur.hidden = YES;
     [capsule addSubview:capBlur];
     self.capsuleBlurView = capBlur;
     [NSLayoutConstraint activateConstraints:@[
@@ -1551,8 +2515,8 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     NSArray<NSString *> *tabTitles = isBB
         ? @[MCLoc(@"画质与帧率", @"Graphics & FPS"), MCLoc(@"操控与触感", @"Controls & Haptics"), MCLoc(@"系统与特效", @"System & Effects")]
         : (isX86
-            ? @[MCLoc(@"显示与容器", @"Display & Container"), MCLoc(@"触控与键鼠", @"Touch & Input"), MCLoc(@"性能与会话", @"Performance & Session")]
-            : @[MCLoc(@"画质与插帧", @"Graphics & Frame Gen"), MCLoc(@"操控与触感", @"Controls & Haptics"), MCLoc(@"性能与会话", @"Performance & Session")]);
+            ? @[MCLoc(@"画质与插帧", @"Graphics & FG"), MCLoc(@"触控与键鼠", @"Touch & Input"), MCLoc(@"性能与会话", @"Performance & Session"), MCLoc(@"👥 好友与联机", @"👥 Friends")]
+            : @[MCLoc(@"画质与插帧", @"Graphics & Frame Gen"), MCLoc(@"操控与触感", @"Controls & Haptics"), MCLoc(@"性能与会话", @"Performance & Session"), MCLoc(@"👥 好友与联机", @"👥 Friends")]);
     UISegmentedControl *tabSeg = [[UISegmentedControl alloc] initWithItems:tabTitles];
     [tabSeg.heightAnchor constraintEqualToConstant:32.0].active = YES;
     tabSeg.selectedSegmentIndex = 0;
@@ -1592,12 +2556,21 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     page2.axis = UILayoutConstraintAxisVertical;
     page2.spacing = 10;
     page2.hidden = YES;
-    NSArray<UIStackView *> *pages = @[page0, page1, page2];
+    NSMutableArray<UIStackView *> *pagesMut = [NSMutableArray arrayWithObjects:page0, page1, page2, nil];
+    UIStackView *page3 = nil;
     if (isBB) {
         [self buildBloodbornePageInto:page0];
         [self buildBloodborneControlsPageInto:page1];
         [self buildBloodborneSystemPageInto:page2];
+    } else {
+        page3 = [UIStackView new];
+        page3.axis = UILayoutConstraintAxisVertical;
+        page3.spacing = 10;
+        page3.hidden = YES;
+        [self buildSteamFriendsTabInto:page3];
+        [pagesMut addObject:page3];
     }
+    NSArray<UIStackView *> *pages = [pagesMut copy];
     self.hudTabPages = pages;
     for (UIStackView *tp in self.hudTabPages) {
         [rootStack addArrangedSubview:tp];
@@ -1681,6 +2654,13 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     [gpCtrlSw addTarget:self action:@selector(onGamepadControlChanged:) forControlEvents:UIControlEventValueChanged];
     [tab0 addArrangedSubview:[self rowLabeled:MCLoc(@"手柄控制模式 (物理 / 虚拟)", @"Gamepad Control Mode") control:gpCtrlSw]];
 
+    UISwitch *autoHideSw = [UISwitch new];
+    autoHideSw.on = MCAutoHideVirtualPadEnabled();
+    autoHideSw.accessibilityIdentifier = @"hud_auto_hide_vpad";
+    self.autoHideVPadSwitch = autoHideSw;
+    [autoHideSw addTarget:self action:@selector(onAutoHideVPadChanged:) forControlEvents:UIControlEventValueChanged];
+    [tab0 addArrangedSubview:[self rowLabeled:MCLoc(@"连上手柄自动隐藏", @"Auto-Hide When Controller Connected") control:autoHideSw]];
+
     UISegmentedControl *gpModeSeg = [[UISegmentedControl alloc] initWithItems:@[
         MCLoc(@"原生手柄 (XInput+DInput)", @"Native (XInput+DInput)"),
         MCLoc(@"手柄映射键鼠", @"Map to KBM"),
@@ -1730,9 +2710,9 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     UILabel *hapHwLbl = [UILabel new];
     hapHwLbl.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightRegular];
     hapHwLbl.textColor = [UIColor colorWithRed:0.65 green:0.92 blue:0.86 alpha:0.95];
-    hapHwLbl.numberOfLines = 1;
+    hapHwLbl.numberOfLines = 2;
     hapHwLbl.adjustsFontSizeToFitWidth = YES;
-    hapHwLbl.minimumScaleFactor = 0.78;
+    hapHwLbl.minimumScaleFactor = 0.72;
     [hapHwLbl setContentCompressionResistancePriority:UILayoutPriorityDefaultLow forAxis:UILayoutConstraintAxisHorizontal];
     self.hapticsHwLabel = hapHwLbl;
     UIButton *hapTestBtn = [UIButton buttonWithType:UIButtonTypeSystem];
@@ -1857,6 +2837,7 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
         [vpToolsRow addArrangedSubview:vpAlphaBtn];
     }
     [tab0 addArrangedSubview:vpToolsRow];
+    [tab0 addArrangedSubview:[self buildVirtualPadTuningCardForBloodborne:NO]];
 
     // === TAB 1: 画质与 HDR ===
     UIView *fpsSectionLabel = [self makeSectionLabel:MCLoc(@"帧率、超分、锐化与 Auto HDR", @"Pacing, Upscale, RCAS & Auto HDR")];
@@ -1973,6 +2954,14 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     [armGfx addArrangedSubview:[self rowLabeled:MCLoc(@"暗场去色带", @"Debanding") control:debSeg]];
     [tab1 addArrangedSubview:armGfx];
 
+    UISegmentedControl *x86ResSeg = [[UISegmentedControl alloc] initWithItems:@[
+        @"540p", @"720p", @"900p", @"1080p"
+    ]];
+    x86ResSeg.selectedSegmentIndex = 1;
+    self.x86ResSeg = x86ResSeg;
+    [x86ResSeg addTarget:self action:@selector(onX86ResChanged:) forControlEvents:UIControlEventValueChanged];
+    UIView *x86ResRow = [self rowLabeled:MCLoc(@"渲染分辨率 (重进生效)", @"Render Res (Restart)") control:x86ResSeg];
+
     UISegmentedControl *x86UpSeg = [[UISegmentedControl alloc] initWithItems:@[
         MCLoc(@"关", @"Off"), MCLoc(@"MetalFX", @"MetalFX")
     ]];
@@ -1980,6 +2969,11 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     self.x86UpscaleSeg = x86UpSeg;
     [x86UpSeg addTarget:self action:@selector(onX86UpscaleChanged:) forControlEvents:UIControlEventValueChanged];
     UIView *x86UpRow = [self rowLabeled:MCLoc(@"MetalFX 空间超分", @"MetalFX Spatial") control:x86UpSeg];
+
+    UISwitch *x86FgSw = [UISwitch new];
+    self.x86FrameGenSwitch = x86FgSw;
+    [x86FgSw addTarget:self action:@selector(onX86FrameGenChanged:) forControlEvents:UIControlEventValueChanged];
+    UIView *x86FgRow = [self rowLabeled:MCLoc(@"MetalFX 2× 光流插帧 (实时)", @"MetalFX 2× Frame Gen (Live)") control:x86FgSw];
 
     UISegmentedControl *x86Rcas = [[UISegmentedControl alloc] initWithItems:@[
         MCLoc(@"关", @"Off"), MCLoc(@"适中", @"Med"), MCLoc(@"清晰", @"High")
@@ -1999,16 +2993,16 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
 
     UILabel *x86Note = [UILabel new];
     x86Note.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightRegular];
-    x86Note.textColor = [UIColor colorWithWhite:1.0 alpha:0.55];
-    x86Note.numberOfLines = 1;
+    x86Note.textColor = [UIColor colorWithWhite:1.0 alpha:0.65];
+    x86Note.numberOfLines = 2;
     x86Note.adjustsFontSizeToFitWidth = YES;
     x86Note.minimumScaleFactor = 0.80;
-    x86Note.text = MCLoc(@"MetalFX 1280×720→Retina · RCAS · Auto-HDR 32-bit BGR10_XR",
-                         @"MetalFX 1280x720→Retina · RCAS · Auto-HDR 32-bit BGR10_XR");
+    x86Note.text = MCLoc(@"MetalFX 超分 · 2×插帧默认关保原生30帧（含每帧回读D3D11开启可限20→40）",
+                         @"MetalFX · 2× FG off by default for native 30 FPS (readback D3D11 may cap 20→40)");
     UIView *x86Gfx = nil;
     if (isX86) {
-        x86Gfx = MCHudMakeSectionCard(MCLoc(@"帧率、超分、锐化与 Auto HDR", @"Pacing, Upscale, RCAS & Auto HDR"),
-                                      @[fpsCapRow, x86UpRow, x86RcasRow, x86HdrRow]);
+        x86Gfx = MCHudMakeSectionCard(MCLoc(@"帧率、超分与 2× 插帧", @"Pacing, Upscale & 2× FG"),
+                                      @[fpsCapRow, x86ResRow, x86UpRow, x86FgRow, x86RcasRow, x86HdrRow, x86Note]);
     } else {
         x86Gfx = MCHudMakeSectionCard(nil, @[x86UpRow, x86RcasRow, x86HdrRow, x86Note]);
         x86Gfx.hidden = YES;
@@ -2078,8 +3072,11 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     miniSw.hidden = YES;
 
     UILabel *metLbl = [UILabel new];
-    metLbl.font = [UIFont monospacedSystemFontOfSize:12 weight:UIFontWeightMedium];
+    metLbl.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightMedium];
     metLbl.textColor = [UIColor colorWithWhite:0.86 alpha:1.0];
+    metLbl.adjustsFontSizeToFitWidth = YES;
+    metLbl.minimumScaleFactor = 0.78;
+    metLbl.lineBreakMode = NSLineBreakByTruncatingTail;
     metLbl.text = @"FPS: -- · Mem: -- MB";
     self.metricsLabel = metLbl;
     [tab3 addArrangedSubview:metLbl];
@@ -2151,6 +3148,49 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     [btnRow1 addArrangedSubview:doctorBtn];
     [tab3 addArrangedSubview:btnRow1];
 
+    // Steam Workshop entry + active runtime mode badge (zero CABackdropLayer).
+    UIButton *wsBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    wsBtn.backgroundColor = [UIColor colorWithRed:0.18 green:0.30 blue:0.46 alpha:1.0];
+    wsBtn.layer.cornerRadius = 12;
+    [wsBtn.heightAnchor constraintEqualToConstant:38].active = YES;
+    [wsBtn setTitle:MCLoc(@"🧩 创意工坊 (Workshop)", @"🧩 Steam Workshop") forState:UIControlStateNormal];
+    [wsBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    wsBtn.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightSemibold];
+    [wsBtn addTarget:self action:@selector(onTapOpenWorkshop) forControlEvents:UIControlEventTouchUpInside];
+    self.workshopBtn = wsBtn;
+    [tab3 addArrangedSubview:wsBtn];
+
+    UILabel *modeBadge = [UILabel new];
+    modeBadge.font = [UIFont monospacedSystemFontOfSize:11 weight:UIFontWeightMedium];
+    modeBadge.textColor = [UIColor colorWithRed:0.65 green:0.86 blue:0.95 alpha:0.92];
+    MCSteamRuntimeMode rtMode = [[MCSteamOnlineHostManager shared] runtimeModeForGameId:self.gameId ?: @"default"];
+    modeBadge.text = [NSString stringWithFormat:MCLoc(@"Steam 模式：%@", @"Steam Mode: %@"),
+                      [[MCSteamOnlineHostManager shared] displayNameForMode:rtMode]];
+    self.steamModeBadgeLabel = modeBadge;
+    [tab3 addArrangedSubview:modeBadge];
+
+    if (isX86) {
+        UISegmentedControl *tierSeg = [[UISegmentedControl alloc] initWithItems:@[
+            MCLoc(@"自动最优", @"Auto Optimal"),
+            MCLoc(@"极速帧率", @"Max Speed"),
+            MCLoc(@"严格兼容", @"Strict"),
+        ]];
+        tierSeg.accessibilityIdentifier = @"x86_perf_tier_seg";
+        [tierSeg addTarget:self action:@selector(onX86PerfTierChanged:) forControlEvents:UIControlEventValueChanged];
+        self.x86PerfTierSeg = tierSeg;
+        [tab3 addArrangedSubview:[self rowLabeled:MCLoc(@"⚡ 转译性能档位 (重进生效)", @"⚡ Translation Tier (Restart)") control:tierSeg]];
+
+        UILabel *profBadge = [UILabel new];
+        profBadge.font = [UIFont monospacedSystemFontOfSize:10.5 weight:UIFontWeightRegular];
+        profBadge.textColor = [UIColor colorWithRed:0.65 green:0.92 blue:0.86 alpha:0.95];
+        profBadge.numberOfLines = 2;
+        NSString *sum = [NSUserDefaults.standardUserDefaults stringForKey:@"MCX86ActiveProfileSummary"];
+        profBadge.text = sum.length ? [NSString stringWithFormat:MCLoc(@"预设：%@", @"Profile: %@"), sum]
+                                    : MCLoc(@"预设：自动匹配 (引擎/DRM 特征启发式)", @"Profile: Auto-matched");
+        self.x86ProfileBadgeLabel = profBadge;
+        [tab3 addArrangedSubview:profBadge];
+    }
+
     UIButton *exitBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     exitBtn.backgroundColor = [UIColor colorWithRed:0.56 green:0.16 blue:0.18 alpha:1.0];
     exitBtn.layer.cornerRadius = 12;
@@ -2172,13 +3212,12 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
             [tab3 insertArrangedSubview:thermalRow atIndex:0];
         }
         if (isX86) {
-            NSArray<UIView *> *extViews = [tab2.arrangedSubviews copy];
-            for (UIView *v in extViews) {
-                [tab2 removeArrangedSubview:v];
-                [page0 addArrangedSubview:v];
-            }
             for (UIView *v in [tab1.arrangedSubviews copy]) {
                 [tab1 removeArrangedSubview:v];
+                [page0 addArrangedSubview:v];
+            }
+            for (UIView *v in [tab2.arrangedSubviews copy]) {
+                [tab2 removeArrangedSubview:v];
                 [page0 addArrangedSubview:v];
             }
             for (UIView *v in [tab0.arrangedSubviews copy]) {
@@ -2227,15 +3266,17 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
         NSMutableArray *b0 = [NSMutableArray array];
         for (id c in @[self.bbPresetSeg, self.bbResSeg, self.bbFpsSeg, self.bbFiSwitch, self.bbHdrSeg]) if (c) [b0 addObject:c];
         NSMutableArray *b1 = [NSMutableArray array];
-        for (id c in @[self.bbTouchSwitch, self.bbShowFpsSwitch, self.bbHapticsSeg]) if (c) [b1 addObject:c];
+        for (id c in @[self.bbTouchSwitch, self.bbAutoHideVPadSwitch, self.bbShowFpsSwitch, self.bbHapticsSeg]) if (c) [b1 addObject:c];
         NSMutableArray *b2 = [NSMutableArray array];
         if (self.bbLodSeg) [b2 addObject:self.bbLodSeg];
         [b2 addObjectsFromArray:self.bbFxSwitches ?: @[]];
         for (id c in @[self.bbLowPhysicsSwitch, self.bbCpuSeg]) if (c) [b2 addObject:c];
         focus0 = b0; focus1 = b1; focus2 = b2;
     } else if (isX86) {
-        NSMutableArray *x86Focus0 = [NSMutableArray arrayWithObjects:extSeg, openExtBtn, saSeg, htSw, fpsSeg, nil];
-        for (id c in @[self.x86UpscaleSeg, self.x86RcasSeg, self.x86HdrSeg]) if (c) [x86Focus0 addObject:c];
+        NSMutableArray *x86Focus0 = [NSMutableArray arrayWithObjects:fpsSeg, nil];
+        for (id c in @[self.x86ResSeg, self.x86UpscaleSeg, self.x86FrameGenSwitch, self.x86RcasSeg, self.x86HdrSeg, extSeg, openExtBtn, saSeg, htSw]) {
+            if (c) [x86Focus0 addObject:c];
+        }
         focus0 = x86Focus0;
         focus1 = t0Focus;
         focus2 = [@[thSw] arrayByAddingObjectsFromArray:t3Focus];
@@ -2244,7 +3285,7 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
         focus1 = t0Focus;
         focus2 = [t3Focus arrayByAddingObjectsFromArray:t2Focus];
     }
-    self.tabFocusRows = @[focus0, focus1, focus2];
+    self.tabFocusRows = isBB ? @[focus0, focus1, focus2] : @[focus0, focus1, focus2, @[]];
     self.focusableRows = focus0;
     self.activeHudTab = 0;
     [self switchToTabIndex:self.activeHudTab];
@@ -2356,7 +3397,15 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     // Every segmented control / switch in the tree gets the same readable light-on-dark
     // styling and the top tab bar gets its translucent selection tint. Focus rings are cleared.
     MCHudStyleControlTree(self.view, self.hudTabSeg);
+    if (isBB && self.bbProfileLoaded) {
+        self.vpadDesiredByUser = (self.bbEditedProfile.touch_controls != 0);
+    } else if ([self usesHostVirtualPad]) {
+        self.vpadDesiredByUser = (self.x86VirtualPadView != nil && !self.x86VirtualPadView.hidden);
+    } else {
+        self.vpadDesiredByUser = ShimOverlayIsVirtualPadEnabled();
+    }
     [self reloadControlsFromState];
+    [self evaluateEffectiveVirtualPadVisibilityForReason:@"init" allowToast:NO];
     [self refreshOverlayVisibilityState];
     [self scheduleTouchPillIdleFade];
     [self restartPerfTimer];
@@ -2367,9 +3416,13 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     if (!self.isViewLoaded) return;
     [self loadBloodborneProfileIfNeeded];
     if (self.x86VirtualPadView) {
-        self.x86VirtualPadView.hidden = (self.bbEditedProfile.touch_controls == 0);
+        [self.x86VirtualPadView setPadOpacityValue:(CGFloat)self.bbEditedProfile.vpad_opacity persist:NO];
+        [self.x86VirtualPadView setGlobalScaleValue:(CGFloat)self.bbEditedProfile.vpad_global_scale persist:NO];
+        self.vpadDesiredByUser = (self.bbEditedProfile.touch_controls != 0);
+        self.x86VirtualPadView.hidden = !self.vpadDesiredByUser;
         [self refreshVirtualPadIndicators:!self.x86VirtualPadView.hidden];
     }
+    [self evaluateEffectiveVirtualPadVisibilityForReason:@"bb_context" allowToast:NO];
     [self reloadBloodborneControls];
     [self refreshVirtualPadIndicators:(self.x86VirtualPadView != nil && !self.x86VirtualPadView.hidden)];
 }
@@ -2405,7 +3458,10 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
         if (kLodVals[i] == p.model_lod) { lodIdx = i; break; }
     }
     if (self.bbLodSeg) self.bbLodSeg.selectedSegmentIndex = lodIdx;
-    if (self.bbTouchSwitch) self.bbTouchSwitch.on = (self.x86VirtualPadView != nil && !self.x86VirtualPadView.hidden);
+    if (self.bbTouchSwitch) self.bbTouchSwitch.on = (p.touch_controls != 0);
+    if (self.bbAutoHideVPadSwitch) self.bbAutoHideVPadSwitch.on = (p.auto_hide_vpad != 0);
+    if (self.autoHideVPadSwitch) self.autoHideVPadSwitch.on = (p.auto_hide_vpad != 0);
+    [self syncVirtualPadTuningControls];
     if (self.bbCpuSeg) self.bbCpuSeg.selectedSegmentIndex = (p.cpu_mode == BBProfileCpuModePureStatic) ? 1 : 0;
     if (self.bbAudioSeg) self.bbAudioSeg.selectedSegmentIndex = (p.audio_mode == BB_MACHBOX_AUDIO_STEREO) ? 0 : 1;
     if (self.bbSwapOxSwitch) self.bbSwapOxSwitch.on = (p.swap_ox != 0);
@@ -2440,16 +3496,21 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     if (self.bbGameInfoLabel) self.bbGameInfoLabel.text = BBMachBoxGameInfoLine(self.bbContext.dataDir ?: @"") ?: @"Bloodborne";
     if (self.bbPadStatusLabel) {
         MCGamepadBus *gpb = [MCGamepadBus shared];
-        NSString *summary = [gpb connectedControllersSummary] ?: @"";
-        NSString *hw = [[MCControllerHaptics shared] activeHardwareSummary] ?: @"";
-        if (hw.length) summary = summary.length ? [NSString stringWithFormat:@"%@ · %@", summary, hw] : hw;
-        self.bbPadStatusLabel.text = summary.length ? summary : MCLoc(@"未连接外接手柄 · 使用屏幕虚拟手柄", @"No external controller · using on-screen pad");
+        NSString *padName = MCPrimaryPhysicalControllerName();
+        if (self.vpadSuppressedByPhysicalController && padName.length) {
+            self.bbPadStatusLabel.text = [NSString stringWithFormat:MCLoc(@"已连接 %@ · 虚拟按键已自动隐藏", @"Connected %@ · virtual pad auto-hidden"), padName];
+        } else {
+            NSString *summary = [gpb connectedControllersSummary] ?: @"";
+            NSString *hw = [[MCControllerHaptics shared] activeHardwareSummary] ?: @"";
+            if (hw.length) summary = summary.length ? [NSString stringWithFormat:@"%@ · %@", summary, hw] : hw;
+            self.bbPadStatusLabel.text = summary.length ? summary : MCLoc(@"未连接外接手柄 · 使用屏幕虚拟手柄", @"No external controller · using on-screen pad");
+        }
     }
     [self refreshBloodborneTelemetry];
 }
 
 - (void)saveBBProfile {
-    if (!self.bbContext) return;
+    if (!self.bbContext || self.selftestSuppressProfileDiskWrite) return;
     BBMachBoxProfile profile = self.bbEditedProfile;
     self.bbContext.profile = profile;
     BBMachBoxSaveProfile(self.bbContext.dataDir ?: @"", &profile);
@@ -2559,12 +3620,16 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     uint32_t hdrActive = (rc5 == 0) ? t5.hdr_mode_active : tel.hdr_mode_active;
     self.bbLastTemp = temp;
     /* Report the runtime CPU/JIT mode, not the saved next-boot preset. A manual
-     * CS_DEBUGGED launch can enter HYBRID JIT even when the preset says Pure Static. */
+     * CS_DEBUGGED launch can enter HYBRID JIT even when the preset says Pure Static.
+     * In v0.7.0 M1 (BB_ZERO_JIT_BAKED=1), pure static runs full-speed Native AOT. */
+    const char *envBakedHud = getenv("BB_ZERO_JIT_BAKED");
+    const BOOL bakedAot = !(envBakedHud && envBakedHud[0] == '0' && envBakedHud[1] == '\0');
     NSString *cpuModeStr = jitActive
         ? [NSString stringWithFormat:MCLoc(@"⚡ HYBRID JIT (%u)", @"⚡ HYBRID JIT (%u)"), jitBlocks]
-        : MCLoc(@"🛡 PURE STATIC", @"🛡 PURE STATIC");
-    NSString *fiCpuModeStr = jitActive ? @"⚡ JIT" : @"🛡 STATIC";
-    self.bbCompactMode = jitActive ? @"JIT" : @"STATIC";
+        : (bakedAot ? MCLoc(@"⚡ 纯原生 AOT", @"⚡ NATIVE AOT")
+                    : MCLoc(@"🛡 PURE STATIC", @"🛡 PURE STATIC"));
+    NSString *fiCpuModeStr = jitActive ? @"⚡ JIT" : (bakedAot ? @"⚡ AOT" : @"🛡 STATIC");
+    self.bbCompactMode = jitActive ? @"JIT" : (bakedAot ? @"AOT" : @"STATIC");
     self.bbJitBlocks = jitBlocks;
     uint32_t rh = self.bbEditedProfile.render_height ?: 360u;
     uint32_t oh = self.bbEditedProfile.output_height ?: 1080u;
@@ -2662,13 +3727,20 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     UISwitch *touch = [UISwitch new];
     self.bbTouchSwitch = touch;
     [touch addTarget:self action:@selector(onBBTouchChanged:) forControlEvents:UIControlEventValueChanged];
+    UISwitch *autoHide = [UISwitch new];
+    self.bbAutoHideVPadSwitch = autoHide;
+    autoHide.accessibilityIdentifier = @"bb_hud_auto_hide_vpad";
+    autoHide.on = self.bbProfileLoaded ? (self.bbEditedProfile.auto_hide_vpad != 0) : MCAutoHideVirtualPadEnabled();
+    [autoHide addTarget:self action:@selector(onBBAutoHideVPadChanged:) forControlEvents:UIControlEventValueChanged];
     UISwitch *showFps = [UISwitch new];
     self.bbShowFpsSwitch = showFps;
     showFps.accessibilityIdentifier = @"bb_hud_show_fps";
     [showFps addTarget:self action:@selector(onBBShowFpsChanged:) forControlEvents:UIControlEventValueChanged];
     [page addArrangedSubview:MCHudMakeSectionCard(MCLoc(@"屏幕与胶囊", @"Screen & Capsule"),
         @[[self rowLabeled:MCLoc(@"屏幕虚拟手柄", @"On-Screen Virtual Pad") control:touch],
+          [self rowLabeled:MCLoc(@"连上手柄自动隐藏", @"Auto-Hide When Controller Connected") control:autoHide],
           [self rowLabeled:MCLoc(@"顶部帧率胶囊常驻", @"Keep Top FPS Capsule") control:showFps]])];
+    [page addArrangedSubview:[self buildVirtualPadTuningCardForBloodborne:YES]];
 
     UILabel *padStatus = [UILabel new];
     padStatus.font = [UIFont systemFontOfSize:12.0 weight:UIFontWeightRegular];
@@ -2776,12 +3848,26 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
 - (void)onBBFiChanged:(UISwitch *)sw {
     BBMachBoxProfile next = self.bbEditedProfile;
     next.metalfx_fi = sw.isOn ? 1 : 0;
-    self.bbEditedProfile = next;
     BBMachBoxProfile active = self.bbActiveProfile;
     active.metalfx_fi = next.metalfx_fi;
+    BOOL autoPaired30 = NO;
+    if (next.metalfx_fi && next.fps_limit >= 50) {
+        /* s2arm-style pairing: pair MetalFX 2x FI with native 30 FPS -> steady 60 FPS output. */
+        next.fps_limit = 30;
+        active.fps_limit = 30;
+        autoPaired30 = YES;
+    }
+    self.bbEditedProfile = next;
     self.bbActiveProfile = active;
     [self saveBBProfile];
     if (self.bbContext.setMetalFxFiFn) self.bbContext.setMetalFxFiFn(next.metalfx_fi);
+    [self pushBBLiveEffects];
+    [self reloadBloodborneControls];
+    if (autoPaired30) {
+        [self showToast:MCLoc(@"MetalFX 2× 已自动配平原生 30 → 插帧 60 FPS",
+                              @"MetalFX 2× paired with native 30 → 60 FPS output")
+               duration:2.0];
+    }
 }
 
 - (void)onBBPresetChanged:(UISegmentedControl *)seg {
@@ -2846,7 +3932,39 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     next.show_fps_bar = sw.isOn ? 1 : 0;
     self.bbEditedProfile = next;
     [self saveBBProfile];
+    [self refreshOverlayVisibilityState];
     [self scheduleTouchPillIdleFade];
+}
+
+- (void)onBBAutoHideVPadChanged:(UISwitch *)sw {
+    BOOL on = sw.isOn;
+    BBMachBoxProfile next = self.bbEditedProfile;
+    next.auto_hide_vpad = on ? 1 : 0;
+    self.bbEditedProfile = next;
+    BBMachBoxProfile active = self.bbActiveProfile;
+    active.auto_hide_vpad = next.auto_hide_vpad;
+    self.bbActiveProfile = active;
+    if (self.autoHideVPadSwitch) self.autoHideVPadSwitch.on = on;
+    [self saveBBProfile];
+    if (on) self.vpadManualOverrideWhileControllerConnected = NO;
+    [self evaluateEffectiveVirtualPadVisibilityForReason:@"bb_auto_hide_toggle" allowToast:YES];
+}
+
+- (void)onAutoHideVPadChanged:(UISwitch *)sw {
+    BOOL on = sw.isOn;
+    MCSetAutoHideVirtualPadEnabled(on);
+    if (self.isBloodborneEngine && self.bbProfileLoaded) {
+        BBMachBoxProfile next = self.bbEditedProfile;
+        next.auto_hide_vpad = on ? 1 : 0;
+        self.bbEditedProfile = next;
+        BBMachBoxProfile active = self.bbActiveProfile;
+        active.auto_hide_vpad = next.auto_hide_vpad;
+        self.bbActiveProfile = active;
+        if (self.bbAutoHideVPadSwitch) self.bbAutoHideVPadSwitch.on = on;
+        [self saveBBProfile];
+    }
+    if (on) self.vpadManualOverrideWhileControllerConnected = NO;
+    [self evaluateEffectiveVirtualPadVisibilityForReason:@"auto_hide_toggle" allowToast:YES];
 }
 
 - (void)onBBLowPhysicsChanged:(UISwitch *)sw {
@@ -2876,11 +3994,24 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     int lim = caps[idx];
     BBMachBoxProfile next = self.bbEditedProfile;
     next.fps_limit = lim;
-    self.bbEditedProfile = next;
     BBMachBoxProfile active = self.bbActiveProfile;
     active.fps_limit = lim;
+    BOOL turnedOffFi = NO;
+    if (lim >= 50 && next.metalfx_fi != 0) {
+        next.metalfx_fi = 0;
+        active.metalfx_fi = 0;
+        turnedOffFi = YES;
+        if (self.bbContext.setMetalFxFiFn) self.bbContext.setMetalFxFiFn(0);
+    }
+    self.bbEditedProfile = next;
     self.bbActiveProfile = active;
     [self pushBBLiveEffects];
+    if (turnedOffFi) {
+        [self reloadBloodborneControls];
+        [self showToast:MCLoc(@"高帧率档已自动关闭 MetalFX 2× 插帧",
+                              @"High-FPS cap disabled MetalFX 2× interpolation")
+               duration:1.8];
+    }
 }
 
 - (void)onBBHdrChanged:(UISegmentedControl *)seg {
@@ -2933,23 +4064,38 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
 - (void)onBBTouchChanged:(UISwitch *)sw {
     // The host owns all input now: this switch controls the UIKit virtual pad, not the
     // old ImGui touch overlay (which is compiled out in host-owned mode).
+    BOOL wantOn = sw.isOn;
+    self.vpadDesiredByUser = wantOn;
+    if (wantOn && MCHasPhysicalControllerConnected()) {
+        self.vpadManualOverrideWhileControllerConnected = YES;
+        self.vpadSuppressedByPhysicalController = NO;
+    } else if (!wantOn) {
+        self.vpadManualOverrideWhileControllerConnected = NO;
+        self.vpadSuppressedByPhysicalController = NO;
+    }
     BBMachBoxProfile next = self.bbEditedProfile;
-    next.touch_controls = sw.isOn ? 1 : 0;
+    next.touch_controls = wantOn ? 1 : 0;
     self.bbEditedProfile = next;
     BBMachBoxProfile active = self.bbActiveProfile;
     active.touch_controls = next.touch_controls;
     self.bbActiveProfile = active;
     [self saveBBProfile];
     if (self.x86VirtualPadView) {
-        if (!sw.isOn) {
+        if (!wantOn) {
+            self.virtualPadWasVisibleBeforePanel = NO;
+            self.x86VirtualPadView.previewOnly = NO;
+            self.x86VirtualPadView.editingLayout = NO;
             // setHidden:YES publishes an explicit neutral connected pad, then disconnects it.
             self.x86VirtualPadView.hidden = YES;
         } else {
+            self.virtualPadWasVisibleBeforePanel = YES;
+            self.x86VirtualPadView.previewOnly = NO;
             self.x86VirtualPadView.hidden = NO;
             [self.x86VirtualPadView reloadLabelsForLayout:@"ps"];
         }
-        [self refreshVirtualPadIndicators:sw.isOn];
+        [self refreshVirtualPadIndicators:wantOn];
     }
+    [self updatePassthroughWindowIdleVisibility];
 }
 
 - (void)onBBCpuModeChanged:(UISegmentedControl *)seg {
@@ -3163,6 +4309,129 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     return MCPerfOverlayModeOff;
 }
 
+- (BOOL)effectiveAutoHideVPadEnabled {
+    if (self.isBloodborneEngine && self.bbProfileLoaded) {
+        return self.bbEditedProfile.auto_hide_vpad != 0;
+    }
+    return MCAutoHideVirtualPadEnabled();
+}
+
+- (void)updatePassthroughWindowIdleVisibility {
+    UIWindow *win = self.view.window;
+    if (!win) return;
+    BOOL toastVisible = (self.toastLabel != nil && !self.toastLabel.hidden);
+    BOOL kbdVisible = (self.builtinKbdView != nil && !self.builtinKbdView.hidden);
+    BOOL padVisible = (self.x86VirtualPadView != nil && !self.x86VirtualPadView.hidden);
+    BOOL capsuleSuppressed = self.fullHidden ||
+        (self.isBloodborneEngine && self.bbProfileLoaded && self.bbEditedProfile.show_fps_bar == 0);
+    BOOL shouldHideWindow = (!self.expanded && !self.edgeDocked && !toastVisible &&
+                             !kbdVisible && !padVisible && capsuleSuppressed);
+    if (win.hidden != shouldHideWindow) {
+        win.hidden = shouldHideWindow;
+    }
+}
+
+- (void)evaluateEffectiveVirtualPadVisibilityForReason:(NSString *)reason allowToast:(BOOL)allowToast {
+    (void)reason;
+    NSString *padName = MCPrimaryPhysicalControllerName();
+    BOOL hasPad = (padName.length > 0);
+    BOOL autoHide = [self effectiveAutoHideVPadEnabled];
+    BOOL wasConnected = self.lastObservedPhysicalPadConnected;
+    self.lastObservedPhysicalPadConnected = hasPad;
+
+    BOOL desired = (self.isBloodborneEngine && self.bbProfileLoaded)
+        ? (self.bbEditedProfile.touch_controls != 0)
+        : self.vpadDesiredByUser;
+
+    // Respect layout editing and drawer left-side preview states.
+    if ([self usesHostVirtualPad] && self.x86VirtualPadView &&
+        (self.x86VirtualPadView.editingLayout || self.x86VirtualPadView.previewOnly)) {
+        [self updatePassthroughWindowIdleVisibility];
+        return;
+    }
+
+    if (autoHide && hasPad && !self.vpadManualOverrideWhileControllerConnected) {
+        if ([self usesHostVirtualPad] && self.x86VirtualPadView) {
+            BOOL wasVisibleOrDesired = (!self.x86VirtualPadView.hidden || desired);
+            if (wasVisibleOrDesired) {
+                [self.x86VirtualPadView resetToNeutralAndEmit];
+                self.x86VirtualPadView.hidden = YES;
+                self.virtualPadWasVisibleBeforePanel = NO;
+                self.vpadSuppressedByPhysicalController = YES;
+                [self refreshVirtualPadIndicators:NO];
+                if (allowToast && !wasConnected && desired) {
+                    [self showToast:[NSString stringWithFormat:MCLoc(@"已连接 %@ · 虚拟按键已自动隐藏", @"Connected %@ · virtual pad auto-hidden"), padName]
+                           duration:1.4];
+                }
+            }
+        } else {
+            if (ShimOverlayIsVirtualPadEnabled() || desired) {
+                if (ShimOverlayIsVirtualPadEnabled()) ShimOverlayToggleVirtualPad();
+                self.vpadSuppressedByPhysicalController = YES;
+                [self refreshVirtualPadIndicators:NO];
+                if (allowToast && !wasConnected && desired) {
+                    [self showToast:[NSString stringWithFormat:MCLoc(@"已连接 %@ · 虚拟按键已自动隐藏", @"Connected %@ · virtual pad auto-hidden"), padName]
+                           duration:1.4];
+                }
+            }
+        }
+    } else if (!hasPad) {
+        self.vpadManualOverrideWhileControllerConnected = NO;
+        if (self.vpadSuppressedByPhysicalController || desired) {
+            self.vpadSuppressedByPhysicalController = NO;
+            if ([self usesHostVirtualPad] && self.x86VirtualPadView) {
+                if (self.expanded) {
+                    self.virtualPadWasVisibleBeforePanel = YES;
+                } else {
+                    self.x86VirtualPadView.hidden = NO;
+                    [self refreshVirtualPadIndicators:YES];
+                }
+            } else if (!ShimOverlayIsVirtualPadEnabled()) {
+                ShimOverlayToggleVirtualPad();
+                [self refreshVirtualPadIndicators:YES];
+            }
+            if (allowToast && wasConnected) {
+                [self showToast:MCLoc(@"物理手柄已断开 · 虚拟按键已恢复", @"Controller disconnected · virtual pad restored")
+                       duration:1.4];
+            }
+        }
+    } else {
+        // Controller connected, auto-hide disabled OR user manually overrode while connected.
+        self.vpadSuppressedByPhysicalController = NO;
+        if ([self usesHostVirtualPad] && self.x86VirtualPadView && !self.expanded) {
+            self.x86VirtualPadView.hidden = !desired;
+            [self refreshVirtualPadIndicators:desired];
+        }
+    }
+
+    if (self.bbPadStatusLabel) {
+        if (self.vpadSuppressedByPhysicalController && hasPad) {
+            self.bbPadStatusLabel.text = [NSString stringWithFormat:MCLoc(@"已连接 %@ · 虚拟按键已自动隐藏", @"Connected %@ · virtual pad auto-hidden"), padName];
+        } else {
+            MCGamepadBus *gpb = [MCGamepadBus shared];
+            NSString *summary = [gpb connectedControllersSummary] ?: @"";
+            NSString *hw = [[MCControllerHaptics shared] activeHardwareSummary] ?: @"";
+            if (hw.length) summary = summary.length ? [NSString stringWithFormat:@"%@ · %@", summary, hw] : hw;
+            self.bbPadStatusLabel.text = summary.length ? summary : MCLoc(@"未连接外接手柄 · 使用屏幕虚拟手柄", @"No external controller · using on-screen pad");
+        }
+    }
+    if (self.connectedPadLabel) {
+        if (self.vpadSuppressedByPhysicalController && hasPad) {
+            self.connectedPadLabel.text = [NSString stringWithFormat:MCLoc(@"已连接 %@ · 虚拟按键已自动隐藏", @"Connected %@ · virtual pad auto-hidden"), padName];
+        } else {
+            self.connectedPadLabel.text = [[MCGamepadBus shared] connectedControllersSummary];
+        }
+    }
+    [self updatePassthroughWindowIdleVisibility];
+}
+
+- (void)onPhysicalControllerChangedNotification:(NSNotification *)n {
+    (void)n;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        [self evaluateEffectiveVirtualPadVisibilityForReason:@"gc_controller_change" allowToast:YES];
+    });
+}
+
 - (void)refreshOverlayVisibilityState {
     // v0.5.0 single-box invariant: legacy mini/full perf boxes and the touch mode
     // strip are never attached to the view hierarchy. The only collapsed box is
@@ -3183,6 +4452,7 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
         self.fullPerfCardView.hidden = YES;
         self.backdropView.hidden = YES;
         self.panelView.hidden = YES;
+        [self updatePassthroughWindowIdleVisibility];
         return;
     }
 
@@ -3203,11 +4473,14 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
         self.backdropView.hidden = YES;
         self.panelView.hidden = YES;
     } else {
+        BOOL hideCapsule = (self.isBloodborneEngine && self.bbProfileLoaded &&
+                            self.bbEditedProfile.show_fps_bar == 0);
         self.edgeHandleView.hidden = YES;
-        self.unifiedCapsuleView.hidden = NO;
+        self.unifiedCapsuleView.hidden = hideCapsule;
         self.backdropView.hidden = YES;
         self.panelView.hidden = YES;
     }
+    [self updatePassthroughWindowIdleVisibility];
 }
 
 - (void)switchToTabIndex:(NSInteger)tabIndex {
@@ -3229,6 +4502,12 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
         self.panelScrollView.contentOffset = CGPointZero;
     }
     [self highlightFocusRow];
+    if (clamped == 3 && !self.steamFriendsListStack.hidden) {
+        __weak typeof(self) weakSelf = self;
+        [[MCSteamOnlineHostManager shared] refreshFriendsWithCompletion:^(__unused NSArray<NSDictionary *> *friends) {
+            [weakSelf reloadSteamFriendsListRows];
+        }];
+    }
 }
 
 - (void)onHudTabChanged:(UISegmentedControl *)seg {
@@ -3245,6 +4524,7 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
 
     MCGamepadBus *gpb = [MCGamepadBus shared];
     self.gamepadControlSwitch.on = gpb.isControlEnabled;
+    if (self.autoHideVPadSwitch) self.autoHideVPadSwitch.on = [self effectiveAutoHideVPadEnabled];
     self.gamepadModeSeg.selectedSegmentIndex = (gpb.workMode == MCGamepadWorkModeKBM) ? 1 : 0;
     self.connectedPadLabel.text = [gpb connectedControllersSummary];
 
@@ -3290,11 +4570,13 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     NSString *vpCur = [[(self.isBloodborneEngine ? @"ps" : (ShimVirtualPadGetLayout() ?: @"xbox")) lowercaseString] copy];
     self.vpadLayoutSeg.selectedSegmentIndex = [vpCur isEqualToString:@"ps"] ? 1 : ([vpCur isEqualToString:@"ns"] ? 2 : 0);
     if (self.x86VirtualPadView && self.vpadAlphaBtn) {
-        double a = [ud doubleForKey:kMCX86VirtualPadAlphaKey];
-        if (a < 0.25) a = 0.72;
-        [self.vpadAlphaBtn setTitle:[NSString stringWithFormat:MCLoc(@"透明度 %d%%", @"Alpha %d%%"), (int)llround(a * 100.0)]
-                           forState:UIControlStateNormal];
+        double a = (double)self.x86VirtualPadView.padOpacity;
+        NSString *t = (a <= 0.001)
+            ? MCLoc(@"透明度 0% (全透)", @"Alpha 0%")
+            : [NSString stringWithFormat:MCLoc(@"透明度 %d%%", @"Alpha %d%%"), (int)llround(a * 100.0)];
+        [self.vpadAlphaBtn setTitle:t forState:UIControlStateNormal];
     }
+    [self syncVirtualPadTuningControls];
 
     NSString *rawCapStr = nil;
     if (self.gameId.length) {
@@ -3369,14 +4651,41 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
         BOOL xpadOn = (self.x86VirtualPadView != nil && !self.x86VirtualPadView.hidden);
         [self refreshVirtualPadIndicators:xpadOn];
         NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+        NSString *resStr = ([ud stringForKey:@"MCX86RenderRes"] ?: @"720p").lowercaseString;
+        NSInteger resIdx = [resStr isEqualToString:@"540p"] ? 0
+            : ([resStr isEqualToString:@"900p"] ? 2
+            : ([resStr isEqualToString:@"1080p"] ? 3 : 1));
+        if (self.x86ResSeg) self.x86ResSeg.selectedSegmentIndex = resIdx;
         BOOL x86Up = ([ud objectForKey:@"MCX86MetalFxUpscale"] != nil)
             ? [ud boolForKey:@"MCX86MetalFxUpscale"] : YES;
         if (self.x86UpscaleSeg) self.x86UpscaleSeg.selectedSegmentIndex = x86Up ? 1 : 0;
+        BOOL x86Fg = NO;
+        NSDictionary *fgMap = [ud dictionaryForKey:@"MCX86FrameGenPerGame"];
+        id fgVal = self.gameId.length ? fgMap[self.gameId] : nil;
+        if ([fgVal isKindOfClass:NSNumber.class]) {
+            x86Fg = [fgVal boolValue];
+        }
+        if (self.x86FrameGenSwitch) self.x86FrameGenSwitch.on = x86Fg;
         NSInteger x86Rcas = ([ud objectForKey:@"MCX86RcasMode"] != nil)
             ? [ud integerForKey:@"MCX86RcasMode"] : 1;
         if (self.x86RcasSeg) self.x86RcasSeg.selectedSegmentIndex = MAX(0, MIN(2, x86Rcas));
         BOOL x86Hdr = ([ud objectForKey:@"MCX86AutoHdr"] != nil) ? [ud boolForKey:@"MCX86AutoHdr"] : NO;
         if (self.x86HdrSeg) self.x86HdrSeg.selectedSegmentIndex = x86Hdr ? 1 : 0;
+        if (self.x86PerfTierSeg) {
+            NSDictionary *tierMap = [ud dictionaryForKey:@"MCPerGameX86PerfTiers"];
+            NSString *tier = (self.gameId.length ? tierMap[self.gameId] : nil);
+            if (![tier isKindOfClass:NSString.class] || !tier.length) {
+                tier = [ud stringForKey:@"MCX86PerfTier"] ?: @"auto";
+            }
+            NSString *tl = tier.lowercaseString;
+            self.x86PerfTierSeg.selectedSegmentIndex = [tl isEqualToString:@"fast"] ? 1 : ([tl isEqualToString:@"strict"] ? 2 : 0);
+        }
+        if (self.x86ProfileBadgeLabel) {
+            NSString *sum = [ud stringForKey:@"MCX86ActiveProfileSummary"];
+            if (sum.length) {
+                self.x86ProfileBadgeLabel.text = [NSString stringWithFormat:MCLoc(@"预设：%@", @"Profile: %@"), sum];
+            }
+        }
     }
     [self refreshLiveMetrics];
 }
@@ -3618,7 +4927,32 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
 - (void)onTapVirtualPadToggle {
     if ([self usesHostVirtualPad]) {
         BOOL nextShow = (self.x86VirtualPadView != nil && self.x86VirtualPadView.hidden);
+        self.vpadDesiredByUser = nextShow;
+        if (nextShow && MCHasPhysicalControllerConnected()) {
+            self.vpadManualOverrideWhileControllerConnected = YES;
+            self.vpadSuppressedByPhysicalController = NO;
+        } else if (!nextShow) {
+            self.vpadManualOverrideWhileControllerConnected = NO;
+            self.vpadSuppressedByPhysicalController = NO;
+        }
+        if (!nextShow) {
+            self.virtualPadWasVisibleBeforePanel = NO;
+            self.x86VirtualPadView.previewOnly = NO;
+            self.x86VirtualPadView.editingLayout = NO;
+        } else {
+            self.virtualPadWasVisibleBeforePanel = YES;
+        }
         self.x86VirtualPadView.hidden = !nextShow;
+        if (self.isBloodborneEngine && self.bbProfileLoaded) {
+            BBMachBoxProfile next = self.bbEditedProfile;
+            next.touch_controls = nextShow ? 1 : 0;
+            self.bbEditedProfile = next;
+            BBMachBoxProfile active = self.bbActiveProfile;
+            active.touch_controls = next.touch_controls;
+            self.bbActiveProfile = active;
+            [self saveBBProfile];
+            if (self.bbTouchSwitch) self.bbTouchSwitch.on = nextShow;
+        }
         if (nextShow) {
             [self.x86VirtualPadView reloadLabelsForLayout:(self.isBloodborneEngine ? @"ps" : ShimVirtualPadGetGlobalLayout())];
             if (![MCGamepadBus shared].isControlEnabled) {
@@ -3627,12 +4961,22 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
             }
         }
         [self refreshVirtualPadIndicators:nextShow];
+        [self updatePassthroughWindowIdleVisibility];
         [self scheduleTouchPillIdleFade];
         return;
     }
     ShimOverlayToggleVirtualPad();
     BOOL padOn = ShimOverlayIsVirtualPadEnabled();
+    self.vpadDesiredByUser = padOn;
+    if (padOn && MCHasPhysicalControllerConnected()) {
+        self.vpadManualOverrideWhileControllerConnected = YES;
+        self.vpadSuppressedByPhysicalController = NO;
+    } else if (!padOn) {
+        self.vpadManualOverrideWhileControllerConnected = NO;
+        self.vpadSuppressedByPhysicalController = NO;
+    }
     [self refreshVirtualPadIndicators:padOn];
+    [self updatePassthroughWindowIdleVisibility];
     [self scheduleTouchPillIdleFade];
 }
 
@@ -3644,6 +4988,7 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
         self.gamepadModeSeg.selectedSegmentIndex = (gpb.workMode == MCGamepadWorkModeKBM) ? 1 : 0;
         self.connectedPadLabel.text = [gpb connectedControllersSummary];
         self.ns2StatusLabel.text = [NSString stringWithFormat:@"NS2 BLE: %@", [gpb ns2StatusSummary]];
+        [self evaluateEffectiveVirtualPadVisibilityForReason:@"gamepad_bus_change" allowToast:YES];
     });
 }
 
@@ -3696,10 +5041,236 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     }
 }
 
+- (UIView *)buildVirtualPadTuningCardForBloodborne:(BOOL)isBB {
+    if (!self.vpadOpacitySliders) self.vpadOpacitySliders = [NSMutableArray array];
+    if (!self.vpadOpacityValueLabels) self.vpadOpacityValueLabels = [NSMutableArray array];
+    if (!self.vpadScaleSliders) self.vpadScaleSliders = [NSMutableArray array];
+    if (!self.vpadScaleValueLabels) self.vpadScaleValueLabels = [NSMutableArray array];
+    if (!self.vpadOpacityPillGroups) self.vpadOpacityPillGroups = [NSMutableArray array];
+
+    UILabel *opTitle = [UILabel new];
+    opTitle.text = MCLoc(@"按键透明度", @"Pad Opacity");
+    opTitle.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightMedium];
+    opTitle.textColor = [UIColor colorWithWhite:1.0 alpha:0.90];
+    UILabel *opVal = [UILabel new];
+    opVal.font = [UIFont monospacedDigitSystemFontOfSize:12.0 weight:UIFontWeightSemibold];
+    opVal.textColor = [UIColor colorWithRed:0.45 green:0.88 blue:1.0 alpha:1.0];
+    opVal.textAlignment = NSTextAlignmentRight;
+    opVal.text = @"75%";
+    [self.vpadOpacityValueLabels addObject:opVal];
+    UIStackView *opHeader = [[UIStackView alloc] initWithArrangedSubviews:@[opTitle, opVal]];
+    opHeader.axis = UILayoutConstraintAxisHorizontal;
+    opHeader.distribution = UIStackViewDistributionEqualSpacing;
+
+    UISlider *opSlider = [UISlider new];
+    opSlider.minimumValue = 0.0f;
+    opSlider.maximumValue = 1.0f;
+    opSlider.value = 0.75f;
+    opSlider.accessibilityIdentifier = isBB ? @"bb_vpad_opacity_slider" : @"vpad_opacity_slider";
+    opSlider.minimumTrackTintColor = [UIColor colorWithRed:0.12 green:0.62 blue:1.0 alpha:1.0];
+    [opSlider addTarget:self action:@selector(onVPadOpacitySliderChanged:) forControlEvents:UIControlEventValueChanged];
+    [opSlider addTarget:self action:@selector(onVPadOpacitySliderEnded:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
+    [self.vpadOpacitySliders addObject:opSlider];
+
+    static const NSInteger kPillPcts[] = {0, 35, 70, 100};
+    NSMutableArray<UIButton *> *pills = [NSMutableArray array];
+    for (NSInteger i = 0; i < 4; i++) {
+        UIButton *p = [UIButton buttonWithType:UIButtonTypeSystem];
+        p.tag = kPillPcts[i];
+        NSString *lbl = (kPillPcts[i] == 0) ? MCLoc(@"0% 全透", @"0%") : [NSString stringWithFormat:@"%ld%%", (long)kPillPcts[i]];
+        [p setTitle:lbl forState:UIControlStateNormal];
+        [p setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+        p.titleLabel.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
+        p.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.10];
+        p.layer.cornerRadius = 8;
+        p.layer.cornerCurve = kCACornerCurveContinuous;
+        [p.heightAnchor constraintEqualToConstant:28].active = YES;
+        [p addTarget:self action:@selector(onTapVPadOpacityPill:) forControlEvents:UIControlEventTouchUpInside];
+        [pills addObject:p];
+    }
+    [self.vpadOpacityPillGroups addObject:pills];
+    UIStackView *pillRow = [[UIStackView alloc] initWithArrangedSubviews:pills];
+    pillRow.axis = UILayoutConstraintAxisHorizontal;
+    pillRow.spacing = 6;
+    pillRow.distribution = UIStackViewDistributionFillEqually;
+
+    UILabel *scTitle = [UILabel new];
+    scTitle.text = MCLoc(@"全局按键大小", @"Global Pad Size");
+    scTitle.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightMedium];
+    scTitle.textColor = [UIColor colorWithWhite:1.0 alpha:0.90];
+    UILabel *scVal = [UILabel new];
+    scVal.font = [UIFont monospacedDigitSystemFontOfSize:12.0 weight:UIFontWeightSemibold];
+    scVal.textColor = [UIColor colorWithRed:0.45 green:0.88 blue:1.0 alpha:1.0];
+    scVal.textAlignment = NSTextAlignmentRight;
+    scVal.text = @"100%";
+    [self.vpadScaleValueLabels addObject:scVal];
+    UIStackView *scHeader = [[UIStackView alloc] initWithArrangedSubviews:@[scTitle, scVal]];
+    scHeader.axis = UILayoutConstraintAxisHorizontal;
+    scHeader.distribution = UIStackViewDistributionEqualSpacing;
+
+    UISlider *scSlider = [UISlider new];
+    scSlider.minimumValue = 0.60f;
+    scSlider.maximumValue = 1.50f;
+    scSlider.value = 1.0f;
+    scSlider.accessibilityIdentifier = isBB ? @"bb_vpad_scale_slider" : @"vpad_scale_slider";
+    scSlider.minimumTrackTintColor = [UIColor colorWithRed:0.12 green:0.62 blue:1.0 alpha:1.0];
+    [scSlider addTarget:self action:@selector(onVPadScaleSliderChanged:) forControlEvents:UIControlEventValueChanged];
+    [scSlider addTarget:self action:@selector(onVPadScaleSliderEnded:) forControlEvents:UIControlEventTouchUpInside | UIControlEventTouchUpOutside | UIControlEventTouchCancel];
+    [self.vpadScaleSliders addObject:scSlider];
+
+    UIButton *editBtn = MCBBHudActionButton(MCLoc(@"自定义布局…", @"Custom Layout…"),
+                                            [UIColor colorWithRed:0.14 green:0.36 blue:0.58 alpha:1.0]);
+    editBtn.accessibilityIdentifier = isBB ? @"bb_vpad_edit_layout" : @"vpad_edit_layout";
+    [editBtn addTarget:self action:@selector(onTapEditVPadLayout) forControlEvents:UIControlEventTouchUpInside];
+
+    UIButton *resetBtn = MCBBHudActionButton(MCLoc(@"恢复默认布局", @"Reset Default Layout"),
+                                             [UIColor colorWithWhite:1.0 alpha:0.12]);
+    resetBtn.accessibilityIdentifier = isBB ? @"bb_vpad_reset_layout" : @"vpad_reset_layout";
+    [resetBtn addTarget:self action:@selector(onTapResetVPadLayout) forControlEvents:UIControlEventTouchUpInside];
+
+    UIStackView *btnRow = [[UIStackView alloc] initWithArrangedSubviews:@[editBtn, resetBtn]];
+    btnRow.axis = UILayoutConstraintAxisHorizontal;
+    btnRow.spacing = 8;
+    btnRow.distribution = UIStackViewDistributionFillEqually;
+
+    UILabel *hint = [UILabel new];
+    hint.text = MCLoc(@"设为 0% 时按键与摇杆完全透明（按压零闪白），热区仍 100% 灵敏盲操。",
+                      @"At 0% opacity, controls are invisible with zero flash while touch zones stay active.");
+    hint.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightRegular];
+    hint.textColor = [UIColor colorWithWhite:1.0 alpha:0.52];
+    hint.numberOfLines = 0;
+
+    return MCHudMakeSectionCard(MCLoc(@"虚拟手柄透明度与布局", @"Virtual Pad Opacity & Layout"),
+                                @[opHeader, opSlider, pillRow, scHeader, scSlider, btnRow, hint]);
+}
+
+- (void)syncVirtualPadTuningControls {
+    CGFloat op = 0.75;
+    CGFloat gs = 1.0;
+    if (self.x86VirtualPadView) {
+        op = self.x86VirtualPadView.padOpacity;
+        gs = self.x86VirtualPadView.globalScale;
+    } else if (self.isBloodborneEngine && self.bbProfileLoaded) {
+        op = (CGFloat)self.bbEditedProfile.vpad_opacity;
+        gs = (CGFloat)self.bbEditedProfile.vpad_global_scale;
+    } else {
+        NSNumber *saved = [NSUserDefaults.standardUserDefaults objectForKey:kMCX86VirtualPadAlphaKey];
+        if ([saved isKindOfClass:NSNumber.class]) op = MCX86ClampVPadOpacity(saved.doubleValue);
+    }
+    NSInteger opPct = (NSInteger)llround((double)op * 100.0);
+    NSString *opText = (opPct == 0) ? MCLoc(@"0% (全透)", @"0% (Blind)") : [NSString stringWithFormat:@"%ld%%", (long)opPct];
+    for (UISlider *sl in self.vpadOpacitySliders) sl.value = (float)op;
+    for (UILabel *lbl in self.vpadOpacityValueLabels) lbl.text = opText;
+    for (NSArray<UIButton *> *group in self.vpadOpacityPillGroups) {
+        for (UIButton *b in group) {
+            BOOL active = (labs(b.tag - opPct) <= 2);
+            b.backgroundColor = active
+                ? [UIColor colorWithRed:0.08 green:0.52 blue:1.0 alpha:0.92]
+                : [UIColor colorWithWhite:1.0 alpha:0.10];
+        }
+    }
+    NSInteger gsPct = (NSInteger)llround((double)gs * 100.0);
+    NSString *gsText = [NSString stringWithFormat:@"%ld%%", (long)gsPct];
+    for (UISlider *sl in self.vpadScaleSliders) sl.value = (float)gs;
+    for (UILabel *lbl in self.vpadScaleValueLabels) lbl.text = gsText;
+    if (self.vpadAlphaBtn) {
+        [self.vpadAlphaBtn setTitle:[NSString stringWithFormat:MCLoc(@"透明度 %ld%%", @"Alpha %ld%%"), (long)opPct]
+                           forState:UIControlStateNormal];
+    }
+}
+
+- (void)applyVirtualPadOpacity:(CGFloat)op persist:(BOOL)persist {
+    op = MCX86ClampVPadOpacity(op);
+    if (self.x86VirtualPadView) {
+        if (self.expanded && (self.virtualPadWasVisibleBeforePanel || (self.isBloodborneEngine && self.bbEditedProfile.touch_controls != 0))) {
+            // Live preview on the left half of the screen while keeping game input blocked.
+            self.x86VirtualPadView.previewOnly = YES;
+            self.x86VirtualPadView.hidden = NO;
+            [self.view sendSubviewToBack:self.x86VirtualPadView];
+        }
+        [self.x86VirtualPadView setPadOpacityValue:op persist:persist];
+    } else {
+        NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+        [ud setDouble:(double)op forKey:kMCX86VirtualPadAlphaKey];
+        [ud synchronize];
+        ShimOverlaySetPadAlpha(op);
+    }
+    if (self.isBloodborneEngine && self.bbProfileLoaded) {
+        BBMachBoxProfile next = self.bbEditedProfile;
+        next.vpad_opacity = (float)op;
+        self.bbEditedProfile = next;
+        BBMachBoxProfile active = self.bbActiveProfile;
+        active.vpad_opacity = (float)op;
+        self.bbActiveProfile = active;
+        if (persist) [self saveBBProfile];
+    }
+    [self syncVirtualPadTuningControls];
+}
+
+- (void)applyVirtualPadGlobalScale:(CGFloat)gs persist:(BOOL)persist {
+    gs = MCX86ClampVPadScale(gs, 0.60, 1.50);
+    if (self.x86VirtualPadView) {
+        if (self.expanded && (self.virtualPadWasVisibleBeforePanel || (self.isBloodborneEngine && self.bbEditedProfile.touch_controls != 0))) {
+            self.x86VirtualPadView.previewOnly = YES;
+            self.x86VirtualPadView.hidden = NO;
+            [self.view sendSubviewToBack:self.x86VirtualPadView];
+        }
+        [self.x86VirtualPadView setGlobalScaleValue:gs persist:persist];
+    } else {
+        ShimOverlaySetPadGlobalScale(gs);
+    }
+    if (self.isBloodborneEngine && self.bbProfileLoaded) {
+        BBMachBoxProfile next = self.bbEditedProfile;
+        next.vpad_global_scale = (float)gs;
+        self.bbEditedProfile = next;
+        BBMachBoxProfile active = self.bbActiveProfile;
+        active.vpad_global_scale = (float)gs;
+        self.bbActiveProfile = active;
+        if (persist) [self saveBBProfile];
+    }
+    [self syncVirtualPadTuningControls];
+}
+
+- (void)onVPadOpacitySliderChanged:(UISlider *)slider {
+    [self applyVirtualPadOpacity:(CGFloat)slider.value persist:NO];
+}
+- (void)onVPadOpacitySliderEnded:(UISlider *)slider {
+    [self applyVirtualPadOpacity:(CGFloat)slider.value persist:YES];
+}
+- (void)onTapVPadOpacityPill:(UIButton *)btn {
+    [self applyVirtualPadOpacity:((CGFloat)btn.tag / 100.0) persist:YES];
+}
+- (void)onVPadScaleSliderChanged:(UISlider *)slider {
+    [self applyVirtualPadGlobalScale:(CGFloat)slider.value persist:NO];
+}
+- (void)onVPadScaleSliderEnded:(UISlider *)slider {
+    [self applyVirtualPadGlobalScale:(CGFloat)slider.value persist:YES];
+}
+- (void)onTapResetVPadLayout {
+    if (self.x86VirtualPadView) {
+        [self.x86VirtualPadView resetAllLayoutAndPersist];
+    } else {
+        ShimOverlayResetPadLayout();
+    }
+    if (self.isBloodborneEngine && self.bbProfileLoaded) {
+        BBMachBoxProfile next = self.bbEditedProfile;
+        next.vpad_opacity = 0.75f;
+        next.vpad_global_scale = 1.0f;
+        self.bbEditedProfile = next;
+        BBMachBoxProfile active = self.bbActiveProfile;
+        active.vpad_opacity = 0.75f;
+        active.vpad_global_scale = 1.0f;
+        self.bbActiveProfile = active;
+        [self saveBBProfile];
+    }
+    [self syncVirtualPadTuningControls];
+}
+
 - (void)onTapEditVPadLayout {
     [self collapseHUD];
     if ([self usesHostVirtualPad]) {
         if (self.x86VirtualPadView) {
+            self.x86VirtualPadView.previewOnly = NO;
             self.x86VirtualPadView.hidden = NO;
             self.x86VirtualPadView.editingLayout = YES;
             [self refreshVirtualPadIndicators:YES];
@@ -3712,10 +5283,7 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
 - (void)onTapCycleVPadAlpha {
     if (!self.x86VirtualPadView) return;
     [self.x86VirtualPadView cyclePadAlpha];
-    double a = [NSUserDefaults.standardUserDefaults doubleForKey:kMCX86VirtualPadAlphaKey];
-    if (a < 0.25) a = 0.72;
-    [self.vpadAlphaBtn setTitle:[NSString stringWithFormat:MCLoc(@"透明度 %d%%", @"Alpha %d%%"), (int)llround(a * 100.0)]
-                       forState:UIControlStateNormal];
+    [self applyVirtualPadOpacity:self.x86VirtualPadView.padOpacity persist:YES];
 }
 
 - (void)onHudHotkeyChanged:(UISegmentedControl *)seg {
@@ -3873,14 +5441,17 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
         typedef void (*madeira_perf_fn_t)(float *, float *);
         typedef uint64_t (*madeira_fc_fn_t)(void);
         typedef void (*madeira_size_fn_t)(int32_t *, int32_t *);
+        typedef void (*madeira_x86_status_fn_t)(int *, int *, int *, int *, int *, int *, int *);
         static madeira_perf_fn_t perfFn = NULL;
         static madeira_fc_fn_t fcFn = NULL;
         static madeira_size_fn_t sizeFn = NULL;
+        static madeira_x86_status_fn_t x86StatusFn = NULL;
         static dispatch_once_t symOnce;
         dispatch_once(&symOnce, ^{
             perfFn = (madeira_perf_fn_t)dlsym(RTLD_DEFAULT, "machbox_madeira_get_live_perf");
             fcFn = (madeira_fc_fn_t)dlsym(RTLD_DEFAULT, "machbox_madeira_frame_count");
             sizeFn = (madeira_size_fn_t)dlsym(RTLD_DEFAULT, "machbox_madeira_get_guest_size");
+            x86StatusFn = (madeira_x86_status_fn_t)dlsym(RTLD_DEFAULT, "machbox_madeira_get_x86_pipeline_status");
         });
         if (perfFn) {
             perfFn(&fps, &ms);
@@ -3906,15 +5477,35 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
         }
         int32_t gw = 1280, gh = 720;
         if (sizeFn) sizeFn(&gw, &gh);
+        int upOn = 1, fgOn = 0, fgActive = 0, srcW = 0, srcH = 0, dstW = 0, dstH = 0;
+        if (x86StatusFn) {
+            x86StatusFn(&upOn, &fgOn, &fgActive, &srcW, &srcH, &dstW, &dstH);
+        } else {
+            upOn = (self.x86UpscaleSeg ? self.x86UpscaleSeg.selectedSegmentIndex == 1 : YES) ? 1 : 0;
+            fgOn = (self.x86FrameGenSwitch ? self.x86FrameGenSwitch.on : NO) ? 1 : 0;
+        }
+        int showInW = (srcW > 0) ? srcW : gw;
+        int showInH = (srcH > 0) ? srcH : gh;
+        NSString *resSummary = (upOn && dstW > 0 && dstH > 0)
+            ? [NSString stringWithFormat:@"MetalFX %dx%d→%dx%d", showInW, showInH, dstW, dstH]
+            : [NSString stringWithFormat:MCLoc(@"原生 %dx%d", @"Native %dx%d"), showInW, showInH];
+        NSString *fgSummary = fgActive
+            ? MCLoc(@"2×插帧 运行中", @"2× FG ON")
+            : (fgOn ? MCLoc(@"2×插帧 待机", @"2× FG Ready") : MCLoc(@"2×插帧 关", @"2× FG Off"));
+        NSString *capHint = (effCap >= 60 && fps > 1.0f && fps <= 31.5f)
+            ? MCLoc(@"\n（若游戏内仍锁30帧，可开启2×插帧或调高游戏内帧率设置）",
+                    @"\n(Game may cap at 30 FPS; enable 2× FG or check in-game settings)")
+            : @"";
         MCGamepadBus *gpb = [MCGamepadBus shared];
         NSString *padModeTxt = !gpb.isControlEnabled
             ? @"Pad Off"
             : (gpb.workMode == MCGamepadWorkModeKBM ? @"Pad->KBM" : @"XInput+DInput");
-        snprintf(pipe, sizeof(pipe), "DXMT %dx%d · %s · Cap %u Hz", gw, gh, padModeTxt.UTF8String ?: "XInput+DInput", effCap);
-        self.x86GraphicsLabel.text = [NSString stringWithFormat:
-            MCLoc(@"DXMT %dx%d · 手柄 %@ · Win32 触控对齐",
-                  @"DXMT %dx%d · Pad %@ · Win32 touch"),
-            gw, gh, padModeTxt];
+        snprintf(pipe, sizeof(pipe), "%s · %s · %s · Cap %u Hz",
+                 resSummary.UTF8String ?: "DXMT",
+                 fgSummary.UTF8String ?: "",
+                 padModeTxt.UTF8String ?: "XInput+DInput",
+                 effCap);
+        self.x86GraphicsLabel.text = [NSString stringWithFormat:@"%@ · %@%@", resSummary, fgSummary, capHint];
         [self refreshVirtualPadIndicators:(self.x86VirtualPadView != nil && !self.x86VirtualPadView.hidden)];
     }
 
@@ -3957,9 +5548,28 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
         else if (self.bbFiOn) compactMode = @"2×待机";
         else compactMode = self.bbCompactMode ?: @"JIT";
     }
-    self.compactFpsLabel.text = [NSString stringWithFormat:@"%@ FPS · %@", fpsCompact, compactMode];
-    if (![self isBloodborneEngine]) {
-        self.hudTelemetryLabel.text = [NSString stringWithFormat:@"FPS %.1f  ·  %@", fps, compactMode];
+    BOOL x86FgLive = NO;
+    if ([self isX86Engine]) {
+        typedef void (*madeira_x86_st_t)(int *, int *, int *, int *, int *, int *, int *);
+        static madeira_x86_st_t stFn = NULL;
+        static dispatch_once_t stOnce;
+        dispatch_once(&stOnce, ^{
+            stFn = (madeira_x86_st_t)dlsym(RTLD_DEFAULT, "machbox_madeira_get_x86_pipeline_status");
+        });
+        if (stFn) {
+            int u = 0, fo = 0, fa = 0, sw = 0, sh = 0, dw = 0, dh = 0;
+            stFn(&u, &fo, &fa, &sw, &sh, &dw, &dh);
+            x86FgLive = (fa != 0 && fps > 0.5f);
+        }
+    }
+    if (x86FgLive) {
+        self.compactFpsLabel.text = [NSString stringWithFormat:@"%.0f→%.0f FPS · x86 2×", fps, MIN(120.0f, fps * 2.0f)];
+        self.hudTelemetryLabel.text = [NSString stringWithFormat:@"FPS %.0f→%.0f  ·  x86 2×", fps, MIN(120.0f, fps * 2.0f)];
+    } else {
+        self.compactFpsLabel.text = [NSString stringWithFormat:@"%@ FPS · %@", fpsCompact, compactMode];
+        if (![self isBloodborneEngine]) {
+            self.hudTelemetryLabel.text = [NSString stringWithFormat:@"FPS %.1f  ·  %@", fps, compactMode];
+        }
     }
     self.miniPerfBarLabel.text = [NSString stringWithFormat:
         @"%@ FPS · %.1fms · CPU %.0f%% · %.0f/%.0f MB · %@",
@@ -3992,15 +5602,27 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
     }
     if (expanded) {
         if (self.x86VirtualPadView && !self.x86VirtualPadView.hidden) {
-            self.virtualPadWasVisibleBeforePanel = YES;
-            [self.x86VirtualPadView resetToNeutralAndEmit];
+            if (!self.x86VirtualPadView.previewOnly) {
+                self.virtualPadWasVisibleBeforePanel = YES;
+                [self.x86VirtualPadView resetToNeutralAndEmit];
+                self.x86VirtualPadView.hidden = YES;
+                [self refreshVirtualPadIndicators:NO];
+            }
+        }
+    } else if (self.x86VirtualPadView) {
+        self.x86VirtualPadView.previewOnly = NO;
+        if (self.isBloodborneEngine && self.bbProfileLoaded && self.bbEditedProfile.touch_controls == 0) {
+            self.virtualPadWasVisibleBeforePanel = NO;
+            self.x86VirtualPadView.editingLayout = NO;
             self.x86VirtualPadView.hidden = YES;
             [self refreshVirtualPadIndicators:NO];
+        } else if (self.virtualPadWasVisibleBeforePanel && !self.vpadSuppressedByPhysicalController) {
+            self.x86VirtualPadView.hidden = NO;
+            [self refreshVirtualPadIndicators:YES];
+            self.virtualPadWasVisibleBeforePanel = NO;
+        } else {
+            self.virtualPadWasVisibleBeforePanel = NO;
         }
-    } else if (self.virtualPadWasVisibleBeforePanel && self.x86VirtualPadView) {
-        self.x86VirtualPadView.hidden = NO;
-        [self refreshVirtualPadIndicators:YES];
-        self.virtualPadWasVisibleBeforePanel = NO;
     }
     _expanded = expanded;
     [[MCGamepadBus shared] setHudModalOpen:expanded];
@@ -4176,10 +5798,37 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
     [self refreshLiveMetrics];
 }
 
+- (void)onX86ResChanged:(UISegmentedControl *)seg {
+    static NSString *const keys[] = {@"540p", @"720p", @"900p", @"1080p"};
+    NSInteger idx = MAX(0, MIN(3, seg.selectedSegmentIndex));
+    NSString *val = keys[(NSUInteger)idx];
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    [ud setObject:val forKey:@"MCX86RenderRes"];
+    [ud synchronize];
+    [self showToast:[NSString stringWithFormat:MCLoc(@"渲染分辨率已设为 %@（下次启动生效）",
+                                                     @"Render resolution set to %@ (next launch)"), val]];
+    [self refreshLiveMetrics];
+}
+
 - (void)onX86UpscaleChanged:(UISegmentedControl *)seg {
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
     [ud setBool:(seg.selectedSegmentIndex == 1) forKey:@"MCX86MetalFxUpscale"];
     [ud synchronize];
+    [self refreshLiveMetrics];
+}
+
+- (void)onX86FrameGenChanged:(UISwitch *)sw {
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    NSMutableDictionary *fgMap = [[ud dictionaryForKey:@"MCX86FrameGenPerGame"] mutableCopy]
+        ?: [NSMutableDictionary dictionary];
+    NSString *gid = self.gameId.length ? self.gameId : @"__x86_default__";
+    fgMap[gid] = @(sw.on);
+    [ud setObject:fgMap forKey:@"MCX86FrameGenPerGame"];
+    [ud removeObjectForKey:@"MCX86FrameGen"];
+    [ud synchronize];
+    [self showToast:(sw.on
+        ? MCLoc(@"此游戏 2× 插帧已开启（实时生效）", @"Per-game 2× Frame Gen enabled (live)")
+        : MCLoc(@"此游戏 2× 插帧已关闭（原生帧率直出）", @"Per-game 2× Frame Gen disabled (native FPS)"))];
     [self refreshLiveMetrics];
 }
 
@@ -4195,6 +5844,25 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
     [ud setBool:(seg.selectedSegmentIndex == 1) forKey:@"MCX86AutoHdr"];
     [ud synchronize];
     [self refreshLiveMetrics];
+}
+
+- (void)onX86PerfTierChanged:(UISegmentedControl *)seg {
+    static NSString *const keys[] = {@"auto", @"fast", @"strict"};
+    static NSString *const labelsZh[] = {@"自动最优", @"极速帧率 (关TSO)", @"严格兼容 (开TSO+mtrack)"};
+    static NSString *const labelsEn[] = {@"Auto Optimal", @"Max Speed (NoTSO)", @"Strict Compat (TSO+mtrack)"};
+    NSInteger idx = MAX(0, MIN(2, seg.selectedSegmentIndex));
+    NSString *val = keys[(NSUInteger)idx];
+    NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
+    [ud setObject:val forKey:@"MCX86PerfTier"];
+    if (self.gameId.length) {
+        NSMutableDictionary *map = [[ud dictionaryForKey:@"MCPerGameX86PerfTiers"] mutableCopy] ?: [NSMutableDictionary dictionary];
+        map[self.gameId] = val;
+        [ud setObject:map forKey:@"MCPerGameX86PerfTiers"];
+    }
+    [ud synchronize];
+    [self showToast:[NSString stringWithFormat:MCLoc(@"已切换转译档位：%@（下次启动生效）",
+                                                     @"Translation tier: %@ (next launch)"),
+                     MCLoc(labelsZh[(NSUInteger)idx], labelsEn[(NSUInteger)idx])]];
 }
 
 - (void)onThermalSwitchChanged:(UISwitch *)sw {
@@ -4315,12 +5983,15 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
 }
 
 - (void)showToast:(NSString *)text duration:(NSTimeInterval)secs {
+    if (self.view.window) self.view.window.hidden = NO;
     self.toastLabel.text = [NSString stringWithFormat:@"  %@  ", text];
     self.toastLabel.hidden = NO;
+    [self updatePassthroughWindowIdleVisibility];
     NSString *captured = [text copy];
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(secs * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
         if ([self.toastLabel.text containsString:captured]) {
             self.toastLabel.hidden = YES;
+            [self updatePassthroughWindowIdleVisibility];
         }
     });
 }
@@ -4364,6 +6035,184 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
             self.snapshotBtn.enabled = YES;
             [self showToast:msg];
         });
+        if (self.workingDir.length > 0) {
+            NSMutableDictionary *man = [@{@"id": self.gameId ?: @"steam_game", @"execution_mode": self.modeStr ?: @""} mutableCopy];
+            NSData *md = [NSData dataWithContentsOfFile:[self.workingDir stringByAppendingPathComponent:@"game_manifest.json"]];
+            if (md) {
+                id obj = [NSJSONSerialization JSONObjectWithData:md options:0 error:nil];
+                if ([obj isKindOfClass:NSDictionary.class]) [man addEntriesFromDictionary:obj];
+            }
+            [[MCSteamCloudManager shared] pushSyncForGameDir:self.workingDir
+                                                    manifest:man
+                                                      reason:@"hud_quick_sync"
+                                                  completion:^(__unused BOOL ok, NSString *cloudMsg) {
+                if (cloudMsg.length) [self showToast:cloudMsg duration:2.5];
+            }];
+        }
+    });
+}
+
+- (void)buildSteamFriendsTabInto:(UIStackView *)page {
+    [page addArrangedSubview:[self makeSectionLabel:MCLoc(@"👥 Steam 好友与联机（无毛玻璃抽屉）", @"👥 Steam Friends & Online")]];
+
+    MCSteamRuntimeMode mode = [[MCSteamOnlineHostManager shared] runtimeModeForGameId:self.gameId ?: @"default"];
+    UILabel *st = [UILabel new];
+    st.font = [UIFont systemFontOfSize:12 weight:UIFontWeightMedium];
+    st.textColor = [UIColor colorWithRed:0.62 green:0.86 blue:0.98 alpha:1.0];
+    st.numberOfLines = 0;
+    st.text = [NSString stringWithFormat:MCLoc(@"当前：%@ · 已阻断 steamwebhelper.exe & Overlay\n点击下方按钮可接受 +connect_lobby 房间邀请或回复聊天。",
+                                               @"Mode: %@ · steamwebhelper.exe & Overlay blocked\nAccept +connect_lobby invites or reply to chat below."),
+               [[MCSteamOnlineHostManager shared] displayNameForMode:mode]];
+    self.steamFriendsStatusLabel = st;
+    [page addArrangedSubview:st];
+
+    UIStackView *list = [UIStackView new];
+    list.axis = UILayoutConstraintAxisVertical;
+    list.spacing = 6;
+    self.steamFriendsListStack = list;
+    [page addArrangedSubview:list];
+
+    UIStackView *btnRow = [UIStackView new];
+    btnRow.axis = UILayoutConstraintAxisHorizontal;
+    btnRow.spacing = 8;
+    btnRow.distribution = UIStackViewDistributionFillEqually;
+
+    UIButton *acceptBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    acceptBtn.backgroundColor = [UIColor colorWithRed:0.15 green:0.44 blue:0.32 alpha:1.0];
+    acceptBtn.layer.cornerRadius = 10;
+    [acceptBtn.heightAnchor constraintEqualToConstant:36].active = YES;
+    [acceptBtn setTitle:MCLoc(@"接受房间邀请", @"Join Lobby") forState:UIControlStateNormal];
+    [acceptBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    acceptBtn.titleLabel.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold];
+    [acceptBtn addTarget:self action:@selector(onTapAcceptLobbyInvite) forControlEvents:UIControlEventTouchUpInside];
+
+    UIButton *inviteBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    inviteBtn.backgroundColor = [UIColor colorWithRed:0.18 green:0.34 blue:0.56 alpha:1.0];
+    inviteBtn.layer.cornerRadius = 10;
+    [inviteBtn.heightAnchor constraintEqualToConstant:36].active = YES;
+    [inviteBtn setTitle:MCLoc(@"发送邀请", @"Send Invite") forState:UIControlStateNormal];
+    [inviteBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    inviteBtn.titleLabel.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold];
+    [inviteBtn addTarget:self action:@selector(onTapSendLobbyInvite) forControlEvents:UIControlEventTouchUpInside];
+
+    [btnRow addArrangedSubview:acceptBtn];
+    [btnRow addArrangedSubview:inviteBtn];
+    [page addArrangedSubview:btnRow];
+
+    UIButton *replyBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    replyBtn.backgroundColor = [UIColor colorWithRed:0.20 green:0.24 blue:0.34 alpha:1.0];
+    replyBtn.layer.cornerRadius = 10;
+    [replyBtn.heightAnchor constraintEqualToConstant:36].active = YES;
+    [replyBtn setTitle:MCLoc(@"⌨️ 快捷聊天回复（内置悬浮键盘）", @"⌨️ Quick Chat (Floating Keyboard)") forState:UIControlStateNormal];
+    [replyBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    replyBtn.titleLabel.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightSemibold];
+    [replyBtn addTarget:self action:@selector(onTapSteamChatKeyboard) forControlEvents:UIControlEventTouchUpInside];
+    [page addArrangedSubview:replyBtn];
+
+    [self reloadSteamFriendsListRows];
+}
+
+- (void)reloadSteamFriendsListRows {
+    if (!self.steamFriendsListStack) return;
+    for (UIView *v in [self.steamFriendsListStack.arrangedSubviews copy]) {
+        [self.steamFriendsListStack removeArrangedSubview:v];
+        [v removeFromSuperview];
+    }
+    NSArray<NSDictionary *> *friends = [[MCSteamOnlineHostManager shared] cachedFriends];
+    if (friends.count == 0) {
+        UILabel *empty = [UILabel new];
+        empty.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.06];
+        empty.layer.cornerRadius = 10;
+        empty.clipsToBounds = YES;
+        empty.font = [UIFont systemFontOfSize:12 weight:UIFontWeightRegular];
+        empty.textColor = [UIColor colorWithWhite:0.78 alpha:1.0];
+        empty.textAlignment = NSTextAlignmentCenter;
+        empty.text = MCLoc(@"暂无在线好友 · 离线桥接 0 后台开销", @"No online friends · OfflineBridge 0 daemon overhead");
+        [empty.heightAnchor constraintEqualToConstant:40].active = YES;
+        [self.steamFriendsListStack addArrangedSubview:empty];
+        return;
+    }
+    for (NSDictionary *f in friends) {
+        UILabel *row = [UILabel new];
+        row.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.08];
+        row.layer.cornerRadius = 10;
+        row.clipsToBounds = YES;
+        row.font = [UIFont systemFontOfSize:12.5 weight:UIFontWeightMedium];
+        row.textColor = UIColor.whiteColor;
+        row.text = [NSString stringWithFormat:@"  ● %@  ·  %@", f[@"name"] ?: @"Friend", f[@"status"] ?: @"Online"];
+        [row.heightAnchor constraintEqualToConstant:36].active = YES;
+        [self.steamFriendsListStack addArrangedSubview:row];
+    }
+}
+
+- (void)onTapAcceptLobbyInvite {
+    NSString *lobby = self.pendingInviteLobbyId.length ? self.pendingInviteLobbyId : @"";
+    if (!lobby.length) {
+        [self showToast:MCLoc(@"当前无待处理房间邀请", @"No pending lobby invite")];
+        return;
+    }
+    [[MCSteamOnlineHostManager shared] acceptLobbyInvite:lobby forFriend:self.pendingInviteSender];
+    [self showToast:[NSString stringWithFormat:MCLoc(@"已投递 +connect_lobby %@", @"Dispatched +connect_lobby %@"), lobby] duration:2.5];
+    self.pendingInviteLobbyId = nil;
+}
+
+- (void)onTapSendLobbyInvite {
+    [[MCSteamOnlineHostManager shared] sendLobbyInviteToSteamId:@"0" lobbyId:@"local_lobby"];
+    [self showToast:MCLoc(@"已向好友发送联机邀请", @"Lobby invite queued") duration:2.0];
+}
+
+- (void)onTapSteamChatKeyboard {
+    if (!self.builtinKbdView) return;
+    self.builtinKbdView.hidden = NO;
+    self.builtinKbdView.alpha = 1.0;
+    self.builtinKbdView.transform = CGAffineTransformIdentity;
+    [self.view bringSubviewToFront:self.builtinKbdView];
+    [self.view bringSubviewToFront:self.panelView];
+    [self.view bringSubviewToFront:self.toastLabel];
+    [self positionBuiltinKeyboardAvoidingCapsule];
+    [self showToast:MCLoc(@"已唤起内置悬浮键盘进行聊天回复", @"Floating keyboard ready for chat reply") duration:2.0];
+}
+
+- (void)onTapOpenWorkshop {
+    MCHudPassthroughWindow *hudWin = [self.view.window isKindOfClass:MCHudPassthroughWindow.class]
+        ? (MCHudPassthroughWindow *)self.view.window
+        : nil;
+    hudWin.modalPresented = YES;
+    MCSteamWorkshopViewController *ws = [MCSteamWorkshopViewController new];
+    uint32_t wsAppId = (uint32_t)strtoul((self.gameId ?: @"0").UTF8String, NULL, 10);
+    if (self.workingDir.length > 0) {
+        NSData *md = [NSData dataWithContentsOfFile:[self.workingDir stringByAppendingPathComponent:@"game_manifest.json"]];
+        if (md) {
+            id obj = [NSJSONSerialization JSONObjectWithData:md options:0 error:nil];
+            if ([obj isKindOfClass:NSDictionary.class]) {
+                NSString *sid = [[MCSteamCloudManager shared] steamAppIdFromManifest:obj];
+                if (sid.length) wsAppId = (uint32_t)strtoul(sid.UTF8String, NULL, 10);
+            }
+        }
+    }
+    ws.appId = wsAppId;
+    ws.gameTitle = self.gameTitle ?: @"Steam Game";
+    ws.gameDir = self.workingDir ?: NSTemporaryDirectory();
+    ws.modalPresentationStyle = UIModalPresentationFormSheet;
+    [self presentViewController:ws animated:YES completion:nil];
+}
+
+- (void)onSteamOnlineIncomingNotification:(NSNotification *)n {
+    NSDictionary *info = n.userInfo ?: @{};
+    NSString *type = [info[@"type"] description] ?: @"chat";
+    NSString *sender = [info[@"sender"] description] ?: @"Friend";
+    NSString *lobby = [info[@"lobby_id"] description] ?: @"";
+    NSString *msg = [info[@"message"] description] ?: @"";
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if ([type isEqualToString:@"invite"] && lobby.length) {
+            self.pendingInviteLobbyId = lobby;
+            self.pendingInviteSender = sender;
+            [self showToast:[NSString stringWithFormat:MCLoc(@"🎮 %@ 邀请加入房间 (+connect_lobby %@)", @"🎮 %@ invited you (+connect_lobby %@)"), sender, lobby]
+                   duration:3.5];
+        } else {
+            [self showToast:[NSString stringWithFormat:@"💬 %@: %@", sender, msg] duration:3.0];
+        }
+        [self reloadSteamFriendsListRows];
     });
 }
 
@@ -4948,7 +6797,245 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
 /* Test-only unattended confirmation: drives the real host -> gamepad-bus -> engine
  * external-pad path at MC_AUTO_CONFIRM_DELAYS seconds after HUD attach. The gamepad
  * bus is the same path the physical / on-screen virtual pad uses. */
+- (void)scheduleVPadAcceptanceDemoForVC:(MCUnifiedHUDViewController *)vc {
+    const char *env = getenv("MC_VPAD_ACCEPTANCE_DEMO");
+    if (!env || env[0] != '1') return;
+    double start = 58.0;
+    const char *s = getenv("MC_VPAD_DEMO_START");
+    if (s && s[0]) {
+        double v = atof(s);
+        if (v >= 0.0 && v < 3600.0) start = v;
+    }
+    __weak MCUnifiedHUDViewController *weakVC = vc;
+    __weak UIWindow *weakWin = self.window;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(start * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        MCUnifiedHUDViewController *v = weakVC;
+        MCX86VirtualPadView *pad = v.x86VirtualPadView;
+        if (!v || !pad) {
+            fprintf(stderr, "[MC_VPAD_VERIFY] FAIL reason=no_vpad\n");
+            fflush(stderr);
+            return;
+        }
+        // Stage 1: Drawer Tab 1 (Controls) open showing new vpad controls
+        pad.previewOnly = NO;
+        pad.hidden = NO;
+        [v refreshVirtualPadIndicators:YES];
+        v.expanded = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            MCUnifiedHUDViewController *v1 = weakVC;
+            if (!v1) return;
+            [v1 switchToTabIndex:1];
+            [v1 syncVirtualPadTuningControls];
+            fprintf(stderr, "[MC_VPAD_DEMO] STAGE=1_DRAWER_OPEN opacity=%.2f scale=%.2f\n",
+                    (double)v1.x86VirtualPadView.padOpacity, (double)v1.x86VirtualPadView.globalScale);
+            fflush(stderr);
+        });
+
+        // Stage 2: Full-screen Layout Editor with RS moved & scaled 1.40, B/O scaled 1.30
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(5.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            MCUnifiedHUDViewController *v2 = weakVC;
+            MCX86VirtualPadView *p2 = v2.x86VirtualPadView;
+            if (!v2 || !p2) return;
+            [v2 collapseHUD];
+            p2.previewOnly = NO;
+            p2.hidden = NO;
+            [p2 setPadOpacityValue:0.0 persist:NO]; // Verify editor auto-previews at 70%!
+            p2.editingLayout = YES;
+            CGRect safe = [p2 safeLayoutBounds];
+            UIView *rs = [p2 controlForKey:@"rs"];
+            UIView *bb = [p2 controlForKey:@"bb"];
+            BOOL compactH = (safe.size.height < 520.0);
+            if (rs && safe.size.width > 100.0) {
+                NSMutableDictionary *entry = p2.controlConfigs[@"rs"] ?: [NSMutableDictionary dictionary];
+                entry[@"normX"] = @(compactH ? 0.68 : 0.74);
+                entry[@"normY"] = @(compactH ? 0.66 : 0.68);
+                entry[@"scale"] = @(1.40);
+                p2.controlConfigs[@"rs"] = entry;
+            }
+            if (bb && safe.size.width > 100.0) {
+                NSMutableDictionary *entry = p2.controlConfigs[@"bb"] ?: [NSMutableDictionary dictionary];
+                entry[@"normX"] = @(compactH ? 0.88 : 0.90);
+                entry[@"normY"] = @(compactH ? 0.34 : 0.62);
+                entry[@"scale"] = @(1.30);
+                p2.controlConfigs[@"bb"] = entry;
+            }
+            [p2 applySavedOffsets];
+            [p2 selectEditControlKey:@"rs"];
+            CGFloat rsEffVis = rs && [rs isKindOfClass:MCX86StickPadView.class] ? ((MCX86StickPadView *)rs).visualContainer.alpha : -1.0;
+            fprintf(stderr, "[MC_VPAD_DEMO] STAGE=2_EDITOR_OPEN rs_scale=1.40 bb_scale=1.30 editor_preview_alpha=%.2f user_opacity=%.2f\n",
+                    (double)rsEffVis, (double)p2.padOpacity);
+            fflush(stderr);
+        });
+
+        // Stage 3: Save layout & 0% blind-touch idle (pure 3D, zero artifacts, HUD capsule visible)
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(11.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            MCUnifiedHUDViewController *v3 = weakVC;
+            MCX86VirtualPadView *p3 = v3.x86VirtualPadView;
+            if (!v3 || !p3) return;
+            [p3 onDoneEditTapped];
+            [v3 applyVirtualPadOpacity:0.0 persist:YES];
+            int visHiddenCount = 0;
+            int totalCount = 0;
+            CGFloat maxVisAlpha = 0.0;
+            CGFloat minCtrlAlpha = 1.0;
+            for (NSString *k in [p3 allControlKeys]) {
+                UIView *c = [p3 controlForKey:k];
+                totalCount++;
+                if (c.alpha < minCtrlAlpha) minCtrlAlpha = c.alpha;
+                UIView *vis = nil;
+                if ([c isKindOfClass:MCX86PadButton.class]) vis = ((MCX86PadButton *)c).visualContainer;
+                else if ([c isKindOfClass:MCX86StickPadView.class]) vis = ((MCX86StickPadView *)c).visualContainer;
+                if (vis) {
+                    if (vis.hidden) visHiddenCount++;
+                    if (vis.alpha > maxVisAlpha) maxVisAlpha = vis.alpha;
+                }
+            }
+            fprintf(stderr, "[MC_VPAD_DEMO] STAGE=3_ZERO_IDLE total=%d vis_hidden=%d max_vis_alpha=%.3f min_ctrl_alpha=%.2f capsule_hidden=%d\n",
+                    totalCount, visHiddenCount, (double)maxVisAlpha, (double)minCtrlAlpha,
+                    v3.unifiedCapsuleView.hidden ? 1 : 0);
+            fflush(stderr);
+        });
+
+        // Stage 4: 0% blind-touch real window hitTest: + pressed state (0 white flash!)
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(17.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            MCUnifiedHUDViewController *v4 = weakVC;
+            MCX86VirtualPadView *p4 = v4.x86VirtualPadView;
+            UIWindow *win = weakWin ?: v4.view.window;
+            if (!v4 || !p4 || !win) return;
+            UIView *rs = [p4 controlForKey:@"rs"];
+            UIView *bb = [p4 controlForKey:@"bb"];
+            UIView *l1 = [p4 controlForKey:@"l1"];
+            CGPoint ptRS = [p4 convertPoint:CGPointMake(CGRectGetMidX(rs.frame), CGRectGetMidY(rs.frame)) toView:win];
+            CGPoint ptBB = [p4 convertPoint:CGPointMake(CGRectGetMidX(bb.frame), CGRectGetMidY(bb.frame)) toView:win];
+            CGPoint ptL1 = [p4 convertPoint:CGPointMake(CGRectGetMidX(l1.frame), CGRectGetMidY(l1.frame)) toView:win];
+            UIView *hitRS = [win hitTest:ptRS withEvent:nil];
+            UIView *hitBB = [win hitTest:ptBB withEvent:nil];
+            UIView *hitL1 = [win hitTest:ptL1 withEvent:nil];
+
+            // Drive actual press + stick push at 0% opacity and verify visualContainer stays hidden!
+            if ([bb isKindOfClass:MCX86PadButton.class]) {
+                [p4 padBtnDown:(UIButton *)bb];
+            }
+            [p4 selftestPushRightStickX:0.85f y:0.0f];
+
+            BOOL bbVisHidden = [bb isKindOfClass:MCX86PadButton.class] ? ((MCX86PadButton *)bb).visualContainer.hidden : NO;
+            CGFloat bbVisAlpha = [bb isKindOfClass:MCX86PadButton.class] ? ((MCX86PadButton *)bb).visualContainer.alpha : 1.0;
+            BOOL rsVisHidden = [rs isKindOfClass:MCX86StickPadView.class] ? ((MCX86StickPadView *)rs).visualContainer.hidden : NO;
+            CGFloat rsVisAlpha = [rs isKindOfClass:MCX86StickPadView.class] ? ((MCX86StickPadView *)rs).visualContainer.alpha : 1.0;
+
+            BOOL hitOk = (hitRS == rs) && (hitBB == bb) && (hitL1 == l1);
+            BOOL zeroFlashOk = bbVisHidden && rsVisHidden && (bbVisAlpha <= 0.001) && (rsVisAlpha <= 0.001);
+            BOOL stateOk = ((p4.buttonMask & 0x2000u) != 0) && (p4.rightStick.normX > 0.80f);
+            fprintf(stderr, "[MC_VPAD_DEMO] STAGE=4_ZERO_PRESSED hit_rs=%d(%.0f,%.0f) hit_bb=%d(%.0f,%.0f) hit_l1=%d bb_vis_hidden=%d bb_vis_alpha=%.3f rs_vis_hidden=%d rs_vis_alpha=%.3f buttonMask=0x%x rx=%.2f\n",
+                    (hitRS == rs), ptRS.x, ptRS.y, (hitBB == bb), ptBB.x, ptBB.y, (hitL1 == l1),
+                    bbVisHidden, (double)bbVisAlpha, rsVisHidden, (double)rsVisAlpha,
+                    p4.buttonMask, p4.rightStick.normX);
+            fprintf(stderr, "[MC_VPAD_VERIFY] %s hit_ok=%d zero_flash_ok=%d state_ok=%d\n",
+                    (hitOk && zeroFlashOk && stateOk) ? "PASS" : "FAIL",
+                    hitOk, zeroFlashOk, stateOk);
+            fflush(stderr);
+        });
+
+        // Clean release after screenshots
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(21.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            MCUnifiedHUDViewController *v5 = weakVC;
+            MCX86VirtualPadView *p5 = v5.x86VirtualPadView;
+            if (!v5 || !p5) return;
+            [p5 resetToNeutralAndEmit];
+            [p5 resetAllLayoutAndPersist];
+            fprintf(stderr, "[MC_VPAD_DEMO] DONE_CLEANUP\n");
+            fflush(stderr);
+        });
+    });
+}
+
 - (void)scheduleAutoConfirmForVC:(MCUnifiedHUDViewController *)vc {
+    /* v0.7.0-fix2: deterministic timed FX trigger script (MC_AUTO_FX_SCRIPT).
+     * Semicolon-separated events: "at=82,btn=0x0001,r2=0,rx=0,ly=0,ms=220;..." */
+    const char *fxEnv = getenv("MC_AUTO_FX_SCRIPT");
+    if (fxEnv && fxEnv[0]) {
+        __weak typeof(vc) weakFxVC = vc;
+        NSString *spec = [NSString stringWithUTF8String:fxEnv];
+        for (NSString *rawEv in [spec componentsSeparatedByString:@";"]) {
+            NSString *ev = [rawEv stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceAndNewlineCharacterSet];
+            if (!ev.length) continue;
+            double atSec = -1.0;
+            uint32_t btn = 0;
+            int r2 = 0, l2 = 0, rx = 0, ry = 0, lx = 0, ly = 0, holdMs = 220;
+            for (NSString *kv in [ev componentsSeparatedByString:@","]) {
+                NSArray<NSString *> *parts = [kv componentsSeparatedByString:@"="];
+                if (parts.count != 2) continue;
+                NSString *k = [parts[0] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+                NSString *v = [parts[1] stringByTrimmingCharactersInSet:NSCharacterSet.whitespaceCharacterSet];
+                if ([k isEqualToString:@"at"]) atSec = v.doubleValue;
+                else if ([k isEqualToString:@"btn"]) btn = (uint32_t)strtoul(v.UTF8String, NULL, 0);
+                else if ([k isEqualToString:@"r2"]) r2 = MAX(0, MIN(255, v.intValue));
+                else if ([k isEqualToString:@"l2"]) l2 = MAX(0, MIN(255, v.intValue));
+                else if ([k isEqualToString:@"rx"]) rx = MAX(-32767, MIN(32767, v.intValue));
+                else if ([k isEqualToString:@"ry"]) ry = MAX(-32767, MIN(32767, v.intValue));
+                else if ([k isEqualToString:@"lx"]) lx = MAX(-32767, MIN(32767, v.intValue));
+                else if ([k isEqualToString:@"ly"]) ly = MAX(-32767, MIN(32767, v.intValue));
+                else if ([k isEqualToString:@"ms"]) holdMs = MAX(20, MIN(10000, v.intValue));
+            }
+            if (atSec < 0.0 || atSec >= 3600.0) continue;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(atSec * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                MCUnifiedHUDViewController *strongVC = weakFxVC;
+                if (!strongVC) return;
+                MachBoxGamepadState st;
+                memset(&st, 0, sizeof(st));
+                st.buttons = (uint16_t)(btn & 0xFFFFu);
+                st.left_trigger = (uint8_t)l2;
+                st.right_trigger = (uint8_t)r2;
+                st.lx = (int16_t)lx; st.ly = (int16_t)ly;
+                st.rx = (int16_t)rx; st.ry = (int16_t)ry;
+                st.connected = 1;
+                [[MCGamepadBus shared] setVirtualPadState:st connected:YES];
+                fprintf(stderr, "[MC_AUTO_FX] start at=%.2fs btn=0x%x r2=%d rx=%d ry=%d ly=%d ms=%d\n",
+                        atSec, btn, r2, rx, ry, ly, holdMs);
+                fflush(stderr);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(holdMs * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                    MachBoxGamepadState neutral;
+                    memset(&neutral, 0, sizeof(neutral));
+                    neutral.connected = 1;
+                    [[MCGamepadBus shared] setVirtualPadState:neutral connected:YES];
+                    fprintf(stderr, "[MC_AUTO_FX] stop at=%.2fs\n", atSec + (double)holdMs / 1000.0);
+                    fflush(stderr);
+                });
+            });
+        }
+    }
+    const char *rotStartEnv = getenv("MC_AUTO_ROTATE_START");
+    if (rotStartEnv && rotStartEnv[0]) {
+        double rotStart = atof(rotStartEnv);
+        const char *rotSecsEnv = getenv("MC_AUTO_ROTATE_SECS");
+        double rotSecs = (rotSecsEnv && rotSecsEnv[0]) ? atof(rotSecsEnv) : 60.0;
+        const char *rotRxEnv = getenv("MC_AUTO_ROTATE_RX");
+        int rxRaw = (rotRxEnv && rotRxEnv[0]) ? atoi(rotRxEnv) : 12000;
+        if (rxRaw < -32767) rxRaw = -32767;
+        if (rxRaw > 32767) rxRaw = 32767;
+        if (rotStart >= 0.0 && rotStart < 3600.0 && rotSecs > 0.0 && rotSecs <= 600.0) {
+            __weak typeof(vc) weakRotVC = vc;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(rotStart * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                MCUnifiedHUDViewController *strongVC = weakRotVC;
+                if (!strongVC) return;
+                MachBoxGamepadState st;
+                memset(&st, 0, sizeof(st));
+                st.rx = (int16_t)rxRaw;
+                st.connected = 1;
+                [[MCGamepadBus shared] setVirtualPadState:st connected:YES];
+                fprintf(stderr, "[MC_AUTO_ROTATE] start rx=%d at=%.2fs dur=%.2fs\n", rxRaw, rotStart, rotSecs);
+                fflush(stderr);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(rotSecs * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    MachBoxGamepadState neutral;
+                    memset(&neutral, 0, sizeof(neutral));
+                    neutral.connected = 1;
+                    [[MCGamepadBus shared] setVirtualPadState:neutral connected:YES];
+                    fprintf(stderr, "[MC_AUTO_ROTATE] stop at=%.2fs\n", rotStart + rotSecs);
+                    fflush(stderr);
+                });
+            });
+        }
+    }
     const char *env = getenv("MC_AUTO_CONFIRM_PAD");
     if (!env || env[0] != '1') return;
     NSMutableArray<NSNumber *> *delays = [NSMutableArray array];
@@ -5068,10 +7155,12 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
         [self startComboMonitor];
         [self scheduleSelfTestForVC:vc];
         [self scheduleUITestForVC:vc];
+        [self scheduleVPadAcceptanceDemoForVC:vc];
         [self scheduleAutoConfirmForVC:vc];
         [self scheduleFIToggleTestForVC:vc];
         [self scheduleFpsTestForVC:vc];
         [self scheduleLodTestForVC:vc];
+        [self scheduleVPadAutoHideSelfTestForVC:vc];
     };
     if ([NSThread isMainThread]) {
         attachBlock();
@@ -5080,9 +7169,130 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
     }
 }
 
-- (void)showHUD { self.hudVC.expanded = YES; }
+- (void)scheduleVPadAutoHideSelfTestForVC:(MCUnifiedHUDViewController *)vc {
+    const char *env = getenv("MC_VPAD_AUTOHIDE_SELFTEST");
+    if (!env || env[0] != '1') return;
+    __weak MCUnifiedHUDViewController *weakVC = vc;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        MCUnifiedHUDViewController *v = weakVC;
+        if (!v || !v.x86VirtualPadView) return;
+
+        // v0.7.0-fix6: Snapshot both disk and in-memory state so selftest is 100% deterministic
+        // regardless of initial touch_controls (0 or 1), with zero disk mutation.
+        int32_t diskOrigTouch = v.bbProfileLoaded ? v.bbEditedProfile.touch_controls : 1;
+        if (v.isBloodborneEngine && v.bbContext.dataDir.length) {
+            BBMachBoxProfile diskSnap;
+            BBMachBoxLoadProfile(v.bbContext.dataDir, v.bbContext.highMemoryAvailable, &diskSnap);
+            diskOrigTouch = diskSnap.touch_controls;
+        }
+        BBMachBoxProfile origEdited = v.bbEditedProfile;
+        BBMachBoxProfile origActive = v.bbActiveProfile;
+        BOOL origDesired = v.vpadDesiredByUser;
+        BOOL origHidden = v.x86VirtualPadView.hidden;
+        BOOL origSuppressed = v.vpadSuppressedByPhysicalController;
+        BOOL origOverride = v.vpadManualOverrideWhileControllerConnected;
+        BOOL origLastObs = v.lastObservedPhysicalPadConnected;
+        BOOL origTouchSw = v.bbTouchSwitch ? v.bbTouchSwitch.on : NO;
+        BOOL origBBAutoHideSw = v.bbAutoHideVPadSwitch ? v.bbAutoHideVPadSwitch.on : NO;
+        BOOL origAutoHideSw = v.autoHideVPadSwitch ? v.autoHideVPadSwitch.on : NO;
+
+        // Suppress disk writes and stage pure-in-memory preconditions.
+        v.selftestSuppressProfileDiskWrite = YES;
+        if (v.bbProfileLoaded) {
+            BBMachBoxProfile preE = origEdited;
+            preE.touch_controls = 1;
+            preE.auto_hide_vpad = 1;
+            v.bbEditedProfile = preE;
+            BBMachBoxProfile preA = origActive;
+            preA.touch_controls = 1;
+            preA.auto_hide_vpad = 1;
+            v.bbActiveProfile = preA;
+        }
+        v.vpadDesiredByUser = YES;
+        v.vpadSuppressedByPhysicalController = NO;
+        v.vpadManualOverrideWhileControllerConnected = NO;
+        v.lastObservedPhysicalPadConnected = NO;
+        v.x86VirtualPadView.hidden = NO;
+        if (v.bbTouchSwitch) v.bbTouchSwitch.on = YES;
+        if (v.bbAutoHideVPadSwitch) v.bbAutoHideVPadSwitch.on = YES;
+        if (v.autoHideVPadSwitch) v.autoHideVPadSwitch.on = YES;
+
+        // Step 1: connect physical controller -> auto-hide, disk untouched.
+        MCSetSimulatedPhysicalControllerName(@"DualSense Wireless Controller");
+        [v evaluateEffectiveVirtualPadVisibilityForReason:@"selftest_connect" allowToast:YES];
+        BOOL step1Hidden = v.x86VirtualPadView.hidden;
+        BOOL step1Suppressed = v.vpadSuppressedByPhysicalController;
+        BOOL memTouchPreserved = (!v.bbProfileLoaded || v.bbEditedProfile.touch_controls == 1);
+        BOOL diskPreserved = YES;
+        if (v.isBloodborneEngine && v.bbContext.dataDir.length) {
+            BBMachBoxProfile check;
+            BBMachBoxLoadProfile(v.bbContext.dataDir, v.bbContext.highMemoryAvailable, &check);
+            diskPreserved = (check.touch_controls == diskOrigTouch);
+        }
+
+        // Step 2: manual override ON while controller connected (disk write suppressed).
+        if (v.bbTouchSwitch) {
+            v.bbTouchSwitch.on = YES;
+            [v onBBTouchChanged:v.bbTouchSwitch];
+        } else {
+            [v onTapVirtualPadToggle];
+        }
+        BOOL step2Visible = !v.x86VirtualPadView.hidden;
+        BOOL step2Override = v.vpadManualOverrideWhileControllerConnected;
+
+        // Step 3: disconnect physical controller -> override resets, vpad stays visible.
+        MCSetSimulatedPhysicalControllerName(nil);
+        [v evaluateEffectiveVirtualPadVisibilityForReason:@"selftest_disconnect" allowToast:YES];
+        BOOL step3Visible = !v.x86VirtualPadView.hidden;
+        BOOL step3OverrideCleared = !v.vpadManualOverrideWhileControllerConnected;
+
+        // Step 4: reconnect physical controller -> auto-hides again.
+        MCSetSimulatedPhysicalControllerName(@"DualSense Wireless Controller");
+        [v evaluateEffectiveVirtualPadVisibilityForReason:@"selftest_reconnect" allowToast:YES];
+        BOOL step4Hidden = v.x86VirtualPadView.hidden;
+
+        // Restore 100% of original state cleanly.
+        MCSetSimulatedPhysicalControllerName(nil);
+        v.bbEditedProfile = origEdited;
+        v.bbActiveProfile = origActive;
+        v.vpadDesiredByUser = origDesired;
+        v.vpadSuppressedByPhysicalController = origSuppressed;
+        v.vpadManualOverrideWhileControllerConnected = origOverride;
+        v.lastObservedPhysicalPadConnected = origLastObs;
+        v.x86VirtualPadView.hidden = origHidden;
+        if (v.bbTouchSwitch) v.bbTouchSwitch.on = origTouchSw;
+        if (v.bbAutoHideVPadSwitch) v.bbAutoHideVPadSwitch.on = origBBAutoHideSw;
+        if (v.autoHideVPadSwitch) v.autoHideVPadSwitch.on = origAutoHideSw;
+        v.selftestSuppressProfileDiskWrite = NO;
+
+        BOOL diskFinalPreserved = YES;
+        if (v.isBloodborneEngine && v.bbContext.dataDir.length) {
+            BBMachBoxProfile checkFinal;
+            BBMachBoxLoadProfile(v.bbContext.dataDir, v.bbContext.highMemoryAvailable, &checkFinal);
+            diskFinalPreserved = (checkFinal.touch_controls == diskOrigTouch);
+        }
+        [v evaluateEffectiveVirtualPadVisibilityForReason:@"selftest_restore" allowToast:NO];
+
+        BOOL ok = (step1Hidden && step1Suppressed && memTouchPreserved && diskPreserved &&
+                   diskFinalPreserved && step2Visible && step2Override &&
+                   step3Visible && step3OverrideCleared && step4Hidden);
+        fprintf(stderr, "[MC_VPAD_AUTOHIDE_SELFTEST] %s orig_disk_touch=%d s1_hidden=%d s1_supp=%d mem_touch=%d disk_preserved=%d disk_final=%d s2_vis=%d s2_ovr=%d s3_vis=%d s3_clr=%d s4_hidden=%d\n",
+                ok ? "PASS" : "FAIL", diskOrigTouch, step1Hidden, step1Suppressed, memTouchPreserved,
+                diskPreserved, diskFinalPreserved, step2Visible, step2Override, step3Visible,
+                step3OverrideCleared, step4Hidden);
+        fflush(stderr);
+    });
+}
+
+- (void)showHUD {
+    if (self.window) self.window.hidden = NO;
+    self.hudVC.expanded = YES;
+}
 - (void)hideHUD { self.hudVC.expanded = NO; }
-- (void)toggleHUD { [self.hudVC toggleExpanded]; }
+- (void)toggleHUD {
+    if (self.window) self.window.hidden = NO;
+    [self.hudVC toggleExpanded];
+}
 
 - (void)setFullHidden:(BOOL)fullHidden {
     dispatch_block_t blk = ^{
@@ -5101,6 +7311,7 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
 
 - (void)revealFromFullHideIfNeeded {
     dispatch_block_t blk = ^{
+        if (self.window) self.window.hidden = NO;
         if (self.hudVC.fullHidden) {
             self.lastFullHideRevealMediaTime = CACurrentMediaTime();
         }
@@ -5113,7 +7324,16 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
     }
 }
 
+- (void)presentSteamFriendsTabForSelftest {
+    if (self.window) self.window.hidden = NO;
+    self.hudVC.expanded = YES;
+    if (self.hudVC.hudTabPages.count >= 4) {
+        [self.hudVC switchToTabIndex:3];
+    }
+}
+
 - (void)detachHUD {
+    MCSteamOnlineHostTerminateSync();
     dispatch_async(dispatch_get_main_queue(), ^{
         MachBoxGamepadState empty = {0};
         [[MCGamepadBus shared] setVirtualPadState:empty connected:NO];
@@ -5177,6 +7397,29 @@ void MCHardExitWithCleanFlush(BOOL clearBootTicket,
     if (atomic_exchange(&gMCHardExitInitiated, 1) != 0) {
         return;
     }
+    NSString *modeLower = modeStr.lowercaseString ?: @"";
+    if (gameId.length > 0 && ([modeLower containsString:@"x86"] || [modeLower containsString:@"madeira"])) {
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSString *appSup = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/MacContainer"];
+        NSString *prefixDir = [appSup stringByAppendingPathComponent:[NSString stringWithFormat:@"wineprefix_%@", gameId]];
+        if (![fm fileExistsAtPath:prefixDir]) {
+            NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: @"";
+            NSString *alt = [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"wine_prefixes/%@", gameId]];
+            if ([fm fileExistsAtPath:alt]) prefixDir = alt;
+        }
+        if ([fm fileExistsAtPath:prefixDir]) {
+            NSString *vaultTokenDir = [[MCSaveVaultRootPath() stringByAppendingPathComponent:gameId]
+                                       stringByAppendingPathComponent:@"denuvo_tokens"];
+            char *bk = machbox_denuvo_vault_backup_json(prefixDir.fileSystemRepresentation,
+                                                        vaultTokenDir.fileSystemRepresentation);
+            if (bk) {
+                fprintf(stderr, "[DenuvoTokenVault] hard-exit backup: %.200s\n", bk);
+                fflush(stderr);
+                machbox_free_string(bk);
+            }
+        }
+    }
+    MCSteamOnlineHostTerminateSync();
 
     if (clearBootTicket) {
         MCSaveMarkGameSessionCleanExit(gameId);

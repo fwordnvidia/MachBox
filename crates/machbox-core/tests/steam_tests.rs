@@ -1218,6 +1218,70 @@ fn planner_pure_windows_pe_falls_back_to_l4_madeira() {
 }
 
 #[test]
+fn planner_selects_schinese_companion_depot_and_skips_english_and_french() {
+    let key = test_depot_key();
+    let vdf = r#"
+    "appinfo" {
+        "common" { "name" "Persona 5 Royal Mock" }
+        "depots" {
+            "1687951" {
+                "config" { "oslist" "windows" "osarch" "64" }
+                "manifests" { "public" { "gid" "11" "size" "40000000" } }
+            }
+            "1687952" {
+                "config" { "language" "english" "oslist" "windows" }
+                "manifests" { "public" { "gid" "12" "size" "700000" } }
+            }
+            "1687959" {
+                "config" { "language" "schinese" "oslist" "windows" }
+                "manifests" { "public" { "gid" "19" "size" "600000" } }
+            }
+            "1687953" {
+                "config" { "language" "french" "oslist" "windows" }
+                "manifests" { "public" { "gid" "13" "size" "650000" } }
+            }
+        }
+    }"#;
+    let mut keys = HashMap::new();
+    let mut manifests = HashMap::new();
+    for (did, mid, orig, comp, fname) in [
+        (1687951u32, 11u64, 40_000_000u64, 20_000_000u64, "WinGame/P5R.exe"),
+        (1687952u32, 12u64, 700_000u64, 500_000u64, "WinGame/CPK/EN.CPK"),
+        (1687959u32, 19u64, 600_000u64, 450_000u64, "WinGame/CPK/SC.CPK"),
+        (1687953u32, 13u64, 650_000u64, 480_000u64, "WinGame/CPK/FR.CPK"),
+    ] {
+        keys.insert(did, key);
+        manifests.insert(
+            did,
+            DepotManifest {
+                depot_id: did,
+                manifest_id: mid,
+                creation_time: 1,
+                total_original_bytes: orig,
+                total_compressed_bytes: comp,
+                files: vec![empty_file(fname, orig)],
+            },
+        );
+    }
+    let backend = MockBackend {
+        app_info: parse_pics_appinfo_vdf(1687950, vdf),
+        keys,
+        manifests,
+        servers: Vec::new(),
+    };
+    let plan = shared_runtime()
+        .unwrap()
+        .block_on(plan_install(1687950, &backend, &MockCdn::new(), &AtomicBool::new(false)))
+        .unwrap();
+    assert_eq!(plan.selected_depot_id, Some(1687951));
+    assert_eq!(plan.companion_depots.len(), 1);
+    assert_eq!(plan.companion_depots[0].depot_id, 1687959);
+    assert_eq!(plan.companion_depots[0].language.as_deref(), Some("schinese"));
+    assert_eq!(plan.estimated_download_bytes, 20_450_000);
+    assert_eq!(plan.estimated_disk_bytes, 40_600_000);
+}
+
+#[test]
 fn planner_intel_only_mac_exclusive_selects_l3_jit() {
     let key = test_depot_key();
     let vdf = r#"
@@ -1380,6 +1444,7 @@ fn auth_qr_start_and_poll_transitions() {
                         access_token: String::new(),
                         had_remote_interaction: false,
                         account_name: String::new(),
+                        new_guard_data: String::new(),
                     }
                     .encode())
                 } else if n == 1 {
@@ -1390,6 +1455,7 @@ fn auth_qr_start_and_poll_transitions() {
                         access_token: String::new(),
                         had_remote_interaction: true,
                         account_name: String::new(),
+                        new_guard_data: String::new(),
                     }
                     .encode())
                 } else {
@@ -1400,6 +1466,7 @@ fn auth_qr_start_and_poll_transitions() {
                         access_token: "acc-token-qr-ok".to_string(),
                         had_remote_interaction: true,
                         account_name: "kurosaki_qr".to_string(),
+                        new_guard_data: String::new(),
                     }
                     .encode())
                 }
@@ -1503,6 +1570,7 @@ fn auth_credentials_rsa_encrypt_and_steam_guard_two_step() {
                         access_token: "acc-totp-ok".to_string(),
                         had_remote_interaction: true,
                         account_name: "alice".to_string(),
+                        new_guard_data: String::new(),
                     }
                     .encode())
                 } else {
@@ -1540,6 +1608,7 @@ fn auth_credentials_rsa_encrypt_and_steam_guard_two_step() {
                 client_id: step1.client_id,
                 request_id: step1.request_id,
                 steam_id: step1.steam_id,
+                guard_data: None,
             },
         ))
         .unwrap();
@@ -3404,4 +3473,67 @@ fn live_cm_steampipe_servers_and_reachability_probe() {
             .all(|s| !s.host.to_ascii_lowercase().contains("steamchina")),
         "steamchina host leaked into live SteamPipe list"
     );
+}
+
+#[test]
+fn encrypted_app_ticket_ffi_loopback_and_fast_auth_required() {
+    use machbox_core::ffi::machbox_steam_request_encrypted_app_ticket_json;
+
+    let td = TempDir::new("enc_ticket_ffi");
+    let out_path = td.path.join("ticket.bin");
+    let out_c = CString::new(out_path.to_str().unwrap()).unwrap();
+    let ud = b"MACHBOX_DENUVO16";
+    let ud_b64 = CString::new(base64::engine::general_purpose::STANDARD.encode(ud)).unwrap();
+    let empty = CString::new("").unwrap();
+
+    // 1. Loopback enabled -> deterministic SHA-256 signed ticket echoing userdata.
+    std::env::set_var("MACHBOX_TICKET_BRIDGE_LOOPBACK_TEST", "1");
+    let raw = unsafe {
+        machbox_steam_request_encrypted_app_ticket_json(
+            480,
+            ud_b64.as_ptr(),
+            empty.as_ptr(),
+            out_c.as_ptr(),
+        )
+    };
+    std::env::remove_var("MACHBOX_TICKET_BRIDGE_LOOPBACK_TEST");
+    assert!(!raw.is_null());
+    let json_str = unsafe { CStr::from_ptr(raw).to_string_lossy().into_owned() };
+    unsafe { machbox_free_string(raw) };
+    let v: serde_json::Value = serde_json::from_str(&json_str).unwrap();
+    assert_eq!(v["ok"], true);
+    assert_eq!(v["eresult"], 1);
+    assert_eq!(v["loopback"], true);
+    let ticket_bytes = fs::read(&out_path).unwrap();
+    assert!(ticket_bytes.starts_with(b"MACHBOX_LOOPBACK_TEST_TICKET_V1\0"));
+    assert_eq!(u32::from_le_bytes(ticket_bytes[32..36].try_into().unwrap()), 480);
+    let mut hasher = Sha256::new();
+    hasher.update(b"MACHBOX_LOOPBACK_HMAC_V1");
+    hasher.update(480u32.to_le_bytes());
+    hasher.update(ud);
+    let expected_digest: [u8; 32] = hasher.finalize().into();
+    assert_eq!(&ticket_bytes[36..68], &expected_digest);
+    assert_eq!(u32::from_le_bytes(ticket_bytes[68..72].try_into().unwrap()), 16);
+    assert_eq!(&ticket_bytes[72..], ud);
+
+    // 2. Normal mode with empty session -> immediate AUTH_REQUIRED (eresult=3).
+    std::env::remove_var("MACHBOX_DENUVO_PROBE_LOOPBACK");
+    let start = std::time::Instant::now();
+    let raw2 = unsafe {
+        machbox_steam_request_encrypted_app_ticket_json(
+            480,
+            ud_b64.as_ptr(),
+            empty.as_ptr(),
+            out_c.as_ptr(),
+        )
+    };
+    let elapsed_ms = start.elapsed().as_millis();
+    assert!(!raw2.is_null());
+    let json_str2 = unsafe { CStr::from_ptr(raw2).to_string_lossy().into_owned() };
+    unsafe { machbox_free_string(raw2) };
+    let v2: serde_json::Value = serde_json::from_str(&json_str2).unwrap();
+    assert_eq!(v2["ok"], false);
+    assert_eq!(v2["eresult"], 3);
+    assert_eq!(v2["error_code"], "AUTH_REQUIRED");
+    assert!(elapsed_ms < 150, "AUTH_REQUIRED took too long: {elapsed_ms}ms");
 }

@@ -149,6 +149,7 @@ fn base_plan(tier: &str, mode: ExecutionMode, engine: &str) -> InstallPlan {
         engine: engine.to_string(),
         fmod_dependency: false,
         auxiliary_extractions: Vec::new(),
+        companion_depots: Vec::new(),
         first_chunk_probed: true,
         mac_arm64_verified: Some(true),
         block_reason: None,

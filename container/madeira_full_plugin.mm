@@ -45,6 +45,273 @@ extern "C" {
 
 #import "Winios/WiniosCursor.h"
 #import "Winios/WiniosGamepad.h"
+#import <objc/message.h>
+#import <objc/runtime.h>
+
+static char g_active_prefix_dir[1024] = {0};
+static char g_active_vault_token_dir[1024] = {0};
+static char g_active_work_dir[1024] = {0};
+static char g_active_exe_dir[1024] = {0};
+static char g_active_ticket_out_path[1024] = {0};
+static _Atomic(int) g_active_denuvo_backup_done = 1;
+static _Atomic(int) g_wine_seen_running = 0;
+static _Atomic(uint32_t) g_active_steam_appid = 0;
+static dispatch_source_t g_ticket_bridge_timer = nil;
+static dispatch_queue_t g_ticket_bridge_queue = nil;
+
+static void mc_madeira_stop_ticket_bridge(void) {
+    if (g_ticket_bridge_timer) {
+        dispatch_source_cancel(g_ticket_bridge_timer);
+        g_ticket_bridge_timer = nil;
+    }
+}
+
+static void mc_madeira_backup_denuvo_vault_once(void) {
+    if (atomic_exchange(&g_active_denuvo_backup_done, 1) != 0) {
+        return;
+    }
+    if (!g_active_prefix_dir[0] || !g_active_vault_token_dir[0]) {
+        return;
+    }
+    typedef void (*mb_free_fn_t)(char *);
+    typedef char *(*mb_2str_fn_t)(const char *, const char *);
+    mb_free_fn_t mbFree = (mb_free_fn_t)dlsym(RTLD_DEFAULT, "machbox_free_string");
+    mb_2str_fn_t mbBackup = (mb_2str_fn_t)dlsym(RTLD_DEFAULT, "machbox_denuvo_vault_backup_json");
+    if (!mbBackup || !mbFree) {
+        fprintf(stderr, "[DenuvoTokenVault][FATAL] dlsym failed for FFI symbol! backup=%p free=%p\n",
+                (void *)mbBackup, (void *)mbFree);
+        fflush(stderr);
+        return;
+    }
+    char *res = mbBackup(g_active_prefix_dir, g_active_vault_token_dir);
+    if (res) {
+        fprintf(stderr, "[DenuvoTokenVault] exit backup: %.240s\n", res);
+        fflush(stderr);
+        mbFree(res);
+    }
+}
+
+static NSString *mc_madeira_active_steam_session_json(void) {
+    Class mgrCls = NSClassFromString(@"MCSteamCloudManager");
+    SEL sharedSel = NSSelectorFromString(@"shared");
+    SEL sessSel = NSSelectorFromString(@"activeSteamSessionJSON");
+    if (mgrCls && [mgrCls respondsToSelector:sharedSel]) {
+        id mgr = ((id (*)(id, SEL))objc_msgSend)(mgrCls, sharedSel);
+        if (mgr && [mgr respondsToSelector:sessSel]) {
+            id raw = ((id (*)(id, SEL))objc_msgSend)(mgr, sessSel);
+            if ([raw isKindOfClass:NSString.class] && [(NSString *)raw length] > 0) {
+                return (NSString *)raw;
+            }
+        }
+    }
+    typedef NSString *(*mc_kc_load_fn_t)(void);
+    mc_kc_load_fn_t kcLoad = (mc_kc_load_fn_t)dlsym(RTLD_DEFAULT, "MCKeychainLoadSteamSessionJSON");
+    if (kcLoad) {
+        NSString *kc = kcLoad();
+        if ([kc isKindOfClass:NSString.class] && kc.length > 0) {
+            return kc;
+        }
+    }
+    return nil;
+}
+
+static void mc_madeira_write_atomic_file(NSString *path, NSData *data) {
+    if (!path.length || !data.length) return;
+    NSString *tmp = [path stringByAppendingString:@".tmp"];
+    if ([data writeToFile:tmp atomically:NO]) {
+        rename(tmp.fileSystemRepresentation, path.fileSystemRepresentation);
+    }
+}
+
+static void mc_madeira_write_ticket_response_atomic(NSString *reqDir,
+                                                    uint32_t reqSeq,
+                                                    int32_t eresult,
+                                                    NSData *ticketData) {
+    if (!reqDir.length) return;
+    const uint32_t magic = 0x5054424Du; /* "MBTP" LE */
+    uint32_t ticketLen = (ticketData && ticketData.length <= 8192) ? (uint32_t)ticketData.length : 0;
+    NSMutableData *pkt = [NSMutableData dataWithCapacity:16 + ticketLen];
+    [pkt appendBytes:&magic length:4];
+    [pkt appendBytes:&reqSeq length:4];
+    [pkt appendBytes:&eresult length:4];
+    [pkt appendBytes:&ticketLen length:4];
+    if (ticketLen > 0) {
+        [pkt appendBytes:ticketData.bytes length:ticketLen];
+    }
+    NSString *respPath = [reqDir stringByAppendingPathComponent:@".machbox_enc_ticket_resp.bin"];
+    mc_madeira_write_atomic_file(respPath, pkt);
+}
+
+static void mc_madeira_handle_ticket_request_file(NSString *reqPath) {
+    NSData *reqData = [NSData dataWithContentsOfFile:reqPath];
+    if (!reqData.length) return;
+    unlink(reqPath.fileSystemRepresentation);
+    fprintf(stderr, "[DenuvoTicketBridge] picked up req path=%s bytes=%lu\n",
+            reqPath.lastPathComponent.UTF8String, (unsigned long)reqData.length);
+    fflush(stderr);
+
+    NSString *reqDir = [reqPath stringByDeletingLastPathComponent];
+    if (reqData.length < 8) return;
+    const uint8_t *bytes = (const uint8_t *)reqData.bytes;
+    uint32_t magic = 0, appId = 0, cbUserdata = 0, reqSeq = 0;
+    size_t hdrLen = 8;
+    memcpy(&magic, bytes, 4);
+    if (magic == 0x5254424Du && reqData.length >= 16) {
+        /* New atomic MBTR protocol: magic, req_seq, app_id, cb_userdata, userdata[] */
+        memcpy(&reqSeq, bytes + 4, 4);
+        memcpy(&appId, bytes + 8, 4);
+        memcpy(&cbUserdata, bytes + 12, 4);
+        hdrLen = 16;
+        if ((size_t)cbUserdata != reqData.length - 16) return;
+    } else {
+        /* Legacy header compatibility: app_id, cb_userdata[, req_seq], userdata[] */
+        memcpy(&appId, bytes, 4);
+        memcpy(&cbUserdata, bytes + 4, 4);
+        if (reqData.length >= 12 && (size_t)cbUserdata == reqData.length - 12) {
+            memcpy(&reqSeq, bytes + 8, 4);
+            hdrLen = 12;
+        } else if ((size_t)cbUserdata != reqData.length - 8) {
+            return;
+        }
+    }
+    if (cbUserdata > 1024) return;
+    if (appId == 0) {
+        appId = atomic_load(&g_active_steam_appid);
+    }
+    NSData *userdata = (cbUserdata > 0)
+        ? [NSData dataWithBytes:(bytes + hdrLen) length:cbUserdata]
+        : [NSData data];
+    NSString *userdataB64 = [userdata base64EncodedStringWithOptions:0] ?: @"";
+    NSString *outPath = g_active_ticket_out_path[0]
+        ? [NSString stringWithUTF8String:g_active_ticket_out_path]
+        : [reqDir stringByAppendingPathComponent:@".machbox_enc_ticket.bin"];
+
+    typedef void (*mb_free_fn_t)(char *);
+    typedef char *(*mb_ticket_fn_t)(uint32_t, const char *, const char *, const char *);
+    mb_free_fn_t mbFree = (mb_free_fn_t)dlsym(RTLD_DEFAULT, "machbox_free_string");
+    mb_ticket_fn_t mbReqTicket = (mb_ticket_fn_t)dlsym(RTLD_DEFAULT, "machbox_steam_request_encrypted_app_ticket_json");
+    if (!mbReqTicket || !mbFree) {
+        fprintf(stderr, "[MCSteamTicketBridge][FATAL] dlsym failed for FFI symbol! req=%p free=%p\n",
+                (void *)mbReqTicket, (void *)mbFree);
+        fflush(stderr);
+        mc_madeira_write_ticket_response_atomic(reqDir, reqSeq, 2 /* k_EResultFail */, nil);
+        return;
+    }
+
+    NSString *sessJSON = mc_madeira_active_steam_session_json() ?: @"";
+    int32_t eresult = 3; /* k_EResultNoConnection / AUTH_REQUIRED */
+    BOOL ok = NO;
+    NSData *ticketData = nil;
+    char *res = mbReqTicket(appId, userdataB64.UTF8String, sessJSON.UTF8String, outPath.fileSystemRepresentation);
+    if (res) {
+        NSData *rd = [NSData dataWithBytes:res length:strlen(res)];
+        id ro = [NSJSONSerialization JSONObjectWithData:rd options:0 error:nil];
+        if ([ro isKindOfClass:NSDictionary.class]) {
+            NSDictionary *dict = (NSDictionary *)ro;
+            ok = [dict[@"ok"] boolValue];
+            if ([dict[@"eresult"] isKindOfClass:NSNumber.class]) {
+                eresult = [dict[@"eresult"] intValue];
+            } else {
+                NSString *errCode = [dict[@"error_code"] description] ?: @"";
+                eresult = ok ? 1 : ([errCode containsString:@"AUTH_REQUIRED"] ? 3 : 2);
+            }
+            if (ok) {
+                NSString *tb64 = [dict[@"ticket_b64"] isKindOfClass:NSString.class] ? dict[@"ticket_b64"] : nil;
+                if (tb64.length) {
+                    ticketData = [[NSData alloc] initWithBase64EncodedString:tb64 options:0];
+                }
+                if (!ticketData.length && outPath.length) {
+                    ticketData = [NSData dataWithContentsOfFile:outPath];
+                }
+            }
+        }
+        fprintf(stderr, "[DenuvoTicketBridge] appid=%u seq=%u ok=%d eresult=%d tlen=%lu res=%.180s\n",
+                (unsigned)appId, (unsigned)reqSeq, ok ? 1 : 0, (int)eresult,
+                (unsigned long)ticketData.length, res);
+        fflush(stderr);
+        mbFree(res);
+    } else {
+        fprintf(stderr, "[MCSteamTicketBridge][FATAL] FFI returned NULL for appid=%u seq=%u\n",
+                (unsigned)appId, (unsigned)reqSeq);
+        fflush(stderr);
+        eresult = 2;
+    }
+
+    if (ok && ticketData.length > 0) {
+        mc_madeira_write_atomic_file(outPath, ticketData);
+        mc_madeira_write_ticket_response_atomic(reqDir, reqSeq, 1 /* k_EResultOK */, ticketData);
+    } else {
+        mc_madeira_write_ticket_response_atomic(reqDir, reqSeq, eresult > 0 ? eresult : 2, nil);
+    }
+}
+
+static void mc_madeira_start_ticket_bridge(void) {
+    mc_madeira_stop_ticket_bridge();
+    if (!g_ticket_bridge_queue) {
+        g_ticket_bridge_queue = dispatch_queue_create("com.machbox.denuvo.ticket_bridge", DISPATCH_QUEUE_SERIAL);
+    }
+
+    // Async warmup for default ticket when a signed-in Steam session is present.
+    NSString *initSess = mc_madeira_active_steam_session_json();
+    fprintf(stderr, "[DenuvoTicketBridge] start has_session=%d len=%lu appid=%u\n",
+            initSess.length > 0 ? 1 : 0,
+            (unsigned long)initSess.length,
+            (unsigned)atomic_load(&g_active_steam_appid));
+    fflush(stderr);
+    uint32_t warmAppId = atomic_load(&g_active_steam_appid);
+    NSString *warmOut = g_active_ticket_out_path[0] ? [NSString stringWithUTF8String:g_active_ticket_out_path] : nil;
+    if (warmAppId > 0 && warmOut.length > 0 && !getenv("MACHBOX_DENUVO_COMPAT")) {
+        // Skip unrequested empty-userdata warmup under DenuvoCompat so it never contends
+        // with the game's own RequestEncryptedAppTicket(userdata) on the shared CM lock.
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSString *sessJSON = mc_madeira_active_steam_session_json();
+            if (!sessJSON.length) return;
+            typedef void (*mb_free_fn_t)(char *);
+            typedef char *(*mb_ticket_fn_t)(uint32_t, const char *, const char *, const char *);
+            mb_free_fn_t mbFree = (mb_free_fn_t)dlsym(RTLD_DEFAULT, "machbox_free_string");
+            mb_ticket_fn_t mbReqTicket = (mb_ticket_fn_t)dlsym(RTLD_DEFAULT, "machbox_steam_request_encrypted_app_ticket_json");
+            if (mbReqTicket && mbFree) {
+                char *wr = mbReqTicket(warmAppId, "", sessJSON.UTF8String, warmOut.fileSystemRepresentation);
+                if (wr) {
+                    fprintf(stderr, "[DenuvoTicketBridge] warmup appid=%u res=%.220s\n", (unsigned)warmAppId, wr);
+                    fflush(stderr);
+                    mbFree(wr);
+                }
+            } else {
+                fprintf(stderr, "[MCSteamTicketBridge][FATAL] warmup dlsym failed! req=%p free=%p\n",
+                        (void *)mbReqTicket, (void *)mbFree);
+                fflush(stderr);
+            }
+        });
+    }
+
+    dispatch_source_t timer = dispatch_source_create(DISPATCH_SOURCE_TYPE_TIMER, 0, 0, g_ticket_bridge_queue);
+    dispatch_source_set_timer(timer, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_MSEC), 20 * NSEC_PER_MSEC, 5 * NSEC_PER_MSEC);
+    dispatch_source_set_event_handler(timer, ^{
+        NSFileManager *fm = NSFileManager.defaultManager;
+        NSString *workReq = g_active_work_dir[0]
+            ? [[NSString stringWithUTF8String:g_active_work_dir] stringByAppendingPathComponent:@".machbox_enc_ticket_req.bin"]
+            : nil;
+        NSString *exeReq = g_active_exe_dir[0]
+            ? [[NSString stringWithUTF8String:g_active_exe_dir] stringByAppendingPathComponent:@".machbox_enc_ticket_req.bin"]
+            : nil;
+        if (workReq.length && [fm fileExistsAtPath:workReq]) {
+            mc_madeira_handle_ticket_request_file(workReq);
+        }
+        if (exeReq.length && ![exeReq isEqualToString:workReq] && [fm fileExistsAtPath:exeReq]) {
+            mc_madeira_handle_ticket_request_file(exeReq);
+        }
+
+        if (wine_process_is_running() != 0) {
+            atomic_store(&g_wine_seen_running, 1);
+        } else if (atomic_load(&g_wine_seen_running) != 0) {
+            mc_madeira_stop_ticket_bridge();
+            mc_madeira_backup_denuvo_vault_once();
+        }
+    });
+    g_ticket_bridge_timer = timer;
+    dispatch_resume(timer);
+}
 
 typedef struct {
     uint32_t cbSize;
@@ -1004,12 +1271,30 @@ static bool ensure_jit_pool(bool low_mem, const char *exe_path, char *err_buf, s
     g_pool_size = chosenSize;
     g_jit_pool_ready = true;
 
-    NSLog(@"[Madeira] TXM JIT pool ready: RX=%p RW=%p size=%zu MB",
-          g_pool_rx, g_pool_rw, g_pool_size >> 20);
+    const char *pdEnv = getenv("MADEIRA_JIT_PREALLOC_DETACH");
+    const int preallocDetach = (pdEnv && pdEnv[0]) ? (atoi(pdEnv) != 0 ? 1 : 0) : (low_mem ? 0 : 1);
+    const char *daEnv = getenv("MADEIRA_JIT_DETACH_AFTER_SECS");
+    const int detachAfterSec = (daEnv && daEnv[0]) ? MAX(0, (int)strtol(daEnv, NULL, 10)) : 0;
 
-    // Detach early while VM map is small (avoid StikDebug CPU-budget stall).
-    jit26_detach();
-    setenv("MADEIRA_DETACHED", "1", 1);
+    NSLog(@"[Madeira] TXM JIT pool ready: RX=%p RW=%p size=%zu MB prealloc_detach=%d detach_after=%ds",
+          g_pool_rx, g_pool_rw, g_pool_size >> 20, preallocDetach, detachAfterSec);
+
+    if (preallocDetach && detachAfterSec == 0) {
+        // Detach immediately after full pool preallocation so runtime SIGSEGV/PAGE_GUARD never bounce via debugserver.
+        jit26_detach();
+        setenv("MADEIRA_DETACHED", "1", 1);
+    } else if (preallocDetach && detachAfterSec > 0) {
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)detachAfterSec * NSEC_PER_SEC),
+                       dispatch_get_global_queue(QOS_CLASS_UTILITY, 0), ^{
+            NSLog(@"[Madeira] delayed detach after %ds firing jit26_detach()", detachAfterSec);
+            jit26_detach();
+            setenv("MADEIRA_DETACHED", "1", 1);
+        });
+    } else {
+        // Legacy path: detach early while VM map is small.
+        jit26_detach();
+        setenv("MADEIRA_DETACHED", "1", 1);
+    }
 
     return true;
 }
@@ -1169,10 +1454,16 @@ void machbox_madeira_set_surface_frame(double win_x,
 static _Atomic int g_mc_x86_upscale = 1;
 static _Atomic int g_mc_x86_rcas = 1;
 static _Atomic int g_mc_x86_hdr = 0;
+static _Atomic int g_mc_x86_framegen = 0;
+static _Atomic int g_mc_x86_fg_active = 0;
+static _Atomic uint64_t g_mc_x86_fg_generated = 0;
 static _Atomic int g_mc_x86_cap = -1;   /* -1 auto, 0 unlimited, >0 FPS */
 static _Atomic float g_mc_x86_edr = 1.0f;
 static _Atomic int g_mc_x86_target_w = 0;
 static _Atomic int g_mc_x86_target_h = 0;
+static _Atomic int g_mc_x86_src_w = 0;
+static _Atomic int g_mc_x86_src_h = 0;
+static char g_mc_x86_active_game_id[128] = "";
 static double g_mc_x86_settings_last = 0.0;
 static pthread_mutex_t g_mc_x86_settings_lock = PTHREAD_MUTEX_INITIALIZER;
 
@@ -1193,7 +1484,22 @@ static void MCRefreshX86Settings(void) {
     if (rcas > 2) rcas = 2;
     id hdrObj = [ud objectForKey:@"MCX86AutoHdr"];
     int hdr = hdrObj ? ([ud boolForKey:@"MCX86AutoHdr"] ? 1 : 0) : 0;
-    NSString *capStr = [ud stringForKey:@"MCFrameCap"];
+    int fg = 0;
+    NSDictionary *fgMap = [ud dictionaryForKey:@"MCX86FrameGenPerGame"];
+    id fgObj = g_mc_x86_active_game_id[0] ? fgMap[@(g_mc_x86_active_game_id)] : nil;
+    if ([fgObj isKindOfClass:NSNumber.class]) {
+        fg = [fgObj boolValue] ? 1 : 0;
+    } else {
+        const char *envFg = getenv("MADEIRA_FRAMEGEN");
+        fg = (envFg && envFg[0] && strcmp(envFg, "0") != 0) ? 1 : 0;
+    }
+    NSString *capStr = nil;
+    if (g_mc_x86_active_game_id[0]) {
+        NSDictionary *perGame = [ud dictionaryForKey:@"MCPerGameFrameCaps"];
+        id v = perGame[@(g_mc_x86_active_game_id)];
+        if ([v isKindOfClass:NSString.class]) capStr = (NSString *)v;
+    }
+    if (!capStr.length) capStr = [ud stringForKey:@"MCFrameCap"];
     int cap = -1;
     if (capStr.length && ![capStr isEqualToString:@"auto"]) {
         cap = [capStr intValue];
@@ -1202,8 +1508,32 @@ static void MCRefreshX86Settings(void) {
     atomic_store_explicit(&g_mc_x86_upscale, up, memory_order_relaxed);
     atomic_store_explicit(&g_mc_x86_rcas, rcas, memory_order_relaxed);
     atomic_store_explicit(&g_mc_x86_hdr, hdr, memory_order_relaxed);
+    atomic_store_explicit(&g_mc_x86_framegen, fg, memory_order_relaxed);
     atomic_store_explicit(&g_mc_x86_cap, cap, memory_order_relaxed);
     pthread_mutex_unlock(&g_mc_x86_settings_lock);
+}
+
+extern "C" int machbox_madeira_framegen_enabled(void) {
+    MCRefreshX86Settings();
+    return atomic_load_explicit(&g_mc_x86_framegen, memory_order_relaxed);
+}
+
+extern "C" void machbox_madeira_note_framegen_status(int active, uint64_t generated) {
+    atomic_store_explicit(&g_mc_x86_fg_active, active ? 1 : 0, memory_order_relaxed);
+    atomic_store_explicit(&g_mc_x86_fg_generated, generated, memory_order_relaxed);
+}
+
+extern "C" void machbox_madeira_get_x86_pipeline_status(
+    int *upscale_on, int *fg_on, int *fg_active,
+    int *src_w, int *src_h, int *dst_w, int *dst_h) {
+    MCRefreshX86Settings();
+    if (upscale_on) *upscale_on = atomic_load_explicit(&g_mc_x86_upscale, memory_order_relaxed);
+    if (fg_on) *fg_on = atomic_load_explicit(&g_mc_x86_framegen, memory_order_relaxed);
+    if (fg_active) *fg_active = atomic_load_explicit(&g_mc_x86_fg_active, memory_order_relaxed);
+    if (src_w) *src_w = atomic_load_explicit(&g_mc_x86_src_w, memory_order_relaxed);
+    if (src_h) *src_h = atomic_load_explicit(&g_mc_x86_src_h, memory_order_relaxed);
+    if (dst_w) *dst_w = atomic_load_explicit(&g_mc_x86_target_w, memory_order_acquire);
+    if (dst_h) *dst_h = atomic_load_explicit(&g_mc_x86_target_h, memory_order_acquire);
 }
 
 extern "C" void machbox_madeira_set_present_target(int32_t width, int32_t height) {
@@ -1372,6 +1702,128 @@ static BOOL MCX86IsSrgbFormat(MTLPixelFormat f) {
            f == MTLPixelFormatBGR10_XR_sRGB;
 }
 
+static void MCX86MaybeCaptureFrameAndReplayTaps(id<MTLCommandBuffer> cmd, id<MTLTexture> src) {
+    static int s_init = 0;
+    static BOOL s_active = NO;
+    static double s_first_ts = 0.0;
+    static NSMutableArray<NSDictionary *> *s_captures = nil;
+    static NSMutableArray<NSDictionary *> *s_taps = nil;
+    if (!s_init) {
+        s_init = 1;
+        const char *capPath = getenv("MC_MADEIRA_CAPTURE_PATH");
+        const char *capSched = getenv("MC_MADEIRA_CAPTURE_SCHEDULE");
+        const char *tapSeq = getenv("MC_MADEIRA_TAP_SEQ");
+        if (capSched && capSched[0]) {
+            s_captures = [NSMutableArray array];
+            for (NSString *part in [@(capSched) componentsSeparatedByString:@","]) {
+                NSRange col = [part rangeOfString:@":"];
+                if (col.location == NSNotFound) continue;
+                double sec = [[part substringToIndex:col.location] doubleValue];
+                NSString *p = [part substringFromIndex:col.location + 1];
+                if (p.length) [s_captures addObject:[@{@"sec": @(sec), @"path": p, @"done": @NO} mutableCopy]];
+            }
+        } else if (capPath && capPath[0]) {
+            const char *delayEnv = getenv("MC_MADEIRA_CAPTURE_DELAY_SEC");
+            double sec = (delayEnv && delayEnv[0]) ? atof(delayEnv) : 15.0;
+            s_captures = [NSMutableArray arrayWithObject:[@{@"sec": @(sec), @"path": @(capPath), @"done": @NO} mutableCopy]];
+        }
+        if (tapSeq && tapSeq[0]) {
+            s_taps = [NSMutableArray array];
+            for (NSString *part in [@(tapSeq) componentsSeparatedByString:@","]) {
+                NSArray<NSString *> *toks = [part componentsSeparatedByString:@":"];
+                if (toks.count == 3) {
+                    [s_taps addObject:[@{
+                        @"sec": @([toks[0] doubleValue]),
+                        @"rx": @([toks[1] doubleValue]),
+                        @"ry": @([toks[2] doubleValue]),
+                        @"done": @NO,
+                    } mutableCopy]];
+                }
+            }
+        }
+        s_active = (s_captures.count > 0 || s_taps.count > 0);
+    }
+    if (!s_active || !cmd || !src) return;
+    double now = CACurrentMediaTime();
+    if (s_first_ts == 0.0) {
+        s_first_ts = now;
+        fprintf(stderr, "[MC_MADEIRA_CAPTURE] armed first_frame=%lux%lu fmt=%lu\n",
+                (unsigned long)src.width, (unsigned long)src.height, (unsigned long)src.pixelFormat);
+        fflush(stderr);
+    }
+    double elapsed = now - s_first_ts;
+
+    for (NSMutableDictionary *t in s_taps) {
+        if (![t[@"done"] boolValue] && elapsed >= [t[@"sec"] doubleValue]) {
+            t[@"done"] = @YES;
+            int32_t xn = (int32_t)lround([t[@"rx"] doubleValue] * 65535.0);
+            int32_t yn = (int32_t)lround([t[@"ry"] doubleValue] * 65535.0);
+            fprintf(stderr, "[MC_MADEIRA_TAP] t=%.1fs norm=(%d,%d)\n", elapsed, xn, yn);
+            fflush(stderr);
+            machbox_madeira_inject_mouse_event(MACHBOX_MOUSE_EV_MOVE_ABS, xn, yn, 0);
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(80 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                machbox_madeira_inject_mouse_event(MACHBOX_MOUSE_EV_LEFT_DOWN, xn, yn, 0);
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(120 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                    machbox_madeira_inject_mouse_event(MACHBOX_MOUSE_EV_LEFT_UP, xn, yn, 0);
+                });
+            });
+        }
+    }
+
+    for (NSMutableDictionary *c in s_captures) {
+        if ([c[@"done"] boolValue] || elapsed < [c[@"sec"] doubleValue]) continue;
+        c[@"done"] = @YES;
+        NSString *outPath = c[@"path"];
+        MTLPixelFormat fmt = src.pixelFormat;
+        BOOL isBgra = (fmt == MTLPixelFormatBGRA8Unorm || fmt == MTLPixelFormatBGRA8Unorm_sRGB);
+        BOOL isRgba = (fmt == MTLPixelFormatRGBA8Unorm || fmt == MTLPixelFormatRGBA8Unorm_sRGB);
+        if (!isBgra && !isRgba) {
+            fprintf(stderr, "[MC_MADEIRA_CAPTURE] unsupported fmt=%lu for %s\n", (unsigned long)fmt, outPath.UTF8String);
+            fflush(stderr);
+            continue;
+        }
+        NSUInteger w = src.width, h = src.height;
+        MTLTextureDescriptor *td = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
+        td.storageMode = MTLStorageModeShared;
+        td.usage = MTLTextureUsageShaderRead;
+        id<MTLTexture> cpuTex = [src.device newTextureWithDescriptor:td];
+        if (!cpuTex) continue;
+        id<MTLBlitCommandEncoder> blit = [cmd blitCommandEncoder];
+        [blit copyFromTexture:src sourceSlice:0 sourceLevel:0 sourceOrigin:MTLOriginMake(0, 0, 0)
+                  sourceSize:MTLSizeMake(w, h, 1) toTexture:cpuTex destinationSlice:0 destinationLevel:0
+           destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit endEncoding];
+        double capElapsed = elapsed;
+        [cmd addCompletedHandler:^(__unused id<MTLCommandBuffer> cb) {
+            NSUInteger bpr = w * 4;
+            NSMutableData *buf = [NSMutableData dataWithLength:bpr * h];
+            [cpuTex getBytes:buf.mutableBytes bytesPerRow:bpr fromRegion:MTLRegionMake2D(0, 0, w, h) mipmapLevel:0];
+            CGColorSpaceRef cs = CGColorSpaceCreateDeviceRGB();
+            CGBitmapInfo bi = isBgra
+                ? (kCGBitmapByteOrder32Little | kCGImageAlphaNoneSkipFirst)
+                : (kCGBitmapByteOrder32Big | kCGImageAlphaNoneSkipLast);
+            CGDataProviderRef dp = CGDataProviderCreateWithData(NULL, buf.bytes, buf.length, NULL);
+            CGImageRef cg = CGImageCreate(w, h, 8, 32, bpr, cs, bi, dp, NULL, false, kCGRenderingIntentDefault);
+            if (cg) {
+                UIImage *ui = [UIImage imageWithCGImage:cg];
+                NSData *png = UIImagePNGRepresentation(ui);
+                if (png) {
+                    [NSFileManager.defaultManager createDirectoryAtPath:[outPath stringByDeletingLastPathComponent]
+                                            withIntermediateDirectories:YES attributes:nil error:nil];
+                    [png writeToFile:outPath atomically:YES];
+                    fprintf(stderr, "[MC_MADEIRA_CAPTURE] saved %s %lux%lu t=%.1fs bytes=%lu\n",
+                            outPath.UTF8String, (unsigned long)w, (unsigned long)h, capElapsed, (unsigned long)png.length);
+                    fflush(stderr);
+                }
+                CGImageRelease(cg);
+            }
+            CGDataProviderRelease(dp);
+            CGColorSpaceRelease(cs);
+        }];
+        break;
+    }
+}
+
 extern "C" int machbox_madeira_present_postprocess(
     void *cmdbuf, void *src_tex, void *drawable_obj, void *fence,
     double src_w, double src_h, double dst_w, double dst_h) {
@@ -1380,6 +1832,7 @@ extern "C" int machbox_madeira_present_postprocess(
     const int rcas = atomic_load_explicit(&g_mc_x86_rcas, memory_order_relaxed);
     const int want_hdr = atomic_load_explicit(&g_mc_x86_hdr, memory_order_relaxed);
     if (!cmdbuf || !src_tex || !drawable_obj) return 0;
+    MCX86MaybeCaptureFrameAndReplayTaps((__bridge id<MTLCommandBuffer>)cmdbuf, (__bridge id<MTLTexture>)src_tex);
     if (!up && rcas == 0 && !want_hdr) return 0;
 
     id<MTLCommandBuffer> cmd = (__bridge id<MTLCommandBuffer>)cmdbuf;
@@ -1455,6 +1908,8 @@ extern "C" int machbox_madeira_present_postprocess(
 
     const uint32_t targetW = (uint32_t)dst.width;
     const uint32_t targetH = (uint32_t)dst.height;
+    atomic_store_explicit(&g_mc_x86_src_w, (int)metalSrc.width, memory_order_relaxed);
+    atomic_store_explicit(&g_mc_x86_src_h, (int)metalSrc.height, memory_order_relaxed);
     id<MTLTexture> finalTex = metalSrc;
     BOOL nativeTex = NO;
     if (up && (metalSrc.width != targetW || metalSrc.height != targetH)) {
@@ -1714,7 +2169,14 @@ void machbox_madeira_set_text_input_callback(MachBoxMadeiraTextInputCallback cb,
 }
 
 bool machbox_madeira_is_running(void) {
-    return wine_process_is_running() != 0;
+    bool running = (wine_process_is_running() != 0);
+    if (running) {
+        atomic_store(&g_wine_seen_running, 1);
+    } else if (atomic_load(&g_wine_seen_running) != 0) {
+        mc_madeira_stop_ticket_bridge();
+        mc_madeira_backup_denuvo_vault_once();
+    }
+    return running;
 }
 
 int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
@@ -1810,14 +2272,257 @@ int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
             setenv("MADEIRA_EC_HOOK_TRACE", "0", 0);
             setenv("MADEIRA_X64_IMAGE_NOCOPY", "1", 0);
         }
+
+        // Resolve universal x86_64 compatibility & performance profile (Tier 1 heuristics + Tier 2 AppID + user tier).
+        {
+            typedef char *(*mb_resolve_prof_fn_t)(const char *, const char *);
+            typedef void (*mb_free_prof_fn_t)(char *);
+            mb_resolve_prof_fn_t resolveProf = (mb_resolve_prof_fn_t)dlsym(RTLD_DEFAULT, "machbox_x86_resolve_compat_profile_json");
+            mb_free_prof_fn_t freeProf = (mb_free_prof_fn_t)dlsym(RTLD_DEFAULT, "machbox_free_string");
+            if (!resolveProf || !freeProf) {
+                fprintf(stderr, "[X86Profile][FATAL] dlsym failed for machbox_x86_resolve_compat_profile_json!\n");
+                fflush(stderr);
+            } else {
+                NSString *mpProf = [workDir stringByAppendingPathComponent:@"game_manifest.json"];
+                NSData *mdProf = [NSData dataWithContentsOfFile:mpProf];
+                NSDictionary *manifestDict = nil;
+                if (mdProf.length) {
+                    id obj = [NSJSONSerialization JSONObjectWithData:mdProf options:0 error:nil];
+                    if ([obj isKindOfClass:NSDictionary.class]) manifestDict = (NSDictionary *)obj;
+                }
+                NSString *appIdStr = [manifestDict[@"steam_app_id"] description] ?: @"";
+                if (!appIdStr.length && is_all_digits(cfg->game_id)) appIdStr = @(cfg->game_id);
+                NSString *drmStr = [manifestDict[@"drm_profile"] description] ?: @"";
+                NSString *gfxStr = [manifestDict[@"gfx_api"] description] ?: @"d3d11";
+                NSString *engStr = @"";
+                NSString *exeDirP = [exePath stringByDeletingLastPathComponent];
+                if ([fm fileExistsAtPath:[exeDirP stringByAppendingPathComponent:@"UnityPlayer.dll"]] ||
+                    [fm fileExistsAtPath:[workDir stringByAppendingPathComponent:@"UnityPlayer.dll"]]) {
+                    engStr = @"unity";
+                } else if ([fm fileExistsAtPath:[workDir stringByAppendingPathComponent:@"Engine/Binaries"]] ||
+                           [fm fileExistsAtPath:[exeDirP stringByAppendingPathComponent:@"../../Binaries"]]) {
+                    engStr = @"unreal";
+                }
+                BOOL hasCpk = NO;
+                NSArray<NSString *> *cpkDirs = @[
+                    exeDirP ?: @"",
+                    [exeDirP stringByAppendingPathComponent:@"CPK"] ?: @"",
+                    [workDir stringByAppendingPathComponent:@"CPK"] ?: @"",
+                ];
+                for (NSString *cd in cpkDirs) {
+                    if (!cd.length) continue;
+                    NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:cd error:nil];
+                    for (NSString *fn in items) {
+                        if ([fn.lowercaseString hasSuffix:@".cpk"]) { hasCpk = YES; break; }
+                    }
+                    if (hasCpk) break;
+                }
+                NSUserDefaults *udProf = NSUserDefaults.standardUserDefaults;
+                NSDictionary *tierMap = [udProf dictionaryForKey:@"MCPerGameX86PerfTiers"];
+                NSString *userTier = nil;
+                if (cfg->game_id && cfg->game_id[0]) {
+                    id tv = tierMap[@(cfg->game_id)];
+                    if ([tv isKindOfClass:NSString.class]) userTier = (NSString *)tv;
+                }
+                if (!userTier.length) userTier = [udProf stringForKey:@"MCX86PerfTier"];
+                if (!userTier.length) userTier = @"auto";
+                uint64_t physMb = (uint64_t)([NSProcessInfo processInfo].physicalMemory >> 20);
+                NSDictionary *inp = @{
+                    @"steam_app_id": appIdStr,
+                    @"drm_profile": drmStr,
+                    @"gfx_api": gfxStr,
+                    @"engine_hint": engStr,
+                    @"has_criware_cpk": @(hasCpk),
+                    @"phys_mem_mb": @(physMb),
+                    @"user_tier": userTier,
+                };
+                NSData *inpData = [NSJSONSerialization dataWithJSONObject:inp options:0 error:nil];
+                NSString *inpStr = inpData ? [[NSString alloc] initWithData:inpData encoding:NSUTF8StringEncoding] : nil;
+                NSString *bundleProfilesPath = [NSBundle.mainBundle pathForResource:@"x86_compat_profiles" ofType:@"json"];
+                if (inpStr.length) {
+                    char *resC = resolveProf(inpStr.UTF8String, bundleProfilesPath.fileSystemRepresentation ?: "");
+                    if (resC) {
+                        NSData *rd = [NSData dataWithBytes:resC length:strlen(resC)];
+                        freeProf(resC);
+                        id robj = [NSJSONSerialization JSONObjectWithData:rd options:0 error:nil];
+                        if ([robj isKindOfClass:NSDictionary.class]) {
+                            NSDictionary *rdict = (NSDictionary *)robj;
+                            NSDictionary *envDict = [rdict[@"env"] isKindOfClass:NSDictionary.class] ? rdict[@"env"] : nil;
+                            NSUInteger applied = 0;
+                            for (NSString *ek in envDict) {
+                                NSString *ev = [envDict[ek] description];
+                                if (ek.length && ev.length && !getenv(ek.UTF8String)) {
+                                    setenv(ek.UTF8String, ev.UTF8String, 0);
+                                    applied++;
+                                }
+                            }
+                            if ([rdict[@"summary_zh"] isKindOfClass:NSString.class]) {
+                                [udProf setObject:rdict[@"summary_zh"] forKey:@"MCX86ActiveProfileSummary"];
+                            }
+                            NSString *rulesStr = [rdict[@"matched_rules"] isKindOfClass:NSArray.class]
+                                ? [rdict[@"matched_rules"] componentsJoinedByString:@","] : @"";
+                            fprintf(stderr, "[X86Profile] id=%s tier=%s rules=%s applied=%lu total_env=%lu pool=%sMB res=%s\n",
+                                    [[rdict[@"profile_id"] description] UTF8String] ?: "",
+                                    [[rdict[@"tier"] description] UTF8String] ?: "",
+                                    rulesStr.UTF8String ?: "",
+                                    (unsigned long)applied,
+                                    (unsigned long)envDict.count,
+                                    [[rdict[@"jit_pool_mb"] description] UTF8String] ?: "",
+                                    [[rdict[@"recommended_res"] description] UTF8String] ?: "");
+                            fflush(stderr);
+                        }
+                    }
+                }
+            }
+        }
+
+        // Stage 2 DenuvoCompat runtime setup (legitimate Steam EncryptedAppTicket, constant HW fingerprint,
+        // DenuvoTokenVault restore, strict FEX SMC tracking). Zero hard links via dlsym(RTLD_DEFAULT).
+        BOOL denuvoCompat = NO;
+        const char *dcEnv = getenv("MACHBOX_DENUVO_COMPAT");
+        if (dcEnv && strcmp(dcEnv, "1") == 0) {
+            denuvoCompat = YES;
+        } else if (!dcEnv || strcmp(dcEnv, "auto") == 0) {
+            NSString *mp = [workDir stringByAppendingPathComponent:@"game_manifest.json"];
+            NSData *md = [NSData dataWithContentsOfFile:mp];
+            if (md.length) {
+                id mo = [NSJSONSerialization JSONObjectWithData:md options:0 error:nil];
+                if ([mo isKindOfClass:NSDictionary.class] &&
+                    [[((NSDictionary *)mo)[@"drm_profile"] description] isEqualToString:@"denuvo_x64"]) {
+                    denuvoCompat = YES;
+                }
+            }
+        }
+        if (denuvoCompat) {
+            setenv("MACHBOX_DENUVO_COMPAT", "1", 1);
+            if (!getenv("FEX_SMCCHECKS")) {
+                setenv("FEX_SMCCHECKS", "mtrack", 0);
+            }
+            if (!getenv("MADEIRA_FEX_AVX")) {
+                setenv("MADEIRA_FEX_AVX", "1", 0);
+            }
+            if (!getenv("MADEIRA_JIT_POOL_MB")) {
+                setenv("MADEIRA_JIT_POOL_MB", "256", 0);
+            }
+            if (!getenv("MADEIRA_EXE_WINDOW_MB")) {
+                uint32_t peImageMb = 512;
+                NSString *mpWin = [workDir stringByAppendingPathComponent:@"game_manifest.json"];
+                NSData *mdWin = [NSData dataWithContentsOfFile:mpWin];
+                if (mdWin.length) {
+                    id moWin = [NSJSONSerialization JSONObjectWithData:mdWin options:0 error:nil];
+                    if ([moWin isKindOfClass:NSDictionary.class] &&
+                        [((NSDictionary *)moWin)[@"pe_size_of_image_mb"] isKindOfClass:NSNumber.class]) {
+                        uint32_t v = [((NSDictionary *)moWin)[@"pe_size_of_image_mb"] unsignedIntValue];
+                        if (v > 0) peImageMb = v;
+                    }
+                }
+                uint64_t physMem = [NSProcessInfo processInfo].physicalMemory;
+                uint32_t recWinMb = madeira_denuvo_recommended_window_mb(peImageMb, physMem);
+                char winBuf[16];
+                snprintf(winBuf, sizeof(winBuf), "%u", (unsigned)recWinMb);
+                setenv("MADEIRA_EXE_WINDOW_MB", winBuf, 0);
+                fprintf(stderr, "[DenuvoCompat] env defaults: MADEIRA_FEX_AVX=%s MADEIRA_JIT_POOL_MB=%s MADEIRA_EXE_WINDOW_MB=%s (pe_mb=%u phys_mb=%llu)\n",
+                        getenv("MADEIRA_FEX_AVX") ?: "",
+                        getenv("MADEIRA_JIT_POOL_MB") ?: "",
+                        getenv("MADEIRA_EXE_WINDOW_MB") ?: "",
+                        (unsigned)peImageMb,
+                        (unsigned long long)(physMem >> 20));
+                fflush(stderr);
+            }
+            typedef void (*mb_free_fn_t)(char *);
+            typedef char *(*mb_2str_fn_t)(const char *, const char *);
+            mb_free_fn_t mbFree = (mb_free_fn_t)dlsym(RTLD_DEFAULT, "machbox_free_string");
+            mb_2str_fn_t mbRestore = (mb_2str_fn_t)dlsym(RTLD_DEFAULT, "machbox_denuvo_vault_restore_json");
+            mb_2str_fn_t mbHwfp = (mb_2str_fn_t)dlsym(RTLD_DEFAULT, "machbox_denuvo_derive_hwfp_json");
+            NSString *docsDir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: prefixDir;
+            NSString *vaultTokenDir = [[docsDir stringByAppendingPathComponent:@"SaveVault"]
+                                       stringByAppendingPathComponent:[NSString stringWithFormat:@"%s/denuvo_tokens", cfg->game_id ?: "x86"]];
+            if (mbRestore && mbFree) {
+                char *rr = mbRestore(vaultTokenDir.fileSystemRepresentation, prefixDir.fileSystemRepresentation);
+                if (rr) mbFree(rr);
+            } else {
+                fprintf(stderr, "[DenuvoTokenVault][FATAL] dlsym failed for restore FFI symbol! restore=%p free=%p\n",
+                        (void *)mbRestore, (void *)mbFree);
+                fflush(stderr);
+            }
+            if (mbHwfp && mbFree) {
+                NSString *salt = [[UIDevice currentDevice].identifierForVendor UUIDString] ?: @"machbox-ios";
+                NSString *aid = cfg->game_id && cfg->game_id[0] ? @(cfg->game_id) : @"denuvo";
+                char *hr = mbHwfp(salt.UTF8String, aid.UTF8String);
+                if (hr) {
+                    NSData *hd = [NSData dataWithBytes:hr length:strlen(hr)];
+                    mbFree(hr);
+                    id ho = [NSJSONSerialization JSONObjectWithData:hd options:0 error:nil];
+                    if ([ho isKindOfClass:NSDictionary.class]) {
+                        NSDictionary *fp = (NSDictionary *)ho;
+                        [hd writeToFile:[prefixDir stringByAppendingPathComponent:@".machbox_hw_fingerprint.json"] atomically:YES];
+                        NSString *volSer = [fp[@"volume_serial"] description] ?: @"1A2B3C4D";
+                        if (!volSer.length || [volSer isEqualToString:@"00000000"]) volSer = @"A74C91E2";
+                        NSString *serialPath = [driveC stringByAppendingPathComponent:@".windows-serial"];
+                        NSString *madeiraSerialPath = [prefixDir stringByAppendingPathComponent:@".madeira-volume-serial"];
+                        [volSer writeToFile:serialPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                        [[volSer stringByAppendingString:@"\n"] writeToFile:madeiraSerialPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                        // Ensure constant MachineGuid, ProductId & ComputerName in system.reg (idempotent).
+                        NSString *sysRegPath = [prefixDir stringByAppendingPathComponent:@"system.reg"];
+                        NSMutableString *regTxt = [NSMutableString stringWithContentsOfFile:sysRegPath encoding:NSUTF8StringEncoding error:nil];
+                        if (!regTxt) regTxt = [NSMutableString string];
+                        NSString *mg = [fp[@"machine_guid"] description] ?: @"";
+                        NSString *pid = [fp[@"product_id"] description] ?: @"";
+                        NSString *compName = [fp[@"computer_name"] description] ?: @"";
+                        if (mg.length && ![regTxt containsString:@"\"MachineGuid\"="]) {
+                            [regTxt appendFormat:@"\n[Software\\\\Microsoft\\\\Cryptography]\n\"MachineGuid\"=\"%@\"\n", mg];
+                        }
+                        if (pid.length && ![regTxt containsString:@"\"ProductId\"="]) {
+                            [regTxt appendFormat:@"\n[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion]\n\"ProductId\"=\"%@\"\n\"CurrentBuildNumber\"=\"19045\"\n", pid];
+                        }
+                        if (compName.length && ![regTxt containsString:@"\"ComputerName\"="]) {
+                            [regTxt appendFormat:@"\n[System\\\\CurrentControlSet\\\\Control\\\\ComputerName\\\\ComputerName]\n\"ComputerName\"=\"%@\"\n\n[System\\\\CurrentControlSet\\\\Control\\\\ComputerName\\\\ActiveComputerName]\n\"ComputerName\"=\"%@\"\n", compName, compName];
+                        }
+                        [regTxt writeToFile:sysRegPath atomically:YES encoding:NSUTF8StringEncoding error:nil];
+                    }
+                }
+            }
+            NSString *ticketOut = [workDir stringByAppendingPathComponent:
+                [NSString stringWithFormat:@".machbox_enc_ticket_%s.bin", cfg->game_id ?: "0"]];
+            setenv("MACHBOX_ENC_TICKET_PATH", ticketOut.fileSystemRepresentation, 1);
+        }
         NSString *exeDir = [exePath stringByDeletingLastPathComponent];
+        NSString *defaultDocsDir = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: prefixDir;
+        NSString *activeVaultDir = [[defaultDocsDir stringByAppendingPathComponent:@"SaveVault"]
+                                    stringByAppendingPathComponent:[NSString stringWithFormat:@"%s/denuvo_tokens", cfg->game_id ?: "x86"]];
+        NSString *defaultTicketOut = [workDir stringByAppendingPathComponent:
+            [NSString stringWithFormat:@".machbox_enc_ticket_%s.bin", cfg->game_id ?: "0"]];
+        if (!getenv("MACHBOX_ENC_TICKET_PATH")) {
+            setenv("MACHBOX_ENC_TICKET_PATH", defaultTicketOut.fileSystemRepresentation, 1);
+        }
+        mc_madeira_stop_ticket_bridge();
+        snprintf(g_active_prefix_dir, sizeof(g_active_prefix_dir), "%s", prefixDir.fileSystemRepresentation ?: "");
+        snprintf(g_active_vault_token_dir, sizeof(g_active_vault_token_dir), "%s", activeVaultDir.fileSystemRepresentation ?: "");
+        snprintf(g_active_work_dir, sizeof(g_active_work_dir), "%s", workDir.fileSystemRepresentation ?: "");
+        snprintf(g_active_exe_dir, sizeof(g_active_exe_dir), "%s", exeDir.fileSystemRepresentation ?: "");
+        const char *envTicket = getenv("MACHBOX_ENC_TICKET_PATH");
+        snprintf(g_active_ticket_out_path, sizeof(g_active_ticket_out_path), "%s",
+                 (envTicket && envTicket[0]) ? envTicket : (defaultTicketOut.fileSystemRepresentation ?: ""));
+        atomic_store(&g_active_denuvo_backup_done, 0);
+        atomic_store(&g_wine_seen_running, 0);
         if ([fm fileExistsAtPath:[exeDir stringByAppendingPathComponent:@"jre/bin/server/jvm.dll"]] ||
             [fm fileExistsAtPath:[exeDir stringByAppendingPathComponent:@"jre/bin/java.exe"]]) {
             // Avoid HotSpot x86_64 C1/C2 SMC invalidation deadlocks under FEX while letting FEX JIT HotSpot.
             setenv("_JAVA_OPTIONS", "-Xint -XX:+UseSerialGC", 0);
         }
-        if (!getenv("MADEIRA_SCREEN_W")) setenv("MADEIRA_SCREEN_W", "1280", 1);
-        if (!getenv("MADEIRA_SCREEN_H")) setenv("MADEIRA_SCREEN_H", "720", 1);
+        snprintf(g_mc_x86_active_game_id, sizeof(g_mc_x86_active_game_id), "%s", cfg->game_id ?: "");
+        NSString *resPref = ([NSUserDefaults.standardUserDefaults stringForKey:@"MCX86RenderRes"] ?: @"720p").lowercaseString;
+        const char *defW = "1280";
+        const char *defH = "720";
+        if ([resPref isEqualToString:@"540p"]) { defW = "960"; defH = "540"; }
+        else if ([resPref isEqualToString:@"900p"]) { defW = "1600"; defH = "900"; }
+        else if ([resPref isEqualToString:@"1080p"]) { defW = "1920"; defH = "1080"; }
+        if (!getenv("MADEIRA_SCREEN_W")) setenv("MADEIRA_SCREEN_W", defW, 1);
+        if (!getenv("MADEIRA_SCREEN_H")) setenv("MADEIRA_SCREEN_H", defH, 1);
+        MCRefreshX86Settings();
+        setenv("MADEIRA_FRAMEGEN",
+               atomic_load_explicit(&g_mc_x86_framegen, memory_order_relaxed) != 0 ? "1" : "0",
+               1);
 
         NSString *resolvedAppId = nil;
         if (is_all_digits(cfg->game_id)) {
@@ -1870,10 +2575,12 @@ int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
         }
 
         if (resolvedAppId.length) {
+            atomic_store(&g_active_steam_appid, (uint32_t)strtoul(resolvedAppId.UTF8String, NULL, 10));
             setenv("MADEIRA_STEAM_APPID", resolvedAppId.UTF8String, 1);
             setenv("MADEIRA_STEAM_APPPATH", winExeDir.UTF8String, 1);
             unsetenv("MADEIRA_NO_STEAM_IDENTITY");
         } else {
+            atomic_store(&g_active_steam_appid, 0);
             unsetenv("MADEIRA_STEAM_APPID");
             unsetenv("MADEIRA_STEAM_APPPATH");
             setenv("MADEIRA_NO_STEAM_IDENTITY", "1", 1);
@@ -1897,11 +2604,83 @@ int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
                 [fm createDirectoryAtPath:steamHostDir withIntermediateDirectories:YES attributes:nil error:nil];
                 NSString *dstDll = [steamHostDir stringByAppendingPathComponent:@"steamclient64.dll"];
                 BOOL clientOk = MCMadeiraAtomicReplaceFile(bridgeDllSrc, dstDll);
+                // Persist active SteamID64 to machbox_steam_id.txt because Wine iOS env allowlist
+                // filters out MACHBOX_STEAM_ID before guest startup.
+                NSString *syncedSidStr = nil;
+                NSString *sessRaw = mc_madeira_active_steam_session_json();
+                if (sessRaw.length > 0) {
+                    id sessObj = [NSJSONSerialization JSONObjectWithData:[sessRaw dataUsingEncoding:NSUTF8StringEncoding]
+                                                                 options:0 error:nil];
+                    if ([sessObj isKindOfClass:NSDictionary.class]) {
+                        id sidVal = sessObj[@"steam_id_str"] ?: sessObj[@"steam_id"];
+                        NSString *cand = [sidVal isKindOfClass:NSString.class] ? sidVal : [sidVal description];
+                        if (cand.length > 0) {
+                            unsigned long long parsed = strtoull(cand.UTF8String, NULL, 10);
+                            if (parsed > 0) syncedSidStr = [NSString stringWithFormat:@"%llu", parsed];
+                        }
+                    }
+                }
+                if (!syncedSidStr.length) {
+                    const char *envSid = getenv("MACHBOX_STEAM_ID");
+                    if (envSid && envSid[0]) {
+                        unsigned long long parsed = strtoull(envSid, NULL, 10);
+                        if (parsed > 0) syncedSidStr = [NSString stringWithFormat:@"%llu", parsed];
+                    }
+                }
+                if (syncedSidStr.length > 0) {
+                    NSString *sidFile = [steamHostDir stringByAppendingPathComponent:@"machbox_steam_id.txt"];
+                    NSData *sidBytes = [[syncedSidStr stringByAppendingString:@"\n"] dataUsingEncoding:NSUTF8StringEncoding];
+                    mc_madeira_write_atomic_file(sidFile, sidBytes);
+                    NSString *tail = syncedSidStr.length >= 4
+                        ? [syncedSidStr substringFromIndex:syncedSidStr.length - 4]
+                        : syncedSidStr;
+                    fprintf(stderr, "[DenuvoTicketBridge] synced steam_id_len=%lu tail=%s\n",
+                            (unsigned long)syncedSidStr.length, tail.UTF8String);
+                    fflush(stderr);
+                }
                 NSString *saveWin = [NSString stringWithFormat:
                     @"C:\\users\\steamuser\\AppData\\Roaming\\MachBoxSteamSaves\\%@\\remote\\", resolvedAppId];
                 NSString *saveHost = [prefixDir stringByAppendingPathComponent:
                     [NSString stringWithFormat:@"drive_c/users/steamuser/AppData/Roaming/MachBoxSteamSaves/%@/remote", resolvedAppId]];
-                [fm createDirectoryAtPath:saveHost withIntermediateDirectories:YES attributes:nil error:nil];
+                NSString *remoteStoreHost = [[prefixDir stringByAppendingPathComponent:@"steam_remote_storage"]
+                                             stringByAppendingPathComponent:resolvedAppId];
+                NSString *remoteStoreWin = [NSString stringWithFormat:@"Z:%@",
+                                            [remoteStoreHost stringByReplacingOccurrencesOfString:@"/" withString:@"\\"]];
+                [fm createDirectoryAtPath:remoteStoreHost withIntermediateDirectories:YES attributes:nil error:nil];
+
+                // Unify legacy MachBoxSteamSaves/<appid>/remote with steam_remote_storage/<appid> via symlink.
+                NSDictionary *saveAttrs = [fm attributesOfItemAtPath:saveHost error:nil];
+                if (![saveAttrs.fileType isEqualToString:NSFileTypeSymbolicLink]) {
+                    if ([saveAttrs.fileType isEqualToString:NSFileTypeDirectory]) {
+                        NSArray<NSString *> *legacyItems = [fm contentsOfDirectoryAtPath:saveHost error:nil];
+                        for (NSString *item in legacyItems) {
+                            NSString *srcItem = [saveHost stringByAppendingPathComponent:item];
+                            NSString *dstItem = [remoteStoreHost stringByAppendingPathComponent:item];
+                            if (![fm fileExistsAtPath:dstItem]) {
+                                [fm moveItemAtPath:srcItem toPath:dstItem error:nil];
+                            }
+                        }
+                        [fm removeItemAtPath:saveHost error:nil];
+                    } else {
+                        [fm createDirectoryAtPath:[saveHost stringByDeletingLastPathComponent]
+                      withIntermediateDirectories:YES attributes:nil error:nil];
+                    }
+                    [fm createSymbolicLinkAtPath:saveHost withDestinationPath:remoteStoreHost error:nil];
+                }
+
+                // Mirror game's Workshop folder into Wine's Steam\steamapps\workshop for ISteamUGC direct-read.
+                NSString *gameWsDir = [[workDir stringByAppendingPathComponent:@"steamapps"]
+                                       stringByAppendingPathComponent:@"workshop"];
+                [fm createDirectoryAtPath:gameWsDir withIntermediateDirectories:YES attributes:nil error:nil];
+                NSString *wineSteamApps = [steamHostDir stringByAppendingPathComponent:@"steamapps"];
+                [fm createDirectoryAtPath:wineSteamApps withIntermediateDirectories:YES attributes:nil error:nil];
+                NSString *wineWsLink = [wineSteamApps stringByAppendingPathComponent:@"workshop"];
+                [fm removeItemAtPath:wineWsLink error:nil];
+                [fm createSymbolicLinkAtPath:wineWsLink withDestinationPath:gameWsDir error:nil];
+                setenv("MACHBOX_STEAM_REMOTE_STORAGE_ROOT", remoteStoreWin.UTF8String, 1);
+                setenv("MACHBOX_WORKSHOP_ROOT", "C:\\Program Files (x86)\\Steam\\steamapps\\workshop", 1);
+                setenv("MACHBOX_WORKSHOP_CONTENT_DIR",
+                       [[NSString stringWithFormat:@"C:\\Program Files (x86)\\Steam\\steamapps\\workshop\\content\\%@", resolvedAppId] UTF8String], 1);
 
                 NSMutableArray<NSString *> *apiDlls = [NSMutableArray array];
                 MCMadeiraCollectSteamApiDlls(workDir, apiDlls);
@@ -2021,6 +2800,10 @@ int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
         if (wine_process_start(prefixDir.fileSystemRepresentation) != 0) {
             write_err(err_buf, err_buf_len, "wine_process_start failed");
             return MACHBOX_MADEIRA_ERR_LAUNCH_FAILED;
+        }
+        atomic_store(&g_wine_seen_running, 1);
+        if (denuvoCompat || resolvedAppId.length > 0) {
+            mc_madeira_start_ticket_bridge();
         }
     }
 

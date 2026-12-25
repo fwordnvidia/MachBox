@@ -70,6 +70,7 @@ extern NSString *const MCGameKeyboardSetVisibleNotification;
 - (void)toggleHUD;
 - (void)setFullHidden:(BOOL)fullHidden;
 - (void)revealFromFullHideIfNeeded;
+- (void)presentSteamFriendsTabForSelftest;
 - (void)detachHUD;
 
 @end

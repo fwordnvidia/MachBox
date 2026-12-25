@@ -7,6 +7,7 @@
 #import <AVFoundation/AVFoundation.h>
 #import <UniformTypeIdentifiers/UniformTypeIdentifiers.h>
 #import <dlfcn.h>
+#import <objc/message.h>
 #import <arpa/inet.h>
 #import <errno.h>
 #import <ifaddrs.h>
@@ -49,12 +50,16 @@
 #import "ui_components.h"
 #import "mc_i18n.h"
 #import "keychain_vault.h"
+#import "usermode_auditor.h"
 #import "ondevice_packager.h"
 #import "preflight_guard.h"
 #import "p2p_jit.h"
 #import "builtin_jit.h"
 #import "shim_loader.h"
 #import "steam_store_ui.h"
+#import "steam_cloud_manager.h"
+#import "steam_workshop_ui.h"
+#import "steam_online_host.h"
 #import "storage_manager.h"
 #import "aot_optimizer.h"
 #import "builtin_soft_kbd.h"
@@ -168,6 +173,11 @@ static void MCBBTextPromptBridgeCallback(int active, const char *prompt, const c
                                                            initialText:tStr];
 }
 static struct bb_machbox_launch_config gBBLaunchConfig;
+static CFAbsoluteTime gBBBootT0 = 0.0;
+static inline double MCBBBootElapsedMs(void) {
+    if (gBBBootT0 <= 0.0) gBBBootT0 = CFAbsoluteTimeGetCurrent();
+    return (CFAbsoluteTimeGetCurrent() - gBBBootT0) * 1000.0;
+}
 static BBMachBoxProfile gBBActiveProfile;
 static BOOL gBBHighMemAvailable = NO;
 static uint32_t gBBAudioRouteMaxCh = 2u;
@@ -225,6 +235,10 @@ static vm_address_t gHostEarlyWinBase = 0;
 static vm_size_t gHostEarlyWinSize = 0;
 static vm_address_t gHostEarlyPoolBase = 0;
 static vm_size_t gHostEarlyPoolSize = 0;
+static vm_address_t gHostEarlyBBVABase = 0;
+static vm_size_t gHostEarlyBBVASize = 0;
+static const vm_address_t kBBHostEarlyVABase = (vm_address_t)0x7000000000ULL;
+static const vm_size_t kBBHostEarlyVASize = (vm_size_t)0x180000000ULL; /* 6 GiB */
 
 /* A stale launcher fps_limit in bbport.ini would beat the MachBox profile: the profile
  * (24/30/60/unlimited) is the only source of truth for BOOT_MODE_BB. Remove that key
@@ -318,6 +332,53 @@ static void MCReleaseHostEarlyVA(void) {
     }
 }
 
+/* v0.7.0-fix4: Zero-dirty-RSS PROT_NONE guard over Bloodborne's fixed 6 GiB guest VA window
+ * [0x7000000000, 0x7180000000) while running the launcher UI. Freed immediately before
+ * dlopen(libBloodborneEngine.dylib) for same-PID BB launch, or right away for ARM/x86 launches. */
+static void MCReserveHostEarlyBBVA(void) {
+    if (gHostEarlyBBVABase != 0) return;
+    vm_address_t addr = kBBHostEarlyVABase;
+    kern_return_t kr = vm_allocate(mach_task_self(), &addr, kBBHostEarlyVASize, VM_FLAGS_FIXED);
+    if (kr == KERN_SUCCESS && addr == kBBHostEarlyVABase) {
+        kern_return_t pkr = vm_protect(mach_task_self(), addr, kBBHostEarlyVASize, FALSE, VM_PROT_NONE);
+        gHostEarlyBBVABase = addr;
+        gHostEarlyBBVASize = kBBHostEarlyVASize;
+        fprintf(stderr, "[BOOT_EARLY_VA] reserved BB 6GiB PROT_NONE [0x%llx..0x%llx) kr=%d pkr=%d\n",
+                (unsigned long long)addr, (unsigned long long)(addr + kBBHostEarlyVASize),
+                (int)kr, (int)pkr);
+        fflush(stderr);
+    } else {
+        fprintf(stderr, "[BOOT_EARLY_VA] WARN BB 6GiB reserve failed target=0x%llx got=0x%llx kr=%d\n",
+                (unsigned long long)kBBHostEarlyVABase, (unsigned long long)addr, (int)kr);
+        fflush(stderr);
+    }
+}
+
+static void MCReleaseHostEarlyBBVA(void) {
+    if (gHostEarlyBBVABase != 0 && gHostEarlyBBVASize > 0) {
+        vm_address_t base = gHostEarlyBBVABase;
+        vm_size_t sz = gHostEarlyBBVASize;
+        kern_return_t kr = vm_deallocate(mach_task_self(), base, sz);
+        gHostEarlyBBVABase = 0;
+        gHostEarlyBBVASize = 0;
+        fprintf(stderr, "[BOOT_EARLY_VA] released BB 6GiB VA [0x%llx..0x%llx) kr=%d\n",
+                (unsigned long long)base, (unsigned long long)(base + sz), (int)kr);
+        fflush(stderr);
+    }
+}
+
+static BOOL MCBBLoadEngineAndPreloadRecomp(const char *home,
+                                           BOOL releaseEarlyBBVA,
+                                           BOOL *outVaFailed,
+                                           char *outErr,
+                                           size_t outErrLen);
+static void MCBBPopulateLaunchConfig(const char *home);
+static void MCJitNetworkDiag(const char *home);
+@interface MCSceneDelegate : UIResponder <UIWindowSceneDelegate>
+@property (nonatomic, strong) UIWindow *window;
+- (void)startBBGameSequenceIfNeededOnScene:(nullable UIWindowScene *)ws;
+@end
+
 static __weak UIWindow *gMainIpadWindow = nil;
 static int32_t gMadeiraLaunchRc = 0;
 static BOOL gMCColdBootActive = NO;
@@ -405,7 +466,11 @@ static MCGuestMainFn MCLoadAndResolveGuest(NSString *gameDir, NSDictionary *mani
     }
     NSDictionary *redirects = [manifest[@"redirects"] isKindOfClass:NSDictionary.class] ? manifest[@"redirects"] : @{};
     NSString *parentRedirect = [manifest[@"app_parent_redirect"] isKindOfClass:NSString.class] ? manifest[@"app_parent_redirect"] : nil;
-    BOOL blockNet = manifest[@"block_network"] ? [manifest[@"block_network"] boolValue] : YES;
+    BOOL isDenuvoCompat = [[manifest[@"drm_profile"] description] isEqualToString:@"denuvo_x64"];
+    const char *dcModeEnv = getenv("MACHBOX_DENUVO_COMPAT");
+    if (dcModeEnv && strcmp(dcModeEnv, "1") == 0) isDenuvoCompat = YES;
+    if (dcModeEnv && strcmp(dcModeEnv, "0") == 0) isDenuvoCompat = NO;
+    BOOL blockNet = isDenuvoCompat ? NO : (manifest[@"block_network"] ? [manifest[@"block_network"] boolValue] : YES);
 
     ShimLibSystemConfigureGame(macRoot.fileSystemRepresentation, exeName.UTF8String,
                                redirects, parentRedirect ? parentRedirect.UTF8String : NULL);
@@ -920,6 +985,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
 @property (nonatomic, strong) MCGlassButton *toolsTopBtn;
 @property (nonatomic, strong) MCGlassButton *doctorTopBtn;
 @property (nonatomic, strong) MCGlassButton *steamTopBtn;
+@property (nonatomic, strong) MCGlassButton *friendsTopBtn;
 @property (nonatomic, strong) MCGlassButton *importTopBtn;
 
 // Hero Spotlight Stage (Carousel Mode)
@@ -1016,6 +1082,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
 
 - (void)viewDidLoad {
     [super viewDidLoad];
+    UIApplication.sharedApplication.idleTimerDisabled = YES;
     self.controllerUserInteractionEnabled = NO;
     self.view.backgroundColor = [UIColor colorWithRed:0.03 green:0.04 blue:0.06 alpha:1.0];
     self.games = [NSMutableArray new];
@@ -1234,13 +1301,15 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     MCStatusChipView *padChip = [[MCStatusChipView alloc] initWithDotColor:[UIColor systemGrayColor]
                                                                 symbolName:@"gamecontroller"
                                                                       text:MCLoc(@"触控模式", @"Touch Mode")];
+    [padChip setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     [padChip addTapTarget:self action:@selector(openHapticsSettingsTab)];
     self.padTopChip = padChip;
 
+    BOOL compactPhone = (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone);
     UIStackView *leftGroup = [[UIStackView alloc] initWithArrangedSubviews:@[brandPill, padChip]];
     leftGroup.axis = UILayoutConstraintAxisHorizontal;
     leftGroup.alignment = UIStackViewAlignmentCenter;
-    leftGroup.spacing = 8;
+    leftGroup.spacing = compactPhone ? 5 : 8;
     leftGroup.translatesAutoresizingMaskIntoConstraints = NO;
 
     // Right detached spatial-glass pills: ViewMode segmented capsule, Control Center, Tools, + Import
@@ -1266,13 +1335,12 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
                        forState:UIControlStateSelected];
     [seg addTarget:self action:@selector(viewModeChanged:) forControlEvents:UIControlEventValueChanged];
     [modePill.contentContainer addSubview:seg];
-    BOOL compactPhone = (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPhone);
     [NSLayoutConstraint activateConstraints:@[
         [seg.topAnchor constraintEqualToAnchor:modePill.contentContainer.topAnchor constant:3],
         [seg.bottomAnchor constraintEqualToAnchor:modePill.contentContainer.bottomAnchor constant:-3],
         [seg.leadingAnchor constraintEqualToAnchor:modePill.contentContainer.leadingAnchor constant:3],
         [seg.trailingAnchor constraintEqualToAnchor:modePill.contentContainer.trailingAnchor constant:-3],
-        [seg.widthAnchor constraintGreaterThanOrEqualToConstant:compactPhone ? 88 : 104],
+        [seg.widthAnchor constraintGreaterThanOrEqualToConstant:compactPhone ? 78 : 104],
     ]];
     self.viewModeSeg = seg;
 
@@ -1304,17 +1372,23 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     [steamBtn addTarget:self action:@selector(openSteamStore) forControlEvents:UIControlEventTouchUpInside];
     self.steamTopBtn = steamBtn;
 
+    MCGlassButton *friendsBtn = [MCGlassButton buttonWithTitle:(compactPhone ? MCLoc(@"好友", @"Friends") : MCLoc(@"👥 好友", @"👥 Friends"))
+                                                     symbolName:nil
+                                                          style:MCGlassButtonStyleGlass];
+    [friendsBtn addTarget:self action:@selector(openSteamFriends) forControlEvents:UIControlEventTouchUpInside];
+    self.friendsTopBtn = friendsBtn;
+
     MCGlassButton *impBtn = [MCGlassButton buttonWithTitle:(compactPhone ? MCLoc(@"导入", @"Import") : MCLoc(@"导入游戏", @"Import"))
                                                 symbolName:@"plus"
                                                      style:MCGlassButtonStyleGlass];
     [impBtn addTarget:self action:@selector(pickGame) forControlEvents:UIControlEventTouchUpInside];
     self.importTopBtn = impBtn;
 
-    for (UIView *tb in @[jitBtn, gfxBtn, toolsBtn, doctorBtn, steamBtn, impBtn]) {
+    for (UIView *tb in @[jitBtn, gfxBtn, toolsBtn, doctorBtn, steamBtn, friendsBtn, impBtn]) {
         [tb setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
     }
 
-    UIStackView *rightGroup = [[UIStackView alloc] initWithArrangedSubviews:@[modePill, jitBtn, gfxBtn, toolsBtn, doctorBtn, steamBtn, impBtn]];
+    UIStackView *rightGroup = [[UIStackView alloc] initWithArrangedSubviews:@[modePill, jitBtn, gfxBtn, toolsBtn, doctorBtn, steamBtn, friendsBtn, impBtn]];
     rightGroup.axis = UILayoutConstraintAxisHorizontal;
     rightGroup.alignment = UIStackViewAlignmentCenter;
     rightGroup.spacing = compactPhone ? 4 : 6;
@@ -1335,6 +1409,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
         [toolsBtn.heightAnchor constraintEqualToConstant:34],
         [doctorBtn.heightAnchor constraintEqualToConstant:34],
         [steamBtn.heightAnchor constraintEqualToConstant:34],
+        [friendsBtn.heightAnchor constraintEqualToConstant:34],
         [impBtn.heightAnchor constraintEqualToConstant:34],
     ]];
 }
@@ -1526,6 +1601,8 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     titleLbl.font = [UIFont systemFontOfSize:32 weight:UIFontWeightBold];
     titleLbl.textColor = UIColor.whiteColor;
     titleLbl.numberOfLines = 1;
+    titleLbl.adjustsFontSizeToFitWidth = YES;
+    titleLbl.minimumScaleFactor = 0.68;
     titleLbl.lineBreakMode = NSLineBreakByTruncatingTail;
     titleLbl.layer.shadowColor = UIColor.blackColor.CGColor;
     titleLbl.layer.shadowOpacity = 0.72;
@@ -1783,7 +1860,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     self.heroTitleLabel.font = [UIFont systemFontOfSize:(phoneLandscape ? 24.0 : (compactH ? 28.0 : 36.0)) weight:UIFontWeightBold];
     self.heroInfoStack.spacing = phoneLandscape ? 6.0 : 10.0;
     self.heroLeftWrap.spacing = phoneLandscape ? 12.0 : 16.0;
-    self.heroEnhancerChip.hidden = (safeSz.width < 740.0);
+    self.heroEnhancerChip.hidden = (safeSz.width < 880.0);
 
     CGFloat btnH = phoneLandscape ? 34.0 : 40.0;
     for (NSLayoutConstraint *hc in self.heroBtnHeightConstraints) {
@@ -1828,6 +1905,9 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
             cardH = compactH ? 168.0 : 196.0;
         }
         CGFloat cardW = floor(cardH * 0.69); // true Steam 2:3 cinema poster proportion
+        if (phoneLandscape && cardW < 124.0) {
+            cardW = 124.0;
+        }
         self.carouselHeightConstraint.constant = cardH + 2.0 * insetV;
         self.flowLayout.scrollDirection = UICollectionViewScrollDirectionHorizontal;
         self.flowLayout.itemSize = CGSizeMake(cardW, cardH);
@@ -1906,6 +1986,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
 
 - (void)viewDidAppear:(BOOL)animated {
     [super viewDidAppear:animated];
+    UIApplication.sharedApplication.idleTimerDisabled = YES;
     [self becomeFirstResponder];
 
     const char *suppressBootEnv = getenv("MC_SUPPRESS_BOOT_ALERTS");
@@ -1936,6 +2017,34 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
         if (msg.length && !suppressBootAlerts) {
             [self showAlert:MCLoc(@"上次冷启动失败", @"Previous Cold-Boot Failed") message:msg];
         }
+    }
+
+    static BOOL steamSuiteSelftestRan;
+    if (!steamSuiteSelftestRan && getenv("MC_STEAM_SUITE_SELFTEST")) {
+        steamSuiteSelftestRan = YES;
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self runSteamSuiteSelftestAndShots];
+        });
+    }
+
+    static BOOL liveE2ERan;
+    const char *liveE2EEnv = getenv("MC_LIVE_E2E_ACTION");
+    if (!liveE2ERan && liveE2EEnv && liveE2EEnv[0]) {
+        liveE2ERan = YES;
+        NSString *action = @(liveE2EEnv);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [self runLiveE2EAction:action];
+        });
+    }
+
+    static BOOL umAuditRan;
+    const char *umAuditEnv = getenv("MC_USERMODE_AUDIT_SCENARIO");
+    if (!umAuditRan && umAuditEnv && umAuditEnv[0]) {
+        umAuditRan = YES;
+        NSString *scenario = @(umAuditEnv);
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(1.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [MCUserModeAuditor runScenario:scenario onLauncher:self];
+        });
     }
 
     static BOOL autoLanStarted;
@@ -2364,8 +2473,8 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
 
     self.engUpscaleTitle.text = MCLoc(@"CPU 模式", @"CPU Mode");
     if (prof.cpu_mode == BBProfileCpuModePureStatic) {
-        self.engUpscaleValue.text = MCLoc(@"🛡 纯静态 (免VPN)", @"🛡 Pure Static");
-        self.engUpscaleValue.textColor = [UIColor colorWithWhite:0.86 alpha:1.0];
+        self.engUpscaleValue.text = MCLoc(@"⚡ 纯静态 AOT (零等待免VPN)", @"⚡ Pure Static AOT");
+        self.engUpscaleValue.textColor = [UIColor colorWithRed:0.46 green:0.94 blue:0.88 alpha:1.0];
     } else if (prof.cpu_mode == BBProfileCpuModeForceJIT) {
         self.engUpscaleValue.text = wgReady
             ? [NSString stringWithFormat:MCLoc(@"🔥 强制 JIT · %@", @"🔥 Force JIT · %@"), utun]
@@ -2409,8 +2518,8 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     self.engHudValue.text = [NSString stringWithFormat:@"%@ · %@", kHapShort[hm], ns2];
 
     NSString *bbChipText = wgReady
-        ? [NSString stringWithFormat:@"MetalFX · %@ · 🟢 JIT", prof.metalfx_fi ? @"60 FI" : @"Native"]
-        : [NSString stringWithFormat:@"MetalFX · %@", prof.cpu_mode == BBProfileCpuModePureStatic ? @"Static" : @"AutoJIT"];
+        ? [NSString stringWithFormat:@"%@ · JIT", prof.metalfx_fi ? @"60 FI" : @"Native"]
+        : (prof.cpu_mode == BBProfileCpuModePureStatic ? @"Static AOT" : @"AutoJIT");
     [self.heroEnhancerChip updateWithDotColor:nil symbolName:@"sparkles" text:bbChipText textColor:[UIColor colorWithWhite:0.88 alpha:1.0]];
 }
 
@@ -2471,7 +2580,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     NSString *statusText = g.needsResign
         ? [NSString stringWithFormat:MCLoc(@"需签名 (%@)", @"Needs Sign (%@)"), g.signedTeam.length ? g.signedTeam : MCLoc(@"未签", @"Unsigned")]
         : (isBBNative
-           ? MCLoc(@"PS4 原生就绪 (Bloodborne)", @"PS4 Native Ready (Bloodborne)")
+           ? MCLoc(@"PS4 原生就绪", @"PS4 Native Ready")
            : (isX86Madeira
               ? MCLoc(@"x86 动态模式 (L4 · 需 JIT)", @"x86 Dynamic (L4 · JIT)")
               : MCLoc(@"ARM64 原生就绪", @"ARM64 Native Ready")));
@@ -2538,7 +2647,8 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     [self.toolsTopBtn setKeyboardFocused:(inTop && self.topBarFocusIndex == 3) accentColor:accent];
     [self.doctorTopBtn setKeyboardFocused:(inTop && self.topBarFocusIndex == 4) accentColor:accent];
     [self.steamTopBtn setKeyboardFocused:(inTop && self.topBarFocusIndex == 5) accentColor:accent];
-    [self.importTopBtn setKeyboardFocused:(inTop && self.topBarFocusIndex == 6) accentColor:accent];
+    [self.friendsTopBtn setKeyboardFocused:(inTop && self.topBarFocusIndex == 6) accentColor:accent];
+    [self.importTopBtn setKeyboardFocused:(inTop && self.topBarFocusIndex == 7) accentColor:accent];
 
     // Zone 1: Hero Actions
     BOOL inHero = hw && (self.focusZone == MCFocusZoneHeroActions) && !self.heroStage.hidden;
@@ -2799,7 +2909,7 @@ static dispatch_queue_t mc_library_scan_queue(void) {
         NSString *badge = g.needsResign
             ? MCLoc(@"待签", @"Sign")
             : (isBBCell
-               ? (bbCompat == BB_EBOOT_OK_109 ? @"PS4 · Native" : MCLoc(@"需 1.09 eboot", @"Need 1.09 eboot"))
+               ? (bbCompat == BB_EBOOT_OK_109 ? @"PS4" : MCLoc(@"需 1.09", @"Need 1.09"))
                : (isX86Cell
                   ? @"x86 · JIT"
                   : (g.artwork.versionString.length ? [NSString stringWithFormat:@"v%@", g.artwork.versionString] : @"ARM64")));
@@ -2863,6 +2973,8 @@ static dispatch_queue_t mc_library_scan_queue(void) {
     } else if (idx == 5) {
         [self openSteamStore];
     } else if (idx == 6) {
+        [self openSteamFriends];
+    } else if (idx == 7) {
         [self pickGame];
     }
 }
@@ -2914,7 +3026,7 @@ static dispatch_queue_t mc_library_scan_queue(void) {
             MCHapticSelection();
             [self refreshAllFocusRingsAnimated:YES];
         } else if (action == MCGamepadActionRight) {
-            self.topBarFocusIndex = MIN(6, self.topBarFocusIndex + 1);
+            self.topBarFocusIndex = MIN(7, self.topBarFocusIndex + 1);
             MCHapticSelection();
             [self refreshAllFocusRingsAnimated:YES];
         } else if (action == MCGamepadActionDown) {
@@ -3133,6 +3245,627 @@ static dispatch_queue_t mc_library_scan_queue(void) {
     };
     vc.modalPresentationStyle = UIModalPresentationFormSheet;
     [self presentViewController:vc animated:YES completion:nil];
+}
+
+- (void)openSteamFriends {
+    MCSteamFriendsViewController *vc = [MCSteamFriendsViewController new];
+    if (self.selectedIndex < (NSInteger)self.games.count) {
+        vc.activeGameId = self.games[(NSUInteger)self.selectedIndex].gameId;
+    }
+    vc.modalPresentationStyle = UIModalPresentationFormSheet;
+    [self presentViewController:vc animated:YES completion:nil];
+}
+
+- (void)openWorkshopForEntry:(MCGameEntry *)g {
+    NSString *appIdStr = [[MCSteamCloudManager shared] steamAppIdFromManifest:g.manifest];
+    MCSteamWorkshopViewController *vc = [MCSteamWorkshopViewController new];
+    vc.appId = (uint32_t)strtoul((appIdStr ?: @"0").UTF8String, NULL, 10);
+    vc.gameTitle = g.manifest[@"name"] ?: g.gameId;
+    vc.gameDir = g.dirPath;
+    vc.modalPresentationStyle = UIModalPresentationFormSheet;
+    [self presentViewController:vc animated:YES completion:nil];
+}
+
+- (void)runLiveE2EAction:(NSString *)action {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: NSTemporaryDirectory();
+    NSString *shotDir = [docs stringByAppendingPathComponent:@"e2e_shots"];
+    [fm createDirectoryAtPath:shotDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+    void (^writeJSON)(NSString *, NSDictionary *) = ^(NSString *name, NSDictionary *obj) {
+        NSData *d = [NSJSONSerialization dataWithJSONObject:obj ?: @{} options:NSJSONWritingPrettyPrinted error:nil];
+        if (d) [d writeToFile:[docs stringByAppendingPathComponent:name] atomically:YES];
+        fprintf(stderr, "[MC_LIVE_E2E] wrote %s\n", name.UTF8String);
+        fflush(stderr);
+    };
+    void (^captureWin)(UIWindow *, NSString *) = ^(UIWindow *w, NSString *name) {
+        if (!w) return;
+        UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithBounds:w.bounds];
+        UIImage *img = [r imageWithActions:^(__unused UIGraphicsImageRendererContext *ctx) {
+            [w drawViewHierarchyInRect:w.bounds afterScreenUpdates:YES];
+        }];
+        NSData *png = UIImagePNGRepresentation(img);
+        if (png) {
+            [png writeToFile:[shotDir stringByAppendingPathComponent:name] atomically:YES];
+            fprintf(stderr, "[MC_LIVE_E2E] captured %s (%lu B)\n", name.UTF8String, (unsigned long)png.length);
+            fflush(stderr);
+        }
+    };
+
+    NSString *paraDir = [MCGamesDir() stringByAppendingPathComponent:@"steam_2106840"];
+    NSMutableDictionary *paraMan = [NSMutableDictionary dictionary];
+    NSData *pmd = [NSData dataWithContentsOfFile:[paraDir stringByAppendingPathComponent:@"game_manifest.json"]];
+    if (pmd) {
+        id o = [NSJSONSerialization JSONObjectWithData:pmd options:0 error:nil];
+        if ([o isKindOfClass:NSDictionary.class]) [paraMan addEntriesFromDictionary:o];
+    }
+    uint64_t sid = [[MCSteamCloudManager shared] activeSteamId64];
+    NSString *sessJSON = [[MCSteamCloudManager shared] activeSteamSessionJSON];
+    NSString *maskedSid = (sid > 0) ? [NSString stringWithFormat:@"%llu...%04llu",
+                                       (unsigned long long)(sid / 10000ULL),
+                                       (unsigned long long)(sid % 10000ULL)] : @"none";
+
+    if ([action isEqualToString:@"steam_library_verify"]) {
+        MCSteamStoreViewController *vc = [MCSteamStoreViewController new];
+        vc.appSupportDir = MCAppSupportDir();
+        vc.gamesDir = MCGamesDir();
+        if (self.selectedIndex < (NSInteger)self.games.count) {
+            vc.accentColor = self.games[(NSUInteger)self.selectedIndex].artwork.accentColor;
+        }
+        __weak typeof(self) weakSelf = self;
+        vc.onLibraryUpdated = ^{
+            [weakSelf reloadLibrary];
+        };
+        vc.modalPresentationStyle = UIModalPresentationOverFullScreen;
+        vc.modalTransitionStyle = UIModalTransitionStyleCrossDissolve;
+        [self presentViewController:vc animated:NO completion:^{
+            __block int ticks = 0;
+            [NSTimer scheduledTimerWithTimeInterval:0.5 repeats:YES block:^(NSTimer *timer) {
+                ticks++;
+                BOOL done = [[vc valueForKey:@"ownedSyncCompleted"] boolValue];
+                if (!done && ticks < 70) return;
+                [timer invalidate];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    NSArray *items = [vc valueForKey:@"allOwnedApps"];
+                    if (![items isKindOfClass:NSArray.class]) items = @[];
+                    BOOL has2106840 = NO;
+                    for (NSDictionary *it in items) {
+                        if ([it isKindOfClass:NSDictionary.class] && [it[@"app_id"] unsignedIntValue] == 2106840u) {
+                            has2106840 = YES;
+                            break;
+                        }
+                    }
+                    NSString *cachePath = @"";
+                    SEL cacheSel = NSSelectorFromString(@"ownedAppsCachePath");
+                    if ([vc respondsToSelector:cacheSel]) {
+                        id cp = ((id (*)(id, SEL))objc_msgSend)(vc, cacheSel);
+                        if ([cp isKindOfClass:NSString.class]) cachePath = cp;
+                    }
+                    UILabel *titleLbl = [vc valueForKey:@"headerTitleLabel"];
+                    UIButton *bannerBtn = [vc valueForKey:@"syncStatusButton"];
+                    NSString *bannerText = @"";
+                    if (bannerBtn) {
+                        if (@available(iOS 15.0, *)) {
+                            bannerText = bannerBtn.configuration.title ?: bannerBtn.currentTitle ?: @"";
+                        } else {
+                            bannerText = bannerBtn.currentTitle ?: @"";
+                        }
+                    }
+                    NSString *lastErr = [vc valueForKey:@"ownedLastError"];
+                    NSArray *warns = [vc valueForKey:@"ownedLastWarnings"];
+                    BOOL licSynced = [[vc valueForKey:@"ownedLicenseSynced"] boolValue];
+                    BOOL sessRefreshed = [[vc valueForKey:@"ownedSessionRefreshed"] boolValue];
+                    BOOL cacheExists = cachePath.length > 0 && [fm fileExistsAtPath:cachePath];
+                    NSString *cacheBase = cachePath.lastPathComponent ?: @"";
+                    BOOL ok = (items.count > 0) && !(lastErr.length > 0);
+                    NSDictionary *(^decodeJwtMeta)(NSString *) = ^NSDictionary *(NSString *jwt) {
+                        if (![jwt isKindOfClass:NSString.class] || !jwt.length) return @{};
+                        NSArray<NSString *> *parts = [jwt componentsSeparatedByString:@"."];
+                        if (parts.count < 2) return @{@"malformed": @YES};
+                        NSMutableString *b64 = [parts[1] mutableCopy];
+                        [b64 replaceOccurrencesOfString:@"-" withString:@"+" options:0 range:NSMakeRange(0, b64.length)];
+                        [b64 replaceOccurrencesOfString:@"_" withString:@"/" options:0 range:NSMakeRange(0, b64.length)];
+                        while (b64.length % 4 != 0) [b64 appendString:@"="];
+                        NSData *pd = [[NSData alloc] initWithBase64EncodedString:b64 options:0];
+                        if (!pd.length) return @{@"malformed": @YES};
+                        id obj = [NSJSONSerialization JSONObjectWithData:pd options:0 error:nil];
+                        if (![obj isKindOfClass:NSDictionary.class]) return @{@"malformed": @YES};
+                        NSDictionary *d = (NSDictionary *)obj;
+                        return @{
+                            @"exp": d[@"exp"] ?: @0,
+                            @"iat": d[@"iat"] ?: @0,
+                            @"aud": d[@"aud"] ?: @[],
+                            @"per": d[@"per"] ?: @0,
+                            @"rt_exp": d[@"rt_exp"] ?: @0,
+                        };
+                    };
+                    NSMutableDictionary *sessionDiag = [NSMutableDictionary dictionary];
+                    uint64_t nowUnix = (uint64_t)time(NULL);
+                    sessionDiag[@"now_unix"] = @(nowUnix);
+                    NSString *kcRaw = MCKeychainLoadSteamSessionJSON();
+                    if (kcRaw.length > 0) {
+                        id kcObj = [NSJSONSerialization JSONObjectWithData:[kcRaw dataUsingEncoding:NSUTF8StringEncoding] options:0 error:nil];
+                        if ([kcObj isKindOfClass:NSDictionary.class]) {
+                            NSDictionary *kc = (NSDictionary *)kcObj;
+                            NSString *at = [kc[@"access_token"] isKindOfClass:NSString.class] ? kc[@"access_token"] : @"";
+                            NSString *rt = [kc[@"refresh_token"] isKindOfClass:NSString.class] ? kc[@"refresh_token"] : @"";
+                            NSString *an = [kc[@"account_name"] isKindOfClass:NSString.class] ? kc[@"account_name"] : @"";
+                            NSDictionary *am = decodeJwtMeta(at);
+                            NSDictionary *rm = decodeJwtMeta(rt);
+                            sessionDiag[@"has_access"] = @(at.length > 0);
+                            sessionDiag[@"has_refresh"] = @(rt.length > 0);
+                            sessionDiag[@"same_token"] = @(at.length > 0 && [at isEqualToString:rt]);
+                            sessionDiag[@"account_name_present"] = @(an.length > 0);
+                            sessionDiag[@"access_exp"] = am[@"exp"] ?: @0;
+                            sessionDiag[@"access_iat"] = am[@"iat"] ?: @0;
+                            sessionDiag[@"access_aud"] = am[@"aud"] ?: @[];
+                            sessionDiag[@"refresh_exp"] = rm[@"exp"] ?: @0;
+                            sessionDiag[@"refresh_iat"] = rm[@"iat"] ?: @0;
+                            sessionDiag[@"refresh_aud"] = rm[@"aud"] ?: @[];
+                            sessionDiag[@"refresh_per"] = rm[@"per"] ?: @0;
+                            sessionDiag[@"refresh_rt_exp"] = rm[@"rt_exp"] ?: @0;
+                        }
+                    }
+                    NSDictionary *report = @{
+                        @"ok": @(ok),
+                        @"owned_count": @(items.count),
+                        @"has_2106840": @(has2106840),
+                        @"license_synced": @(licSynced),
+                        @"session_refreshed": @(sessRefreshed),
+                        @"cache_file": cacheBase,
+                        @"cache_path_exists": @(cacheExists),
+                        @"title_text": titleLbl.text ?: @"",
+                        @"sync_banner_hidden": @(bannerBtn ? bannerBtn.hidden : YES),
+                        @"sync_banner_text": bannerText ?: @"",
+                        @"error": lastErr ?: @"",
+                        @"warnings": [warns isKindOfClass:NSArray.class] ? warns : @[],
+                        @"session_diag": sessionDiag,
+                    };
+                    writeJSON(@"e2e_steam_library_verify.json", report);
+                    captureWin(vc.view.window, @"01_iphone_steam_library_fixed.png");
+                });
+            }];
+        }];
+        return;
+    }
+
+    if ([action isEqualToString:@"status"]) {
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSString *prefix = [[MCSteamCloudManager shared] winePrefixDirForGameDir:paraDir manifest:paraMan];
+            NSString *missingReason = nil;
+            BOOL hasDock = [[MCSteamOnlineHostManager shared] hasOnlineDockPayloadForPrefix:prefix missingReason:&missingReason];
+            NSDictionary *cloudList = @{@"ok": @NO, @"status": @"not_signed_in"};
+            NSDictionary *friendsRes = @{@"ok": @NO, @"cm_responded": @NO, @"friends_count": @0};
+            if (sessJSON.length > 0) {
+                char *cr = machbox_steam_cloud_fetch_list_json(2106840, 0, sessJSON.UTF8String, 6000);
+                if (cr) {
+                    NSData *cd = [NSData dataWithBytes:cr length:strlen(cr)];
+                    machbox_free_string(cr);
+                    id co = [NSJSONSerialization JSONObjectWithData:cd options:0 error:nil];
+                    if ([co isKindOfClass:NSDictionary.class]) cloudList = co;
+                }
+                char *fr = machbox_steam_friends_list_json(sessJSON.UTF8String, 6000);
+                if (fr) {
+                    NSData *fd = [NSData dataWithBytes:fr length:strlen(fr)];
+                    machbox_free_string(fr);
+                    id fo = [NSJSONSerialization JSONObjectWithData:fd options:0 error:nil];
+                    if ([fo isKindOfClass:NSDictionary.class]) friendsRes = fo;
+                }
+            }
+            const char *wsEnv = getenv("MC_LIVE_E2E_WS_APPID");
+            uint32_t wsApp = (wsEnv && wsEnv[0]) ? (uint32_t)strtoul(wsEnv, NULL, 10) : 646570u;
+            dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+            __block NSDictionary *wsSummary = @{@"ok": @NO};
+            [[MCSteamWorkshopManager shared] queryWorkshopAction:@"browse" appId:wsApp order:@"trend" query:@"" itemId:0
+                                                      completion:^(BOOL ok, NSArray<NSDictionary *> *items, NSString *msg) {
+                NSMutableArray *top = [NSMutableArray array];
+                for (NSUInteger i = 0; i < MIN((NSUInteger)5, items.count); i++) {
+                    NSDictionary *it = items[i];
+                    [top addObject:@{
+                        @"id": it[@"id"] ?: @0,
+                        @"title": it[@"title"] ?: @"",
+                        @"size_bytes": it[@"size_bytes"] ?: @0,
+                        @"hcontent_file": it[@"hcontent_file"] ?: @0,
+                        @"has_file_url": @([[it[@"file_url"] description] length] > 0),
+                    }];
+                }
+                wsSummary = @{@"ok": @(ok), @"app_id": @(wsApp), @"count": @(items.count), @"message": msg ?: @"", @"top": top};
+                dispatch_semaphore_signal(sem);
+            }];
+            dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, (int64_t)(12 * NSEC_PER_SEC)));
+
+            NSDictionary *out = @{
+                @"signed_in": @(sessJSON.length > 0),
+                @"steam_id_masked": maskedSid,
+                @"steam_id_exact_nonzero": @(sid > 0),
+                @"para_prefix": prefix ?: @"",
+                @"has_online_dock_payload": @(hasDock),
+                @"online_dock_missing_reason": missingReason ?: @"",
+                @"cloud_2106840": cloudList,
+                @"friends": friendsRes,
+                @"workshop_probe": wsSummary,
+            };
+            writeJSON(@"e2e_live_status.json", out);
+        });
+        return;
+    }
+
+    if ([action isEqualToString:@"cloud_push"] || [action isEqualToString:@"cloud_pull"]) {
+        NSString *dir = [action isEqualToString:@"cloud_push"] ? @"push" : @"pull";
+        MCSteamCloudResolution pol = [dir isEqualToString:@"push"] ? MCSteamCloudResolutionPreferLocal : MCSteamCloudResolutionPreferCloud;
+        dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+            NSDictionary *res = [[MCSteamCloudManager shared] executeSyncForGameDir:paraDir manifest:paraMan direction:dir policy:pol];
+            writeJSON(@"e2e_cloud_result.json", res);
+        });
+        return;
+    }
+
+    if ([action isEqualToString:@"online_guard"]) {
+        NSString *prefix = [[MCSteamCloudManager shared] winePrefixDirForGameDir:paraDir manifest:paraMan];
+        NSError *err = nil;
+        BOOL ok = [[MCSteamOnlineHostManager shared] prepareRuntimeForGameId:@"paranormasight_the_seven_mysteries_of_honjo"
+                                                                       appId:@"2106840"
+                                                                   prefixDir:prefix
+                                                                        mode:MCSteamRuntimeModeOnlineMadeiraDock
+                                                                       error:&err];
+        const char *disEnv = getenv("MACHBOX_STEAM_BRIDGE_DISABLE");
+        BOOL bridgeDisabled = (disEnv && disEnv[0] && strcmp(disEnv, "0") != 0);
+        writeJSON(@"e2e_online_guard.json", @{
+            @"prepare_returned_ok": @(ok),
+            @"bridge_disabled_env_set": @(bridgeDisabled),
+            @"error_reason": err.localizedDescription ?: @"",
+            @"fallback_safe": @(!ok && !bridgeDisabled),
+        });
+        return;
+    }
+
+    if ([action isEqualToString:@"workshop_live"]) {
+        const char *wsEnv = getenv("MC_LIVE_E2E_WS_APPID");
+        uint32_t wsApp = (wsEnv && wsEnv[0]) ? (uint32_t)strtoul(wsEnv, NULL, 10) : 646570u;
+        const char *dlEnv = getenv("MC_LIVE_E2E_WS_DOWNLOAD");
+        BOOL doDownload = (dlEnv && strcmp(dlEnv, "1") == 0);
+        NSString *wsGameDir = [docs stringByAppendingPathComponent:[NSString stringWithFormat:@"e2e_ws_test_%u", wsApp]];
+        [fm createDirectoryAtPath:wsGameDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+        MCSteamWorkshopViewController *wsVC = [MCSteamWorkshopViewController new];
+        wsVC.appId = wsApp;
+        wsVC.gameTitle = [NSString stringWithFormat:@"Workshop %u", wsApp];
+        wsVC.gameDir = wsGameDir;
+        wsVC.modalPresentationStyle = UIModalPresentationOverFullScreen;
+        UIWindow *hostWin = self.view.window;
+        [self presentViewController:wsVC animated:NO completion:^{
+            UISegmentedControl *seg = [wsVC valueForKey:@"modeSeg"];
+            if ([seg isKindOfClass:UISegmentedControl.class]) {
+                seg.selectedSegmentIndex = 1;
+                [seg sendActionsForControlEvents:UIControlEventValueChanged];
+            }
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(4.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                captureWin(wsVC.view.window ?: hostWin, @"04_workshop_live_list.png");
+                NSArray *items = [wsVC valueForKey:@"displayedItems"];
+                NSMutableDictionary *report = [@{
+                    @"app_id": @(wsApp),
+                    @"fetched_count": @(items.count),
+                    @"first_title": items.count ? ([items[0][@"title"] description] ?: @"") : @"",
+                } mutableCopy];
+                if (!doDownload || items.count == 0) {
+                    writeJSON(@"e2e_workshop_result.json", report);
+                    return;
+                }
+                NSDictionary *pick = nil;
+                for (NSDictionary *it in items) {
+                    uint64_t sz = [it[@"size_bytes"] unsignedLongLongValue];
+                    if (sz > 0 && sz <= (15ULL * 1024ULL * 1024ULL)) {
+                        pick = it;
+                        break;
+                    }
+                }
+                if (!pick) pick = items[0];
+                report[@"picked_id"] = pick[@"id"] ?: @0;
+                report[@"picked_title"] = pick[@"title"] ?: @"";
+                report[@"picked_size"] = pick[@"size_bytes"] ?: @0;
+                [[MCSteamWorkshopManager shared] downloadWorkshopItem:pick workshopRoot:wsGameDir completion:^(BOOL ok, NSString *msg) {
+                    report[@"download_ok"] = @(ok);
+                    report[@"download_message"] = msg ?: @"";
+                    if (ok) {
+                        uint64_t mid = [pick[@"id"] unsignedLongLongValue];
+                        BOOL disOk = [[MCSteamWorkshopManager shared] setItemId:mid enabled:NO forAppId:wsApp workshopRoot:wsGameDir];
+                        NSArray *afterDis = [[MCSteamWorkshopManager shared] loadLocalItemsForAppId:wsApp workshopRoot:wsGameDir];
+                        BOOL enOk = [[MCSteamWorkshopManager shared] setItemId:mid enabled:YES forAppId:wsApp workshopRoot:wsGameDir];
+                        NSString *itemDir = [wsGameDir stringByAppendingPathComponent:[NSString stringWithFormat:@"steamapps/workshop/content/%u/%llu", wsApp, (unsigned long long)mid]];
+                        NSString *acfPath = [wsGameDir stringByAppendingPathComponent:[NSString stringWithFormat:@"steamapps/workshop/appworkshop_%u.acf", wsApp]];
+                        report[@"disable_ok"] = @(disOk);
+                        report[@"enable_ok"] = @(enOk);
+                        report[@"local_count_while_disabled"] = @(afterDis.count);
+                        report[@"item_dir_exists"] = @([fm fileExistsAtPath:itemDir]);
+                        report[@"acf_exists"] = @([fm fileExistsAtPath:acfPath]);
+                    }
+                    writeJSON(@"e2e_workshop_result.json", report);
+                }];
+            });
+        }];
+        return;
+    }
+
+    if ([action isEqualToString:@"friends_live"]) {
+        UIWindow *hostWin = self.view.window;
+        __weak typeof(self) weakSelf = self;
+        [[MCSteamOnlineHostManager shared] refreshFriendsWithCompletion:^(NSArray<NSDictionary *> *friends) {
+            UIWindowScene *ws = hostWin.windowScene;
+            if (ws) {
+                [[MCUnifiedHUDController shared] attachToWindowScene:ws
+                                                          engineKind:MB_ENGINE_X86_MADEIRA
+                                                              gameId:@"2106840"
+                                                           gameTitle:@"PARANORMASIGHT"
+                                                          workingDir:paraDir
+                                                             modeStr:@"x86_madeira"];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    [[MCUnifiedHUDController shared] presentSteamFriendsTabForSelftest];
+                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                        UIWindow *hudWin = nil;
+                        for (UIWindow *cand in ws.windows) {
+                            if (cand.windowLevel > hostWin.windowLevel && !cand.hidden) hudWin = cand;
+                        }
+                        UIWindow *target = hudWin ?: hostWin;
+                        UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithBounds:target.bounds];
+                        UIImage *img = [r imageWithActions:^(__unused UIGraphicsImageRendererContext *ctx) {
+                            [hostWin drawViewHierarchyInRect:hostWin.bounds afterScreenUpdates:YES];
+                            if (hudWin) [hudWin drawViewHierarchyInRect:hudWin.bounds afterScreenUpdates:YES];
+                        }];
+                        NSData *png = UIImagePNGRepresentation(img);
+                        if (png) [png writeToFile:[shotDir stringByAppendingPathComponent:@"06_iphone_live_friends.png"] atomically:YES];
+                        writeJSON(@"e2e_friends_result.json", @{
+                            @"friends_count": @(friends.count),
+                            @"friends": friends ?: @[],
+                            @"top_bar_shot": @"06_iphone_live_friends.png",
+                        });
+                        [[MCUnifiedHUDController shared] detachHUD];
+                        (void)weakSelf;
+                    });
+                });
+            }
+        }];
+        return;
+    }
+
+    if ([action isEqualToString:@"clear_para_save"]) {
+        NSString *prefix = [[MCSteamCloudManager shared] winePrefixDirForGameDir:paraDir manifest:paraMan];
+        NSString *steamSavesDir = [prefix stringByAppendingPathComponent:@"drive_c/users/mobile/Documents/My Games/PARANORMASIGHT/Steam"];
+        NSArray<NSString *> *subs = [fm contentsOfDirectoryAtPath:steamSavesDir error:nil] ?: @[];
+        NSMutableArray *removed = [NSMutableArray array];
+        for (NSString *sub in subs) {
+            NSString *sf = [[steamSavesDir stringByAppendingPathComponent:sub] stringByAppendingPathComponent:@"save.bytes"];
+            if ([fm fileExistsAtPath:sf]) {
+                [fm removeItemAtPath:sf error:nil];
+                [removed addObject:sub];
+            }
+        }
+        writeJSON(@"e2e_clear_para_save.json", @{@"removed_steam_ids": removed, @"steam_saves_dir": steamSavesDir ?: @""});
+        return;
+    }
+
+    if ([action isEqualToString:@"bb_savevault_restore"]) {
+        NSString *bbDir = [MCGamesDir() stringByAppendingPathComponent:@"Bloodborne"];
+        NSMutableDictionary *bbMan = [@{@"id": @"Bloodborne", @"name": @"Bloodborne", @"engine": @"bloodborne", @"save_rel": @"Documents/Games/Bloodborne/user/savedata"} mutableCopy];
+        NSData *bmd = [NSData dataWithContentsOfFile:[bbDir stringByAppendingPathComponent:@"game_manifest.json"]];
+        if (bmd) {
+            id o = [NSJSONSerialization JSONObjectWithData:bmd options:0 error:nil];
+            if ([o isKindOfClass:NSDictionary.class]) [bbMan addEntriesFromDictionary:o];
+        }
+        NSError *snapErr = nil;
+        NSDictionary *snapMeta = MCSaveCreateSnapshot(bbDir, bbMan, @"e2e_bb_verify", NO, &snapErr);
+        NSString *snapId = [snapMeta[@"snapshot_id"] description] ?: [snapMeta[@"id"] description] ?: @"";
+        BOOL snapOk = (snapMeta != nil && snapId.length > 0);
+        NSDictionary *preBackup = nil;
+        NSError *restErr = nil;
+        BOOL restOk = NO;
+        if (snapOk) {
+            restOk = MCSaveRollbackToSnapshot(bbDir, bbMan, snapId, &preBackup, &restErr);
+        }
+        writeJSON(@"e2e_bb_savevault.json", @{
+            @"snapshot_ok": @(snapOk),
+            @"snapshot_id": snapId,
+            @"snapshot_error": snapErr.localizedDescription ?: @"",
+            @"restore_ok": @(restOk),
+            @"restore_error": restErr.localizedDescription ?: @"",
+            @"pre_backup_id": [preBackup[@"snapshot_id"] description] ?: [preBackup[@"id"] description] ?: @"",
+        });
+        return;
+    }
+
+    if ([action isEqualToString:@"bb_clear_save"]) {
+        NSString *bbSaveDir = [MCGamesDir() stringByAppendingPathComponent:@"Bloodborne/user/savedata"];
+        NSArray<NSString *> *items = [fm contentsOfDirectoryAtPath:bbSaveDir error:nil] ?: @[];
+        NSMutableArray<NSString *> *removed = [NSMutableArray array];
+        for (NSString *item in items) {
+            NSString *full = [bbSaveDir stringByAppendingPathComponent:item];
+            if ([fm removeItemAtPath:full error:nil]) {
+                [removed addObject:item];
+            }
+        }
+        NSArray<NSString *> *after = [fm contentsOfDirectoryAtPath:bbSaveDir error:nil] ?: @[];
+        writeJSON(@"e2e_bb_clear_save.json", @{
+            @"save_dir": bbSaveDir ?: @"",
+            @"removed_items": removed,
+            @"remaining_count": @(after.count),
+        });
+        return;
+    }
+
+    if ([action isEqualToString:@"bb_restore_snapshot"]) {
+        NSString *bbDir = [MCGamesDir() stringByAppendingPathComponent:@"Bloodborne"];
+        NSMutableDictionary *bbMan = [@{@"id": @"Bloodborne", @"name": @"Bloodborne", @"engine": @"bloodborne", @"save_rel": @"Documents/Games/Bloodborne/user/savedata"} mutableCopy];
+        NSData *bmd = [NSData dataWithContentsOfFile:[bbDir stringByAppendingPathComponent:@"game_manifest.json"]];
+        if (bmd) {
+            id o = [NSJSONSerialization JSONObjectWithData:bmd options:0 error:nil];
+            if ([o isKindOfClass:NSDictionary.class]) [bbMan addEntriesFromDictionary:o];
+        }
+        const char *sidEnv = getenv("MC_LIVE_E2E_SNAP_ID");
+        NSString *snapId = (sidEnv && sidEnv[0]) ? @(sidEnv) : @"";
+        NSDictionary *preBackup = nil;
+        NSError *restErr = nil;
+        BOOL restOk = NO;
+        if (snapId.length > 0) {
+            restOk = MCSaveRollbackToSnapshot(bbDir, bbMan, snapId, &preBackup, &restErr);
+        }
+        writeJSON(@"e2e_bb_restore_snapshot.json", @{
+            @"snapshot_id": snapId,
+            @"restore_ok": @(restOk),
+            @"restore_error": restErr.localizedDescription ?: @"",
+            @"pre_backup_id": [preBackup[@"snapshot_id"] description] ?: [preBackup[@"id"] description] ?: @"",
+        });
+        return;
+    }
+}
+
+- (void)runSteamSuiteSelftestAndShots {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject ?: NSTemporaryDirectory();
+    NSString *tmp = [NSTemporaryDirectory() stringByAppendingPathComponent:@"mc_steam_suite_selftest"];
+    [fm removeItemAtPath:tmp error:nil];
+    [fm createDirectoryAtPath:tmp withIntermediateDirectories:YES attributes:nil error:nil];
+
+    // Module 1: UFS plan + 0-byte push block + conflict policies + pre_steam_cloud_pull snapshot
+    NSString *gameDir = [tmp stringByAppendingPathComponent:@"game_2106840"];
+    NSString *remDir = [[gameDir stringByAppendingPathComponent:@"steam_remote_storage"] stringByAppendingPathComponent:@"2106840"];
+    [fm createDirectoryAtPath:remDir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSDictionary *manifest = @{@"id": @"steam_2106840", @"steam_app_id": @"2106840", @"execution_mode": @"arm_native", @"name": @"Steam Suite Demo"};
+    NSArray *cloudOnly = @[@{@"path": @"slot1.sav", @"sha1_hex": @"a9993e364706816aba3e25717850c26c9cd0d89d", @"timestamp": @200, @"size": @3, @"persist_state": @0}];
+    NSDictionary *emptyPlan = [[MCSteamCloudManager shared] evaluateLocalPlanForGameDir:gameDir manifest:manifest cloudFiles:cloudOnly lastSyncedManifestSha:nil policy:MCSteamCloudResolutionPreferLocal];
+    BOOL zeroByteBlocked = [emptyPlan[@"plan"][@"push_blocked_empty_local"] boolValue];
+    [@"local-save-bytes" writeToFile:[remDir stringByAppendingPathComponent:@"slot1.sav"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+    NSDictionary *snapMeta = nil;
+    BOOL snapOk = [[MCSteamCloudManager shared] createPrePullSnapshotForGameId:@"steam_suite_selftest" saveDir:remDir outMeta:&snapMeta];
+    NSDictionary *skipPlan = [[MCSteamCloudManager shared] evaluateLocalPlanForGameDir:gameDir manifest:manifest cloudFiles:cloudOnly lastSyncedManifestSha:nil policy:MCSteamCloudResolutionSkip];
+    BOOL conflictSkipOk = [[skipPlan[@"plan"][@"status"] description] isEqualToString:@"skipped"];
+
+    // Module 2: 4 synthetic mods (3 enabled / 1 disabled) + appworkshop_<appid>.acf + ARM symlink
+    NSString *wsBase = [gameDir stringByAppendingPathComponent:@"steamapps/workshop"];
+    NSString *contentBase = [wsBase stringByAppendingPathComponent:@"content/2106840"];
+    NSMutableArray *items = [NSMutableArray array];
+    for (int i = 0; i < 4; i++) {
+        uint64_t mid = 1001 + (uint64_t)i;
+        NSString *mdir = [contentBase stringByAppendingPathComponent:[NSString stringWithFormat:@"%llu", (unsigned long long)mid]];
+        [fm createDirectoryAtPath:mdir withIntermediateDirectories:YES attributes:nil error:nil];
+        [@"mod" writeToFile:[mdir stringByAppendingPathComponent:@"mod.dat"] atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        [items addObject:@{
+            @"id": @(mid),
+            @"title": [NSString stringWithFormat:@"Workshop Mod %d (%@)", i + 1, i < 3 ? @"Enabled" : @"Disabled"],
+            @"enabled": (i < 3 ? @YES : @NO),
+            @"installed": @YES,
+            @"size_bytes": @1024,
+            @"time_updated": @(1700000000 + i),
+            @"manifest_id": @(9000 + i),
+        }];
+    }
+    NSData *mData = [NSJSONSerialization dataWithJSONObject:@{@"app_id": @2106840, @"items": items} options:NSJSONWritingPrettyPrinted error:nil];
+    [mData writeToFile:[wsBase stringByAppendingPathComponent:@"machbox_workshop_manifest.json"] atomically:YES];
+    NSArray *loadedMods = [[MCSteamWorkshopManager shared] loadLocalItemsForAppId:2106840 workshopRoot:gameDir];
+    NSInteger enabledMods = 0;
+    for (NSDictionary *lm in loadedMods) {
+        if ([lm[@"enabled"] boolValue]) enabledMods++;
+    }
+    NSString *armLink = [[MCSteamWorkshopManager shared] prepareArmWorkshopSymlinkForAppId:2106840 workshopRoot:gameDir gameDir:gameDir];
+    BOOL wsOk = (loadedMods.count == 4) && (enabledMods == 3) && (armLink.length > 0);
+
+    // Module 3: OfflineBridge default + steamwebhelper blocker + +connect_lobby IPC + terminate sync
+    NSString *prefixDir = [tmp stringByAppendingPathComponent:@"prefix"];
+    MCSteamRuntimeMode defMode = [[MCSteamOnlineHostManager shared] runtimeModeForGameId:@"__selftest_default__"];
+    BOOL blockerOk = [[MCSteamOnlineHostManager shared] applySteamWebHelperBlockerToPrefix:prefixDir];
+    BOOL lobbyOk = [[MCSteamOnlineHostManager shared] acceptLobbyInvite:@"109775240001" forFriend:@"Alice"];
+    MCSteamOnlineHostTerminateSync();
+    BOOL onlineOk = (defMode == MCSteamRuntimeModeOfflineBridge) && blockerOk && lobbyOk;
+
+    BOOL allPass = zeroByteBlocked && snapOk && conflictSkipOk && wsOk && onlineOk;
+    NSDictionary *report = @{
+        @"ok": @(allPass),
+        @"zero_byte_blocked": @(zeroByteBlocked),
+        @"pre_pull_snapshot_ok": @(snapOk),
+        @"conflict_skip_ok": @(conflictSkipOk),
+        @"workshop_count": @(loadedMods.count),
+        @"workshop_enabled_count": @(enabledMods),
+        @"arm_workshop_link_ok": @(armLink.length > 0),
+        @"default_offline_bridge": @(defMode == MCSteamRuntimeModeOfflineBridge),
+        @"steamwebhelper_blocker_ok": @(blockerOk),
+        @"lobby_ipc_ok": @(lobbyOk),
+    };
+    NSData *repData = [NSJSONSerialization dataWithJSONObject:report options:NSJSONWritingPrettyPrinted error:nil];
+    [repData writeToFile:[docs stringByAppendingPathComponent:@"steam_suite_selftest.json"] atomically:YES];
+    fprintf(stderr, "[MC_STEAM_SUITE_SELFTEST] %s zero_byte=%d snap=%d skip=%d ws=%d online=%d\n",
+            allPass ? "PASS" : "FAIL", zeroByteBlocked, snapOk, conflictSkipOk, wsOk, onlineOk);
+    fflush(stderr);
+
+    const char *shotEnv = getenv("MC_STEAM_SUITE_UI_SHOT");
+    if (!shotEnv || strcmp(shotEnv, "all") != 0) return;
+
+    NSString *shotDir = [docs stringByAppendingPathComponent:@"steam_suite_shots"];
+    [fm createDirectoryAtPath:shotDir withIntermediateDirectories:YES attributes:nil error:nil];
+    void (^captureTargetWindow)(UIWindow *, NSString *) = ^(UIWindow *w, NSString *name) {
+        if (!w) return;
+        UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithBounds:w.bounds];
+        UIImage *img = [r imageWithActions:^(__unused UIGraphicsImageRendererContext *ctx) {
+            [w drawViewHierarchyInRect:w.bounds afterScreenUpdates:YES];
+        }];
+        NSData *png = UIImagePNGRepresentation(img);
+        if (png) [png writeToFile:[shotDir stringByAppendingPathComponent:name] atomically:YES];
+    };
+    UIWindow *hostWindow = self.view.window;
+
+    // Shot 1: Game Detail menu with Steam Cloud / Workshop / Runtime Mode
+    MCGameEntry *demo = [MCGameEntry new];
+    demo.gameId = @"steam_2106840";
+    demo.dirPath = gameDir;
+    demo.manifest = @{@"id": @"steam_2106840", @"steam_app_id": @"2106840", @"name": @"Steam Suite Demo", @"execution_mode": @"x86_madeira"};
+    [self presentGameMenuForEntry:demo];
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        captureTargetWindow(hostWindow, @"detail.png");
+        [self dismissViewControllerAnimated:NO completion:^{
+            // Shot 2: Workshop VC populated with the 4 synthetic mods
+            MCSteamWorkshopViewController *wsVC = [MCSteamWorkshopViewController new];
+            wsVC.appId = 2106840;
+            wsVC.gameTitle = @"Steam Suite Demo";
+            wsVC.gameDir = gameDir;
+            wsVC.modalPresentationStyle = UIModalPresentationOverFullScreen;
+            [self presentViewController:wsVC animated:NO completion:^{
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.6 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                    captureTargetWindow(wsVC.view.window ?: hostWindow, @"workshop.png");
+                    [self dismissViewControllerAnimated:NO completion:^{
+                        // Shot 3: MCUnifiedHUD expanded on 👥 Friends & Online tab
+                        UIWindowScene *ws = hostWindow.windowScene;
+                        if (ws) {
+                            [[MCUnifiedHUDController shared] attachToWindowScene:ws
+                                                                      engineKind:MB_ENGINE_X86_MADEIRA
+                                                                          gameId:@"2106840"
+                                                                       gameTitle:@"Steam Suite Demo"
+                                                                      workingDir:gameDir
+                                                                         modeStr:@"x86_madeira"];
+                            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                                [[MCUnifiedHUDController shared] presentSteamFriendsTabForSelftest];
+                                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.5 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                                    UIWindow *hudWin = nil;
+                                    for (UIWindow *cand in ws.windows) {
+                                        if (cand.windowLevel > hostWindow.windowLevel && !cand.hidden) {
+                                            hudWin = cand;
+                                        }
+                                    }
+                                    UIWindow *target = hudWin ?: hostWindow;
+                                    UIGraphicsImageRenderer *r = [[UIGraphicsImageRenderer alloc] initWithBounds:target.bounds];
+                                    UIImage *img = [r imageWithActions:^(__unused UIGraphicsImageRendererContext *ctx) {
+                                        [hostWindow drawViewHierarchyInRect:hostWindow.bounds afterScreenUpdates:YES];
+                                        if (hudWin) [hudWin drawViewHierarchyInRect:hudWin.bounds afterScreenUpdates:YES];
+                                    }];
+                                    NSData *png = UIImagePNGRepresentation(img);
+                                    if (png) [png writeToFile:[shotDir stringByAppendingPathComponent:@"hud_friends.png"] atomically:YES];
+                                    fprintf(stderr, "[MC_STEAM_SUITE_UI_SHOT] DONE\n");
+                                    fflush(stderr);
+                                    [[MCUnifiedHUDController shared] detachHUD];
+                                });
+                            });
+                        }
+                    }];
+                });
+            }];
+        }];
+    });
 }
 
 - (void)openSteamStore {
@@ -3395,6 +4128,156 @@ static dispatch_queue_t mc_library_scan_queue(void) {
                 (void)st;
                 [weakSelf updateStatusUI];
                 [weakSelf showAlert:(ok ? MCLoc(@"上传完成", @"Upload Complete") : MCLoc(@"上传失败", @"Upload Failed")) message:sum];
+            });
+        }]];
+    }
+    NSString *menuSteamAppId = [[MCSteamCloudManager shared] steamAppIdFromManifest:g.manifest];
+    if (menuSteamAppId.length > 0) {
+        BOOL scOn = [[MCSteamCloudManager shared] isCloudEnabledForGameId:g.gameId];
+        [items addObject:[MCActionMenuItem itemWithTitle:(scOn ? MCLoc(@"Steam 云存档：已开启（点此关闭）", @"Steam Cloud: ON (Tap to Disable)")
+                                                               : MCLoc(@"Steam 云存档：已关闭（点此开启）", @"Steam Cloud: OFF (Tap to Enable)"))
+                                                subtitle:MCLoc(@"启动前 <=3.5s 检查，覆写前自动 SaveVault 快照", @"<=3.5s pre-launch check; SaveVault snapshot before PULL")
+                                              symbolName:@"cloud.fill"
+                                             destructive:NO
+                                                 handler:^{
+            [[MCSteamCloudManager shared] setCloudEnabled:!scOn forGameId:g.gameId];
+            [weakSelf presentGameMenuForEntry:g];
+        }]];
+        [items addObject:[MCActionMenuItem itemWithTitle:MCLoc(@"立即云同步 (Steam Cloud)", @"Sync Steam Cloud Now")
+                                                subtitle:MCLoc(@"零 steam.exe 开销 · 空目录防误推保护", @"Zero steam.exe overhead · empty-dir push guard")
+                                              symbolName:@"arrow.triangle.2.circlepath.icloud"
+                                             destructive:NO
+                                                 handler:^{
+            [[MCSteamCloudManager shared] preLaunchSyncForGameDir:g.dirPath manifest:g.manifest hostVC:weakSelf completion:^(__unused BOOL ok, __unused NSString *status, NSString *summary) {
+                [weakSelf showAlert:MCLoc(@"Steam 云同步", @"Steam Cloud Sync") message:summary];
+            }];
+        }]];
+        [items addObject:[MCActionMenuItem itemWithTitle:MCLoc(@"🧩 创意工坊 (Workshop)", @"🧩 Steam Workshop")
+                                                subtitle:[NSString stringWithFormat:@"AppID %@", menuSteamAppId]
+                                              symbolName:@"puzzlepiece.extension.fill"
+                                             destructive:NO
+                                                 handler:^{
+            [weakSelf openWorkshopForEntry:g];
+        }]];
+    }
+    NSString *menuExecMode = [[g.manifest[@"execution_mode"] description] lowercaseString] ?: @"";
+    if ([menuExecMode isEqualToString:@"x86_madeira"]) {
+        MCSteamRuntimeMode curRt = [[MCSteamOnlineHostManager shared] runtimeModeForGameId:g.gameId];
+        MCSteamRuntimeMode nextRt = (curRt == MCSteamRuntimeModeOfflineBridge)
+            ? MCSteamRuntimeModeOnlineMadeiraDock
+            : MCSteamRuntimeModeOfflineBridge;
+        [items addObject:[MCActionMenuItem itemWithTitle:[NSString stringWithFormat:MCLoc(@"Steam 运行时：%@", @"Steam Runtime: %@"),
+                                                          [[MCSteamOnlineHostManager shared] displayNameForMode:curRt]]
+                                                subtitle:MCLoc(@"默认轻量离线桥接 (0 额外进程)；按需切换正版联机宿主", @"Default OfflineBridge (0 daemons); opt-in OnlineMadeiraDock")
+                                              symbolName:@"person.2.wave.2.fill"
+                                             destructive:NO
+                                                 handler:^{
+            NSString *rtPrefix = [[MCSteamCloudManager shared] winePrefixDirForGameDir:g.dirPath manifest:g.manifest];
+            if (nextRt == MCSteamRuntimeModeOnlineMadeiraDock) {
+                NSString *missingReason = nil;
+                if (![[MCSteamOnlineHostManager shared] hasOnlineDockPayloadForPrefix:rtPrefix missingReason:&missingReason]) {
+                    [[MCSteamOnlineHostManager shared] setRuntimeMode:MCSteamRuntimeModeOfflineBridge forGameId:g.gameId];
+                    [weakSelf showAlert:MCLoc(@"未检测到联机载荷", @"Online Host Payload Missing")
+                                message:missingReason ?: MCLoc(@"已保持离线桥接防崩溃。", @"Keeping OfflineBridge safely.")];
+                    return;
+                }
+            }
+            if (nextRt == MCSteamRuntimeModeOnlineMadeiraDock && [[MCSteamOnlineHostManager shared] requiresLowMemoryWarning]) {
+                UIAlertController *warn = [UIAlertController alertControllerWithTitle:MCLoc(@"8 GB 内存提示", @"8 GB Memory Notice")
+                                                                              message:MCLoc(@"开启「正版联机宿主 (Madeira Dock)」会加载官方网络堆栈。已自动阻断 steamwebhelper.exe 与 Overlay，并在退出时强制回收子进程。确认开启？",
+                                                                                            @"Online Host (Madeira Dock) loads the official networking stack. steamwebhelper.exe & Overlay are blocked and processes are cleaned on exit. Enable?")
+                                                                       preferredStyle:UIAlertControllerStyleAlert];
+                [warn addAction:[UIAlertAction actionWithTitle:MCLoc(@"取消", @"Cancel") style:UIAlertActionStyleCancel handler:nil]];
+                [warn addAction:[UIAlertAction actionWithTitle:MCLoc(@"确认开启", @"Enable") style:UIAlertActionStyleDefault handler:^(__unused UIAlertAction * _Nonnull a) {
+                    [[MCSteamOnlineHostManager shared] setRuntimeMode:nextRt forGameId:g.gameId];
+                    [weakSelf presentGameMenuForEntry:g];
+                }]];
+                [weakSelf presentViewController:warn animated:YES completion:nil];
+            } else {
+                [[MCSteamOnlineHostManager shared] setRuntimeMode:nextRt forGameId:g.gameId];
+                [weakSelf presentGameMenuForEntry:g];
+            }
+        }]];
+        NSString *curDrm = [[g.manifest[@"drm_profile"] description] lowercaseString] ?: @"";
+        BOOL denuvoOn = [curDrm isEqualToString:@"denuvo_x64"];
+        [items addObject:[MCActionMenuItem itemWithTitle:(denuvoOn ? MCLoc(@"🛡 D加密正版兼容模式：已开启（点此关闭）", @"🛡 Denuvo Compat Mode: ON (Tap to Disable)")
+                                                                   : MCLoc(@"🛡 D加密正版兼容模式：已关闭（点此开启）", @"🛡 Denuvo Compat Mode: OFF (Tap to Enable)"))
+                                                subtitle:MCLoc(@"固定 Windows 硬件指纹 · TokenVault 备份 · 反调试隐身 · SMC 追踪", @"Constant HW fingerprint · TokenVault backup · anti-debug · SMC track")
+                                              symbolName:@"shield.checkered"
+                                             destructive:NO
+                                                 handler:^{
+            NSString *mp = [g.dirPath stringByAppendingPathComponent:@"game_manifest.json"];
+            NSData *md = [NSData dataWithContentsOfFile:mp];
+            NSMutableDictionary *mut = [NSMutableDictionary dictionary];
+            if (md.length) {
+                id obj = [NSJSONSerialization JSONObjectWithData:md options:NSJSONReadingMutableContainers error:nil];
+                if ([obj isKindOfClass:NSMutableDictionary.class]) mut = (NSMutableDictionary *)obj;
+            }
+            mut[@"drm_profile"] = denuvoOn ? @"none" : @"denuvo_x64";
+            NSData *out = [NSJSONSerialization dataWithJSONObject:mut options:NSJSONWritingPrettyPrinted error:nil];
+            if (out.length) [out writeToFile:mp atomically:YES];
+            [weakSelf reloadLibrary];
+            [weakSelf presentGameMenuForEntry:g];
+        }]];
+        NSUserDefaults *udTier = NSUserDefaults.standardUserDefaults;
+        NSDictionary *tierMap = [udTier dictionaryForKey:@"MCPerGameX86PerfTiers"];
+        NSString *curTier = (g.gameId.length ? tierMap[g.gameId] : nil);
+        if (![curTier isKindOfClass:NSString.class] || !curTier.length) {
+            curTier = [udTier stringForKey:@"MCX86PerfTier"] ?: @"auto";
+        }
+        NSString *tl = curTier.lowercaseString;
+        NSString *nextTier = [tl isEqualToString:@"auto"] ? @"fast" : ([tl isEqualToString:@"fast"] ? @"strict" : @"auto");
+        NSString *tierTitle = [tl isEqualToString:@"fast"]
+            ? MCLoc(@"⚡ 转译性能档位：极速帧率 (关TSO)", @"⚡ Translation Tier: Max Speed (NoTSO)")
+            : ([tl isEqualToString:@"strict"]
+                ? MCLoc(@"⚡ 转译性能档位：严格兼容 (开TSO+mtrack)", @"⚡ Translation Tier: Strict (TSO+mtrack)")
+                : MCLoc(@"⚡ 转译性能档位：自动最优 (推荐)", @"⚡ Translation Tier: Auto Optimal"));
+        [items addObject:[MCActionMenuItem itemWithTitle:tierTitle
+                                                subtitle:MCLoc(@"点此循环切换：自动最优 → 极速帧率 → 严格兼容（下次启动生效）",
+                                                               @"Tap to cycle: Auto Optimal → Max Speed → Strict Compat")
+                                              symbolName:@"bolt.circle.fill"
+                                             destructive:NO
+                                                 handler:^{
+            NSUserDefaults *udW = NSUserDefaults.standardUserDefaults;
+            [udW setObject:nextTier forKey:@"MCX86PerfTier"];
+            if (g.gameId.length) {
+                NSMutableDictionary *mutT = [[udW dictionaryForKey:@"MCPerGameX86PerfTiers"] mutableCopy] ?: [NSMutableDictionary dictionary];
+                mutT[g.gameId] = nextTier;
+                [udW setObject:mutT forKey:@"MCPerGameX86PerfTiers"];
+            }
+            [udW synchronize];
+            [weakSelf presentGameMenuForEntry:g];
+        }]];
+        [items addObject:[MCActionMenuItem itemWithTitle:MCLoc(@"下载/校验官方 Steam 客户端组件 (~73 MB)", @"Download/Verify Official Steam Client Components (~73 MB)")
+                                                subtitle:MCLoc(@"从 Valve 官方 CDN 拉取并 SHA-256 校验，按需部署至本游戏 Wine 前缀", @"Fetch from Valve CDN with SHA-256 verify & install into prefix")
+                                              symbolName:@"arrow.down.circle.fill"
+                                             destructive:NO
+                                                 handler:^{
+            NSString *rtPrefix = [[MCSteamCloudManager shared] winePrefixDirForGameDir:g.dirPath manifest:g.manifest];
+            NSString *cacheRoot = [MCAppSupportDir() stringByAppendingPathComponent:@"steam_client_components"];
+            [weakSelf showAlert:MCLoc(@"正在下载/校验组件", @"Downloading/Verifying Components")
+                        message:MCLoc(@"正在从 Valve 官方 CDN 拉取约 73 MB 组件并执行 SHA-256 校验，请稍候…",
+                                      @"Fetching ~73 MB from Valve CDN and verifying SHA-256…")];
+            dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                char *raw = machbox_steam_client_components_install_json(
+                    cacheRoot.fileSystemRepresentation,
+                    rtPrefix.fileSystemRepresentation);
+                NSDictionary *res = nil;
+                if (raw) {
+                    NSData *d = [NSData dataWithBytes:raw length:strlen(raw)];
+                    machbox_free_string(raw);
+                    id obj = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+                    if ([obj isKindOfClass:NSDictionary.class]) res = (NSDictionary *)obj;
+                }
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    BOOL ok = [res[@"ok"] boolValue] && [res[@"verified"] boolValue];
+                    NSString *sha = [res[@"steamclient64_sha256"] description] ?: @"";
+                    NSString *err = [res[@"error"] description] ?: @"";
+                    NSString *msg = ok
+                        ? [NSString stringWithFormat:MCLoc(@"官方组件校验通过并已写入前缀。\nsteamclient64.dll SHA-256: %@", @"Verified and installed into prefix.\nsteamclient64.dll SHA-256: %@"), sha]
+                        : [NSString stringWithFormat:MCLoc(@"组件拉取/校验失败：%@", @"Component install failed: %@"), err.length ? err : @"unknown"];
+                    [weakSelf showAlert:ok ? MCLoc(@"组件就绪", @"Components Ready") : MCLoc(@"组件失败", @"Components Failed") message:msg];
+                });
             });
         }]];
     }
@@ -3880,6 +4763,14 @@ static void MCPopulateBootTicketInMemory(MCGameEntry *g,
                          bypassMemGuard:(BOOL)bypassMemGuard {
     MCPopulateBootTicketInMemory(g, @"x86_madeira", YES, entryPath, runnerDylib, bypassMemGuard);
     MCCloudRegisterActiveGame(g.dirPath, g.manifest);
+    NSString *x86AppId = [[MCSteamCloudManager shared] steamAppIdFromManifest:g.manifest];
+    NSString *x86Prefix = [[MCSteamCloudManager shared] winePrefixDirForGameDir:g.dirPath manifest:g.manifest];
+    MCSteamRuntimeMode rtMode = [[MCSteamOnlineHostManager shared] runtimeModeForGameId:g.gameId];
+    [[MCSteamOnlineHostManager shared] prepareRuntimeForGameId:g.gameId
+                                                         appId:x86AppId
+                                                     prefixDir:x86Prefix
+                                                          mode:rtMode
+                                                         error:nil];
     [[NSUserDefaults standardUserDefaults] synchronize];
 
     __weak typeof(self) weakSelf = self;
@@ -3941,6 +4832,7 @@ static void MCPopulateBootTicketInMemory(MCGameEntry *g,
     }
 
     const char *home = MCBootHome().fileSystemRepresentation;
+    MCReleaseHostEarlyBBVA();
     machbox_diag_log(MB_DIAG_INFO, "BOOT", "same-PID launchX86 game=%s jit=%d",
                      g.gameId.UTF8String ?: "", (int)machbox_is_jit_enabled());
     if (!gMadeiraHandle) {
@@ -4038,9 +4930,21 @@ static void MCPopulateBootTicketInMemory(MCGameEntry *g,
 
     MCPopulateBootTicketInMemory(g, modeStr, NO, entryPath, runnerDylib, bypassMemGuard);
     MCCloudRegisterActiveGame(g.dirPath, g.manifest);
+    NSString *armAppId = [[MCSteamCloudManager shared] steamAppIdFromManifest:g.manifest];
+    if (armAppId.length > 0) {
+        uint32_t aid = (uint32_t)strtoul(armAppId.UTF8String, NULL, 10);
+        NSString *wsRoot = [[MCSteamWorkshopManager shared] workshopRootForGameDir:g.dirPath];
+        NSString *contentDir = [[MCSteamWorkshopManager shared] prepareArmWorkshopSymlinkForAppId:aid
+                                                                                     workshopRoot:wsRoot
+                                                                                          gameDir:g.dirPath];
+        if (contentDir.length > 0) {
+            setenv("MACHBOX_WORKSHOP_CONTENT_DIR", contentDir.UTF8String, 1);
+        }
+    }
     [[NSUserDefaults standardUserDefaults] synchronize];
 
     MCReleaseHostEarlyVA();
+    MCReleaseHostEarlyBBVA();
     setenv("MACHBOX_UNIFIED_HUD", "1", 1);
     const char *home = MCBootHome().fileSystemRepresentation;
     machbox_diag_log(MB_DIAG_INFO, "BOOT", "same-PID launchArm game=%s mode=%s",
@@ -4115,6 +5019,101 @@ static void MCPopulateBootTicketInMemory(MCGameEntry *g,
     CFRelease(launchTimer);
 }
 
+- (void)launchBBInCurrentPIDForGame:(MCGameEntry *)g
+                          entryPath:(NSString *)entryPath
+                        runnerDylib:(NSString *)runnerDylib
+                     bypassMemGuard:(BOOL)bypassMemGuard {
+    MCPreflightMemoryStatus memSt = MCPreflightCheckMemoryForMode(@"bb_native", bypassMemGuard);
+    __weak typeof(self) weakSelf = self;
+    if (memSt.shouldWarn) {
+        NSString *gTitle = [g.manifest[@"name"] description] ?: g.gameId;
+        MCPresentMemoryGuardAlertOnVC(self, memSt, gTitle, ^{
+            [weakSelf launchBBInCurrentPIDForGame:g
+                                        entryPath:entryPath
+                                      runnerDylib:runnerDylib
+                                   bypassMemGuard:YES];
+        }, nil);
+        return;
+    }
+
+    MCPopulateBootTicketInMemory(g, @"bb_native", NO, entryPath, runnerDylib, bypassMemGuard);
+    MCCloudRegisterActiveGame(g.dirPath, g.manifest);
+    [[NSUserDefaults standardUserDefaults] synchronize];
+    MCInvalidateArtworkCache(nil);
+    MCReleaseHostEarlyVA();
+
+    const char *home = MCBootHome().fileSystemRepresentation;
+    fprintf(stderr, "[BOOT_MODE_BB] same-PID direct launch game=%s pid=%d\n",
+            g.gameId.UTF8String ?: "", (int)getpid());
+    fflush(stderr);
+    machbox_diag_log(MB_DIAG_INFO, "BOOT", "same-PID launchBB game=%s pid=%d",
+                     g.gameId.UTF8String ?: "", (int)getpid());
+
+    BOOL vaFailed = NO;
+    char bbErr[1536] = "";
+    if (!MCBBLoadEngineAndPreloadRecomp(home, YES, &vaFailed, bbErr, sizeof(bbErr))) {
+        if (vaFailed) {
+            fprintf(stderr, "[BOOT_MODE_BB] same-PID early VA failed (%s); falling back to cold boot\n", bbErr);
+            fflush(stderr);
+            machbox_diag_log(MB_DIAG_WARN, "BB", "same-PID VA fallback to cold boot: %s", bbErr);
+            [self armColdBootForGame:g
+                                mode:@"bb_native"
+                         requiresJit:NO
+                           entryPath:entryPath
+                         runnerDylib:runnerDylib
+                      bypassMemGuard:bypassMemGuard];
+            return;
+        }
+        [self showAlert:MCLoc(@"Bloodborne 引擎加载失败", @"Bloodborne Engine Load Failed")
+                message:bbErr[0] ? @(bbErr) : MCLoc(@"无法加载 libBloodborneEngine.dylib", @"Failed to load libBloodborneEngine.dylib")];
+        return;
+    }
+
+    MCBBPopulateLaunchConfig(home);
+    MCJitNetworkDiag(home);
+
+    UIWindow *hostWin = gMainIpadWindow ?: self.view.window;
+    UIWindowScene *ws = hostWin.windowScene;
+    if (!ws) {
+        for (UIScene *cand in UIApplication.sharedApplication.connectedScenes) {
+            if ([cand isKindOfClass:UIWindowScene.class]) {
+                ws = (UIWindowScene *)cand;
+                if (cand.activationState == UISceneActivationStateForegroundActive) break;
+            }
+        }
+    }
+    MCSceneDelegate *sceneDel = (ws && [ws.delegate isKindOfClass:MCSceneDelegate.class])
+        ? (MCSceneDelegate *)ws.delegate
+        : nil;
+
+    [self teardownLauncherForSamePIDLaunch:YES];
+
+    /* Release launcher UIKit window before bb_bridge_enter_landscape() so portrait launcher
+     * UI does not contend with SDL's landscape window or inflate jetsam working set. */
+    if (hostWin) {
+        hostWin.hidden = YES;
+        hostWin.rootViewController = nil;
+    }
+    if (sceneDel && sceneDel.window == hostWin) {
+        sceneDel.window = nil;
+    }
+    if (gMainIpadWindow == hostWin) {
+        gMainIpadWindow = nil;
+    }
+
+    gBootMode = BOOT_MODE_BB;
+    gBBLaunchReady = true;
+    gBootGameActive = true;
+    UIApplication.sharedApplication.idleTimerDisabled = YES;
+
+    if (sceneDel) {
+        [sceneDel startBBGameSequenceIfNeededOnScene:ws];
+    } else {
+        fprintf(stderr, "[BOOT_MODE_BB] ERROR: no MCSceneDelegate found for same-PID launch\n");
+        fflush(stderr);
+    }
+}
+
 - (void)launchGame:(MCGameEntry *)g coldBoot:(BOOL)coldBoot {
     [[MCAotOptimizer shared] cancelAllImmediately];
     void (^launchNow)(void) = ^{
@@ -4166,7 +5165,14 @@ static void MCPopulateBootTicketInMemory(MCGameEntry *g,
                : ([g.manifest[@"dylib_rel"] description] ?: @""));
 
         BOOL isX86 = [modeStr isEqualToString:@"x86_madeira"];
-        if (!coldBoot && !gBootGameActive && !isBB) {
+        if (!coldBoot && !gBootGameActive) {
+            if (isBB && !MCShimIsLoaded() && !gMadeiraHandle) {
+                [self launchBBInCurrentPIDForGame:g
+                                        entryPath:entryPath
+                                      runnerDylib:runnerDylib
+                                   bypassMemGuard:NO];
+                return;
+            }
             if (isX86 && !MCShimIsLoaded()) {
                 [self launchX86InCurrentPIDForGame:g
                                          entryPath:entryPath
@@ -4174,7 +5180,7 @@ static void MCPopulateBootTicketInMemory(MCGameEntry *g,
                                     bypassMemGuard:NO];
                 return;
             }
-            if (!isX86 && !gMadeiraHandle) {
+            if (!isBB && !isX86 && !gMadeiraHandle) {
                 [self launchArmInCurrentPIDForGame:g
                                               mode:modeStr
                                          entryPath:entryPath
@@ -4193,15 +5199,28 @@ static void MCPopulateBootTicketInMemory(MCGameEntry *g,
     };
 
     void (^syncThenLaunch)(void) = ^{
-        if (!MCCloudIsConfigured()) {
-            launchNow();
-            return;
+        void (^afterSteamCloud)(void) = ^{
+            if (!MCCloudIsConfigured()) {
+                launchNow();
+                return;
+            }
+            MCCloudSyncGame(g.dirPath, g.manifest, YES, ^(BOOL ok, MCCloudSyncStats stats, NSString *summary) {
+                (void)ok; (void)stats;
+                NSLog(@"MC pre-launch cloud pull: %@", summary);
+                launchNow();
+            });
+        };
+        if ([[MCSteamCloudManager shared] steamAppIdFromManifest:g.manifest].length > 0) {
+            [[MCSteamCloudManager shared] preLaunchSyncForGameDir:g.dirPath
+                                                         manifest:g.manifest
+                                                           hostVC:self
+                                                       completion:^(__unused BOOL ok, __unused NSString *status, NSString *summary) {
+                NSLog(@"MC pre-launch Steam Cloud: %@", summary);
+                afterSteamCloud();
+            }];
+        } else {
+            afterSteamCloud();
         }
-        MCCloudSyncGame(g.dirPath, g.manifest, YES, ^(BOOL ok, MCCloudSyncStats stats, NSString *summary) {
-            (void)ok; (void)stats;
-            NSLog(@"MC pre-launch cloud pull: %@", summary);
-            launchNow();
-        });
     };
 
     if ([[g.manifest[@"execution_mode"] description] isEqualToString:@"bb_native"]) {
@@ -4313,6 +5332,7 @@ static void MCPopulateBootTicketInMemory(MCGameEntry *g,
 - (BOOL)prefersHomeIndicatorAutoHidden { return YES; }
 - (void)viewDidLoad {
     [super viewDidLoad];
+    UIApplication.sharedApplication.idleTimerDisabled = YES;
     self.controllerUserInteractionEnabled = NO;
     self.view.backgroundColor = [UIColor colorWithRed:0.03 green:0.04 blue:0.06 alpha:1.0];
 
@@ -4905,6 +5925,11 @@ static int32_t MCExecuteMadeiraLaunchWithCurrentTicket(const MCPreflightMemorySt
         }
     }
     cfg.shift_jis_locale = useShiftJIS ? true : false;
+    uint64_t activeSid = [[MCSteamCloudManager shared] activeSteamId64];
+    if (activeSid > 0) {
+        NSString *sidStr = [NSString stringWithFormat:@"%llu", (unsigned long long)activeSid];
+        setenv("MACHBOX_STEAM_ID", sidStr.UTF8String, 1);
+    }
     MCSanitizeWinePrefixProxyRegistry(prefixDir);
     MCRotateOversizedLogsIfNeeded(MCDefaultLogMaxBytes());
 
@@ -5807,6 +6832,7 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
                                                    gameTitle:@(gBootTicket.game_title)
                                                   workingDir:x86Work
                                                      modeStr:@(gBootTicket.mode_str)];
+        [MCUserModeAuditor runJourneyEIfRequestedOnScene:ws];
     }
 
     if (gMadeiraHandle) {
@@ -5944,10 +6970,6 @@ static void MCFinishMadeiraLaunchAfterJitReady(UIViewController *presenter) {
     }
     runLaunch();
 }
-
-@interface MCSceneDelegate : UIResponder <UIWindowSceneDelegate>
-@property (nonatomic, strong) UIWindow *window;
-@end
 
 @implementation MCSceneDelegate
 #if TARGET_OS_SIMULATOR
@@ -6222,6 +7244,7 @@ static void MCSimDiagLatchStatic(void) {
         }];
     }
     int rc = gBBStartGameFn(&gBBLaunchConfig);
+    fprintf(stderr, "[BB_BOOT_PROF] start_game_returned=%.1fms rc=%d\n", MCBBBootElapsedMs(), rc);
     fprintf(stderr, "[BOOT_MODE_BB] bb_machbox_start_game returned %d (cpu_jit_mode=%u hdr=%u edr=%.2f/%.2f audio=%u maxCh=%u swap_ox=%u)\n",
             rc, (unsigned)gBBLaunchConfig.cpu_jit_mode, (unsigned)gBBLaunchConfig.hdr_mode,
             curEDR, potEDR, (unsigned)gBBLaunchConfig.audio_mode, (unsigned)gBBAudioRouteMaxCh,
@@ -6234,6 +7257,34 @@ static void MCSimDiagLatchStatic(void) {
                                    &gBootTicket, 0, 0, false,
                                    "bb_machbox_start_game failed");
         return;
+    }
+    const char *bbBtnSeqEnv = getenv("MC_BB_BTN_SEQ");
+    if (bbBtnSeqEnv && bbBtnSeqEnv[0]) {
+        NSString *seqStr = @(bbBtnSeqEnv);
+        for (NSString *part in [seqStr componentsSeparatedByString:@","]) {
+            NSArray<NSString *> *toks = [part componentsSeparatedByString:@":"];
+            if (toks.count < 2) continue;
+            double delaySec = toks[0].doubleValue;
+            unsigned int maskVal = 0;
+            [[NSScanner scannerWithString:toks[1]] scanHexInt:&maskVal];
+            double holdMs = (toks.count >= 3) ? toks[2].doubleValue : 250.0;
+            if (delaySec < 0 || maskVal == 0) continue;
+            uint16_t mask = (uint16_t)maskVal;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySec * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                MachBoxGamepadState st = {0};
+                st.buttons = mask;
+                st.connected = 1;
+                fprintf(stderr, "[MC_BB_BTN_SEQ] press t=%.1fs mask=0x%04x hold=%.0fms\n", delaySec, (unsigned)mask, holdMs);
+                fflush(stderr);
+                [[MCGamepadBus shared] setVirtualPadState:st connected:YES];
+                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(holdMs * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                    MachBoxGamepadState rel = {0};
+                    [[MCGamepadBus shared] setVirtualPadState:rel connected:NO];
+                    fprintf(stderr, "[MC_BB_BTN_SEQ] release mask=0x%04x\n", (unsigned)mask);
+                    fflush(stderr);
+                });
+            });
+        }
     }
     if (!ws) return;
     dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -6284,7 +7335,154 @@ static void MCSimDiagLatchStatic(void) {
     });
 }
 
+- (void)startBBGameSequenceIfNeededOnScene:(nullable UIWindowScene *)ws {
+    static bool sBBGameLaunched = false;
+    if (!sBBGameLaunched && gBBLaunchReady && gBBStartGameFn != NULL) {
+        sBBGameLaunched = true;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            const char *envCpuJit = getenv("BB_CPU_JIT");
+            const char *envJit = getenv("BB_JIT");
+            const char *envBaked = getenv("BB_ZERO_JIT_BAKED");
+            const BOOL bakedZeroJit = !(envBaked && envBaked[0] == '0' && envBaked[1] == '\0');
+            const BOOL envForceStatic = (envCpuJit && envCpuJit[0] == '0') || (envJit && envJit[0] == '0');
+            const BOOL envForceJit = (envCpuJit && envCpuJit[0] == '1') || (envJit && envJit[0] == '1');
+            const BOOL csDebugged = machbox_is_jit_enabled();
+            const BOOL profilePureStatic = (gBBActiveProfile.cpu_mode == BBProfileCpuModePureStatic);
+            if (bakedZeroJit) {
+                setenv("BB_ZERO_JIT_BAKED", "1", 0);
+            }
+
+            /* v0.7.0 M1 (BB_ZERO_JIT_BAKED=1): if pure AOT is requested or CS_DEBUGGED=0
+             * without forcing JIT, boot cleanly into full-speed Native AOT without allocating
+             * the 16 MiB JIT pool or requiring WireGuard / StikJIT pairing. */
+            if (bakedZeroJit && (envForceStatic || (!csDebugged && !envForceJit && profilePureStatic))) {
+                setenv("BB_JIT_FALLBACK_REASON", "native_aot", 1);
+                if (gBBLatchStaticCpuFn) gBBLatchStaticCpuFn();
+                gBBLaunchConfig.cpu_jit_mode = 0;
+                fprintf(stderr, "[BOOT_MODE_BB] CPU mode=NATIVE_AOT (BB_ZERO_JIT_BAKED=1, 0-JIT pool, CS_DEBUGGED=%d) elapsed=%.1fms\n",
+                        csDebugged ? 1 : 0, MCBBBootElapsedMs());
+                fflush(stderr);
+                [self launchResolvedBBGameOnScene:ws];
+                return;
+            }
+
+            /* Highest priority: a manually/externally enabled JIT (CS_DEBUGGED)
+             * always enters HYBRID JIT, even when the saved next-boot preset is
+             * Pure Static. (BB_CPU_JIT=0 remains an explicit developer override.) */
+            if (csDebugged && !envForceStatic) {
+                if (profilePureStatic) {
+                    fprintf(stderr,
+                            "[BOOT_MODE_BB] CS_DEBUGGED=1 overrides saved pure_static preset -> HYBRID JIT\n");
+                    fflush(stderr);
+                }
+                uint64_t rx = 0, rw = 0, psz = 0;
+                int prc = gBBPrepareJitPoolFn ? gBBPrepareJitPoolFn(16u, &rx, &rw, &psz) : -1;
+                gBBLaunchConfig.cpu_jit_mode = (prc == 0) ? 1u : 0u;
+                setenv("BB_JIT_FALLBACK_REASON", (prc == 0) ? "active" : "pool_fail", 1);
+                if (gBBLaunchConfig.cpu_jit_mode == 0 && gBBLatchStaticCpuFn) {
+                    gBBLatchStaticCpuFn();
+                }
+                fprintf(stderr,
+                        "[BOOT_MODE_BB] CS_DEBUGGED=1 jit_pool rc=%d rx=0x%llx rw=0x%llx size=%lluMiB cpu_jit_mode=%u\n",
+                        prc, (unsigned long long)rx, (unsigned long long)rw,
+                        (unsigned long long)(psz >> 20), (unsigned)gBBLaunchConfig.cpu_jit_mode);
+                fflush(stderr);
+                [self launchResolvedBBGameOnScene:ws];
+                return;
+            }
+
+            const BOOL forceStatic = envForceStatic || (profilePureStatic && !envForceJit);
+            if (forceStatic) {
+                setenv("BB_JIT_FALLBACK_REASON", "manual", 1);
+                if (gBBLatchStaticCpuFn) gBBLatchStaticCpuFn();
+                gBBLaunchConfig.cpu_jit_mode = 0;
+                fprintf(stderr, "[BOOT_MODE_BB] CPU mode=STATIC (forced/profile CS_DEBUGGED=%d env=%s) elapsed=%.1fms\n",
+                        csDebugged ? 1 : 0,
+                        envForceStatic ? "BB_CPU_JIT=0" : (profilePureStatic ? "pure_static" : "profile"),
+                        MCBBBootElapsedMs());
+                fflush(stderr);
+                [self launchResolvedBBGameOnScene:ws];
+                return;
+            }
+
+            MCBuiltinJITImportStagedPairingIfPresent();
+            BOOL canTryBuiltin = MCBuiltinJITHelperIsEmbedded() && (MCKeychainLoadJitPairingData().length > 0);
+            if (!canTryBuiltin) {
+                setenv("BB_JIT_FALLBACK_REASON", bakedZeroJit ? "native_aot" : "no_pairing", 1);
+                if (gBBLatchStaticCpuFn) gBBLatchStaticCpuFn();
+                gBBLaunchConfig.cpu_jit_mode = 0;
+                fprintf(stderr, "[BOOT_MODE_BB] auto_jit: no pairing/helper, %s elapsed=%.1fms\n",
+                        bakedZeroJit ? "instant NATIVE_AOT (BB_ZERO_JIT_BAKED=1, full speed)" : "silent fallback to STATIC",
+                        MCBBBootElapsedMs());
+                fflush(stderr);
+                [self launchResolvedBBGameOnScene:ws];
+                return;
+            }
+
+            setenv("BB_JIT_FALLBACK_REASON", "timeout", 1);
+            const char *timeoutEnv = getenv("BB_JIT_HANDSHAKE_TIMEOUT_MS");
+            int timeoutMs = (timeoutEnv && atoi(timeoutEnv) > 0) ? atoi(timeoutEnv) : 3500;
+            NSString *utunIf = nil;
+            BOOL hasUtun = MCBuiltinJITHasActiveLoopbackUtun(&utunIf);
+            if (!hasUtun && !timeoutEnv) {
+                setenv("BB_JIT_FALLBACK_REASON", "no_utun", 1);
+                if (gBBLatchStaticCpuFn) gBBLatchStaticCpuFn();
+                gBBLaunchConfig.cpu_jit_mode = 0;
+                fprintf(stderr, "[BOOT_MODE_BB] auto_jit: no active utun loopback, instant fallback to STATIC elapsed=%.1fms\n",
+                        MCBBBootElapsedMs());
+                fflush(stderr);
+                [self launchResolvedBBGameOnScene:ws];
+                return;
+            }
+            if (hasUtun && !timeoutEnv) {
+                timeoutMs = 7500;
+            }
+            if (timeoutMs > 10000) timeoutMs = 10000;
+            fprintf(stderr, "[BOOT_MODE_BB] auto_jit: utun=%s localWg=%d timeoutMs=%d\n",
+                    utunIf ? utunIf.UTF8String : "(none)",
+                    MCBuiltinJITManager.shared.isLocalWireGuardEnabled ? 1 : 0,
+                    timeoutMs);
+            fflush(stderr);
+            [[MCBuiltinJITManager shared] enableJITForCurrentProcessWithTimeoutMs:timeoutMs
+                                                               latchStaticBlock:^{
+                if (gBBLatchStaticCpuFn) gBBLatchStaticCpuFn();
+            } completion:^(BOOL ok, NSString *reason) {
+                if (ok && machbox_is_jit_enabled()) {
+                    uint64_t rx = 0, rw = 0, psz = 0;
+                    int prc = gBBPrepareJitPoolFn ? gBBPrepareJitPoolFn(16u, &rx, &rw, &psz) : -1;
+                    gBBLaunchConfig.cpu_jit_mode = (prc == 0) ? 1u : 0u;
+                    if (gBBLaunchConfig.cpu_jit_mode == 0) {
+                        setenv("BB_JIT_FALLBACK_REASON", "pool_fail", 1);
+                        if (gBBLatchStaticCpuFn) gBBLatchStaticCpuFn();
+                    }
+                    fprintf(stderr,
+                            "[BOOT_MODE_BB] auto_jit handshake OK (%s) pool_rc=%d rx=0x%llx size=%lluMiB\n",
+                            reason ? reason.UTF8String : "done", prc,
+                            (unsigned long long)rx, (unsigned long long)(psz >> 20));
+                } else {
+                    if (gBBLatchStaticCpuFn) gBBLatchStaticCpuFn();
+                    gBBLaunchConfig.cpu_jit_mode = 0;
+                    fprintf(stderr, "[BOOT_MODE_BB] auto_jit silent fallback to STATIC (%s)\n",
+                            reason ? reason.UTF8String : "done");
+                }
+                fprintf(stderr, "[BB_BOOT_PROF] auto_jit_done=%.1fms cpu_jit_mode=%u\n",
+                        MCBBBootElapsedMs(), (unsigned)gBBLaunchConfig.cpu_jit_mode);
+                fflush(stderr);
+                [self launchResolvedBBGameOnScene:ws];
+            }];
+        });
+    } else if (sBBGameLaunched && gBootGameActive) {
+        [[BBHapticsManager shared] resumeForForeground];
+        const char *home = getenv("HOME");
+        MCRecordBlackboxWithTicket(home ? home : ".",
+                                   MB_STAGE_04_ENGINE_DLOPEN_OK,
+                                   &gBootTicket, 0, 0, false, "bb_native resumed");
+        MCSaveMarkGameSessionStarted(gBootTicket.game_id[0] ? @(gBootTicket.game_id) : nil);
+    }
+}
+
 - (void)sceneDidBecomeActive:(UIScene *)scene {
+    UIApplication.sharedApplication.idleTimerDisabled = YES;
     // v0.5.0 simulator/test HUD demo hooks (no engine/game window needed):
     //   MC_HUD_DEMO_KIND=arm|x86|bb  attaches MCUnifiedHUD for that engine kind;
     //   MC_BB_HUD_DEMO=1             legacy Bloodborne-only alias.
@@ -6355,123 +7553,8 @@ static void MCSimDiagLatchStatic(void) {
         }
     }
     if (gBootMode == BOOT_MODE_BB) {
-        static bool sBBGameLaunched = false;
-        if (!sBBGameLaunched && gBBLaunchReady && gBBStartGameFn != NULL) {
-            sBBGameLaunched = true;
-            UIWindowScene *ws = [scene isKindOfClass:UIWindowScene.class] ? (UIWindowScene *)scene : nil;
-            dispatch_async(dispatch_get_main_queue(), ^{
-                const char *envCpuJit = getenv("BB_CPU_JIT");
-                const BOOL envForceStatic = (envCpuJit && envCpuJit[0] == '0');
-                const BOOL envForceJit = (envCpuJit && envCpuJit[0] == '1');
-                const BOOL csDebugged = machbox_is_jit_enabled();
-                const BOOL profilePureStatic = (gBBActiveProfile.cpu_mode == BBProfileCpuModePureStatic);
-
-                /* Highest priority: a manually/externally enabled JIT (CS_DEBUGGED)
-                 * always enters HYBRID JIT, even when the saved next-boot preset is
-                 * Pure Static. (BB_CPU_JIT=0 remains an explicit developer override.) */
-                if (csDebugged && !envForceStatic) {
-                    if (profilePureStatic) {
-                        fprintf(stderr,
-                                "[BOOT_MODE_BB] CS_DEBUGGED=1 overrides saved pure_static preset -> HYBRID JIT\n");
-                        fflush(stderr);
-                    }
-                    uint64_t rx = 0, rw = 0, psz = 0;
-                    int prc = gBBPrepareJitPoolFn ? gBBPrepareJitPoolFn(16u, &rx, &rw, &psz) : -1;
-                    gBBLaunchConfig.cpu_jit_mode = (prc == 0) ? 1u : 0u;
-                    setenv("BB_JIT_FALLBACK_REASON", (prc == 0) ? "active" : "pool_fail", 1);
-                    if (gBBLaunchConfig.cpu_jit_mode == 0 && gBBLatchStaticCpuFn) {
-                        gBBLatchStaticCpuFn();
-                    }
-                    fprintf(stderr,
-                            "[BOOT_MODE_BB] CS_DEBUGGED=1 jit_pool rc=%d rx=0x%llx rw=0x%llx size=%lluMiB cpu_jit_mode=%u\n",
-                            prc, (unsigned long long)rx, (unsigned long long)rw,
-                            (unsigned long long)(psz >> 20), (unsigned)gBBLaunchConfig.cpu_jit_mode);
-                    fflush(stderr);
-                    [self launchResolvedBBGameOnScene:ws];
-                    return;
-                }
-
-                const BOOL forceStatic = envForceStatic || (profilePureStatic && !envForceJit);
-                if (forceStatic) {
-                    setenv("BB_JIT_FALLBACK_REASON", "manual", 1);
-                    if (gBBLatchStaticCpuFn) gBBLatchStaticCpuFn();
-                    gBBLaunchConfig.cpu_jit_mode = 0;
-                    fprintf(stderr, "[BOOT_MODE_BB] CPU mode=STATIC (forced/profile CS_DEBUGGED=%d env=%s)\n",
-                            csDebugged ? 1 : 0,
-                            envForceStatic ? "BB_CPU_JIT=0" : (profilePureStatic ? "pure_static" : "profile"));
-                    fflush(stderr);
-                    [self launchResolvedBBGameOnScene:ws];
-                    return;
-                }
-
-                BOOL canTryBuiltin = MCBuiltinJITHelperIsEmbedded() && (MCKeychainLoadJitPairingData().length > 0);
-                if (!canTryBuiltin) {
-                    setenv("BB_JIT_FALLBACK_REASON", "no_pairing", 1);
-                    if (gBBLatchStaticCpuFn) gBBLatchStaticCpuFn();
-                    gBBLaunchConfig.cpu_jit_mode = 0;
-                    fprintf(stderr, "[BOOT_MODE_BB] auto_jit: no pairing/helper, silent fallback to STATIC\n");
-                    fflush(stderr);
-                    [self launchResolvedBBGameOnScene:ws];
-                    return;
-                }
-
-                setenv("BB_JIT_FALLBACK_REASON", "timeout", 1);
-                const char *timeoutEnv = getenv("BB_JIT_HANDSHAKE_TIMEOUT_MS");
-                int timeoutMs = (timeoutEnv && atoi(timeoutEnv) > 0) ? atoi(timeoutEnv) : 3500;
-                NSString *utunIf = nil;
-                BOOL hasUtun = MCBuiltinJITHasActiveLoopbackUtun(&utunIf);
-                if (!hasUtun && !timeoutEnv) {
-                    setenv("BB_JIT_FALLBACK_REASON", "no_utun", 1);
-                    if (gBBLatchStaticCpuFn) gBBLatchStaticCpuFn();
-                    gBBLaunchConfig.cpu_jit_mode = 0;
-                    fprintf(stderr, "[BOOT_MODE_BB] auto_jit: no active utun loopback, instant fallback to STATIC\n");
-                    fflush(stderr);
-                    [self launchResolvedBBGameOnScene:ws];
-                    return;
-                }
-                if (hasUtun && !timeoutEnv) {
-                    timeoutMs = 7500;
-                }
-                if (timeoutMs > 10000) timeoutMs = 10000;
-                fprintf(stderr, "[BOOT_MODE_BB] auto_jit: utun=%s localWg=%d timeoutMs=%d\n",
-                        utunIf ? utunIf.UTF8String : "(none)",
-                        MCBuiltinJITManager.shared.isLocalWireGuardEnabled ? 1 : 0,
-                        timeoutMs);
-                fflush(stderr);
-                [[MCBuiltinJITManager shared] enableJITForCurrentProcessWithTimeoutMs:timeoutMs
-                                                                   latchStaticBlock:^{
-                    if (gBBLatchStaticCpuFn) gBBLatchStaticCpuFn();
-                } completion:^(BOOL ok, NSString *reason) {
-                    if (ok && machbox_is_jit_enabled()) {
-                        uint64_t rx = 0, rw = 0, psz = 0;
-                        int prc = gBBPrepareJitPoolFn ? gBBPrepareJitPoolFn(16u, &rx, &rw, &psz) : -1;
-                        gBBLaunchConfig.cpu_jit_mode = (prc == 0) ? 1u : 0u;
-                        if (gBBLaunchConfig.cpu_jit_mode == 0) {
-                            setenv("BB_JIT_FALLBACK_REASON", "pool_fail", 1);
-                            if (gBBLatchStaticCpuFn) gBBLatchStaticCpuFn();
-                        }
-                        fprintf(stderr,
-                                "[BOOT_MODE_BB] auto_jit handshake OK (%s) pool_rc=%d rx=0x%llx size=%lluMiB\n",
-                                reason ? reason.UTF8String : "done", prc,
-                                (unsigned long long)rx, (unsigned long long)(psz >> 20));
-                    } else {
-                        if (gBBLatchStaticCpuFn) gBBLatchStaticCpuFn();
-                        gBBLaunchConfig.cpu_jit_mode = 0;
-                        fprintf(stderr, "[BOOT_MODE_BB] auto_jit silent fallback to STATIC (%s)\n",
-                                reason ? reason.UTF8String : "done");
-                    }
-                    fflush(stderr);
-                    [self launchResolvedBBGameOnScene:ws];
-                }];
-            });
-        } else if (sBBGameLaunched && gBootGameActive) {
-            [[BBHapticsManager shared] resumeForForeground];
-            const char *home = getenv("HOME");
-            MCRecordBlackboxWithTicket(home ? home : ".",
-                                       MB_STAGE_04_ENGINE_DLOPEN_OK,
-                                       &gBootTicket, 0, 0, false, "bb_native resumed");
-            MCSaveMarkGameSessionStarted(gBootTicket.game_id[0] ? @(gBootTicket.game_id) : nil);
-        }
+        UIWindowScene *ws = [scene isKindOfClass:UIWindowScene.class] ? (UIWindowScene *)scene : nil;
+        [self startBBGameSequenceIfNeededOnScene:ws];
     } else if (gBootMode == BOOT_MODE_LAUNCHER) {
 #if defined(MACHBOX_QA_BUILD) && MACHBOX_QA_BUILD
         const char *extractSpec = getenv("MACHBOX_EXTRACT_ZIP_SPEC");
@@ -6553,6 +7636,33 @@ interfaceOrientation:(UIInterfaceOrientation)previousInterfaceOrientation
 @end
 
 @implementation MCAppDelegate
+- (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
+    (void)launchOptions;
+    // v0.7.0 one-time migration: clear legacy global MCX86FrameGen so x86 2x FG
+    // defaults OFF per-game and never locks readback-heavy D3D11 games to 20->40 FPS.
+    NSUserDefaults *udMig = NSUserDefaults.standardUserDefaults;
+    if (![udMig boolForKey:@"MCV070MigratedX86FrameGenDefault"]) {
+        [udMig removeObjectForKey:@"MCX86FrameGen"];
+        NSMutableDictionary *fgMap = [[udMig dictionaryForKey:@"MCX86FrameGenPerGame"] mutableCopy]
+            ?: [NSMutableDictionary dictionary];
+        [fgMap removeObjectForKey:@"persona_5_royal"];
+        [udMig setObject:fgMap forKey:@"MCX86FrameGenPerGame"];
+        [udMig setBool:YES forKey:@"MCV070MigratedX86FrameGenDefault"];
+        [udMig synchronize];
+    }
+    application.idleTimerDisabled = YES;
+    [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification
+                                                    object:nil
+                                                     queue:NSOperationQueue.mainQueue
+                                                usingBlock:^(NSNotification * _Nonnull note) {
+        (void)note;
+        UIApplication.sharedApplication.idleTimerDisabled = YES;
+    }];
+    return YES;
+}
+- (void)applicationDidBecomeActive:(UIApplication *)application {
+    application.idleTimerDisabled = YES;
+}
 - (UISceneConfiguration *)application:(UIApplication *)application
 configurationForConnectingSceneSession:(UISceneSession *)connectingSceneSession
                              options:(UISceneConnectionOptions *)options {
@@ -6664,6 +7774,11 @@ static void MCMainAtomicInstallRunners(const char *home) {
         }
     }
     closedir(d);
+    /* v0.7.0-fix1: remove stray machbox_bb_profile.json accidentally pushed to Runners/ by test harness;
+     * the real profile lives in Documents/Games/Bloodborne/machbox_bb_profile.json. */
+    char staleProfile[1024];
+    snprintf(staleProfile, sizeof(staleProfile), "%s/machbox_bb_profile.json", dir);
+    unlink(staleProfile);
 }
 
 /* Redact the per-install container prefix that made the dlopen error dialog hide
@@ -6759,8 +7874,290 @@ static void MCJitNetworkDiag(const char *home) {
     if (lf) fclose(lf);
 }
 
+static BOOL MCBBLoadEngineAndPreloadRecomp(const char *home,
+                                           BOOL releaseEarlyBBVA,
+                                           BOOL *outVaFailed,
+                                           char *outErr,
+                                           size_t outErrLen) {
+    if (outVaFailed) *outVaFailed = NO;
+    if (outErr && outErrLen) outErr[0] = '\0';
+
+    MCMainAtomicInstallRunners(home);
+    // Apply working-set / PoolPiece env policy before creating BB_GPU_USER_DIR or dlopen(libBloodborneEngine.dylib).
+    (void)bb_bridge_apply_working_set_policy();
+    // Set BB_GPU_USER_DIR BEFORE dlopen() because path_util.cpp evaluates it in a static initializer
+    // and requires the target directory to already exist, keeping shader caches in Library/Caches (no iCloud backup).
+    {
+        char libDir[PATH_MAX], cachesDir[PATH_MAX], bbCacheDir[PATH_MAX];
+        snprintf(libDir, sizeof(libDir), "%s/Library", home);
+        mkdir(libDir, 0755);
+        snprintf(cachesDir, sizeof(cachesDir), "%s/Library/Caches", home);
+        mkdir(cachesDir, 0755);
+        snprintf(bbCacheDir, sizeof(bbCacheDir), "%s/Library/Caches/Bloodborne", home);
+        mkdir(bbCacheDir, 0755);
+        setenv("BB_GPU_USER_DIR", bbCacheDir, 0);
+    }
+
+    char enginePath[PATH_MAX];
+    char recompPath[PATH_MAX];
+    if (!MCResolveBBEnginePathC(home, enginePath, sizeof(enginePath))) {
+        if (outErr && outErrLen) {
+            snprintf(outErr, outErrLen, "libBloodborneEngine.dylib not found in Documents/Runners/Bloodborne");
+        }
+        fprintf(stderr, "[BOOT_MODE_BB] ERROR: %s (home=%s)\n", (outErr && outErr[0]) ? outErr : "engine missing", home);
+        fflush(stderr);
+        machbox_diag_log(MB_DIAG_ERR, "BB", "libBloodborneEngine.dylib not found (home=%s)", home);
+        MCRecordBlackboxWithTicket(home, MB_STAGE_01_TICKET_CONSUMED, &gBootTicket, 0, 0, false,
+                                   (outErr && outErr[0]) ? outErr : "engine missing");
+        return NO;
+    }
+
+    gBBBootT0 = CFAbsoluteTimeGetCurrent();
+    fprintf(stderr, "[BB_BOOT_PROF] start=0.0ms\n");
+    fprintf(stderr, "[BOOT_MODE_BB] attempting dlopen(%s)\n", enginePath);
+    fflush(stderr);
+    machbox_diag_log(MB_DIAG_INFO, "BB", "attempting dlopen(%s)", enginePath);
+
+    /* Release the PROT_NONE guard on the exact line immediately before dlopen() so the engine's
+     * static constructor claims the clean 6 GiB [0x7000000000, 0x7180000000) window atomically. */
+    if (releaseEarlyBBVA) {
+        MCReleaseHostEarlyBBVA();
+    }
+
+    dlerror();
+    gBBEngineHandle = dlopen(enginePath, RTLD_NOW | RTLD_LOCAL);
+    fprintf(stderr, "[BB_BOOT_PROF] dlopen_engine_ok=%.1fms ok=%d\n",
+            MCBBBootElapsedMs(), gBBEngineHandle ? 1 : 0);
+    if (!gBBEngineHandle) {
+        const char *de = dlerror();
+        @autoreleasepool {
+            NSString *rawErr = de ? [NSString stringWithUTF8String:de] : nil;
+            if (!rawErr) {
+                rawErr = de ? [[NSString alloc] initWithBytes:de
+                                                       length:strlen(de)
+                                                     encoding:NSISOLatin1StringEncoding]
+                            : @"unknown";
+            }
+            NSString *cleanErr = MCRedactDyldPaths(rawErr);
+            if (outErr && outErrLen) {
+                snprintf(outErr, outErrLen, "dlopen libBloodborneEngine.dylib failed: %s", cleanErr.UTF8String);
+            }
+            fprintf(stderr, "[BOOT_MODE_BB] full dlerror: %s\n", de ? de : "(null)");
+            fprintf(stderr, "[BOOT_MODE_BB] ERROR: %s\n", (outErr && outErr[0]) ? outErr : cleanErr.UTF8String);
+            fflush(stderr);
+            machbox_diag_log(MB_DIAG_ERR, "BB", "%s", (outErr && outErr[0]) ? outErr : cleanErr.UTF8String);
+            NSString *dlErrFile = [NSString stringWithFormat:@"%s/Library/Caches/bb_dlopen_error.txt", home];
+            NSString *dlErrReport = [NSString stringWithFormat:
+                @"raw_dlerror:\n%@\n\nreadable_dlerror:\n%@\n", rawErr, cleanErr];
+            [dlErrReport writeToFile:dlErrFile atomically:YES encoding:NSUTF8StringEncoding error:nil];
+        }
+        MCRecordBlackboxWithTicket(home, MB_STAGE_01_TICKET_CONSUMED, &gBootTicket, 0, 0, false,
+                                   (outErr && outErr[0]) ? outErr : "dlopen failed");
+        return NO;
+    }
+
+    bb_machbox_abi_version_fn abiFn = (bb_machbox_abi_version_fn)dlsym(gBBEngineHandle, "bb_machbox_abi_version");
+    bb_machbox_check_early_va_fn vaFn = (bb_machbox_check_early_va_fn)dlsym(gBBEngineHandle, "bb_machbox_check_early_va");
+    bb_machbox_preload_recomp_fn preloadFn = (bb_machbox_preload_recomp_fn)dlsym(gBBEngineHandle, "bb_machbox_preload_recomp");
+    gBBStartGameFn = (bb_machbox_start_game_fn)dlsym(gBBEngineHandle, "bb_machbox_start_game");
+    gBBTelemetryFn = (bb_machbox_get_telemetry_fn)dlsym(gBBEngineHandle, "bb_machbox_get_telemetry");
+    gBBSetEffectsFn = (bb_machbox_set_live_effects_fn)dlsym(gBBEngineHandle, "bb_machbox_set_live_effects");
+    gBBSendActionFn = (bb_machbox_send_action_fn)dlsym(gBBEngineHandle, "bb_machbox_send_action");
+    gBBPrepareJitPoolFn = (bb_machbox_prepare_jit_pool_fn)dlsym(gBBEngineHandle, "bb_machbox_prepare_jit_pool");
+    gBBLatchStaticCpuFn = (bb_machbox_latch_static_cpu_fn)dlsym(gBBEngineHandle, "bb_machbox_latch_static_cpu");
+    gBBSetHdrFn = (bb_machbox_set_hdr_config_fn)dlsym(gBBEngineHandle, "bb_machbox_set_hdr_config");
+    gBBSetAudioModeFn = (bb_machbox_set_audio_mode_fn)dlsym(gBBEngineHandle, "bb_machbox_set_audio_mode");
+    gBBSetSwapOxFn = (bb_machbox_set_swap_ox_fn)dlsym(gBBEngineHandle, "bb_machbox_set_swap_ox");
+    gBBSetVibrationCbFn = (bb_machbox_set_vibration_cb_fn)dlsym(gBBEngineHandle, "bb_machbox_set_vibration_cb");
+    gBBTelemetryV5Fn = (bb_machbox_get_telemetry_v5_fn)dlsym(gBBEngineHandle, "bb_machbox_get_telemetry_v5");
+    gBBSetMetalFxFiFn = (bb_machbox_set_metalfx_fi_fn)dlsym(gBBEngineHandle, "bb_machbox_set_metalfx_fi");
+    gBBSetEffectsV5Fn = (bb_machbox_set_live_effects_v5_fn)dlsym(gBBEngineHandle, "bb_machbox_set_live_effects_v5");
+    gBBSetExternalPadFn = (bb_machbox_set_external_pad_fn)dlsym(gBBEngineHandle, "bb_machbox_set_external_pad");
+    gBBSetTextPromptCbFn = (bb_machbox_set_text_prompt_callback_fn)dlsym(gBBEngineHandle, "bb_machbox_set_text_prompt_callback");
+    gBBSubmitTextPromptFn = (bb_machbox_submit_text_prompt_fn)dlsym(gBBEngineHandle, "bb_machbox_submit_text_prompt");
+
+    uint32_t abiVer = abiFn ? abiFn() : 0;
+    uint64_t vaBase = 0, vaSize = 0;
+    int vaRc = (vaFn != NULL) ? vaFn(&vaBase, &vaSize) : BB_MACHBOX_ERR_VA_MISSING;
+#if defined(__APPLE__) && TARGET_OS_IPHONE && __has_include(<os/proc.h>)
+    size_t availBytes = os_proc_available_memory();
+#else
+    size_t availBytes = 0;
+#endif
+    fprintf(stderr, "[BOOT_MODE_BB] engine=%s abi=%u vaRc=%d vaBase=0x%llx vaSize=%lluMiB availMem=%zuMiB\n",
+            enginePath, (unsigned)abiVer, vaRc,
+            (unsigned long long)vaBase, (unsigned long long)(vaSize >> 20),
+            availBytes >> 20);
+    fflush(stderr);
+    machbox_diag_log(MB_DIAG_INFO, "BB",
+                     "engine=%s abi=%u vaRc=%d vaBase=0x%llx vaSize=%lluMiB availMem=%zuMiB",
+                     enginePath, (unsigned)abiVer, vaRc,
+                     (unsigned long long)vaBase, (unsigned long long)(vaSize >> 20),
+                     availBytes >> 20);
+
+    if (abiVer < 1u || abiVer > BB_MACHBOX_ABI_VERSION || vaRc != BB_MACHBOX_OK || !preloadFn || !gBBStartGameFn) {
+        if (outVaFailed) *outVaFailed = (vaRc != BB_MACHBOX_OK);
+        if (outErr && outErrLen) {
+            snprintf(outErr, outErrLen,
+                     "BB early VA/ABI check failed (abi=%u vaRc=%d vaBase=0x%llx vaSize=%lluMiB)",
+                     (unsigned)abiVer, vaRc, (unsigned long long)vaBase, (unsigned long long)(vaSize >> 20));
+        }
+        fprintf(stderr, "[BOOT_MODE_BB] ERROR: %s\n", (outErr && outErr[0]) ? outErr : "VA/ABI check failed");
+        fflush(stderr);
+        machbox_diag_log(MB_DIAG_ERR, "BB", "%s", (outErr && outErr[0]) ? outErr : "VA/ABI check failed");
+        MCRecordBlackboxWithTicket(home, MB_STAGE_01_TICKET_CONSUMED, &gBootTicket,
+                                   (uint32_t)(availBytes >> 20), 0, false,
+                                   (outErr && outErr[0]) ? outErr : "VA/ABI check failed");
+        return NO;
+    }
+
+    MCRecordBlackboxWithTicket(home, MB_STAGE_02_EARLY_VA_RESERVED, &gBootTicket,
+                               (uint32_t)(availBytes >> 20), 0, false, "");
+    if (!MCResolveBBRecompPathC(home, &gBootTicket, recompPath, sizeof(recompPath))) {
+        if (outErr && outErrLen) {
+            snprintf(outErr, outErrLen, "librecomp.dylib not found");
+        }
+        fprintf(stderr, "[BOOT_MODE_BB] ERROR: librecomp.dylib not found\n");
+        fflush(stderr);
+        machbox_diag_log(MB_DIAG_ERR, "BB", "librecomp.dylib not found");
+        MCRecordBlackboxWithTicket(home, MB_STAGE_02_EARLY_VA_RESERVED, &gBootTicket,
+                                   (uint32_t)(availBytes >> 20), 0, false, "librecomp.dylib not found");
+        return NO;
+    }
+
+    char preErr[256] = "";
+    int preRc = preloadFn(recompPath, preErr, sizeof(preErr));
+    fprintf(stderr, "[BB_BOOT_PROF] preload_recomp_ok=%.1fms rc=%d\n",
+            MCBBBootElapsedMs(), preRc);
+    fprintf(stderr, "[BOOT_MODE_BB] preload_recomp=%s rc=%d err=%s\n", recompPath, preRc, preErr);
+    fflush(stderr);
+    machbox_diag_log(preRc == BB_MACHBOX_OK ? MB_DIAG_INFO : MB_DIAG_ERR, "BB",
+                     "preload_recomp=%s rc=%d err=%s", recompPath, preRc, preErr);
+    if (preRc != BB_MACHBOX_OK) {
+        if (outErr && outErrLen) {
+            snprintf(outErr, outErrLen, "%s", preErr[0] ? preErr : "bb_machbox_preload_recomp failed");
+        }
+        MCRecordBlackboxWithTicket(home, MB_STAGE_02_EARLY_VA_RESERVED, &gBootTicket,
+                                   (uint32_t)(availBytes >> 20), 0, false,
+                                   (outErr && outErr[0]) ? outErr : "preload_recomp failed");
+        return NO;
+    }
+
+    snprintf(gBBRecompPathBuf, sizeof(gBBRecompPathBuf), "%s", recompPath);
+    MCRecordBlackboxWithTicket(home, MB_STAGE_04_ENGINE_DLOPEN_OK, &gBootTicket,
+                               (uint32_t)(availBytes >> 20), 0, false, "");
+    gBBLaunchReady = true;
+    return YES;
+}
+
+static void MCBBPopulateLaunchConfig(const char *home) {
+    if (gBootTicket.working_dir[0] == '/') {
+        snprintf(gBBDataDirBuf, sizeof(gBBDataDirBuf), "%s", gBootTicket.working_dir);
+    } else if (gBootTicket.working_dir[0]) {
+        snprintf(gBBDataDirBuf, sizeof(gBBDataDirBuf), "%s/%s", home, gBootTicket.working_dir);
+    } else {
+        snprintf(gBBDataDirBuf, sizeof(gBBDataDirBuf), "%s/Documents/Games/Bloodborne", home);
+    }
+    if (gBootTicket.entry_path[0] == '/') {
+        snprintf(gBBGameDirBuf, sizeof(gBBGameDirBuf), "%s", gBootTicket.entry_path);
+    } else if (gBootTicket.entry_path[0]) {
+        snprintf(gBBGameDirBuf, sizeof(gBBGameDirBuf), "%s/%s", home, gBootTicket.entry_path);
+    } else {
+        snprintf(gBBGameDirBuf, sizeof(gBBGameDirBuf), "%s/CUSA03173", gBBDataDirBuf);
+        char ebootProbe[PATH_MAX];
+        snprintf(ebootProbe, sizeof(ebootProbe), "%s/eboot.bin", gBBGameDirBuf);
+        if (access(ebootProbe, R_OK) != 0) {
+            snprintf(gBBGameDirBuf, sizeof(gBBGameDirBuf), "%s", gBBDataDirBuf);
+        }
+    }
+    if (bb_fingerprint_resolve_user_dir(gBBDataDirBuf, NULL, gBBUserDirBuf, sizeof(gBBUserDirBuf)) < 0) {
+        snprintf(gBBUserDirBuf, sizeof(gBBUserDirBuf), "%s/user", gBBDataDirBuf);
+    }
+    char xmlCand[PATH_MAX];
+    snprintf(xmlCand, sizeof(xmlCand), "%s/Documents/Runners/Bloodborne/Bloodborne.xml", home);
+    if (access(xmlCand, R_OK) == 0) {
+        snprintf(gBBPatchesXmlBuf, sizeof(gBBPatchesXmlBuf), "%s", xmlCand);
+    }
+
+    memset(&gBBLaunchConfig, 0, sizeof(gBBLaunchConfig));
+    gBBLaunchConfig.struct_size = sizeof(gBBLaunchConfig);
+#if defined(__APPLE__) && TARGET_OS_IPHONE && __has_include(<os/proc.h>)
+    size_t availBytes = os_proc_available_memory();
+#else
+    size_t availBytes = 0;
+#endif
+    gBBHighMemAvailable = (availBytes >= (4608ULL << 20));
+    if (gBBHighMemAvailable) {
+        gBBLaunchConfig.flags |= BB_MACHBOX_FLAG_HIGH_MEM_PROFILE;
+    }
+    BBMachBoxLoadProfile(@(gBBDataDirBuf), gBBHighMemAvailable, &gBBActiveProfile);
+    {
+        const char *envHdr = getenv("BB_HDR_MODE");
+        if (envHdr && envHdr[0]) {
+            int hm = atoi(envHdr);
+            if (hm >= 0 && hm <= 3) {
+                gBBActiveProfile.hdr_mode = (uint32_t)hm;
+            }
+        }
+    }
+
+    gBBLaunchConfig.game_dir = gBBGameDirBuf;
+    gBBLaunchConfig.data_dir = gBBDataDirBuf;
+    gBBLaunchConfig.user_dir = gBBUserDirBuf;
+    gBBLaunchConfig.patches_xml_path = gBBPatchesXmlBuf[0] ? gBBPatchesXmlBuf : NULL;
+    gBBLaunchConfig.recomp_dylib_path = gBBRecompPathBuf;
+    gBBLaunchConfig.render_width = gBBActiveProfile.render_width;
+    gBBLaunchConfig.render_height = gBBActiveProfile.render_height;
+    gBBLaunchConfig.output_width = gBBActiveProfile.output_width;
+    gBBLaunchConfig.output_height = gBBActiveProfile.output_height;
+    if (gBBActiveProfile.metalfx_fi && gBBActiveProfile.fps_limit >= 50) {
+        /* v0.7.0-fix1: pair 2x MetalFX FI with a 30 FPS native base (30 -> 60). */
+        gBBActiveProfile.fps_limit = 30;
+    }
+    gBBLaunchConfig.fps_limit = (uint32_t)(gBBActiveProfile.fps_limit > 0 ? gBBActiveProfile.fps_limit : 30);
+    MCStripBBPortFpsLimit(gBBDataDirBuf);
+    setenv("BB_METALFX_FI", gBBActiveProfile.metalfx_fi ? "1" : "0", 0);
+    setenv("BB_PATCH_LOW_PHYSICS", gBBActiveProfile.low_physics ? "1" : "0", 0);
+    {
+        char lodStr[16];
+        snprintf(lodStr, sizeof(lodStr), "%d", (int)gBBActiveProfile.model_lod);
+        setenv("BB_INITIAL_MODEL_LOD", lodStr, 0);
+    }
+    gBBLaunchConfig.dmem_mb = 4608;
+    gBBLaunchConfig.dmem_extra_mb = 0;
+    gBBLaunchConfig.touch_controls = gBBActiveProfile.touch_controls;
+    gBBLaunchConfig.metal_archive = 0;
+    gBBLaunchConfig.lifecycle_cb = MCBBLifecycleCallback;
+    gBBLaunchConfig.lifecycle_userdata = NULL;
+    gBBLaunchConfig.aspect_mode = gBBActiveProfile.aspect_mode;
+    gBBLaunchConfig.show_native_fps = 0;
+    gBBLaunchConfig.initial_effects_valid = 1;
+    gBBLaunchConfig.initial_effects_mask = gBBActiveProfile.effects_mask;
+    gBBLaunchConfig.cpu_jit_mode = (gBBActiveProfile.cpu_mode != BBProfileCpuModePureStatic) ? 1u : 0u;
+    gBBLaunchConfig.hdr_mode = gBBActiveProfile.hdr_mode;
+    gBBLaunchConfig.edr_current = 1.0f;
+    gBBLaunchConfig.edr_potential = 1.0f;
+    gBBLaunchConfig.audio_mode = gBBActiveProfile.audio_mode;
+    gBBLaunchConfig.audio_route_max_ch = 2u;
+    gBBLaunchConfig.swap_ox = (uint32_t)(gBBActiveProfile.swap_ox ? 1u : 0u);
+    gBBLaunchConfig.vibration_cb = BBMachBoxVibrationCallback;
+    gBBLaunchConfig.vibration_userdata = NULL;
+
+    gBootGameActive = true;
+    MCSaveMarkGameSessionStarted(@(gBootTicket.game_id));
+    fprintf(stderr,
+            "[BOOT_MODE_BB] config ready data=%s game=%s xml=%s availMem=%zuMiB flags=0x%x cpu_mode=%d\n",
+            gBBDataDirBuf, gBBGameDirBuf,
+            gBBPatchesXmlBuf[0] ? gBBPatchesXmlBuf : "(none)",
+            availBytes >> 20, gBBLaunchConfig.flags, (int)gBBActiveProfile.cpu_mode);
+    fflush(stderr);
+}
+
+extern size_t machbox_exported_rust_ffi_symbol_count(void);
+
 int main(int argc, char *argv[]) {
     // LINE 1 PURE POSIX BOOT DISPATCHER (Zero Foundation / ObjC / heap allocation before ticket unlink)
+    (void)machbox_exported_rust_ffi_symbol_count();
     gHostArgc = argc;
     gHostArgv = argv;
     const char *home = getenv("HOME");
@@ -6780,9 +8177,11 @@ int main(int argc, char *argv[]) {
     MCRaiseNofileLimit();
 
     if (gBootMode == BOOT_MODE_LAUNCHER) {
-        // Reserve Wine/FEX early VA with PROT_NONE before UIKit/ObjC allocations so same-PID
-        // launching can immediately hand clean VA space to libMadeiraEngine without exit(0).
+        // Reserve Wine/FEX early VA and Bloodborne's 6 GiB guest VA window with PROT_NONE
+        // before UIKit/ObjC allocations so same-PID launching can immediately hand clean
+        // VA space to either engine without exit(0).
         MCReserveHostEarlyVA();
+        MCReserveHostEarlyBBVA();
     }
 
     if (gBootMode == BOOT_MODE_X86) {
@@ -6798,13 +8197,20 @@ int main(int argc, char *argv[]) {
                 snprintf(exeAbs, sizeof(exeAbs), "%s/%s", home, gBootTicket.entry_path);
             }
             const uint64_t need = madeira_pe_required_window_bytes(exeAbs);
-            if (need > MADEIRA_VA_MIN_WINDOW_BYTES) {
+            uint32_t recMb = (uint32_t)(need >> 20);
+            const char *dcEnv = getenv("MACHBOX_DENUVO_COMPAT");
+            if (dcEnv && strcmp(dcEnv, "1") == 0 && recMb < 512u) {
+                uint64_t avail = os_proc_available_memory();
+                uint32_t dm = madeira_denuvo_recommended_window_mb(recMb > 0 ? recMb : 384u, avail);
+                if (dm > recMb) recMb = dm;
+            }
+            if (recMb > (uint32_t)(MADEIRA_VA_MIN_WINDOW_BYTES >> 20)) {
                 char mb[32];
-                snprintf(mb, sizeof(mb), "%llu", (unsigned long long)(need >> 20));
+                snprintf(mb, sizeof(mb), "%u", recMb);
                 setenv("MADEIRA_EXE_WINDOW_MB", mb, 1);
                 machbox_diag_log(MB_DIAG_INFO, "BOOT",
-                                 "fixed-base PE window requested=%lluMB exe=%s",
-                                 (unsigned long long)(need >> 20), gBootTicket.entry_path);
+                                 "fixed-base PE window requested=%uMB exe=%s",
+                                 recMb, gBootTicket.entry_path);
             }
         }
         char madeiraPath[2048];
@@ -6836,145 +8242,9 @@ int main(int argc, char *argv[]) {
     MCMainAtomicInstallRunners(home);
 
     if (gBootMode == BOOT_MODE_BB) {
-        // Apply working-set / PoolPiece env policy strictly on single-threaded main() ONLY for BOOT_MODE_BB
-        // before creating BB_GPU_USER_DIR, @autoreleasepool, or dlopen(libBloodborneEngine.dylib).
-        (void)bb_bridge_apply_working_set_policy();
         // Strict isolation: NEVER calls MCReserveHostEarlyVA(), MCShimEnsureLoaded(), or libMadeiraEngine.
-        // Set BB_GPU_USER_DIR BEFORE dlopen() because path_util.cpp evaluates it in a static initializer
-        // and requires the target directory to already exist, keeping shader caches in Library/Caches (no iCloud backup).
-        {
-            char libDir[PATH_MAX], cachesDir[PATH_MAX], bbCacheDir[PATH_MAX];
-            snprintf(libDir, sizeof(libDir), "%s/Library", home);
-            mkdir(libDir, 0755);
-            snprintf(cachesDir, sizeof(cachesDir), "%s/Library/Caches", home);
-            mkdir(cachesDir, 0755);
-            snprintf(bbCacheDir, sizeof(bbCacheDir), "%s/Library/Caches/Bloodborne", home);
-            mkdir(bbCacheDir, 0755);
-            setenv("BB_GPU_USER_DIR", bbCacheDir, 0);
-        }
-        char enginePath[PATH_MAX];
-        char recompPath[PATH_MAX];
-        if (!MCResolveBBEnginePathC(home, enginePath, sizeof(enginePath))) {
-            snprintf(gBBEarlyBootErr, sizeof(gBBEarlyBootErr),
-                     "libBloodborneEngine.dylib not found in Documents/Runners/Bloodborne");
-            fprintf(stderr, "[BOOT_MODE_BB] ERROR: %s (home=%s)\n", gBBEarlyBootErr, home);
-            fflush(stderr);
-            machbox_diag_log(MB_DIAG_ERR, "BB", "%s (home=%s)", gBBEarlyBootErr, home);
-            MCRecordBlackboxWithTicket(home, MB_STAGE_01_TICKET_CONSUMED, &gBootTicket, 0, 0, false, gBBEarlyBootErr);
+        if (!MCBBLoadEngineAndPreloadRecomp(home, NO, NULL, gBBEarlyBootErr, sizeof(gBBEarlyBootErr))) {
             gBootMode = BOOT_MODE_LAUNCHER;
-        } else {
-            fprintf(stderr, "[BOOT_MODE_BB] attempting dlopen(%s)\n", enginePath);
-            fflush(stderr);
-            machbox_diag_log(MB_DIAG_INFO, "BB", "attempting dlopen(%s)", enginePath);
-            dlerror();
-            gBBEngineHandle = dlopen(enginePath, RTLD_NOW | RTLD_LOCAL);
-            if (!gBBEngineHandle) {
-                const char *de = dlerror();
-                @autoreleasepool {
-                    NSString *rawErr = de ? [NSString stringWithUTF8String:de] : nil;
-                    if (!rawErr) {
-                        rawErr = de ? [[NSString alloc] initWithBytes:de
-                                                               length:strlen(de)
-                                                             encoding:NSISOLatin1StringEncoding]
-                                    : @"unknown";
-                    }
-                    NSString *cleanErr = MCRedactDyldPaths(rawErr);
-                    snprintf(gBBEarlyBootErr, sizeof(gBBEarlyBootErr),
-                             "dlopen libBloodborneEngine.dylib failed: %s", cleanErr.UTF8String);
-                    fprintf(stderr, "[BOOT_MODE_BB] full dlerror: %s\n", de ? de : "(null)");
-                    fprintf(stderr, "[BOOT_MODE_BB] ERROR: %s\n", gBBEarlyBootErr);
-                    fflush(stderr);
-                    machbox_diag_log(MB_DIAG_ERR, "BB", "%s", gBBEarlyBootErr);
-                    NSString *dlErrFile = [NSString stringWithFormat:@"%s/Library/Caches/bb_dlopen_error.txt", home];
-                    NSString *dlErrReport = [NSString stringWithFormat:
-                        @"raw_dlerror:\n%@\n\nreadable_dlerror:\n%@\n", rawErr, cleanErr];
-                    [dlErrReport writeToFile:dlErrFile atomically:YES encoding:NSUTF8StringEncoding error:nil];
-                }
-                MCRecordBlackboxWithTicket(home, MB_STAGE_01_TICKET_CONSUMED, &gBootTicket, 0, 0, false, gBBEarlyBootErr);
-                gBootMode = BOOT_MODE_LAUNCHER;
-            } else {
-                bb_machbox_abi_version_fn abiFn = (bb_machbox_abi_version_fn)dlsym(gBBEngineHandle, "bb_machbox_abi_version");
-                bb_machbox_check_early_va_fn vaFn = (bb_machbox_check_early_va_fn)dlsym(gBBEngineHandle, "bb_machbox_check_early_va");
-                bb_machbox_preload_recomp_fn preloadFn = (bb_machbox_preload_recomp_fn)dlsym(gBBEngineHandle, "bb_machbox_preload_recomp");
-                gBBStartGameFn = (bb_machbox_start_game_fn)dlsym(gBBEngineHandle, "bb_machbox_start_game");
-                gBBTelemetryFn = (bb_machbox_get_telemetry_fn)dlsym(gBBEngineHandle, "bb_machbox_get_telemetry");
-                gBBSetEffectsFn = (bb_machbox_set_live_effects_fn)dlsym(gBBEngineHandle, "bb_machbox_set_live_effects");
-                gBBSendActionFn = (bb_machbox_send_action_fn)dlsym(gBBEngineHandle, "bb_machbox_send_action");
-                gBBPrepareJitPoolFn = (bb_machbox_prepare_jit_pool_fn)dlsym(gBBEngineHandle, "bb_machbox_prepare_jit_pool");
-                gBBLatchStaticCpuFn = (bb_machbox_latch_static_cpu_fn)dlsym(gBBEngineHandle, "bb_machbox_latch_static_cpu");
-                gBBSetHdrFn = (bb_machbox_set_hdr_config_fn)dlsym(gBBEngineHandle, "bb_machbox_set_hdr_config");
-                gBBSetAudioModeFn = (bb_machbox_set_audio_mode_fn)dlsym(gBBEngineHandle, "bb_machbox_set_audio_mode");
-                gBBSetSwapOxFn = (bb_machbox_set_swap_ox_fn)dlsym(gBBEngineHandle, "bb_machbox_set_swap_ox");
-                gBBSetVibrationCbFn = (bb_machbox_set_vibration_cb_fn)dlsym(gBBEngineHandle, "bb_machbox_set_vibration_cb");
-                gBBTelemetryV5Fn = (bb_machbox_get_telemetry_v5_fn)dlsym(gBBEngineHandle, "bb_machbox_get_telemetry_v5");
-                gBBSetMetalFxFiFn = (bb_machbox_set_metalfx_fi_fn)dlsym(gBBEngineHandle, "bb_machbox_set_metalfx_fi");
-                gBBSetEffectsV5Fn = (bb_machbox_set_live_effects_v5_fn)dlsym(gBBEngineHandle, "bb_machbox_set_live_effects_v5");
-                gBBSetExternalPadFn = (bb_machbox_set_external_pad_fn)dlsym(gBBEngineHandle, "bb_machbox_set_external_pad");
-                gBBSetTextPromptCbFn = (bb_machbox_set_text_prompt_callback_fn)dlsym(gBBEngineHandle, "bb_machbox_set_text_prompt_callback");
-                gBBSubmitTextPromptFn = (bb_machbox_submit_text_prompt_fn)dlsym(gBBEngineHandle, "bb_machbox_submit_text_prompt");
-
-                uint32_t abiVer = abiFn ? abiFn() : 0;
-                uint64_t vaBase = 0, vaSize = 0;
-                int vaRc = (vaFn != NULL) ? vaFn(&vaBase, &vaSize) : BB_MACHBOX_ERR_VA_MISSING;
-#if defined(__APPLE__) && TARGET_OS_IPHONE && __has_include(<os/proc.h>)
-                size_t availBytes = os_proc_available_memory();
-#else
-                size_t availBytes = 0;
-#endif
-                fprintf(stderr, "[BOOT_MODE_BB] engine=%s abi=%u vaRc=%d vaBase=0x%llx vaSize=%lluMiB availMem=%zuMiB\n",
-                        enginePath, (unsigned)abiVer, vaRc,
-                        (unsigned long long)vaBase, (unsigned long long)(vaSize >> 20),
-                        availBytes >> 20);
-                fflush(stderr);
-                machbox_diag_log(MB_DIAG_INFO, "BB",
-                                 "engine=%s abi=%u vaRc=%d vaBase=0x%llx vaSize=%lluMiB availMem=%zuMiB",
-                                 enginePath, (unsigned)abiVer, vaRc,
-                                 (unsigned long long)vaBase, (unsigned long long)(vaSize >> 20),
-                                 availBytes >> 20);
-
-                if (abiVer < 1u || abiVer > BB_MACHBOX_ABI_VERSION || vaRc != BB_MACHBOX_OK || !preloadFn || !gBBStartGameFn) {
-                    snprintf(gBBEarlyBootErr, sizeof(gBBEarlyBootErr),
-                             "BB early VA/ABI check failed (abi=%u vaRc=%d vaBase=0x%llx vaSize=%lluMiB)",
-                             (unsigned)abiVer, vaRc, (unsigned long long)vaBase, (unsigned long long)(vaSize >> 20));
-                    fprintf(stderr, "[BOOT_MODE_BB] ERROR: %s\n", gBBEarlyBootErr);
-                    fflush(stderr);
-                    machbox_diag_log(MB_DIAG_ERR, "BB", "%s", gBBEarlyBootErr);
-                    MCRecordBlackboxWithTicket(home, MB_STAGE_01_TICKET_CONSUMED, &gBootTicket,
-                                               (uint32_t)(availBytes >> 20), 0, false, gBBEarlyBootErr);
-                    gBootMode = BOOT_MODE_LAUNCHER;
-                } else {
-                    MCRecordBlackboxWithTicket(home, MB_STAGE_02_EARLY_VA_RESERVED, &gBootTicket,
-                                               (uint32_t)(availBytes >> 20), 0, false, "");
-                    if (!MCResolveBBRecompPathC(home, &gBootTicket, recompPath, sizeof(recompPath))) {
-                        snprintf(gBBEarlyBootErr, sizeof(gBBEarlyBootErr), "librecomp.dylib not found");
-                        fprintf(stderr, "[BOOT_MODE_BB] ERROR: %s\n", gBBEarlyBootErr);
-                        fflush(stderr);
-                        machbox_diag_log(MB_DIAG_ERR, "BB", "%s", gBBEarlyBootErr);
-                        MCRecordBlackboxWithTicket(home, MB_STAGE_02_EARLY_VA_RESERVED, &gBootTicket,
-                                                   (uint32_t)(availBytes >> 20), 0, false, gBBEarlyBootErr);
-                        gBootMode = BOOT_MODE_LAUNCHER;
-                    } else {
-                        char preErr[256] = "";
-                        int preRc = preloadFn(recompPath, preErr, sizeof(preErr));
-                        fprintf(stderr, "[BOOT_MODE_BB] preload_recomp=%s rc=%d err=%s\n", recompPath, preRc, preErr);
-                        fflush(stderr);
-                        machbox_diag_log(preRc == BB_MACHBOX_OK ? MB_DIAG_INFO : MB_DIAG_ERR, "BB",
-                                         "preload_recomp=%s rc=%d err=%s", recompPath, preRc, preErr);
-                        if (preRc != BB_MACHBOX_OK) {
-                            snprintf(gBBEarlyBootErr, sizeof(gBBEarlyBootErr), "%s",
-                                     preErr[0] ? preErr : "bb_machbox_preload_recomp failed");
-                            MCRecordBlackboxWithTicket(home, MB_STAGE_02_EARLY_VA_RESERVED, &gBootTicket,
-                                                       (uint32_t)(availBytes >> 20), 0, false, gBBEarlyBootErr);
-                            gBootMode = BOOT_MODE_LAUNCHER;
-                        } else {
-                            snprintf(gBBRecompPathBuf, sizeof(gBBRecompPathBuf), "%s", recompPath);
-                            MCRecordBlackboxWithTicket(home, MB_STAGE_04_ENGINE_DLOPEN_OK, &gBootTicket,
-                                                       (uint32_t)(availBytes >> 20), 0, false, "");
-                            gBBLaunchReady = true;
-                        }
-                    }
-                }
-            }
         }
     }
 
@@ -7078,106 +8348,12 @@ int main(int argc, char *argv[]) {
         }
 
         if (gBootMode == BOOT_MODE_BB) {
-            if (gBootTicket.working_dir[0] == '/') {
-                snprintf(gBBDataDirBuf, sizeof(gBBDataDirBuf), "%s", gBootTicket.working_dir);
-            } else if (gBootTicket.working_dir[0]) {
-                snprintf(gBBDataDirBuf, sizeof(gBBDataDirBuf), "%s/%s", home, gBootTicket.working_dir);
-            } else {
-                snprintf(gBBDataDirBuf, sizeof(gBBDataDirBuf), "%s/Documents/Games/Bloodborne", home);
-            }
-            if (gBootTicket.entry_path[0] == '/') {
-                snprintf(gBBGameDirBuf, sizeof(gBBGameDirBuf), "%s", gBootTicket.entry_path);
-            } else if (gBootTicket.entry_path[0]) {
-                snprintf(gBBGameDirBuf, sizeof(gBBGameDirBuf), "%s/%s", home, gBootTicket.entry_path);
-            } else {
-                snprintf(gBBGameDirBuf, sizeof(gBBGameDirBuf), "%s/CUSA03173", gBBDataDirBuf);
-                char ebootProbe[PATH_MAX];
-                snprintf(ebootProbe, sizeof(ebootProbe), "%s/eboot.bin", gBBGameDirBuf);
-                if (access(ebootProbe, R_OK) != 0) {
-                    snprintf(gBBGameDirBuf, sizeof(gBBGameDirBuf), "%s", gBBDataDirBuf);
-                }
-            }
-            if (bb_fingerprint_resolve_user_dir(gBBDataDirBuf, NULL, gBBUserDirBuf, sizeof(gBBUserDirBuf)) < 0) {
-                snprintf(gBBUserDirBuf, sizeof(gBBUserDirBuf), "%s/user", gBBDataDirBuf);
-            }
-            char xmlCand[PATH_MAX];
-            snprintf(xmlCand, sizeof(xmlCand), "%s/Documents/Runners/Bloodborne/Bloodborne.xml", home);
-            if (access(xmlCand, R_OK) == 0) {
-                snprintf(gBBPatchesXmlBuf, sizeof(gBBPatchesXmlBuf), "%s", xmlCand);
-            }
-
-            memset(&gBBLaunchConfig, 0, sizeof(gBBLaunchConfig));
-            gBBLaunchConfig.struct_size = sizeof(gBBLaunchConfig);
-#if defined(__APPLE__) && TARGET_OS_IPHONE && __has_include(<os/proc.h>)
-            size_t availBytes = os_proc_available_memory();
-#else
-            size_t availBytes = 0;
-#endif
-            gBBHighMemAvailable = (availBytes >= (4608ULL << 20));
-            if (gBBHighMemAvailable) {
-                gBBLaunchConfig.flags |= BB_MACHBOX_FLAG_HIGH_MEM_PROFILE;
-            }
-            BBMachBoxLoadProfile(@(gBBDataDirBuf), gBBHighMemAvailable, &gBBActiveProfile);
-            {
-                const char *envHdr = getenv("BB_HDR_MODE");
-                if (envHdr && envHdr[0]) {
-                    int hm = atoi(envHdr);
-                    if (hm >= 0 && hm <= 3) {
-                        gBBActiveProfile.hdr_mode = (uint32_t)hm;
-                    }
-                }
-            }
-
-            gBBLaunchConfig.game_dir = gBBGameDirBuf;
-            gBBLaunchConfig.data_dir = gBBDataDirBuf;
-            gBBLaunchConfig.user_dir = gBBUserDirBuf;
-            gBBLaunchConfig.patches_xml_path = gBBPatchesXmlBuf[0] ? gBBPatchesXmlBuf : NULL;
-            gBBLaunchConfig.recomp_dylib_path = gBBRecompPathBuf;
-            gBBLaunchConfig.render_width = gBBActiveProfile.render_width;
-            gBBLaunchConfig.render_height = gBBActiveProfile.render_height;
-            gBBLaunchConfig.output_width = gBBActiveProfile.output_width;
-            gBBLaunchConfig.output_height = gBBActiveProfile.output_height;
-            gBBLaunchConfig.fps_limit = (uint32_t)(gBBActiveProfile.fps_limit > 0 ? gBBActiveProfile.fps_limit : 30);
-            MCStripBBPortFpsLimit(gBBDataDirBuf);
-            setenv("BB_METALFX_FI", gBBActiveProfile.metalfx_fi ? "1" : "0", 0);
-            setenv("BB_PATCH_LOW_PHYSICS", gBBActiveProfile.low_physics ? "1" : "0", 0);
-            {
-                char lodStr[16];
-                snprintf(lodStr, sizeof(lodStr), "%d", (int)gBBActiveProfile.model_lod);
-                setenv("BB_INITIAL_MODEL_LOD", lodStr, 0);
-            }
-            gBBLaunchConfig.dmem_mb = 4608;
-            gBBLaunchConfig.dmem_extra_mb = 0;
-            gBBLaunchConfig.touch_controls = gBBActiveProfile.touch_controls;
-            gBBLaunchConfig.metal_archive = 0;
-            gBBLaunchConfig.lifecycle_cb = MCBBLifecycleCallback;
-            gBBLaunchConfig.lifecycle_userdata = NULL;
-            gBBLaunchConfig.aspect_mode = gBBActiveProfile.aspect_mode;
-            gBBLaunchConfig.show_native_fps = 0;
-            gBBLaunchConfig.initial_effects_valid = 1;
-            gBBLaunchConfig.initial_effects_mask = gBBActiveProfile.effects_mask;
-            gBBLaunchConfig.cpu_jit_mode = (gBBActiveProfile.cpu_mode != BBProfileCpuModePureStatic) ? 1u : 0u;
-            gBBLaunchConfig.hdr_mode = gBBActiveProfile.hdr_mode;
-            gBBLaunchConfig.edr_current = 1.0f;
-            gBBLaunchConfig.edr_potential = 1.0f;
-            gBBLaunchConfig.audio_mode = gBBActiveProfile.audio_mode;
-            gBBLaunchConfig.audio_route_max_ch = 2u;
-            gBBLaunchConfig.swap_ox = (uint32_t)(gBBActiveProfile.swap_ox ? 1u : 0u);
-            gBBLaunchConfig.vibration_cb = BBMachBoxVibrationCallback;
-            gBBLaunchConfig.vibration_userdata = NULL;
-
-            gBootGameActive = true;
-            MCSaveMarkGameSessionStarted(@(gBootTicket.game_id));
-            fprintf(stderr,
-                    "[BOOT_MODE_BB] config ready data=%s game=%s xml=%s availMem=%zuMiB flags=0x%x\n",
-                    gBBDataDirBuf, gBBGameDirBuf,
-                    gBBPatchesXmlBuf[0] ? gBBPatchesXmlBuf : "(none)",
-                    availBytes >> 20, gBBLaunchConfig.flags);
-            fflush(stderr);
+            MCBBPopulateLaunchConfig(home);
             return UIApplicationMain(argc, argv, nil, NSStringFromClass(MCAppDelegate.class));
         }
 
         // Branch A: BOOT_MODE_LAUNCHER — Pure native UI (neither libMachBoxShim nor libMadeiraEngine loaded).
+        MCBuiltinJITImportStagedPairingIfPresent();
         MCSaveDetectUncleanPreviousSessionOnBoot();
         return UIApplicationMain(argc, argv, nil, NSStringFromClass(MCAppDelegate.class));
     }

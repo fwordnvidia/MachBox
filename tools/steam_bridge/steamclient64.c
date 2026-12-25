@@ -25,6 +25,7 @@
 #include <time.h>
 
 #include "steam_vtables.h"
+#include "steam_ugc_remote_core.h"
 
 #define MB_EXPORT __declspec(dllexport)
 #define STEAMID_PLAYER 0x0110000100000001ULL
@@ -37,8 +38,15 @@ static char g_language[48] = "schinese";
 static char g_persona[96] = "MachBox Player";
 static char g_game_dir[1024] = "";
 static char g_save_root[1024] = "";
+static char g_workshop_root[1024] = "";
+static char g_workshop_guest_content[1024] = "";
 static char g_name_buf[512];
 static volatile LONG g_init_state = 0; /* 0=not, 1=busy, 2=done */
+static MBWorkshopItemEntry g_ugc_items[MB_MAX_UGC_ITEMS];
+static int g_ugc_count = 0;
+static int g_ugc_loaded = 0;
+static MBAsyncCallSlot g_async_calls[MB_MAX_ASYNC_CALLS];
+static uint64_t g_next_apicall_id = 1001ULL;
 
 static void copy_out(char *dst, unsigned cap, const char *src) {
     size_t n;
@@ -126,6 +134,22 @@ static void steam_init_once(void) {
         }
     }
     if (!g_appid) g_appid = 0;
+    n = GetEnvironmentVariableA("MACHBOX_STEAM_ID", buf, sizeof(buf));
+    if (n && buf[0]) {
+        uint64_t sid = (uint64_t)_strtoui64(buf, NULL, 10);
+        if (sid != 0) g_steamid = sid;
+    }
+    if (g_steamid == STEAMID_PLAYER) {
+        FILE *sf = fopen("C:\\Program Files (x86)\\Steam\\machbox_steam_id.txt", "rb");
+        if (sf) {
+            char sbuf[64] = {0};
+            if (fgets(sbuf, sizeof(sbuf), sf)) {
+                uint64_t sid = (uint64_t)_strtoui64(sbuf, NULL, 10);
+                if (sid != 0) g_steamid = sid;
+            }
+            fclose(sf);
+        }
+    }
     n = GetEnvironmentVariableA("MACHBOX_STEAM_LANG", buf, sizeof(buf));
     if (n && n < sizeof(g_language)) copy_out(g_language, sizeof(g_language), buf);
     n = GetEnvironmentVariableA("MACHBOX_STEAM_NAME", buf, sizeof(buf));
@@ -136,7 +160,10 @@ static void steam_init_once(void) {
         DWORD m = GetCurrentDirectoryA(sizeof(g_game_dir), g_game_dir);
         if (!m) g_game_dir[0] = 0;
     }
-    n = GetEnvironmentVariableA("MACHBOX_STEAM_SAVE_ROOT", g_save_root, sizeof(g_save_root));
+    n = GetEnvironmentVariableA("MACHBOX_STEAM_REMOTE_STORAGE_ROOT", g_save_root, sizeof(g_save_root));
+    if (!n || g_save_root[0] == 0) {
+        n = GetEnvironmentVariableA("MACHBOX_STEAM_SAVE_ROOT", g_save_root, sizeof(g_save_root));
+    }
     if (!n || g_save_root[0] == 0) {
         snprintf(g_save_root, sizeof(g_save_root),
                  "C:\\users\\steamuser\\AppData\\Roaming\\MachBoxSteamSaves\\%u\\remote\\", g_appid);
@@ -148,6 +175,20 @@ static void steam_init_once(void) {
         }
     }
     ensure_dirs_a(g_save_root);
+    n = GetEnvironmentVariableA("MACHBOX_WORKSHOP_ROOT", g_workshop_root, sizeof(g_workshop_root));
+    if (!n || g_workshop_root[0] == 0) {
+        char spath[1024] = {0};
+        DWORD sn = GetEnvironmentVariableA("MACHBOX_STEAM_STEAM_PATH", spath, sizeof(spath));
+        if (!sn || spath[0] == 0) {
+            snprintf(g_workshop_root, sizeof(g_workshop_root),
+                     "C:\\Program Files (x86)\\Steam\\steamapps\\workshop");
+        } else {
+            snprintf(g_workshop_root, sizeof(g_workshop_root), "%s\\steamapps\\workshop", spath);
+        }
+    }
+    snprintf(g_workshop_guest_content, sizeof(g_workshop_guest_content),
+             "%.980s\\content\\%u", g_workshop_root, g_appid);
+    g_ugc_loaded = 0;
     InterlockedExchange(&g_init_state, 2);
 }
 
@@ -207,6 +248,192 @@ MB_EXPORT int mb_user_BeginAuthSession(void *self, const void *ticket, int cb, u
     (void)self; (void)ticket; (void)cb; (void)steamid;
     return 0; /* k_EBeginAuthSessionResultOK */
 }
+/* ---------------- EncryptedAppTicket & Callback Queue (DenuvoCompat) ---------------- */
+typedef struct {
+    int32_t m_hSteamUser;
+    int32_t m_iCallback;
+    uint8_t *m_pubParam;
+    int32_t m_cubParam;
+} MBCallbackMsg;
+
+typedef struct {
+    int32_t m_eResult;
+} MBEncryptedAppTicketResponse;
+
+#pragma pack(push, 8)
+typedef struct {
+    uint64_t m_hAsyncCall;
+    int32_t m_iCallback;
+    uint32_t m_cubParam;
+} MBSteamAPICallCompleted;
+#pragma pack(pop)
+
+static unsigned char g_enc_ticket[8192];
+static uint32_t g_enc_ticket_len = 0;
+static volatile LONG g_enc_ticket_cb_pending = 0;
+static volatile LONG g_enc_ticket_req_seq = 0;
+static int32_t g_enc_ticket_eresult = 2; /* k_EResultFail */
+static MBEncryptedAppTicketResponse g_enc_ticket_cb_payload;
+static MBSteamAPICallCompleted g_enc_ticket_apicall_completed;
+static uint64_t g_enc_ticket_call_id = 0x4D420001ULL;
+static volatile LONG g_enc_ticket_api_ready = 0;
+
+static int mb_load_encrypted_ticket_file(const char *path) {
+    FILE *f;
+    size_t n;
+    if (!path || !path[0]) return 0;
+    f = fopen(path, "rb");
+    if (!f) return 0;
+    n = fread(g_enc_ticket, 1, sizeof(g_enc_ticket), f);
+    fclose(f);
+    if (n == 0) return 0;
+    g_enc_ticket_len = (uint32_t)n;
+    return 1;
+}
+
+static int mb_read_ticket_response_file(const char *resp_path,
+                                        uint32_t expected_seq,
+                                        int32_t *out_eresult) {
+    HANDLE h;
+    unsigned char buf[16 + sizeof(g_enc_ticket)];
+    DWORD got = 0;
+    uint32_t magic = 0, seq = 0, ticket_len = 0;
+    int32_t eresult = 2;
+    if (!resp_path || !resp_path[0]) return 0;
+    h = CreateFileA(resp_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return 0;
+    BOOL ok = ReadFile(h, buf, sizeof(buf), &got, NULL);
+    CloseHandle(h);
+    if (!ok || got < 16) return 0;
+    memcpy(&magic, buf, 4);
+    memcpy(&seq, buf + 4, 4);
+    memcpy(&eresult, buf + 8, 4);
+    memcpy(&ticket_len, buf + 12, 4);
+    if (magic != 0x5054424Du || seq != expected_seq) {
+        return 0; /* stale or partial response */
+    }
+    if (ticket_len > sizeof(g_enc_ticket) || 16u + ticket_len > got) {
+        return 0;
+    }
+    DeleteFileA(resp_path);
+    if (out_eresult) *out_eresult = eresult;
+    if (eresult == 1 && ticket_len > 0) {
+        memcpy(g_enc_ticket, buf + 16, ticket_len);
+        g_enc_ticket_len = ticket_len;
+    } else {
+        g_enc_ticket_len = 0;
+    }
+    return 1;
+}
+
+MB_EXPORT uint64_t mb_user_RequestEncryptedAppTicket(void *self, const void *userdata, int cb_userdata) {
+    char env_path[1024];
+    char fallback_path[1024];
+    char req_path[1024];
+    char tmp_path[1024];
+    char resp_path[1024];
+    DWORD n;
+    int loaded = 0;
+    int got_resp = 0;
+    int posted_req = 0;
+    int32_t eresult = 2; /* k_EResultFail */
+    LONG req_seq = InterlockedIncrement(&g_enc_ticket_req_seq);
+    (void)self;
+    steam_init_once();
+
+    env_path[0] = '\0';
+    resp_path[0] = '\0';
+    n = GetEnvironmentVariableA("MACHBOX_ENC_TICKET_PATH", env_path, sizeof(env_path));
+    g_enc_ticket_len = 0;
+
+    if (cb_userdata < 0) cb_userdata = 0;
+    if (cb_userdata > 1024) cb_userdata = 1024;
+    if (n > 0 && n < sizeof(env_path)) {
+        DeleteFileA(env_path);
+    }
+    if (g_game_dir[0]) {
+        snprintf(req_path, sizeof(req_path), "%s\\.machbox_enc_ticket_req.bin", g_game_dir);
+        snprintf(tmp_path, sizeof(tmp_path), "%s\\.machbox_enc_ticket_req.bin.tmp", g_game_dir);
+        snprintf(resp_path, sizeof(resp_path), "%s\\.machbox_enc_ticket_resp.bin", g_game_dir);
+        DeleteFileA(resp_path);
+
+        HANDLE hf = CreateFileA(tmp_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+        if (hf != INVALID_HANDLE_VALUE) {
+            uint32_t hdr[4] = { 0x5254424Du /* "MBTR" */, (uint32_t)req_seq, g_appid, (uint32_t)cb_userdata };
+            DWORD wr = 0;
+            BOOL w_ok = WriteFile(hf, hdr, sizeof(hdr), &wr, NULL) && wr == sizeof(hdr);
+            if (w_ok && userdata && cb_userdata > 0) {
+                w_ok = WriteFile(hf, userdata, (DWORD)cb_userdata, &wr, NULL) && wr == (DWORD)cb_userdata;
+            }
+            if (w_ok) FlushFileBuffers(hf);
+            CloseHandle(hf);
+            if (w_ok && MoveFileExA(tmp_path, req_path, MOVEFILE_REPLACE_EXISTING)) {
+                posted_req = 1;
+            } else {
+                DeleteFileA(tmp_path);
+            }
+        }
+    }
+
+    fallback_path[0] = '\0';
+    if (g_game_dir[0]) {
+        snprintf(fallback_path, sizeof(fallback_path), "%s\\.machbox_enc_ticket_%u_%llu.bin",
+                 g_game_dir, (unsigned)g_appid, (unsigned long long)g_steamid);
+    }
+    if (posted_req) {
+        int wait_i;
+        for (wait_i = 0; wait_i < 1500 && !got_resp; wait_i++) {
+            Sleep(20);
+            if (mb_read_ticket_response_file(resp_path, (uint32_t)req_seq, &eresult)) {
+                got_resp = 1;
+                loaded = (eresult == 1 && g_enc_ticket_len > 0);
+                break;
+            }
+        }
+    }
+    if (!got_resp && !loaded && n > 0 && n < sizeof(env_path)) {
+        loaded = mb_load_encrypted_ticket_file(env_path);
+        if (loaded) eresult = 1;
+    }
+    if (!got_resp && !loaded && fallback_path[0]) {
+        loaded = mb_load_encrypted_ticket_file(fallback_path);
+        if (loaded) eresult = 1;
+    }
+
+    uint64_t call_id = 0x4D420000ULL + (uint64_t)(uint32_t)req_seq;
+    g_enc_ticket_call_id = call_id;
+    g_enc_ticket_eresult = got_resp ? eresult : (loaded ? 1 /* k_EResultOK */ : 2 /* k_EResultFail */);
+    g_enc_ticket_cb_payload.m_eResult = g_enc_ticket_eresult;
+    g_enc_ticket_apicall_completed.m_hAsyncCall = call_id;
+    g_enc_ticket_apicall_completed.m_iCallback = 154; /* EncryptedAppTicketResponse_t */
+    g_enc_ticket_apicall_completed.m_cubParam = (uint32_t)sizeof(MBEncryptedAppTicketResponse);
+    InterlockedExchange(&g_enc_ticket_api_ready, 1);
+    InterlockedExchange(&g_enc_ticket_cb_pending, 1);
+    fprintf(stderr, "[SteamBridge] RequestEncryptedAppTicket appid=%u sid=%llu call=0x%llx eresult=%d tlen=%u\n",
+            (unsigned)g_appid, (unsigned long long)g_steamid,
+            (unsigned long long)call_id, (int)g_enc_ticket_eresult, (unsigned)g_enc_ticket_len);
+    fflush(stderr);
+    return call_id;
+}
+
+MB_EXPORT int mb_user_GetEncryptedAppTicket(void *self, void *ticket, int cb_max, uint32_t *out_size) {
+    (void)self;
+    steam_init_once();
+    if (g_enc_ticket_len == 0) {
+        char env_path[1024];
+        DWORD n = GetEnvironmentVariableA("MACHBOX_ENC_TICKET_PATH", env_path, sizeof(env_path));
+        if (n > 0 && n < sizeof(env_path)) mb_load_encrypted_ticket_file(env_path);
+    }
+    if (out_size) *out_size = g_enc_ticket_len;
+    if (g_enc_ticket_len == 0 || !ticket || cb_max < (int)g_enc_ticket_len) return 0;
+    memcpy(ticket, g_enc_ticket, g_enc_ticket_len);
+    fprintf(stderr, "[SteamBridge] GetEncryptedAppTicket -> 1 tlen=%u sid=%llu\n",
+            (unsigned)g_enc_ticket_len, (unsigned long long)g_steamid);
+    fflush(stderr);
+    return 1;
+}
+
 MB_EXPORT int mb_user_UserHasLicenseForApp(void *self, uint64_t steamid, uint32_t appid) {
     (void)self; (void)steamid; (void)appid;
     return 0; /* k_EUserHasLicenseResultHasLicense */
@@ -276,7 +503,86 @@ MB_EXPORT int mb_rs_FileWrite(void *self, const char *file, const void *data, in
     if (h == INVALID_HANDLE_VALUE) return 0;
     if (!WriteFile(h, data, (DWORD)size, &written, NULL)) written = 0;
     CloseHandle(h);
-    return written == (DWORD)size ? 1 : 0;
+    if (written == (DWORD)size) {
+        mb_rs_core_write_remotecache(g_save_root, g_appid);
+        return 1;
+    }
+    return 0;
+}
+static MBAsyncCallSlot *mb_alloc_async_slot(void) {
+    int i;
+    MBAsyncCallSlot *slot = &g_async_calls[g_next_apicall_id % MB_MAX_ASYNC_CALLS];
+    if (slot->buf) { free(slot->buf); slot->buf = NULL; }
+    memset(slot, 0, sizeof(*slot));
+    slot->call_id = g_next_apicall_id++;
+    for (i = 0; i < MB_MAX_ASYNC_CALLS; i++) {
+        if (&g_async_calls[i] != slot && g_async_calls[i].call_id == slot->call_id) {
+            g_async_calls[i].call_id = 0;
+        }
+    }
+    return slot;
+}
+static MBAsyncCallSlot *mb_find_async_slot(uint64_t call) {
+    int i;
+    if (!call) return NULL;
+    for (i = 0; i < MB_MAX_ASYNC_CALLS; i++) {
+        if (g_async_calls[i].call_id == call) return &g_async_calls[i];
+    }
+    return NULL;
+}
+MB_EXPORT uint64_t mb_rs_FileWriteAsync(void *self, const char *file, const void *data, uint32_t size) {
+    int ok = mb_rs_FileWrite(self, file, data, (int32_t)size);
+    MBAsyncCallSlot *slot = mb_alloc_async_slot();
+    slot->completed = 1;
+    slot->is_read = 0;
+    slot->eresult = ok ? 1 : 2; /* k_EResultOK / k_EResultFail */
+    return slot->call_id;
+}
+MB_EXPORT uint64_t mb_rs_FileReadAsync(void *self, const char *file, uint32_t offset, uint32_t to_read) {
+    char path[1024];
+    HANDLE h;
+    DWORD rd = 0;
+    MBAsyncCallSlot *slot;
+    (void)self;
+    steam_init_once();
+    slot = mb_alloc_async_slot();
+    slot->is_read = 1;
+    slot->offset = offset;
+    slot->completed = 1;
+    if (!save_path_for(file, path, sizeof(path))) {
+        slot->eresult = 2;
+        return slot->call_id;
+    }
+    h = CreateFileA(path, GENERIC_READ, FILE_SHARE_READ, NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) {
+        slot->eresult = 9; /* k_EResultFileNotFound */
+        return slot->call_id;
+    }
+    SetFilePointer(h, (LONG)offset, NULL, FILE_BEGIN);
+    slot->buf = (uint8_t *)malloc(to_read > 0 ? to_read : 1);
+    slot->buf_cap = to_read;
+    if (slot->buf && to_read > 0 && ReadFile(h, slot->buf, (DWORD)to_read, &rd, NULL)) {
+        slot->read_len = (uint32_t)rd;
+        slot->eresult = 1;
+    } else if (to_read == 0) {
+        slot->read_len = 0;
+        slot->eresult = 1;
+    } else {
+        slot->eresult = 2;
+    }
+    CloseHandle(h);
+    return slot->call_id;
+}
+MB_EXPORT int mb_rs_FileReadAsyncComplete(void *self, uint64_t call, void *buf, uint32_t to_read) {
+    MBAsyncCallSlot *slot = mb_find_async_slot(call);
+    uint32_t n;
+    (void)self;
+    if (!slot || !slot->is_read || slot->eresult != 1 || !buf) return 0;
+    n = slot->read_len < to_read ? slot->read_len : to_read;
+    if (n > 0 && slot->buf) memcpy(buf, slot->buf, n);
+    if (slot->buf) { free(slot->buf); slot->buf = NULL; }
+    slot->buf_cap = 0;
+    return 1;
 }
 MB_EXPORT int32_t mb_rs_FileRead(void *self, const char *file, void *data, int32_t size) {
     char path[1024];
@@ -304,7 +610,10 @@ MB_EXPORT int mb_rs_FileDelete(void *self, const char *file) {
     (void)self;
     steam_init_once();
     if (!save_path_for(file, path, sizeof(path))) return 0;
-    if (DeleteFileA(path)) return 1;
+    if (DeleteFileA(path)) {
+        mb_rs_core_write_remotecache(g_save_root, g_appid);
+        return 1;
+    }
     return GetLastError() == ERROR_FILE_NOT_FOUND ? 1 : 0;
 }
 MB_EXPORT int mb_rs_FileForget(void *self, const char *file) { return mb_rs_FileDelete(self, file); }
@@ -331,43 +640,33 @@ MB_EXPORT int64_t mb_rs_GetFileTimestamp(void *self, const char *file) {
 }
 MB_EXPORT int mb_rs_FilePersisted(void *self, const char *file) { return mb_rs_FileExists(self, file); }
 MB_EXPORT int32_t mb_rs_GetFileCount(void *self) {
-    char pat[1100];
-    WIN32_FIND_DATAA fd;
-    HANDLE h;
-    int32_t count = 0;
+    MBRsFileMeta *items;
+    int count = 0;
     (void)self;
     steam_init_once();
-    snprintf(pat, sizeof(pat), "%s*", g_save_root);
-    h = FindFirstFileA(pat, &fd);
-    if (h == INVALID_HANDLE_VALUE) return 0;
-    do {
-        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) count++;
-    } while (FindNextFileA(h, &fd));
-    FindClose(h);
-    return count;
+    items = (MBRsFileMeta *)calloc(MB_MAX_RS_FILES, sizeof(MBRsFileMeta));
+    if (!items) return 0;
+    mb_rs_collect_dir(g_save_root, items, &count, MB_MAX_RS_FILES);
+    free(items);
+    return (int32_t)count;
 }
 MB_EXPORT const char *mb_rs_GetFileNameAndSize(void *self, int index, int32_t *size) {
-    char pat[1100];
-    WIN32_FIND_DATAA fd;
-    HANDLE h;
-    int i = 0;
+    MBRsFileMeta *items;
+    int count = 0;
     (void)self;
     steam_init_once();
     if (size) *size = 0;
     if (index < 0) return "";
-    snprintf(pat, sizeof(pat), "%s*", g_save_root);
-    h = FindFirstFileA(pat, &fd);
-    if (h == INVALID_HANDLE_VALUE) return "";
-    do {
-        if (fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY) continue;
-        if (i++ == index) {
-            copy_out(g_name_buf, sizeof(g_name_buf), fd.cFileName);
-            if (size) *size = (int32_t)fd.nFileSizeLow;
-            FindClose(h);
-            return g_name_buf;
-        }
-    } while (FindNextFileA(h, &fd));
-    FindClose(h);
+    items = (MBRsFileMeta *)calloc(MB_MAX_RS_FILES, sizeof(MBRsFileMeta));
+    if (!items) return "";
+    mb_rs_collect_dir(g_save_root, items, &count, MB_MAX_RS_FILES);
+    if (index < count) {
+        copy_out(g_name_buf, sizeof(g_name_buf), items[index].name);
+        if (size) *size = (int32_t)items[index].size;
+        free(items);
+        return g_name_buf;
+    }
+    free(items);
     return "";
 }
 MB_EXPORT int mb_rs_GetQuota(void *self, uint64_t *total, uint64_t *avail) {
@@ -420,6 +719,58 @@ MB_EXPORT int mb_stats_IndicateAchievementProgress(void *self, const char *name,
     return 1;
 }
 
+/* ---------------- ISteamUGC (Local Workshop Enumeration) ---------------- */
+static void mb_ugc_ensure_loaded(void) {
+    steam_init_once();
+    if (!g_ugc_loaded) {
+        g_ugc_count = mb_ugc_core_load(g_workshop_root, g_workshop_guest_content,
+                                       g_appid, g_ugc_items, MB_MAX_UGC_ITEMS);
+        g_ugc_loaded = 1;
+    }
+}
+MB_EXPORT uint32_t mb_ugc_GetNumSubscribedItems(void *self) {
+    (void)self;
+    mb_ugc_ensure_loaded();
+    return (uint32_t)g_ugc_count;
+}
+MB_EXPORT uint32_t mb_ugc_GetSubscribedItems(void *self, uint64_t *ids, uint32_t max_entries) {
+    uint32_t n = 0, i;
+    (void)self;
+    mb_ugc_ensure_loaded();
+    if (!ids || max_entries == 0) return 0;
+    n = (uint32_t)g_ugc_count < max_entries ? (uint32_t)g_ugc_count : max_entries;
+    for (i = 0; i < n; i++) ids[i] = g_ugc_items[i].id;
+    return n;
+}
+MB_EXPORT uint32_t mb_ugc_GetItemState(void *self, uint64_t file_id) {
+    (void)self;
+    mb_ugc_ensure_loaded();
+    return mb_ugc_core_find(g_ugc_items, g_ugc_count, file_id) ? MB_EITEM_STATE_READY : MB_EITEM_STATE_NONE;
+}
+MB_EXPORT int mb_ugc_GetItemInstallInfo(void *self, uint64_t file_id, uint64_t *size_on_disk,
+                                        char *folder, uint32_t folder_cap, uint32_t *time_stamp) {
+    const MBWorkshopItemEntry *it;
+    (void)self;
+    mb_ugc_ensure_loaded();
+    it = mb_ugc_core_find(g_ugc_items, g_ugc_count, file_id);
+    if (!it) return 0;
+    if (size_on_disk) *size_on_disk = it->size_bytes;
+    if (folder && folder_cap > 0) copy_out(folder, folder_cap, it->guest_dir);
+    if (time_stamp) *time_stamp = it->time_updated;
+    return 1;
+}
+MB_EXPORT int mb_ugc_GetItemDownloadInfo(void *self, uint64_t file_id,
+                                         uint64_t *bytes_downloaded, uint64_t *bytes_total) {
+    const MBWorkshopItemEntry *it;
+    (void)self;
+    mb_ugc_ensure_loaded();
+    it = mb_ugc_core_find(g_ugc_items, g_ugc_count, file_id);
+    if (!it) return 0;
+    if (bytes_downloaded) *bytes_downloaded = it->size_bytes;
+    if (bytes_total) *bytes_total = it->size_bytes;
+    return 1;
+}
+
 /* ---------------- ISteamUtils ---------------- */
 MB_EXPORT uint32_t mb_utils_GetSecondsSinceAppActive(void *self) { (void)self; return 0; }
 MB_EXPORT uint32_t mb_utils_GetSecondsSinceComputerActive(void *self) { (void)self; return 1; }
@@ -436,8 +787,18 @@ MB_EXPORT int mb_utils_IsSteamRunningInVR(void *self) { (void)self; return 0; }
 MB_EXPORT int mb_utils_IsSteamInBigPictureMode(void *self) { (void)self; return 0; }
 MB_EXPORT int mb_utils_IsSteamRunningOnSteamDeck(void *self) { (void)self; return 0; }
 MB_EXPORT int mb_utils_IsSteamChinaLauncher(void *self) { (void)self; return 0; }
-MB_EXPORT int mb_utils_IsAPICallCompleted(void *self, uint64_t call, int *failed) {
-    (void)self; (void)call;
+MB_EXPORT int mb_utils_IsAPICallCompleted(void *self, uint64_t call, uint8_t *failed) {
+    MBAsyncCallSlot *slot;
+    (void)self;
+    if (call != 0 && call == g_enc_ticket_call_id && InterlockedCompareExchange(&g_enc_ticket_api_ready, 1, 1) == 1) {
+        if (failed) *failed = 0;
+        return 1;
+    }
+    slot = mb_find_async_slot(call);
+    if (slot) {
+        if (failed) *failed = (slot->eresult != 1) ? 1 : 0;
+        return slot->completed;
+    }
     if (failed) *failed = 1;
     return 0;
 }
@@ -445,8 +806,36 @@ MB_EXPORT uint32_t mb_utils_GetAPICallFailureReason(void *self, uint64_t call) {
     (void)self; (void)call;
     return 0xFFFFFFFFu; /* k_ESteamAPICallFailureNone = -1 */
 }
-MB_EXPORT int mb_utils_GetAPICallResult(void *self, uint64_t call, void *cb, int cap, int expected, int *failed) {
-    (void)self; (void)call; (void)cb; (void)cap; (void)expected;
+MB_EXPORT int mb_utils_GetAPICallResult(void *self, uint64_t call, void *cb, int cap, int expected, uint8_t *failed) {
+    MBAsyncCallSlot *slot;
+    (void)self;
+    if (call != 0 && call == g_enc_ticket_call_id &&
+        InterlockedCompareExchange(&g_enc_ticket_api_ready, 1, 1) == 1 &&
+        (expected == 0 || expected == 154) && cb && cap >= (int)sizeof(MBEncryptedAppTicketResponse)) {
+        memcpy(cb, &g_enc_ticket_cb_payload, sizeof(MBEncryptedAppTicketResponse));
+        if (failed) *failed = 0;
+        fprintf(stderr, "[SteamBridge] ISteamUtils::GetAPICallResult call=0x%llx cb=154 eresult=%d\n",
+                (unsigned long long)call, (int)g_enc_ticket_cb_payload.m_eResult);
+        fflush(stderr);
+        return 1;
+    }
+    slot = mb_find_async_slot(call);
+    if (slot && slot->completed) {
+        if (failed) *failed = (slot->eresult != 1) ? 1 : 0;
+        if (slot->is_read && cb && cap >= 24) {
+            uint8_t *out = (uint8_t *)cb;
+            memset(out, 0, (size_t)cap);
+            memcpy(out + 0, &slot->call_id, 8);
+            memcpy(out + 8, &slot->eresult, 4);
+            memcpy(out + 12, &slot->offset, 4);
+            memcpy(out + 16, &slot->read_len, 4);
+            return 1;
+        }
+        if (!slot->is_read && cb && cap >= 4) {
+            memcpy(cb, &slot->eresult, 4);
+            return 1;
+        }
+    }
     if (failed) *failed = 1;
     return 0;
 }
@@ -630,6 +1019,8 @@ static void init_vtables_once(void) {
     Vtbl_ISteamUser[IDX_ISteamUser_UserHasLicenseForApp] = (void *)mb_user_UserHasLicenseForApp;
     Vtbl_ISteamUser[IDX_ISteamUser_GetGameBadgeLevel] = (void *)mb_user_GetGameBadgeLevel;
     Vtbl_ISteamUser[IDX_ISteamUser_BIsBehindNAT] = (void *)mb_zero_bool;
+    Vtbl_ISteamUser[IDX_ISteamUser_RequestEncryptedAppTicket] = (void *)mb_user_RequestEncryptedAppTicket;
+    Vtbl_ISteamUser[IDX_ISteamUser_GetEncryptedAppTicket] = (void *)mb_user_GetEncryptedAppTicket;
     /* ISteamApps */
     Vtbl_ISteamApps[IDX_ISteamApps_BIsSubscribed] = (void *)mb_apps_BIsSubscribed;
     Vtbl_ISteamApps[IDX_ISteamApps_GetCurrentGameLanguage] = (void *)mb_apps_GetCurrentGameLanguage;
@@ -651,6 +1042,9 @@ static void init_vtables_once(void) {
     /* ISteamRemoteStorage */
     Vtbl_ISteamRemoteStorage[IDX_ISteamRemoteStorage_FileWrite] = (void *)mb_rs_FileWrite;
     Vtbl_ISteamRemoteStorage[IDX_ISteamRemoteStorage_FileRead] = (void *)mb_rs_FileRead;
+    Vtbl_ISteamRemoteStorage[IDX_ISteamRemoteStorage_FileWriteAsync] = (void *)mb_rs_FileWriteAsync;
+    Vtbl_ISteamRemoteStorage[IDX_ISteamRemoteStorage_FileReadAsync] = (void *)mb_rs_FileReadAsync;
+    Vtbl_ISteamRemoteStorage[IDX_ISteamRemoteStorage_FileReadAsyncComplete] = (void *)mb_rs_FileReadAsyncComplete;
     Vtbl_ISteamRemoteStorage[IDX_ISteamRemoteStorage_FileForget] = (void *)mb_rs_FileForget;
     Vtbl_ISteamRemoteStorage[IDX_ISteamRemoteStorage_FileDelete] = (void *)mb_rs_FileDelete;
     Vtbl_ISteamRemoteStorage[IDX_ISteamRemoteStorage_FileExists] = (void *)mb_rs_FileExists;
@@ -665,6 +1059,12 @@ static void init_vtables_once(void) {
     Vtbl_ISteamRemoteStorage[IDX_ISteamRemoteStorage_IsCloudEnabledForApp] = (void *)mb_rs_IsCloudEnabledForApp;
     Vtbl_ISteamRemoteStorage[IDX_ISteamRemoteStorage_BeginFileWriteBatch] = (void *)mb_rs_BeginFileWriteBatch;
     Vtbl_ISteamRemoteStorage[IDX_ISteamRemoteStorage_EndFileWriteBatch] = (void *)mb_rs_EndFileWriteBatch;
+    /* ISteamUGC */
+    Vtbl_ISteamUGC[IDX_ISteamUGC_GetNumSubscribedItems] = (void *)mb_ugc_GetNumSubscribedItems;
+    Vtbl_ISteamUGC[IDX_ISteamUGC_GetSubscribedItems] = (void *)mb_ugc_GetSubscribedItems;
+    Vtbl_ISteamUGC[IDX_ISteamUGC_GetItemState] = (void *)mb_ugc_GetItemState;
+    Vtbl_ISteamUGC[IDX_ISteamUGC_GetItemInstallInfo] = (void *)mb_ugc_GetItemInstallInfo;
+    Vtbl_ISteamUGC[IDX_ISteamUGC_GetItemDownloadInfo] = (void *)mb_ugc_GetItemDownloadInfo;
     /* ISteamUserStats */
     Vtbl_ISteamUserStats[IDX_ISteamUserStats_RequestCurrentStats] = (void *)mb_stats_RequestCurrentStats;
     Vtbl_ISteamUserStats[IDX_ISteamUserStats_GetStat] = (void *)mb_stats_GetStat;
@@ -867,12 +1267,34 @@ MB_EXPORT uint32_t Steam_ConnectToGlobalUser(uint32_t pipe) { (void)pipe; return
 MB_EXPORT void Steam_ReleaseUser(uint32_t pipe, uint32_t user) { (void)pipe; (void)user; }
 MB_EXPORT void Steam_ReleaseSteamPipe(uint32_t pipe) { (void)pipe; }
 MB_EXPORT int Steam_BGetCallback(uint32_t pipe, void *callback_msg) {
-    (void)pipe; (void)callback_msg;
+    (void)pipe;
+    if (callback_msg && InterlockedCompareExchange(&g_enc_ticket_cb_pending, 0, 1) == 1) {
+        MBCallbackMsg *m = (MBCallbackMsg *)callback_msg;
+        m->m_hSteamUser = 1;
+        m->m_iCallback = 703; /* SteamAPICallCompleted_t */
+        m->m_pubParam = (uint8_t *)&g_enc_ticket_apicall_completed;
+        m->m_cubParam = (int32_t)sizeof(g_enc_ticket_apicall_completed);
+        fprintf(stderr, "[SteamBridge] Steam_BGetCallback -> 703 call=0x%llx inner=154 cub=%u\n",
+                (unsigned long long)g_enc_ticket_apicall_completed.m_hAsyncCall,
+                (unsigned)g_enc_ticket_apicall_completed.m_cubParam);
+        fflush(stderr);
+        return 1;
+    }
     return 0;
 }
 MB_EXPORT void Steam_FreeLastCallback(uint32_t pipe) { (void)pipe; }
-MB_EXPORT int Steam_GetAPICallResult(uint32_t pipe, uint64_t call, void *cb, int cap, int expected, int *failed) {
-    (void)pipe; (void)call; (void)cb; (void)cap; (void)expected;
+MB_EXPORT int Steam_GetAPICallResult(uint32_t pipe, uint64_t call, void *cb, int cap, int expected, uint8_t *failed) {
+    (void)pipe;
+    if (call != 0 && call == g_enc_ticket_call_id &&
+        InterlockedCompareExchange(&g_enc_ticket_api_ready, 1, 1) == 1 &&
+        (expected == 0 || expected == 154) && cb && cap >= (int)sizeof(MBEncryptedAppTicketResponse)) {
+        memcpy(cb, &g_enc_ticket_cb_payload, sizeof(MBEncryptedAppTicketResponse));
+        if (failed) *failed = 0;
+        fprintf(stderr, "[SteamBridge] Steam_GetAPICallResult -> 1 call=0x%llx expected=%d eresult=%d\n",
+                (unsigned long long)call, expected, (int)g_enc_ticket_cb_payload.m_eResult);
+        fflush(stderr);
+        return 1;
+    }
     if (failed) *failed = 0;
     return 0;
 }

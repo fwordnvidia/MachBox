@@ -694,13 +694,16 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
 
 @interface ShimVirtualButtonView : UIView
 @property (nonatomic) ShimPadControlID controlID;
+@property (nonatomic, strong) UIView *visualContainer;
 @property (nonatomic, strong) UILabel *label;
 @property (nonatomic, strong) UIView *glassClipView;
 @property (nonatomic, strong) CAGradientLayer *sheenLayer;
 @property (nonatomic, strong) UIColor *accentColor;
+@property (nonatomic) CGFloat visualOpacity;
 @property (nonatomic) BOOL isCircular;
 @property (nonatomic) BOOL isDown;
 @property (nonatomic, strong) UITouch *trackedTouch;
+- (void)applyVisualOpacity:(CGFloat)opacity;
 @end
 
 @implementation ShimVirtualButtonView
@@ -709,10 +712,19 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
         _controlID = cid;
         _isCircular = circular;
         _accentColor = ShimSpatialTeal();
+        _visualOpacity = 1.0;
         self.multipleTouchEnabled = NO;
         self.exclusiveTouch = NO;
         self.clipsToBounds = NO;
         self.backgroundColor = UIColor.clearColor;
+        self.alpha = 1.0;
+
+        UIView *vis = [UIView new];
+        vis.translatesAutoresizingMaskIntoConstraints = NO;
+        vis.userInteractionEnabled = NO;
+        vis.backgroundColor = UIColor.clearColor;
+        [self addSubview:vis];
+        _visualContainer = vis;
 
         UIView *clip = [UIView new];
         clip.translatesAutoresizingMaskIntoConstraints = NO;
@@ -721,7 +733,7 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
         clip.backgroundColor = [UIColor colorWithRed:0.06 green:0.09 blue:0.14 alpha:(UIAccessibilityIsReduceTransparencyEnabled() ? 0.88 : 0.58)];
         clip.layer.borderWidth = 1.0;
         clip.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.24].CGColor;
-        [self addSubview:clip];
+        [vis addSubview:clip];
         _glassClipView = clip;
 
         CAGradientLayer *sheen = [CAGradientLayer layer];
@@ -746,20 +758,32 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
             : [UIFont systemFontOfSize:(isMenu ? 10.5 : 12.0) weight:UIFontWeightBold];
         _label.adjustsFontSizeToFitWidth = YES;
         _label.minimumScaleFactor = 0.68;
-        [self addSubview:_label];
+        [vis addSubview:_label];
 
         [NSLayoutConstraint activateConstraints:@[
-            [clip.topAnchor constraintEqualToAnchor:self.topAnchor],
-            [clip.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
-            [clip.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
-            [clip.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
-            [_label.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
-            [_label.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
-            [_label.leadingAnchor constraintGreaterThanOrEqualToAnchor:self.leadingAnchor constant:3],
-            [_label.trailingAnchor constraintLessThanOrEqualToAnchor:self.trailingAnchor constant:-3],
+            [vis.topAnchor constraintEqualToAnchor:self.topAnchor],
+            [vis.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
+            [vis.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
+            [vis.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
+            [clip.topAnchor constraintEqualToAnchor:vis.topAnchor],
+            [clip.bottomAnchor constraintEqualToAnchor:vis.bottomAnchor],
+            [clip.leadingAnchor constraintEqualToAnchor:vis.leadingAnchor],
+            [clip.trailingAnchor constraintEqualToAnchor:vis.trailingAnchor],
+            [_label.centerXAnchor constraintEqualToAnchor:vis.centerXAnchor],
+            [_label.centerYAnchor constraintEqualToAnchor:vis.centerYAnchor],
+            [_label.leadingAnchor constraintGreaterThanOrEqualToAnchor:vis.leadingAnchor constant:3],
+            [_label.trailingAnchor constraintLessThanOrEqualToAnchor:vis.trailingAnchor constant:-3],
         ]];
     }
     return self;
+}
+- (void)applyVisualOpacity:(CGFloat)opacity {
+    CGFloat clamped = fmin(1.0, fmax(0.0, opacity));
+    _visualOpacity = clamped;
+    self.alpha = 1.0;
+    self.backgroundColor = UIColor.clearColor;
+    self.visualContainer.alpha = clamped;
+    self.visualContainer.hidden = (clamped <= 0.001);
 }
 - (void)layoutSubviews {
     [super layoutSubviews];
@@ -772,19 +796,26 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
     if (_isDown == down) return;
     _isDown = down;
     UIColor *ac = self.accentColor ?: ShimSpatialTeal();
-    [UIView animateWithDuration:(down ? 0.07 : 0.22)
-                          delay:0
-                        options:(UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState)
-                     animations:^{
-        self.glassClipView.backgroundColor = down
-            ? [ac colorWithAlphaComponent:0.52]
-            : [UIColor colorWithRed:0.06 green:0.09 blue:0.14 alpha:(UIAccessibilityIsReduceTransparencyEnabled() ? 0.88 : 0.58)];
-        self.glassClipView.layer.borderColor = down
-            ? ac.CGColor
-            : [ac colorWithAlphaComponent:0.46].CGColor;
-        self.glassClipView.layer.borderWidth = down ? 1.6 : 1.0;
-        self.transform = down ? CGAffineTransformMakeScale(0.90, 0.90) : CGAffineTransformIdentity;
-    } completion:nil];
+    BOOL blindZero = (_visualOpacity <= 0.001);
+    if (blindZero) {
+        self.visualContainer.alpha = 0.0;
+        self.visualContainer.hidden = YES;
+        self.transform = CGAffineTransformIdentity;
+    } else {
+        [UIView animateWithDuration:(down ? 0.07 : 0.22)
+                              delay:0
+                            options:(UIViewAnimationOptionAllowUserInteraction | UIViewAnimationOptionBeginFromCurrentState)
+                         animations:^{
+            self.glassClipView.backgroundColor = down
+                ? [ac colorWithAlphaComponent:0.52]
+                : [UIColor colorWithRed:0.06 green:0.09 blue:0.14 alpha:(UIAccessibilityIsReduceTransparencyEnabled() ? 0.88 : 0.58)];
+            self.glassClipView.layer.borderColor = down
+                ? ac.CGColor
+                : [ac colorWithAlphaComponent:0.46].CGColor;
+            self.glassClipView.layer.borderWidth = down ? 1.6 : 1.0;
+            self.transform = down ? CGAffineTransformMakeScale(0.90, 0.90) : CGAffineTransformIdentity;
+        } completion:nil];
+    }
     if (down) ShimPadHapticForControl(self.controlID);
     GCControllerButtonInput *btn = ShimResolveButton(gVirtualGC.extendedGamepad, self.controlID);
     ShimDispatchVirtualButton(btn, down ? 1.0f : 0.0f);
@@ -816,22 +847,34 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
 
 @interface ShimVirtualStickView : UIView
 @property (nonatomic) BOOL isRightStick;
+@property (nonatomic, strong) UIView *visualContainer;
 @property (nonatomic, strong) UIView *wellClip;
 @property (nonatomic, strong) CAShapeLayer *ticksLayer;
 @property (nonatomic, strong) UIView *knob;
 @property (nonatomic, strong) UIView *knobInnerRing;
 @property (nonatomic, strong) UILabel *tagLabel;
 @property (nonatomic, strong) UITouch *trackedTouch;
+@property (nonatomic) CGFloat visualOpacity;
 @property (nonatomic) CGPoint offset;
 @property (nonatomic) BOOL engaged;
+- (void)applyVisualOpacity:(CGFloat)opacity;
 @end
 
 @implementation ShimVirtualStickView
 - (instancetype)initWithRightStick:(BOOL)rightStick {
     if ((self = [super initWithFrame:CGRectZero])) {
         _isRightStick = rightStick;
+        _visualOpacity = 1.0;
         self.backgroundColor = UIColor.clearColor;
+        self.alpha = 1.0;
         self.clipsToBounds = NO;
+
+        UIView *vis = [UIView new];
+        vis.translatesAutoresizingMaskIntoConstraints = NO;
+        vis.userInteractionEnabled = NO;
+        vis.backgroundColor = UIColor.clearColor;
+        [self addSubview:vis];
+        _visualContainer = vis;
 
         UIView *wc = [UIView new];
         wc.translatesAutoresizingMaskIntoConstraints = NO;
@@ -840,7 +883,7 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
         wc.backgroundColor = [UIColor colorWithRed:0.05 green:0.08 blue:0.13 alpha:(UIAccessibilityIsReduceTransparencyEnabled() ? 0.80 : 0.48)];
         wc.layer.borderWidth = 1.0;
         wc.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.22].CGColor;
-        [self addSubview:wc];
+        [vis addSubview:wc];
         _wellClip = wc;
 
         CAShapeLayer *ticks = [CAShapeLayer layer];
@@ -863,7 +906,7 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
         k.layer.borderWidth = 1.35;
         k.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.56].CGColor;
         k.userInteractionEnabled = NO;
-        [self addSubview:k];
+        [vis addSubview:k];
         _knob = k;
 
         UIView *ir = [UIView new];
@@ -875,15 +918,27 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
         _knobInnerRing = ir;
 
         [NSLayoutConstraint activateConstraints:@[
-            [wc.topAnchor constraintEqualToAnchor:self.topAnchor],
-            [wc.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
-            [wc.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
-            [wc.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
+            [vis.topAnchor constraintEqualToAnchor:self.topAnchor],
+            [vis.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
+            [vis.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
+            [vis.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
+            [wc.topAnchor constraintEqualToAnchor:vis.topAnchor],
+            [wc.bottomAnchor constraintEqualToAnchor:vis.bottomAnchor],
+            [wc.leadingAnchor constraintEqualToAnchor:vis.leadingAnchor],
+            [wc.trailingAnchor constraintEqualToAnchor:vis.trailingAnchor],
             [_tagLabel.centerXAnchor constraintEqualToAnchor:wc.centerXAnchor],
             [_tagLabel.bottomAnchor constraintEqualToAnchor:wc.bottomAnchor constant:-5],
         ]];
     }
     return self;
+}
+- (void)applyVisualOpacity:(CGFloat)opacity {
+    CGFloat clamped = fmin(1.0, fmax(0.0, opacity));
+    _visualOpacity = clamped;
+    self.alpha = 1.0;
+    self.backgroundColor = UIColor.clearColor;
+    self.visualContainer.alpha = clamped;
+    self.visualContainer.hidden = (clamped <= 0.001);
 }
 - (void)layoutSubviews {
     [super layoutSubviews];
@@ -928,6 +983,11 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
 - (void)setStickEngaged:(BOOL)engaged {
     if (_engaged == engaged) return;
     _engaged = engaged;
+    if (_visualOpacity <= 0.001) {
+        self.visualContainer.alpha = 0.0;
+        self.visualContainer.hidden = YES;
+        return;
+    }
     UIColor *ac = ShimSpatialTeal();
     _knob.backgroundColor = engaged
         ? [ac colorWithAlphaComponent:0.60]
@@ -967,6 +1027,8 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
 @end
 
 @interface ShimVirtualDPadView : UIView
+@property (nonatomic, strong) UIView *visualContainer;
+@property (nonatomic, strong) UIView *basePlate;
 @property (nonatomic, strong) UIView *crossGlassHost;
 @property (nonatomic, strong) CAShapeLayer *crossMaskLayer;
 @property (nonatomic, strong) CAShapeLayer *crossStrokeLayer;
@@ -976,22 +1038,40 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
 @property (nonatomic, strong) UIImageView *leftIv;
 @property (nonatomic, strong) UIImageView *rightIv;
 @property (nonatomic, strong) UITouch *trackedTouch;
+@property (nonatomic) CGFloat visualOpacity;
 @property (nonatomic) float lastX;
 @property (nonatomic) float lastY;
+- (void)applyVisualOpacity:(CGFloat)opacity;
 @end
 
 @implementation ShimVirtualDPadView
 - (instancetype)initWithFrame:(CGRect)frame {
     if ((self = [super initWithFrame:frame])) {
-        self.backgroundColor = [UIColor colorWithRed:0.04 green:0.06 blue:0.10 alpha:0.28];
-        self.layer.borderWidth = 0.75;
-        self.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.16].CGColor;
+        _visualOpacity = 1.0;
+        self.backgroundColor = UIColor.clearColor;
+        self.alpha = 1.0;
+
+        UIView *vis = [UIView new];
+        vis.translatesAutoresizingMaskIntoConstraints = NO;
+        vis.userInteractionEnabled = NO;
+        vis.backgroundColor = UIColor.clearColor;
+        [self addSubview:vis];
+        _visualContainer = vis;
+
+        UIView *plate = [UIView new];
+        plate.translatesAutoresizingMaskIntoConstraints = NO;
+        plate.userInteractionEnabled = NO;
+        plate.backgroundColor = [UIColor colorWithRed:0.04 green:0.06 blue:0.10 alpha:0.28];
+        plate.layer.borderWidth = 0.75;
+        plate.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.16].CGColor;
+        [vis addSubview:plate];
+        _basePlate = plate;
 
         UIView *host = [UIView new];
         host.translatesAutoresizingMaskIntoConstraints = NO;
         host.userInteractionEnabled = NO;
         host.backgroundColor = [UIColor colorWithRed:0.06 green:0.09 blue:0.14 alpha:(UIAccessibilityIsReduceTransparencyEnabled() ? 0.88 : 0.58)];
-        [self addSubview:host];
+        [vis addSubview:host];
         _crossGlassHost = host;
 
         CAShapeLayer *mask = [CAShapeLayer layer];
@@ -1002,7 +1082,7 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
         stroke.fillColor = UIColor.clearColor.CGColor;
         stroke.strokeColor = [UIColor colorWithWhite:1.0 alpha:0.28].CGColor;
         stroke.lineWidth = 1.0;
-        [self.layer addSublayer:stroke];
+        [vis.layer addSublayer:stroke];
         _crossStrokeLayer = stroke;
 
         UIView *dimple = [UIView new];
@@ -1012,38 +1092,54 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
         dimple.layer.borderWidth = 0.75;
         dimple.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.14].CGColor;
         dimple.userInteractionEnabled = NO;
-        [self addSubview:dimple];
+        [vis addSubview:dimple];
         _centerDimple = dimple;
 
         _upIv = [self makeChevron:@"chevron.up"];
         _downIv = [self makeChevron:@"chevron.down"];
         _leftIv = [self makeChevron:@"chevron.left"];
         _rightIv = [self makeChevron:@"chevron.right"];
-        [self addSubview:_upIv];
-        [self addSubview:_downIv];
-        [self addSubview:_leftIv];
-        [self addSubview:_rightIv];
+        [vis addSubview:_upIv];
+        [vis addSubview:_downIv];
+        [vis addSubview:_leftIv];
+        [vis addSubview:_rightIv];
 
         [NSLayoutConstraint activateConstraints:@[
-            [host.topAnchor constraintEqualToAnchor:self.topAnchor],
-            [host.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
-            [host.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
-            [host.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
-            [dimple.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
-            [dimple.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+            [vis.topAnchor constraintEqualToAnchor:self.topAnchor],
+            [vis.bottomAnchor constraintEqualToAnchor:self.bottomAnchor],
+            [vis.leadingAnchor constraintEqualToAnchor:self.leadingAnchor],
+            [vis.trailingAnchor constraintEqualToAnchor:self.trailingAnchor],
+            [plate.topAnchor constraintEqualToAnchor:vis.topAnchor],
+            [plate.bottomAnchor constraintEqualToAnchor:vis.bottomAnchor],
+            [plate.leadingAnchor constraintEqualToAnchor:vis.leadingAnchor],
+            [plate.trailingAnchor constraintEqualToAnchor:vis.trailingAnchor],
+            [host.topAnchor constraintEqualToAnchor:vis.topAnchor],
+            [host.bottomAnchor constraintEqualToAnchor:vis.bottomAnchor],
+            [host.leadingAnchor constraintEqualToAnchor:vis.leadingAnchor],
+            [host.trailingAnchor constraintEqualToAnchor:vis.trailingAnchor],
+            [dimple.centerXAnchor constraintEqualToAnchor:vis.centerXAnchor],
+            [dimple.centerYAnchor constraintEqualToAnchor:vis.centerYAnchor],
             [dimple.widthAnchor constraintEqualToConstant:12],
             [dimple.heightAnchor constraintEqualToConstant:12],
-            [_upIv.topAnchor constraintEqualToAnchor:self.topAnchor constant:8],
-            [_upIv.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
-            [_downIv.bottomAnchor constraintEqualToAnchor:self.bottomAnchor constant:-8],
-            [_downIv.centerXAnchor constraintEqualToAnchor:self.centerXAnchor],
-            [_leftIv.leadingAnchor constraintEqualToAnchor:self.leadingAnchor constant:8],
-            [_leftIv.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
-            [_rightIv.trailingAnchor constraintEqualToAnchor:self.trailingAnchor constant:-8],
-            [_rightIv.centerYAnchor constraintEqualToAnchor:self.centerYAnchor],
+            [_upIv.topAnchor constraintEqualToAnchor:vis.topAnchor constant:8],
+            [_upIv.centerXAnchor constraintEqualToAnchor:vis.centerXAnchor],
+            [_downIv.bottomAnchor constraintEqualToAnchor:vis.bottomAnchor constant:-8],
+            [_downIv.centerXAnchor constraintEqualToAnchor:vis.centerXAnchor],
+            [_leftIv.leadingAnchor constraintEqualToAnchor:vis.leadingAnchor constant:8],
+            [_leftIv.centerYAnchor constraintEqualToAnchor:vis.centerYAnchor],
+            [_rightIv.trailingAnchor constraintEqualToAnchor:vis.trailingAnchor constant:-8],
+            [_rightIv.centerYAnchor constraintEqualToAnchor:vis.centerYAnchor],
         ]];
     }
     return self;
+}
+- (void)applyVisualOpacity:(CGFloat)opacity {
+    CGFloat clamped = fmin(1.0, fmax(0.0, opacity));
+    _visualOpacity = clamped;
+    self.alpha = 1.0;
+    self.backgroundColor = UIColor.clearColor;
+    self.visualContainer.alpha = clamped;
+    self.visualContainer.hidden = (clamped <= 0.001);
 }
 - (UIImageView *)makeChevron:(NSString *)sym {
     UIImageSymbolConfiguration *cfg = [UIImageSymbolConfiguration configurationWithPointSize:11.5 weight:UIImageSymbolWeightBold];
@@ -1058,8 +1154,9 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
     CGFloat w = self.bounds.size.width;
     CGFloat h = self.bounds.size.height;
     self.layer.cornerRadius = MIN(w, h) * 0.5;
+    _basePlate.layer.cornerRadius = MIN(w, h) * 0.5;
     _crossMaskLayer.frame = _crossGlassHost.bounds;
-    _crossStrokeLayer.frame = self.bounds;
+    _crossStrokeLayer.frame = self.visualContainer.bounds;
 
     // Sculpted Plus/Cross polygon inside pad bounds
     CGFloat pad = 4.0;
@@ -1178,6 +1275,8 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
 - (void)followGlobalProfile;
 - (void)adjustSelectedScaleBy:(CGFloat)delta;
 - (void)adjustGlobalScaleBy:(CGFloat)delta;
+- (void)setPadAlphaDirect:(CGFloat)alpha;
+- (void)setGlobalScaleDirect:(CGFloat)scale;
 - (void)cyclePadAlpha;
 - (void)resetCustomLayout;
 - (CGFloat)selectedScaleValue;
@@ -1378,6 +1477,8 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
         [self reloadActiveProfilePrefs];
         [self applyLayoutKind:ShimParsePadLayout(ShimVirtualPadGetLayout())];
     }
+    [self setNeedsLayout];
+    [self layoutIfNeeded];
     [self refreshEditSelectionOverlay];
     if (self.onEditStateChanged) self.onEditStateChanged();
 }
@@ -1409,7 +1510,19 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
 }
 
 - (void)adjustGlobalScaleBy:(CGFloat)delta {
-    _globalScale = round(fmin(1.35, fmax(0.75, _globalScale + delta)) * 20.0) / 20.0;
+    [self setGlobalScaleDirect:(_globalScale + delta)];
+}
+
+- (void)setGlobalScaleDirect:(CGFloat)scale {
+    _globalScale = round(fmin(1.50, fmax(0.60, scale)) * 100.0) / 100.0;
+    [self saveCustomLayoutPrefs];
+    [self setNeedsLayout];
+    [self layoutIfNeeded];
+    if (self.onEditStateChanged) self.onEditStateChanged();
+}
+
+- (void)setPadAlphaDirect:(CGFloat)alpha {
+    _padAlpha = fmin(1.0, fmax(0.0, alpha));
     [self saveCustomLayoutPrefs];
     [self setNeedsLayout];
     [self layoutIfNeeded];
@@ -1418,8 +1531,8 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
 
 - (void)cyclePadAlpha {
     if (_padAlpha > 0.85) _padAlpha = 0.70;
-    else if (_padAlpha > 0.58) _padAlpha = 0.50;
-    else if (_padAlpha > 0.40) _padAlpha = 0.35;
+    else if (_padAlpha > 0.58) _padAlpha = 0.35;
+    else if (_padAlpha > 0.15) _padAlpha = 0.0;
     else _padAlpha = 1.0;
     [self saveCustomLayoutPrefs];
     [self setNeedsLayout];
@@ -1667,7 +1780,13 @@ static inline void ShimApplyContinuousRadius(UIView *v, CGFloat r) {
         cy = fmin(maxY, fmax(minY, cy));
 
         ctrl.frame = CGRectMake(round(cx - w * 0.5), round(cy - h * 0.5), w, h);
-        ctrl.alpha = _padAlpha;
+        // True 0% blind-touch: keep interactive control alpha=1.0 so UIKit hitTest never drops touches;
+        // apply opacity solely to the non-interactive visualContainer (auto-preview 70% while editing <40%).
+        ctrl.alpha = 1.0;
+        CGFloat effVisAlpha = (self.editMode && _padAlpha < 0.40) ? 0.70 : _padAlpha;
+        if ([ctrl respondsToSelector:@selector(applyVisualOpacity:)]) {
+            [(id)ctrl applyVisualOpacity:effVisAlpha];
+        }
     }
 
     if (self.editMode) {
@@ -3408,6 +3527,36 @@ void ShimOverlayEnterPadEditMode(void) {
 __attribute__((visibility("default")))
 BOOL ShimOverlayIsPadEditMode(void) {
     return [ShimInputOverlayController shared].editModeOn;
+}
+
+__attribute__((visibility("default")))
+void ShimOverlaySetPadAlpha(double alpha) {
+    dispatch_block_t blk = ^{
+        ShimInputOverlayController *ctrl = [ShimInputOverlayController shared];
+        if (ctrl.padView) [ctrl.padView setPadAlphaDirect:(CGFloat)alpha];
+    };
+    if (NSThread.isMainThread) blk();
+    else dispatch_async(dispatch_get_main_queue(), blk);
+}
+
+__attribute__((visibility("default")))
+void ShimOverlaySetPadGlobalScale(double scale) {
+    dispatch_block_t blk = ^{
+        ShimInputOverlayController *ctrl = [ShimInputOverlayController shared];
+        if (ctrl.padView) [ctrl.padView setGlobalScaleDirect:(CGFloat)scale];
+    };
+    if (NSThread.isMainThread) blk();
+    else dispatch_async(dispatch_get_main_queue(), blk);
+}
+
+__attribute__((visibility("default")))
+void ShimOverlayResetPadLayout(void) {
+    dispatch_block_t blk = ^{
+        ShimInputOverlayController *ctrl = [ShimInputOverlayController shared];
+        if (ctrl.padView) [ctrl.padView resetCustomLayout];
+    };
+    if (NSThread.isMainThread) blk();
+    else dispatch_async(dispatch_get_main_queue(), blk);
 }
 
 __attribute__((visibility("default")))
