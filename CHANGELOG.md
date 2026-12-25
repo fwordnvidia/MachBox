@@ -3,6 +3,17 @@
 All notable changes to **MachBox** are documented in this file.  
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/). 中文与 English 并列记录。
 
+## [0.7.0] - 2026-12-25
+
+Full release notes: [`docs/RELEASE_NOTES_v0.7.0.md`](docs/RELEASE_NOTES_v0.7.0.md).
+
+### Added & Changed
+- **Bloodborne zero-JIT pure-static AOT final pipeline**: `61.0 ms` same-PID launch, `181,570 / 181,635` baked static replacements (`0 rewritten live`), `-21.3 MiB` lossless `librecomp.dylib` slimming (`299.7 MiB` signed), `MTLBinaryArchive` (`97.1%` warm PSO hit), lazy `write-combined` staging pool (`BB_WC_POOL_LAZY=1`), unified `30 FPS` golden default + 120 Hz ProMotion pacing (`24 FPS` steady thermal fallback).
+- **Legitimate commercial Denuvo Anti-Tamper x64 compat & auto-tuning presets**: zero-byte game exe modification, dynamic large PE64 VA window, Wine `ntdll` 10-point anti-debug patch, 30 s atomic `MBTR/MBTP` Valve `EncryptedAppTicket` bridge, `DenuvoTokenVault` (`Steam/userdata` + native core-count HWID guard), VPN-free `tools/launch_with_usb_jit.py` (`512 MiB` prealloc + instant `lldb` detach), and two-tier `resources/x86_compat_profiles.json` (`TSO=0 + HB=1 + MB=1 + FASTSYNC + mtrack` guard). Verified on *Persona 5 Royal* (`1687950`).
+- **Per-game x86 `2× 插帧` defaulting to OFF (`MADEIRA_FRAMEGEN="0"`)**: replaced legacy global `MCX86FrameGen` with `MCX86FrameGenPerGame` and one-time `MCV070MigratedX86FrameGenDefault` cleanup migration so readback-heavy D3D11 games run at native `30 FPS` instead of locking to `20→40 FPS`.
+- **Native zero-jump Steam suite**: removed all external jump-login buttons; added on-device `SwiftSteam`-style login, `HTTP 401` token refresh + CM PICS fallback, bidirectional Steam Cloud sync with pre-pull `SaveVault` snapshot, Workshop `ISteamUGC` mapping, CM friends, and official Valve ~73 MB `steamclient64.dll` puller.
+- **Dual Apple ID wireless auto-resign & 19-check `machbox_doctor.py`**: added `tools/release_v070_publish.sh` (`--dry-run` default), promoted all workspace/desktop/iOS versions from `0.7.0-dev` to **`0.7.0`**, and verified `OK=19 WARN=0 FAIL=0`.
+
 ## [0.5.0] - 2026-12-19
 
 ### Added

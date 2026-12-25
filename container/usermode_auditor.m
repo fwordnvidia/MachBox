@@ -460,10 +460,17 @@ static void mc_check_dealloc_after(UIViewController * __weak weakModal,
 
         // 2. Open Control Center, sweep ALL tabs, toggle switch, dismiss -> weakModal==nil -> reopen -> verify & restore
         SEL openSel = NSSelectorFromString(@"openGraphicsSettingsAtTab:");
-        if ([launcher respondsToSelector:openSel]) {
-            ((void (*)(id, SEL, NSInteger))objc_msgSend)(launcher, openSel, 0);
+        double openWait = 0.05;
+        if (launcher.presentedViewController != nil) {
+            [launcher dismissViewControllerAnimated:NO completion:nil];
+            openWait = 0.30;
         }
-        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.8 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(openWait * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            if ([launcher respondsToSelector:openSel]) {
+                ((void (*)(id, SEL, NSInteger))objc_msgSend)(launcher, openSel, 0);
+            }
+        });
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)((openWait + 0.85) * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
             UIViewController *modal = mc_top_presented(launcher);
             __weak UIViewController *weakModal = (modal != launcher) ? modal : nil;
             if (!weakModal) {

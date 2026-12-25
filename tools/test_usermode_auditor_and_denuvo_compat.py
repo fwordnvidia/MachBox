@@ -278,6 +278,32 @@ class UserModeAuditorAndDenuvoCompatTests(unittest.TestCase):
         self.assertIn("non_f00d_stops", sc)
         self.assertIn("detach_after_sec = 15", sc)
 
+    def test_v070_x86_framegen_per_game_default_off_and_migration(self) -> None:
+        import json
+        prof_json = json.loads((ROOT / "resources" / "x86_compat_profiles.json").read_text(encoding="utf-8"))
+        fam_map = {f["id"]: f for f in prof_json["family_profiles"]}
+        self.assertEqual(fam_map["general_x64_fast"]["env"]["MADEIRA_FRAMEGEN"], "0")
+        self.assertEqual(fam_map["denuvo_d3d11_perf"]["env"]["MADEIRA_FRAMEGEN"], "0")
+        self.assertEqual(prof_json["app_overrides"]["1687950"]["env"]["MADEIRA_FRAMEGEN"], "0")
+        self.assertEqual(prof_json["strict_compat_env"]["MADEIRA_FRAMEGEN"], "0")
+        self.assertEqual(prof_json["max_speed_env"]["MADEIRA_FRAMEGEN"], "0")
+
+        main_m = (ROOT / "container" / "main.m").read_text(encoding="utf-8")
+        hud = (ROOT / "container" / "unified_hud.m").read_text(encoding="utf-8")
+        plugin = (ROOT / "container" / "madeira_full_plugin.mm").read_text(encoding="utf-8")
+
+        self.assertIn("MCV070MigratedX86FrameGenDefault", main_m)
+        self.assertIn('removeObjectForKey:@"MCX86FrameGen"', main_m)
+        self.assertIn("MCX86FrameGenPerGame", hud)
+        self.assertIn("MCX86FrameGenPerGame", plugin)
+        self.assertNotIn('[ud boolForKey:@"MCX86FrameGen"]', hud)
+        self.assertNotIn('[ud boolForKey:@"MCX86FrameGen"]', plugin)
+        # Ensure x86 branch never falls back to global MCFrameGenMode
+        hud_x86_slice = hud[hud.index("BOOL x86Fg = NO;"):hud.index("self.x86FrameGenSwitch.on = x86Fg;")]
+        self.assertNotIn("MCFrameGenMode", hud_x86_slice)
+        plugin_fg_slice = plugin[plugin.index("int fg = 0;"):plugin.index("atomic_store_explicit(&g_mc_x86_upscale")]
+        self.assertNotIn("MCFrameGenMode", plugin_fg_slice)
+
 
 if __name__ == "__main__":
     unittest.main()

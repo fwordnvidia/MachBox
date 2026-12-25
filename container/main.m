@@ -7638,6 +7638,18 @@ interfaceOrientation:(UIInterfaceOrientation)previousInterfaceOrientation
 @implementation MCAppDelegate
 - (BOOL)application:(UIApplication *)application didFinishLaunchingWithOptions:(NSDictionary *)launchOptions {
     (void)launchOptions;
+    // v0.7.0 one-time migration: clear legacy global MCX86FrameGen so x86 2x FG
+    // defaults OFF per-game and never locks readback-heavy D3D11 games to 20->40 FPS.
+    NSUserDefaults *udMig = NSUserDefaults.standardUserDefaults;
+    if (![udMig boolForKey:@"MCV070MigratedX86FrameGenDefault"]) {
+        [udMig removeObjectForKey:@"MCX86FrameGen"];
+        NSMutableDictionary *fgMap = [[udMig dictionaryForKey:@"MCX86FrameGenPerGame"] mutableCopy]
+            ?: [NSMutableDictionary dictionary];
+        [fgMap removeObjectForKey:@"persona_5_royal"];
+        [udMig setObject:fgMap forKey:@"MCX86FrameGenPerGame"];
+        [udMig setBool:YES forKey:@"MCV070MigratedX86FrameGenDefault"];
+        [udMig synchronize];
+    }
     application.idleTimerDisabled = YES;
     [NSNotificationCenter.defaultCenter addObserverForName:UIApplicationDidBecomeActiveNotification
                                                     object:nil

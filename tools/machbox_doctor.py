@@ -1006,6 +1006,59 @@ def check_20261224_regression_gates(repo_root: str) -> List[CheckResult]:
             status="FAIL",
             detail="; ".join(g18_issues),
         ))
+
+    # Gate 5 (Check 19): v0.7.0 release version parity + x86 2x FG default OFF + release artifacts
+    g19_issues: List[str] = []
+    ver_val = read_text(os.path.join(repo_root, "VERSION")).strip()
+    if ver_val != "0.7.0":
+        g19_issues.append(f"VERSION={ver_val!r} (expected '0.7.0')")
+    for rel_json in ("desktop/package.json", "desktop/src-tauri/tauri.conf.json"):
+        jp = os.path.join(repo_root, rel_json)
+        if not os.path.isfile(jp):
+            g19_issues.append(f"missing {rel_json}")
+        else:
+            try:
+                jv = json.loads(read_text(jp))
+                if jv.get("version") != "0.7.0":
+                    g19_issues.append(f"{rel_json} version={jv.get('version')!r} (expected '0.7.0')")
+            except Exception as exc:
+                g19_issues.append(f"{rel_json} invalid JSON: {exc}")
+    prof_path = os.path.join(repo_root, "resources", "x86_compat_profiles.json")
+    if not os.path.isfile(prof_path):
+        g19_issues.append("missing resources/x86_compat_profiles.json")
+    else:
+        try:
+            pf = json.loads(read_text(prof_path))
+            fam_map = {f.get("id"): f for f in pf.get("family_profiles", [])}
+            for fk in ("general_x64_fast", "denuvo_d3d11_perf"):
+                fgv = (fam_map.get(fk, {}).get("env") or {}).get("MADEIRA_FRAMEGEN")
+                if fgv != "0":
+                    g19_issues.append(f"family {fk} MADEIRA_FRAMEGEN={fgv!r} (expected '0')")
+            p5r_fg = ((pf.get("app_overrides") or {}).get("1687950", {}).get("env") or {}).get("MADEIRA_FRAMEGEN")
+            if p5r_fg != "0":
+                g19_issues.append(f"app 1687950 MADEIRA_FRAMEGEN={p5r_fg!r} (expected '0')")
+        except Exception as exc:
+            g19_issues.append(f"x86_compat_profiles.json invalid JSON: {exc}")
+    rn_path = os.path.join(repo_root, "docs", "RELEASE_NOTES_v0.7.0.md")
+    pub_path = os.path.join(repo_root, "tools", "release_v070_publish.sh")
+    if not os.path.isfile(rn_path):
+        g19_issues.append("missing docs/RELEASE_NOTES_v0.7.0.md")
+    if not (os.path.isfile(pub_path) and os.access(pub_path, os.X_OK)):
+        g19_issues.append("missing or non-executable tools/release_v070_publish.sh")
+    if not g19_issues:
+        results.append(CheckResult(
+            id="v070_release_version_and_x86_fg_default",
+            title="v0.7.0 version parity, x86 2x FG default OFF & release artifacts",
+            status="OK",
+            detail="VERSION/package.json/tauri.conf.json=0.7.0; MADEIRA_FRAMEGEN=0 default; RELEASE_NOTES_v0.7.0.md & release_v070_publish.sh ready",
+        ))
+    else:
+        results.append(CheckResult(
+            id="v070_release_version_and_x86_fg_default",
+            title="v0.7.0 version parity, x86 2x FG default OFF & release artifacts",
+            status="FAIL",
+            detail="; ".join(g19_issues),
+        ))
     return results
 
 

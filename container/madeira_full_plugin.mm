@@ -1485,12 +1485,13 @@ static void MCRefreshX86Settings(void) {
     id hdrObj = [ud objectForKey:@"MCX86AutoHdr"];
     int hdr = hdrObj ? ([ud boolForKey:@"MCX86AutoHdr"] ? 1 : 0) : 0;
     int fg = 0;
-    id fgObj = [ud objectForKey:@"MCX86FrameGen"];
-    if (fgObj != nil) {
-        fg = [ud boolForKey:@"MCX86FrameGen"] ? 1 : 0;
+    NSDictionary *fgMap = [ud dictionaryForKey:@"MCX86FrameGenPerGame"];
+    id fgObj = g_mc_x86_active_game_id[0] ? fgMap[@(g_mc_x86_active_game_id)] : nil;
+    if ([fgObj isKindOfClass:NSNumber.class]) {
+        fg = [fgObj boolValue] ? 1 : 0;
     } else {
-        NSString *fgStr = ([ud stringForKey:@"MCFrameGenMode"] ?: @"off").lowercaseString;
-        fg = ([fgStr isEqualToString:@"2x"] || [fgStr hasPrefix:@"2x"]) ? 1 : 0;
+        const char *envFg = getenv("MADEIRA_FRAMEGEN");
+        fg = (envFg && envFg[0] && strcmp(envFg, "0") != 0) ? 1 : 0;
     }
     NSString *capStr = nil;
     if (g_mc_x86_active_game_id[0]) {
@@ -2519,9 +2520,9 @@ int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
         if (!getenv("MADEIRA_SCREEN_W")) setenv("MADEIRA_SCREEN_W", defW, 1);
         if (!getenv("MADEIRA_SCREEN_H")) setenv("MADEIRA_SCREEN_H", defH, 1);
         MCRefreshX86Settings();
-        if (atomic_load_explicit(&g_mc_x86_framegen, memory_order_relaxed) != 0) {
-            setenv("MADEIRA_FRAMEGEN", "1", 1);
-        }
+        setenv("MADEIRA_FRAMEGEN",
+               atomic_load_explicit(&g_mc_x86_framegen, memory_order_relaxed) != 0 ? "1" : "0",
+               1);
 
         NSString *resolvedAppId = nil;
         if (is_all_digits(cfg->game_id)) {

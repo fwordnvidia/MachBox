@@ -37,7 +37,8 @@
         "FEX_X87REDUCEDPRECISION": "1",
         "MADEIRA_PCORE_QOS": "1",
         "MADEIRA_JIT_PREALLOC_DETACH": "1",
-        "MADEIRA_JIT_DETACH_AFTER_SECS": "0"
+        "MADEIRA_JIT_DETACH_AFTER_SECS": "0",
+        "MADEIRA_FRAMEGEN": "0"
       }
     },
     {
@@ -55,7 +56,8 @@
         "FEX_MULTIBLOCK": "1",
         "FEX_TSOENABLED": "0",
         "FEX_HALFBARRIERTSOENABLED": "1",
-        "FEX_X87REDUCEDPRECISION": "1"
+        "FEX_X87REDUCEDPRECISION": "1",
+        "MADEIRA_FRAMEGEN": "0"
       }
     },
     {
@@ -81,7 +83,8 @@
         "FEX_HALFBARRIERTSOENABLED": "1",
         "MADEIRA_PCORE_QOS": "1",
         "MADEIRA_JIT_POOL_MB": "512",
-        "MADEIRA_JIT_PREALLOC_DETACH": "1"
+        "MADEIRA_JIT_PREALLOC_DETACH": "1",
+        "MADEIRA_FRAMEGEN": "0"
       }
     },
     {
@@ -112,7 +115,8 @@
         "FEX_MAXINST": "5000",
         "FEX_X87REDUCEDPRECISION": "1",
         "FEX_SMCCHECKS": "mtrack",
-        "MADEIRA_PCORE_QOS": "1"
+        "MADEIRA_PCORE_QOS": "1",
+        "MADEIRA_FRAMEGEN": "0"
       }
     },
     {
@@ -128,7 +132,8 @@
       "env": {
         "MADEIRA_CPU_COUNT": "4",
         "MADEIRA_FASTSYNC": "1",
-        "MADEIRA_FASTSYNC_SEM": "1"
+        "MADEIRA_FASTSYNC_SEM": "1",
+        "MADEIRA_FRAMEGEN": "0"
       }
     }
   ],
@@ -143,7 +148,8 @@
     "MADEIRA_FASTSYNC": "auto",
     "MADEIRA_FASTSYNC_SEM": "0",
     "MADEIRA_JIT_PREALLOC_DETACH": "1",
-    "MADEIRA_JIT_DETACH_AFTER_SECS": "0"
+    "MADEIRA_JIT_DETACH_AFTER_SECS": "0",
+    "MADEIRA_FRAMEGEN": "0"
   },
   "max_speed_env": {
     "FEX_TSOENABLED": "0",
@@ -158,7 +164,8 @@
     "MADEIRA_FASTSYNC_SEM": "1",
     "MADEIRA_PCORE_QOS": "1",
     "MADEIRA_JIT_PREALLOC_DETACH": "1",
-    "MADEIRA_JIT_DETACH_AFTER_SECS": "0"
+    "MADEIRA_JIT_DETACH_AFTER_SECS": "0",
+    "MADEIRA_FRAMEGEN": "0"
   },
   "app_overrides": {
     "1687950": {
@@ -167,7 +174,7 @@
       "prealloc_detach": true,
       "recommended_res": "720p",
       "recommended_fps_cap": 30,
-      "notes": "Denuvo + CriWare D3D11 JRPG; preserves native core count for Denuvo HWID stability + fastsync_sem + FEX fast TSO/Multiblock + 512M prealloc detach",
+      "notes": "Denuvo + CriWare D3D11 JRPG; preserves native core count for Denuvo HWID stability + fastsync_sem + FEX fast TSO/Multiblock + 512M prealloc detach + 2x FG default OFF",
       "env": {
         "MADEIRA_FASTSYNC": "1",
         "MADEIRA_FASTSYNC_SEM": "1",
@@ -183,7 +190,8 @@
         "FEX_MULTIBLOCK": "1",
         "FEX_MAXINST": "5000",
         "FEX_X87REDUCEDPRECISION": "1",
-        "FEX_SMCCHECKS": "mtrack"
+        "FEX_SMCCHECKS": "mtrack",
+        "MADEIRA_FRAMEGEN": "0"
       }
     },
     "2161700": {
@@ -192,12 +200,13 @@
       "prealloc_detach": true,
       "recommended_res": "720p",
       "recommended_fps_cap": 30,
-      "notes": "UE4 + Denuvo; preserves native core count for Denuvo HWID stability + 512M prealloc detach",
+      "notes": "UE4 + Denuvo; preserves native core count for Denuvo HWID stability + 512M prealloc detach + 2x FG default OFF",
       "env": {
         "MADEIRA_FEX_AVX": "1",
         "MADEIRA_JIT_POOL_MB": "512",
         "MADEIRA_FASTSYNC": "1",
-        "MADEIRA_FASTSYNC_SEM": "1"
+        "MADEIRA_FASTSYNC_SEM": "1",
+        "MADEIRA_FRAMEGEN": "0"
       }
     },
     "1875830": {
@@ -206,12 +215,13 @@
       "prealloc_detach": true,
       "recommended_res": "720p",
       "recommended_fps_cap": 30,
-      "notes": "UE4 + Denuvo; preserves native core count for Denuvo HWID stability + 512M prealloc detach",
+      "notes": "UE4 + Denuvo; preserves native core count for Denuvo HWID stability + 512M prealloc detach + 2x FG default OFF",
       "env": {
         "MADEIRA_FEX_AVX": "1",
         "MADEIRA_JIT_POOL_MB": "512",
         "MADEIRA_FASTSYNC": "1",
-        "MADEIRA_FASTSYNC_SEM": "1"
+        "MADEIRA_FASTSYNC_SEM": "1",
+        "MADEIRA_FRAMEGEN": "0"
       }
     },
     "2379780": {
@@ -223,7 +233,8 @@
       "notes": "Lightweight 2D game",
       "env": {
         "MADEIRA_CPU_COUNT": "4",
-        "MADEIRA_FASTSYNC": "1"
+        "MADEIRA_FASTSYNC": "1",
+        "MADEIRA_FRAMEGEN": "0"
       }
     },
     "646570": {
@@ -235,7 +246,8 @@
       "notes": "Lightweight 2D game",
       "env": {
         "MADEIRA_CPU_COUNT": "4",
-        "MADEIRA_FASTSYNC": "1"
+        "MADEIRA_FASTSYNC": "1",
+        "MADEIRA_FRAMEGEN": "0"
       }
     }
   }

@@ -2997,8 +2997,8 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     x86Note.numberOfLines = 2;
     x86Note.adjustsFontSizeToFitWidth = YES;
     x86Note.minimumScaleFactor = 0.80;
-    x86Note.text = MCLoc(@"MetalFX 1280×720→Retina · 2×光流插帧 · RCAS · Auto-HDR 10-bit EDR",
-                         @"MetalFX 1280x720→Retina · 2× Frame Gen · RCAS · Auto-HDR 10-bit EDR");
+    x86Note.text = MCLoc(@"MetalFX 超分 · 2×插帧默认关保原生30帧（含每帧回读D3D11开启可限20→40）",
+                         @"MetalFX · 2× FG off by default for native 30 FPS (readback D3D11 may cap 20→40)");
     UIView *x86Gfx = nil;
     if (isX86) {
         x86Gfx = MCHudMakeSectionCard(MCLoc(@"帧率、超分与 2× 插帧", @"Pacing, Upscale & 2× FG"),
@@ -4660,11 +4660,10 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
             ? [ud boolForKey:@"MCX86MetalFxUpscale"] : YES;
         if (self.x86UpscaleSeg) self.x86UpscaleSeg.selectedSegmentIndex = x86Up ? 1 : 0;
         BOOL x86Fg = NO;
-        if ([ud objectForKey:@"MCX86FrameGen"] != nil) {
-            x86Fg = [ud boolForKey:@"MCX86FrameGen"];
-        } else {
-            NSString *fgStr = ([ud stringForKey:@"MCFrameGenMode"] ?: @"off").lowercaseString;
-            x86Fg = ([fgStr isEqualToString:@"2x"] || [fgStr hasPrefix:@"2x"]);
+        NSDictionary *fgMap = [ud dictionaryForKey:@"MCX86FrameGenPerGame"];
+        id fgVal = self.gameId.length ? fgMap[self.gameId] : nil;
+        if ([fgVal isKindOfClass:NSNumber.class]) {
+            x86Fg = [fgVal boolValue];
         }
         if (self.x86FrameGenSwitch) self.x86FrameGenSwitch.on = x86Fg;
         NSInteger x86Rcas = ([ud objectForKey:@"MCX86RcasMode"] != nil)
@@ -5820,12 +5819,16 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
 
 - (void)onX86FrameGenChanged:(UISwitch *)sw {
     NSUserDefaults *ud = NSUserDefaults.standardUserDefaults;
-    [ud setBool:sw.on forKey:@"MCX86FrameGen"];
-    [ud setObject:(sw.on ? @"2x" : @"off") forKey:@"MCFrameGenMode"];
+    NSMutableDictionary *fgMap = [[ud dictionaryForKey:@"MCX86FrameGenPerGame"] mutableCopy]
+        ?: [NSMutableDictionary dictionary];
+    NSString *gid = self.gameId.length ? self.gameId : @"__x86_default__";
+    fgMap[gid] = @(sw.on);
+    [ud setObject:fgMap forKey:@"MCX86FrameGenPerGame"];
+    [ud removeObjectForKey:@"MCX86FrameGen"];
     [ud synchronize];
     [self showToast:(sw.on
-        ? MCLoc(@"MetalFX 2× 光流插帧已开启（实时生效）", @"MetalFX 2× Frame Gen enabled (live)")
-        : MCLoc(@"MetalFX 2× 光流插帧已关闭", @"MetalFX 2× Frame Gen disabled"))];
+        ? MCLoc(@"此游戏 2× 插帧已开启（实时生效）", @"Per-game 2× Frame Gen enabled (live)")
+        : MCLoc(@"此游戏 2× 插帧已关闭（原生帧率直出）", @"Per-game 2× Frame Gen disabled (native FPS)"))];
     [self refreshLiveMetrics];
 }
 

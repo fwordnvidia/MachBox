@@ -530,7 +530,7 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     titleLbl.font = [UIFont systemFontOfSize:19 weight:UIFontWeightBold];
     titleLbl.textColor = UIColor.whiteColor;
     NSString *appVer = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
-    if (![appVer isKindOfClass:NSString.class] || !appVer.length) appVer = @"0.7.0-dev";
+    if (![appVer isKindOfClass:NSString.class] || !appVer.length) appVer = @"0.7.0";
     titleLbl.text = [NSString stringWithFormat:MCLoc(@"Steam 端侧直装 (v%@)", @"On-Device Steam Installer (v%@)"), appVer];
     self.headerTitleLabel = titleLbl;
     [titleLbl setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
@@ -1109,6 +1109,8 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     cntLbl.translatesAutoresizingMaskIntoConstraints = NO;
     cntLbl.font = [UIFont monospacedDigitSystemFontOfSize:11.5 weight:UIFontWeightMedium];
     cntLbl.textColor = [UIColor colorWithWhite:0.74 alpha:0.9];
+    cntLbl.adjustsFontSizeToFitWidth = YES;
+    cntLbl.minimumScaleFactor = 0.72;
     cntLbl.text = MCLoc(@"共 0 款", @"0 games");
     self.listCountLabel = cntLbl;
 
@@ -1434,10 +1436,12 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
 
 - (NSDictionary *)auditSimulatePendingAuthForegroundResume {
     BOOL origDismissed = self.viewDismissed;
+    NSDictionary *origSess = self.activeSession;
     NSString *origCid = self.credClientId;
     NSString *origRid = self.credRequestId;
     NSInteger beforeCount = self.foregroundPollCount;
     self.viewDismissed = NO;
+    self.activeSession = nil;
     self.credClientId = @"999999999999";
     self.credRequestId = @"AAAA";
     [self onAppWillEnterForegroundForQr:nil];
@@ -1448,6 +1452,7 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     self.isPollingCred = NO;
     self.credClientId = origCid;
     self.credRequestId = origRid;
+    self.activeSession = origSess;
     self.viewDismissed = origDismissed;
     sMCPendingAuthState = nil;
     return @{
@@ -2002,7 +2007,7 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
         NSUInteger total = self.appResults.count;
         NSUInteger toolVr = [self ownedToolOrVRCountIn:self.appResults];
         self.listCountLabel.text = [NSString stringWithFormat:
-            MCLoc(@"共 %lu 款（含 %lu 款工具/VR）", @"%lu games (%lu tools/VR)"),
+            MCLoc(@"共 %lu 款（工具/VR %lu）", @"%lu (%lu tool/VR)"),
             (unsigned long)total, (unsigned long)toolVr];
     }
 }

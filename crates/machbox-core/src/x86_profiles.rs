@@ -247,6 +247,10 @@ pub fn resolve_x86_compat_profile(
         "MADEIRA_JIT_PREALLOC_DETACH".to_string(),
         if prealloc_detach { "1" } else { "0" }.to_string(),
     );
+    // Default x86 2x optical-flow FrameGen OFF so readback-heavy D3D11 titles
+    // (e.g. P5R) run at native 30 FPS instead of locking to 20->40 FPS.
+    env.entry("MADEIRA_FRAMEGEN".to_string())
+        .or_insert_with(|| "0".to_string());
 
     let cpu_str = env
         .get("MADEIRA_CPU_COUNT")
@@ -308,6 +312,7 @@ mod tests {
         assert_eq!(res.profile_id, "app_1687950");
         assert_eq!(res.env.get("MADEIRA_CPU_COUNT"), None);
         assert_eq!(res.env.get("MADEIRA_JIT_POOL_MB").map(|s| s.as_str()), Some("512"));
+        assert_eq!(res.env.get("MADEIRA_FRAMEGEN").map(|s| s.as_str()), Some("0"));
         assert_eq!(res.env.get("MADEIRA_FASTSYNC_SEM").map(|s| s.as_str()), Some("1"));
         assert_eq!(res.env.get("FEX_TSOENABLED").map(|s| s.as_str()), Some("0"));
         assert_eq!(res.env.get("FEX_MULTIBLOCK").map(|s| s.as_str()), Some("1"));
@@ -340,6 +345,7 @@ mod tests {
         assert_eq!(res.profile_id, "denuvo_d3d11_perf");
         assert_eq!(res.jit_pool_mb, 512);
         assert_eq!(res.env.get("MADEIRA_FEX_AVX").map(|s| s.as_str()), Some("1"));
+        assert_eq!(res.env.get("MADEIRA_FRAMEGEN").map(|s| s.as_str()), Some("0"));
     }
 
     #[test]
