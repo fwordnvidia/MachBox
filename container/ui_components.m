@@ -1601,6 +1601,7 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
 @property (nonatomic, strong) UILabel *bbHapHwLabel;
 @property (nonatomic, strong) UILabel *bbNs2Label;
 @property (nonatomic, strong) UILabel *bbBackupStatusLabel;
+@property (nonatomic, strong) UILabel *bbPresetHintLabel;
 @property (nonatomic, strong) UISegmentedControl *bbCpuSeg;
 @property (nonatomic, strong) UISegmentedControl *bbPresetSeg;
 @property (nonatomic, strong) UISegmentedControl *bbHdrSeg;
@@ -3599,12 +3600,17 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
     self.bbPresetSeg = [self bbSegmented:@[MCLoc(@"Compat 540p", @"Compat 540p"), MCLoc(@"Low 1080p", @"Low 1080p"), MCLoc(@"Balanced 1080p", @"Balanced 1080p"), MCLoc(@"Retina 1260p", @"Retina 1260p")]
                                  action:@selector(bbControlChanged:)];
     if (!self.bbHighMemoryAvailable) {
-        [self.bbPresetSeg setEnabled:NO forSegmentAtIndex:0];
         [self.bbPresetSeg setEnabled:NO forSegmentAtIndex:1];
+        [self.bbPresetSeg setEnabled:NO forSegmentAtIndex:2];
         [self.bbPresetSeg setEnabled:NO forSegmentAtIndex:3];
     }
     self.bbPresetSeg.accessibilityIdentifier = @"bb_settings_preset";
     [g1 addArrangedSubview:self.bbPresetSeg];
+    self.bbPresetHintLabel = [UILabel new];
+    self.bbPresetHintLabel.font = [UIFont systemFontOfSize:10.5];
+    self.bbPresetHintLabel.textColor = [UIColor colorWithWhite:0.70 alpha:1.0];
+    self.bbPresetHintLabel.numberOfLines = 0;
+    [g1 addArrangedSubview:self.bbPresetHintLabel];
 
     self.bbFiSwitch = [UISwitch new];
     [self.bbFiSwitch addTarget:self action:@selector(bbControlChanged:) forControlEvents:UIControlEventValueChanged];
@@ -3814,7 +3820,24 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
     }
     self.bbCpuSeg.selectedSegmentIndex = (p.cpu_mode == BBProfileCpuModeForceJIT) ? 1
         : ((p.cpu_mode == BBProfileCpuModePureStatic) ? 2 : 0);
-    self.bbPresetSeg.selectedSegmentIndex = (NSInteger)p.preset;
+    static const BBProfilePreset kBBCCPresetOrder[4] = {
+        BBProfilePresetCompat540,
+        BBProfilePresetLow1080,
+        BBProfilePresetBal1080,
+        BBProfilePresetRet1260,
+    };
+    NSInteger presetSegIdx = 1;
+    for (NSInteger i = 0; i < 4; i++) {
+        if (kBBCCPresetOrder[i] == p.preset) { presetSegIdx = i; break; }
+    }
+    self.bbPresetSeg.selectedSegmentIndex = presetSegIdx;
+    if (self.bbPresetHintLabel) {
+        uint32_t rw = 0, rh = 0, ow = 0, oh = 0;
+        BBMachBoxComputeDimensions(p.preset, p.aspect_mode, &rw, &rh, &ow, &oh);
+        self.bbPresetHintLabel.text = [NSString stringWithFormat:@"%@ · %u×%u → %u×%u (MetalFX)",
+                                       BBMachBoxPresetDisplayTitle(p.preset, self.bbHighMemoryAvailable),
+                                       (unsigned)rw, (unsigned)rh, (unsigned)ow, (unsigned)oh];
+    }
     self.bbFiSwitch.on = (p.metalfx_fi != 0);
     self.bbFpsSeg.selectedSegmentIndex = (p.fps_limit >= 1000) ? 2 : ((p.fps_limit >= 50) ? 1 : 0);
     self.bbHdrSeg.selectedSegmentIndex = (p.hdr_mode <= BB_MACHBOX_HDR_BT2446A) ? (NSInteger)p.hdr_mode : 0;
@@ -3853,7 +3876,13 @@ static NSDictionary *MCBuildFocusSnapshot(NSString *screen,
     BBMachBoxProfile p = self.bbProfile;
     p.cpu_mode = (self.bbCpuSeg.selectedSegmentIndex == 1) ? BBProfileCpuModeForceJIT
         : ((self.bbCpuSeg.selectedSegmentIndex == 2) ? BBProfileCpuModePureStatic : BBProfileCpuModeAutoJIT);
-    p.preset = (BBProfilePreset)MAX(0, MIN(3, self.bbPresetSeg.selectedSegmentIndex));
+    static const BBProfilePreset kBBCCPresetOrder[4] = {
+        BBProfilePresetCompat540,
+        BBProfilePresetLow1080,
+        BBProfilePresetBal1080,
+        BBProfilePresetRet1260,
+    };
+    p.preset = kBBCCPresetOrder[MAX(0, MIN(3, self.bbPresetSeg.selectedSegmentIndex))];
     p.metalfx_fi = self.bbFiSwitch.isOn ? 1 : 0;
     p.fps_limit = (self.bbFpsSeg.selectedSegmentIndex == 2) ? 1000 : ((self.bbFpsSeg.selectedSegmentIndex == 1) ? 60 : 30);
     p.hdr_mode = (uint32_t)MAX(0, MIN(3, self.bbHdrSeg.selectedSegmentIndex));

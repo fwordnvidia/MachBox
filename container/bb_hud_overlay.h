@@ -6,9 +6,10 @@ NS_ASSUME_NONNULL_BEGIN
 
 typedef NS_ENUM(NSInteger, BBProfilePreset) {
     BBProfilePresetLow1080 = 0,    /* 640x360 -> MetalFX 1920x1080 (A19 Pro natively supports 3.0x) */
-    BBProfilePresetBal1080 = 1,    /* 960x540 -> MetalFX 1920x1080 (high-mem default) */
+    BBProfilePresetBal1080 = 1,    /* 960x540 -> MetalFX 1920x1080 (2.0x clarity tier) */
     BBProfilePresetRet1260 = 2,    /* 1124x632 -> MetalFX 2240x1260 (4px aligned) */
     BBProfilePresetCompat540 = 3,  /* 640x360 -> MetalFX 960x540 (High-FPS 540p / <4.5 GiB compat) */
+    BBProfilePresetHigh1080 = 4,   /* 1280x720 -> MetalFX 1920x1080 (1.5x HD tier) */
 };
 
 typedef NS_ENUM(NSInteger, BBProfileCpuMode) {

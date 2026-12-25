@@ -186,26 +186,34 @@ static id gBBAudioRouteObserver = nil;
 static uint32_t MCConfigureBBAudioSession(uint32_t audioMode) {
     AVAudioSession *sess = [AVAudioSession sharedInstance];
     NSError *err = nil;
-    /* Stereo by default. The old call only changed the category and read
-       maximumOutputNumberOfChannels; iOS sometimes reported 1 during route setup, which
-       was then logged/propagated as a mono route even though the engine always folds to
-       two speakers. Request the low-latency default mode and a stereo route explicitly. */
+    NSError *mcErr = nil;
+    NSError *prefErr = nil;
     [sess setCategory:AVAudioSessionCategoryPlayback
                   mode:AVAudioSessionModeDefault
                options:0
                  error:&err];
-    if (@available(iOS 15.0, *)) {
-        NSError *mcErr = nil;
-        [sess setSupportsMultichannelContent:(audioMode == BB_MACHBOX_AUDIO_SPATIAL_7_1) error:&mcErr];
-    }
-    NSError *prefErr = nil;
-    if (@available(iOS 15.0, *)) {
-        [sess setPreferredOutputNumberOfChannels:2 error:&prefErr];
-    }
+    /* Activate first so iOS resolves the real output route and maximumOutputNumberOfChannels
+       before we decide whether multichannel content or preferred output channel count is valid.
+       Requesting 2 channels while multichannel/route negotiation was inactive produced OSStatus -50
+       on built-in iPhone speakers. */
     [sess setActive:YES withOptions:0 error:&err];
     NSInteger ch = sess.maximumOutputNumberOfChannels;
+    BOOL allowMulti = (audioMode == BB_MACHBOX_AUDIO_SPATIAL_7_1 && ch > 2);
+    if (@available(iOS 15.0, *)) {
+        [sess setSupportsMultichannelContent:allowMulti error:&mcErr];
+    }
+    if (@available(iOS 15.0, *)) {
+        NSInteger hwMax = sess.maximumOutputNumberOfChannels;
+        if (hwMax > 0) {
+            NSInteger wantCh = allowMulti ? MIN(hwMax, 8) : MIN(hwMax, 2);
+            if (wantCh >= 1 && wantCh <= hwMax && sess.outputNumberOfChannels != wantCh) {
+                [sess setPreferredOutputNumberOfChannels:wantCh error:&prefErr];
+            }
+            ch = hwMax;
+        }
+    }
     uint32_t maxCh = (ch > 0 && ch <= 64) ? (uint32_t)ch : 2u;
-    /* The guest audio route is stereo (7.1 only when the hardware advertises >= 6
+    /* The guest audio route is stereo (7.1 only when the hardware advertises > 2
        channels). Never let a transient 1-channel route report turn into mono. */
     if (maxCh < 2u) maxCh = 2u;
     uint32_t routeCh = 2u;

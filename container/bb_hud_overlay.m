@@ -110,6 +110,7 @@ static NSString *BBPresetKey(BBProfilePreset preset) {
         case BBProfilePresetBal1080: return @"bal_1080";
         case BBProfilePresetRet1260: return @"ret_1260";
         case BBProfilePresetCompat540: return @"compat_540";
+        case BBProfilePresetHigh1080: return @"high_1080";
     }
     return @"bal_1080";
 }
@@ -117,6 +118,7 @@ static NSString *BBPresetKey(BBProfilePreset preset) {
 static BBProfilePreset BBPresetFromString(NSString *s, BOOL highMem) {
     if ([s isEqualToString:@"low_1080"]) return highMem ? BBProfilePresetLow1080 : BBProfilePresetCompat540;
     if ([s isEqualToString:@"bal_1080"]) return highMem ? BBProfilePresetBal1080 : BBProfilePresetCompat540;
+    if ([s isEqualToString:@"high_1080"]) return highMem ? BBProfilePresetHigh1080 : BBProfilePresetCompat540;
     if ([s isEqualToString:@"ret_1260"]) return highMem ? BBProfilePresetRet1260 : BBProfilePresetCompat540;
     if ([s isEqualToString:@"compat_540"]) return BBProfilePresetCompat540;
     return highMem ? BBProfilePresetBal1080 : BBProfilePresetCompat540;
@@ -135,6 +137,9 @@ void BBMachBoxComputeDimensions(BBProfilePreset preset,
             break;
         case BBProfilePresetBal1080:
             rw = 960; rh = 540; ow = 1920; oh = 1080;
+            break;
+        case BBProfilePresetHigh1080:
+            rw = 1280; rh = 720; ow = 1920; oh = 1080;
             break;
         case BBProfilePresetRet1260:
             /* 1124x632 aligns height to multiple of 4 (matches MetalFX / Gnm alignment). */
@@ -405,11 +410,12 @@ static uint32_t BBAudioModeFromObject(id obj) {
 
 NSString *BBMachBoxPresetDisplayTitle(BBProfilePreset preset, BOOL highMemoryAvailable) {
     switch (preset) {
-        case BBProfilePresetLow1080: return MCLoc(@"低温省电 1080p", @"Eco 1080p");
-        case BBProfilePresetBal1080: return MCLoc(@"高清均衡 1080p", @"Balanced 1080p");
-        case BBProfilePresetRet1260: return MCLoc(@"视网膜 1260p", @"Retina 1260p");
+        case BBProfilePresetLow1080: return MCLoc(@"低温长续航 360p→1080p", @"Eco 360p→1080p");
+        case BBProfilePresetBal1080: return MCLoc(@"均衡清晰 540p→1080p", @"Balanced 540p→1080p");
+        case BBProfilePresetHigh1080: return MCLoc(@"高清 720p→1080p", @"HD 720p→1080p");
+        case BBProfilePresetRet1260: return MCLoc(@"视网膜 632p→1260p", @"Retina 632p→1260p");
         case BBProfilePresetCompat540:
-            return highMemoryAvailable ? MCLoc(@"高帧竞技 540p", @"High-FPS 540p") : MCLoc(@"兼容基准 540p", @"Compat 540p");
+            return highMemoryAvailable ? MCLoc(@"高帧竞技 360p→540p", @"High-FPS 360p→540p") : MCLoc(@"兼容基准 360p→540p", @"Compat 360p→540p");
     }
     return @"1080p";
 }

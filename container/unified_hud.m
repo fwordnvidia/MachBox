@@ -3479,6 +3479,7 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
             case BBProfilePresetCompat540: resIdx = 0; break;
             case BBProfilePresetLow1080: resIdx = 1; break;
             case BBProfilePresetBal1080: resIdx = 2; break;
+            case BBProfilePresetHigh1080: resIdx = 2; break;
             case BBProfilePresetRet1260: resIdx = 3; break;
         }
         self.bbResSeg.selectedSegmentIndex = resIdx;
