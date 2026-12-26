@@ -370,6 +370,11 @@ fn ffi_shader_bundle_pack_verify_unpack_and_mismatch_reject() {
         machbox_free_string(v_ok);
         assert_eq!(vv["ok"], true);
         assert_eq!(vv["gpu_family"], "apple9");
+        assert!(vv["bundle_bytes"].as_u64().unwrap() > 0);
+
+        // Pre-seed a tiny stale archive (simulating title-only cache) and verify upgrade overwrites it
+        fs::create_dir_all(&dst_dir).unwrap();
+        fs::write(dst_dir.join("gfx.binaryarchive"), b"TINY").unwrap();
 
         // GPU mismatch MUST reject cleanly
         let v_bad = machbox_core::ffi::machbox_shader_bundle_unpack_dir_json(

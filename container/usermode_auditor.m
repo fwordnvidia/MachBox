@@ -763,7 +763,7 @@ static void mc_check_dealloc_after(UIViewController * __weak weakModal,
             @try {
                 UILabel *titleLbl = [modal valueForKey:@"headerTitleLabel"];
                 NSString *title = titleLbl.text ?: @"";
-                BOOL verOk = [title containsString:@"v0.7"] && ![title containsString:@"v0.4.0"];
+                BOOL verOk = ([title containsString:@"v0.8"] || [title containsString:@"v0.7"]) && ![title containsString:@"v0.4.0"];
                 [checks addObject:@{@"step": @"steam_store_dynamic_version", @"ok": @(verOk), @"title": title}];
                 if (!verOk) [bugs addObject:@{@"type": @"STALE_VERSION", @"title": title}];
             } @catch (__unused NSException *e) {}

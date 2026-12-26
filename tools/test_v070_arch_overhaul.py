@@ -26,7 +26,7 @@ def read(p: Path) -> str:
 class HostV070Contract(unittest.TestCase):
     def test_version_and_roadmap(self) -> None:
         v = read(ROOT / "VERSION").strip()
-        self.assertTrue(v.startswith("0.7.0"), f"expected 0.7.0*, got {v}")
+        self.assertTrue(v.startswith(("0.7.0", "0.8.0")), f"expected 0.7.0*/0.8.0*, got {v}")
         roadmap = ROOT / "docs" / "ROADMAP_v0.7_v0.8.md"
         self.assertTrue(roadmap.exists())
         txt = read(roadmap)

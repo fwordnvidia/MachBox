@@ -7908,26 +7908,54 @@ static BOOL MCBBLoadEngineAndPreloadRecomp(const char *home,
         snprintf(bbCacheDir, sizeof(bbCacheDir), "%s/Library/Caches/Bloodborne", home);
         mkdir(bbCacheDir, 0755);
         setenv("BB_GPU_USER_DIR", bbCacheDir, 0);
-        /* v0.8.0 Bone 5: automatic .mbsc shader warmup unpack when metal-shadow cache is empty. */
+        /* v0.8.0 Bone 5 / Rework 6: automatic .mbsc shader warmup unpack when metal-shadow cache
+         * is empty OR significantly smaller than the verified bundle payload (e.g. title-only cache). */
         @autoreleasepool {
             NSString *mbscPath = [NSString stringWithFormat:@"%s/Documents/Games/Bloodborne/shader_warmup.mbsc", home];
             NSString *msDir = [NSString stringWithFormat:@"%s/Library/Caches/Bloodborne/cache/metal-shadow", home];
             NSFileManager *fm = [NSFileManager defaultManager];
             if ([fm fileExistsAtPath:mbscPath]) {
                 BOOL hasArchive = NO;
+                unsigned long long existingArchiveBytes = 0;
                 for (NSString *fn in ([fm contentsOfDirectoryAtPath:msDir error:nil] ?: @[])) {
-                    if ([fn hasSuffix:@".binaryarchive"]) { hasArchive = YES; break; }
+                    if ([fn hasSuffix:@".binaryarchive"]) {
+                        hasArchive = YES;
+                        NSDictionary *attrs = [fm attributesOfItemAtPath:[msDir stringByAppendingPathComponent:fn] error:nil];
+                        existingArchiveBytes += [attrs fileSize];
+                    }
                 }
-                if (!hasArchive) {
-                    NSString *gpuFam = BBMachBoxCurrentGpuFamily();
-                    NSString *engId = BBMachBoxEngineBuildId();
+                NSString *gpuFam = BBMachBoxCurrentGpuFamily();
+                NSString *engId = BBMachBoxEngineBuildId();
+                char *vres = machbox_shader_bundle_verify_file_json(
+                    mbscPath.UTF8String, engId.UTF8String, gpuFam.UTF8String);
+                BOOL vOk = NO;
+                unsigned long long bundleBytes = 0;
+                if (vres) {
+                    NSData *vd = [NSData dataWithBytes:vres length:strlen(vres)];
+                    id vobj = [NSJSONSerialization JSONObjectWithData:vd options:0 error:nil];
+                    if ([vobj isKindOfClass:NSDictionary.class]) {
+                        vOk = [((NSDictionary *)vobj)[@"ok"] boolValue];
+                        bundleBytes = [((NSDictionary *)vobj)[@"bundle_bytes"] unsignedLongLongValue];
+                    }
+                    if (!vOk) {
+                        fprintf(stderr, "[BB_MBSC] verify rejected %s\n", vres);
+                        fflush(stderr);
+                    }
+                    machbox_free_string(vres);
+                }
+                BOOL shouldUpgrade = hasArchive && bundleBytes > 0 &&
+                                     existingArchiveBytes < (bundleBytes * 8ULL) / 10ULL;
+                if (vOk && (!hasArchive || shouldUpgrade)) {
                     char *res = machbox_shader_bundle_unpack_dir_json(
                         mbscPath.UTF8String, msDir.UTF8String,
                         engId.UTF8String, gpuFam.UTF8String);
                     if (res) {
                         NSString *rs = @(res);
                         BOOL ok = [rs containsString:@"\"ok\":true"];
-                        fprintf(stderr, "[BB_MBSC] %s %s\n", ok ? "auto-warmup ok" : "mismatch rejected", rs.UTF8String);
+                        fprintf(stderr, "[BB_MBSC] auto-warmup (%s existing=%llu bundle=%llu) %s %s\n",
+                                shouldUpgrade ? "upgrade" : "empty",
+                                existingArchiveBytes, bundleBytes,
+                                ok ? "ok" : "failed", rs.UTF8String);
                         fflush(stderr);
                         machbox_free_string(res);
                     }
