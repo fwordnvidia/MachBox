@@ -251,6 +251,9 @@ pub fn resolve_x86_compat_profile(
     // (e.g. P5R) run at native 30 FPS instead of locking to 20->40 FPS.
     env.entry("MADEIRA_FRAMEGEN".to_string())
         .or_insert_with(|| "0".to_string());
+    // Default DXMT double-slot fixed shadow readback ON (caller env=0 still overrides).
+    env.entry("DXMT_ASYNC_READBACK_OPT".to_string())
+        .or_insert_with(|| "1".to_string());
 
     let cpu_str = env
         .get("MADEIRA_CPU_COUNT")
@@ -316,6 +319,7 @@ mod tests {
         assert_eq!(res.env.get("MADEIRA_FASTSYNC_SEM").map(|s| s.as_str()), Some("1"));
         assert_eq!(res.env.get("FEX_TSOENABLED").map(|s| s.as_str()), Some("0"));
         assert_eq!(res.env.get("FEX_MULTIBLOCK").map(|s| s.as_str()), Some("1"));
+        assert_eq!(res.env.get("DXMT_ASYNC_READBACK_OPT").map(|s| s.as_str()), Some("1"));
         assert!(res.prealloc_detach);
     }
 

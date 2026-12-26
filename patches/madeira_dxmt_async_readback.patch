@@ -189,7 +189,7 @@ index 2ab0f09..d25e96f 100644
    WMT::InitializeRenderPassInfo(info);
    info.colors[0].load_action = WMTLoadActionDontCare;
 diff --git a/dxmt/src/dxmt/dxmt_staging.cpp b/dxmt/src/dxmt/dxmt_staging.cpp
-index 4bddb96..cc58e5a 100644
+index 4bddb96..08f199f 100644
 --- a/dxmt/src/dxmt/dxmt_staging.cpp
 +++ b/dxmt/src/dxmt/dxmt_staging.cpp
 @@ -1,5 +1,6 @@
@@ -199,7 +199,7 @@ index 4bddb96..cc58e5a 100644
  
  namespace dxmt {
  
-@@ -110,4 +111,32 @@ StagingResource::updateImmediateName(uint64_t current_seq_id, uint64_t allocatio
+@@ -110,4 +111,43 @@ StagingResource::updateImmediateName(uint64_t current_seq_id, uint64_t allocatio
    gpu_occupied_until_finished_seq_id = 0;
  }
  
@@ -208,11 +208,18 @@ index 4bddb96..cc58e5a 100644
 +  if (length == 0 || length > kMaxAsyncReadbackBytes)
 +    return;
 +  std::lock_guard<dxmt::mutex> lock(mutex_);
-+  if (shadow_readback_.size() != length)
-+    shadow_readback_.resize(length);
-+  std::memcpy(shadow_readback_.data(), buffer_pool[immediate_name_]->mappedMemory(0), length);
-+  shadow_completed_seq_ = completed_seq;
-+  shadow_valid_ = true;
++  if (!shadow_slots_[0])
++    shadow_slots_[0] = std::make_unique<uint8_t[]>(kMaxAsyncReadbackBytes);
++  if (!shadow_slots_[1])
++    shadow_slots_[1] = std::make_unique<uint8_t[]>(kMaxAsyncReadbackBytes);
++  const uint32_t next_slot = shadow_valid_.load(std::memory_order_relaxed)
++                                 ? (1u - shadow_active_slot_.load(std::memory_order_relaxed))
++                                 : 0u;
++  std::memcpy(shadow_slots_[next_slot].get(), buffer_pool[immediate_name_]->mappedMemory(0), length);
++  shadow_slot_len_[next_slot] = length;
++  shadow_slot_seq_[next_slot] = completed_seq;
++  shadow_active_slot_.store(next_slot, std::memory_order_release);
++  shadow_valid_.store(true, std::memory_order_release);
 +}
 +
 +bool
@@ -220,23 +227,35 @@ index 4bddb96..cc58e5a 100644
 +  if (!out_ptr || length == 0 || length > kMaxAsyncReadbackBytes)
 +    return false;
 +  std::lock_guard<dxmt::mutex> lock(mutex_);
-+  if (!shadow_valid_ || shadow_readback_.size() != length)
++  if (!shadow_valid_.load(std::memory_order_acquire))
 +    return false;
-+  if (shadow_completed_seq_ > coherent_seq_id)
++  const uint32_t slot = shadow_active_slot_.load(std::memory_order_acquire);
++  if (!shadow_slots_[slot] || shadow_slot_len_[slot] != length)
 +    return false;
-+  if (current_seq_id > shadow_completed_seq_ &&
-+      (current_seq_id - shadow_completed_seq_) > kMaxAsyncReadbackSeqLag)
++  const uint64_t completed_seq = shadow_slot_seq_[slot];
++  if (completed_seq > coherent_seq_id)
 +    return false;
-+  *out_ptr = shadow_readback_.data();
++  if (current_seq_id > completed_seq &&
++      (current_seq_id - completed_seq) > kMaxAsyncReadbackSeqLag)
++    return false;
++  *out_ptr = shadow_slots_[slot].get();
 +  return true;
 +}
 +
  } // namespace dxmt
 diff --git a/dxmt/src/dxmt/dxmt_staging.hpp b/dxmt/src/dxmt/dxmt_staging.hpp
-index fc78022..cd1127b 100644
+index fc78022..e9feebc 100644
 --- a/dxmt/src/dxmt/dxmt_staging.hpp
 +++ b/dxmt/src/dxmt/dxmt_staging.hpp
-@@ -44,6 +44,12 @@ public:
+@@ -4,6 +4,7 @@
+ #include "thread.hpp"
+ #include <cstdint>
+ #include <atomic>
++#include <memory>
+ #include <queue>
+ 
+ namespace dxmt {
+@@ -44,6 +45,12 @@ public:
    }
    /* ml1254: the seq whose completion makes a GPU write visible to a read map */
    uint64_t readableAfterSeq() const { return cpu_coherent_after_finished_seq_id; }
@@ -249,13 +268,15 @@ index fc78022..cd1127b 100644
    /* bytes held by buffers beyond each live resource's first one */
    static std::atomic<uint64_t> spare_bytes;
  
-@@ -101,6 +107,9 @@ private:
+@@ -101,6 +108,11 @@ private:
    uint64_t cpu_coherent_after_finished_seq_id = 0;
    // prevent write to staging before
    uint64_t gpu_occupied_until_finished_seq_id = 0;
-+  std::vector<uint8_t> shadow_readback_;
-+  uint64_t shadow_completed_seq_ = 0;
-+  bool shadow_valid_ = false;
++  std::unique_ptr<uint8_t[]> shadow_slots_[2];
++  uint64_t shadow_slot_len_[2] = {0, 0};
++  uint64_t shadow_slot_seq_[2] = {0, 0};
++  std::atomic<uint32_t> shadow_active_slot_{0};
++  std::atomic<bool> shadow_valid_{false};
    WMT::Device device_;
  };
  
