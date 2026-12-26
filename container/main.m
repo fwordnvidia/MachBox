@@ -8397,15 +8397,31 @@ static void MCMainAtomicInstallRunners(const char *home) {
         MCMainAtomicInstallRunnersInSubdir(home, kSubdirs[i], logPath);
     }
     const char *cleanupId = getenv("MC_CLEANUP_TEST_GAME_ID");
-    if (cleanupId && (strcmp(cleanupId, "l1_love2d_demo") == 0 || strcmp(cleanupId, "l1_godot4_demo") == 0)) {
+    if (cleanupId &&
+        strchr(cleanupId, '/') == NULL &&
+        strstr(cleanupId, "..") == NULL &&
+        (strcmp(cleanupId, "l1_love2d_demo") == 0 ||
+         strcmp(cleanupId, "l1_godot4_demo") == 0 ||
+         strcmp(cleanupId, "DenuvoProbe") == 0)) {
         @autoreleasepool {
+            NSFileManager *fm = NSFileManager.defaultManager;
             NSString *targetDir = [NSString stringWithFormat:@"%s/Documents/Games/%s", home, cleanupId];
-            if ([NSFileManager.defaultManager fileExistsAtPath:targetDir]) {
+            if ([fm fileExistsAtPath:targetDir]) {
                 NSError *rmErr = nil;
-                BOOL rmOk = [NSFileManager.defaultManager removeItemAtPath:targetDir error:&rmErr];
+                BOOL rmOk = [fm removeItemAtPath:targetDir error:&rmErr];
                 fprintf(stderr, "[MC_CLEANUP] removed %s ok=%d err=%s\n",
                         cleanupId, rmOk ? 1 : 0, rmErr.localizedDescription.UTF8String ?: "none");
                 fflush(stderr);
+            }
+            if (strcmp(cleanupId, "DenuvoProbe") == 0) {
+                NSString *prefixDir = [NSString stringWithFormat:@"%s/Library/Application Support/MacContainer/wineprefix_DenuvoProbe", home];
+                if ([fm fileExistsAtPath:prefixDir]) {
+                    NSError *pfxErr = nil;
+                    BOOL pfxOk = [fm removeItemAtPath:prefixDir error:&pfxErr];
+                    fprintf(stderr, "[MC_CLEANUP] removed wineprefix_DenuvoProbe ok=%d err=%s\n",
+                            pfxOk ? 1 : 0, pfxErr.localizedDescription.UTF8String ?: "none");
+                    fflush(stderr);
+                }
             }
         }
     }

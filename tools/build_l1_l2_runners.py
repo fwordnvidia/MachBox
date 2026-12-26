@@ -283,22 +283,51 @@ def build_godot_runner(raw_out_dir, godot_dir, sdk):
     return [godot_out]
 
 
+def find_mono_bcl_dir():
+    for rel in (
+        "~/.maccontainer/runners/fna/FNAHost.app/Contents/Resources/ios_runtime/mono_bcl",
+        "~/.maccontainer/runners/fna/FNAHost.app/Contents/Resources/mono_bcl",
+    ):
+        cand = os.path.expanduser(rel)
+        if os.path.isdir(cand) and any(fn.endswith(".dll") for fn in os.listdir(cand)):
+            return cand
+    return None
+
+
+def sync_mono_bcl(src_bcl, dst_runner_dir):
+    dst_bcl = os.path.join(dst_runner_dir, "mono_bcl")
+    os.makedirs(dst_bcl, exist_ok=True)
+    count = 0
+    for fn in sorted(os.listdir(src_bcl)):
+        if fn.endswith(".dll"):
+            shutil.copy2(os.path.join(src_bcl, fn), os.path.join(dst_bcl, fn))
+            count += 1
+    print(f"  [OK] synced mono_bcl ({count} .dll assemblies) -> {dst_bcl}")
+    return count
+
+
 def build_fna_runner(raw_out_dir, sdk):
     os.makedirs(raw_out_dir, exist_ok=True)
+    faudio_out = os.path.join(raw_out_dir, "libFAudio.dylib")
+    fna3d_out = os.path.join(raw_out_dir, "libFNA3D.dylib")
     faudio_src = "/tmp/fna_ios_faudio_r1/libFAudio.0.26.12.dylib"
     fna3d_src = "/tmp/fna_ios_fna3d_r1/libFNA3D.0.26.12.dylib"
     mono_dev = os.path.expanduser(
         "~/.maccontainer/runners/fna/FNAHost.app/Contents/Resources/ios_runtime/device"
     )
+    if not os.path.isfile(faudio_src) and os.path.isfile(faudio_out):
+        faudio_src = faudio_out
+    if not os.path.isfile(fna3d_src) and os.path.isfile(fna3d_out):
+        fna3d_src = fna3d_out
     if not (os.path.isfile(faudio_src) and os.path.isfile(fna3d_src) and os.path.isdir(mono_dev)):
         raise FileNotFoundError(
             "Missing iOS arm64 FAudio/FNA3D/Mono artifacts; run cmake iOS builds for FAudio/FNA3D first."
         )
-    faudio_out = os.path.join(raw_out_dir, "libFAudio.dylib")
-    fna3d_out = os.path.join(raw_out_dir, "libFNA3D.dylib")
     fna_runner_out = os.path.join(raw_out_dir, "libMachBoxFnaRunner.dylib")
-    shutil.copy2(faudio_src, faudio_out)
-    shutil.copy2(fna3d_src, fna3d_out)
+    if os.path.abspath(faudio_src) != os.path.abspath(faudio_out):
+        shutil.copy2(faudio_src, faudio_out)
+    if os.path.abspath(fna3d_src) != os.path.abspath(fna3d_out):
+        shutil.copy2(fna3d_src, fna3d_out)
     os.chmod(faudio_out, 0o755)
     os.chmod(fna3d_out, 0o755)
     run(["install_name_tool", "-id", "@loader_path/libFAudio.dylib", faudio_out])
@@ -333,6 +362,12 @@ def build_fna_runner(raw_out_dir, sdk):
             shutil.copy2(src_m, dst_m)
             os.chmod(dst_m, 0o755)
             outs.append(dst_m)
+    mono_bcl = find_mono_bcl_dir()
+    if not mono_bcl:
+        raise FileNotFoundError(
+            "Missing Mono BCL directory under ~/.maccontainer/runners/fna/FNAHost.app/Contents/Resources/"
+        )
+    sync_mono_bcl(mono_bcl, raw_out_dir)
     return outs
 
 
@@ -368,12 +403,20 @@ def main():
     for src in built:
         dst = os.path.join(ipad_dir, os.path.basename(src))
         codesign_copy(src, dst, args.ipad_identity, expected_team="KJQFM9Q4R2")
+    if "fna" in engines:
+        mono_bcl = find_mono_bcl_dir()
+        if mono_bcl:
+            sync_mono_bcl(mono_bcl, ipad_dir)
 
     if not args.skip_iphone_sign:
         print("=== Signing for iPhone Air (HKB7798C37) ===")
         for src in built:
             dst = os.path.join(iphone_dir, os.path.basename(src))
             codesign_copy(src, dst, args.iphone_identity, expected_team="HKB7798C37")
+        if "fna" in engines:
+            mono_bcl = find_mono_bcl_dir()
+            if mono_bcl:
+                sync_mono_bcl(mono_bcl, iphone_dir)
 
     print("=== Done ===")
 
