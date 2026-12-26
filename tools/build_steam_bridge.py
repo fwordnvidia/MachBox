@@ -154,7 +154,15 @@ def main() -> int:
             objdump = cand
             break
     if objdump is None:
-        objdump = shutil.which("llvm-objdump") or shutil.which("x86_64-w64-mingw32-objdump")
+        objdump = shutil.which("llvm-objdump")
+    if objdump is None and sys.platform == "darwin":
+        r = subprocess.run(["xcrun", "--find", "llvm-objdump"], capture_output=True, text=True)
+        if r.returncode == 0:
+            cand = r.stdout.strip()
+            if cand and Path(cand).exists():
+                objdump = cand
+    if objdump is None:
+        objdump = shutil.which("x86_64-w64-mingw32-objdump")
 
     if args.sdk_dir:
         run([sys.executable, str(SRC / "gen_vtables.py"), args.sdk_dir, str(SRC / "steam_vtables.h")])

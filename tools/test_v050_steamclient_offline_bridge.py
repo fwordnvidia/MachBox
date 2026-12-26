@@ -22,6 +22,7 @@ import os
 import shutil
 import struct
 import subprocess
+import sys
 import tempfile
 import unittest
 from pathlib import Path
@@ -29,6 +30,35 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parent.parent
 SRC = ROOT / "tools" / "steam_bridge"
 OBJDUMP = "/opt/homebrew/opt/llvm/bin/llvm-objdump"
+
+
+def _find_mingw_gcc() -> str | None:
+    env = os.environ.get("MINGW_GCC")
+    if env and Path(env).exists():
+        return env
+    found = shutil.which("x86_64-w64-mingw32-gcc")
+    if found:
+        return found
+    for cand in ("/opt/homebrew/bin/x86_64-w64-mingw32-gcc", "/usr/local/bin/x86_64-w64-mingw32-gcc"):
+        if Path(cand).exists():
+            return cand
+    return None
+
+
+def _find_objdump() -> str | None:
+    for cand in (OBJDUMP, "/opt/homebrew/bin/llvm-objdump"):
+        if Path(cand).exists():
+            return cand
+    found = shutil.which("llvm-objdump")
+    if found:
+        return found
+    if sys.platform == "darwin":
+        r = subprocess.run(["xcrun", "--find", "llvm-objdump"], capture_output=True, text=True)
+        if r.returncode == 0:
+            out = r.stdout.strip()
+            if out and Path(out).exists():
+                return out
+    return None
 REQUIRED_EXPORTS = {
     "CreateInterface", "SteamInternal_CreateInterface", "Steam_BConnected",
     "Steam_GetHSteamPipe", "Steam_ConnectToGlobalUser", "Steam_BGetCallback",
@@ -56,10 +86,14 @@ class SteamClientOfflineBridgeTests(unittest.TestCase):
     def setUpClass(cls) -> None:
         cls.tmp = tempfile.mkdtemp(prefix="v050_steam_bridge_")
         cls.out = Path(cls.tmp) / "out"
-        cls.build = subprocess.run(
-            ["python3", str(ROOT / "tools" / "build_steam_bridge.py"), "--out-dir", str(cls.out)],
-            capture_output=True, text=True,
-        )
+        cls.mingw_gcc = _find_mingw_gcc()
+        if cls.mingw_gcc:
+            cls.build = subprocess.run(
+                ["python3", str(ROOT / "tools" / "build_steam_bridge.py"), "--out-dir", str(cls.out)],
+                capture_output=True, text=True,
+            )
+        else:
+            cls.build = None
         cls.dll = cls.out / "steamclient64.dll"
         cls.boot = cls.out / "machbox_steam_boot.exe"
         cls.proxy = cls.out / "steam_api64.dll"
@@ -70,6 +104,8 @@ class SteamClientOfflineBridgeTests(unittest.TestCase):
         shutil.rmtree(cls.tmp, ignore_errors=True)
 
     def test_build_outputs_pe32_plus_x86_64(self) -> None:
+        if not self.mingw_gcc:
+            self.skipTest("x86_64-w64-mingw32-gcc not installed")
         self.assertEqual(self.build.returncode, 0, self.build.stderr[-2000:])
         for p in (self.dll, self.proxy, self.boot, self.harness):
             self.assertTrue(p.is_file(), p)
@@ -78,7 +114,9 @@ class SteamClientOfflineBridgeTests(unittest.TestCase):
             self.assertEqual(magic, 0x20B, p)     # PE32+
 
     def test_required_exports(self) -> None:
-        objdump = OBJDUMP if Path(OBJDUMP).exists() else shutil.which("llvm-objdump")
+        if not self.mingw_gcc:
+            self.skipTest("x86_64-w64-mingw32-gcc not installed")
+        objdump = _find_objdump()
         self.assertTrue(objdump, "llvm-objdump missing")
         out = subprocess.run([objdump, "-p", str(self.dll)], capture_output=True, text=True).stdout
         self.assertIn("Export Table:", out)
@@ -86,8 +124,10 @@ class SteamClientOfflineBridgeTests(unittest.TestCase):
         self.assertEqual(missing, [], f"missing DLL exports: {missing}")
 
     def test_getsteamid_hidden_return_pointer_abi(self) -> None:
-        objdump = OBJDUMP if Path(OBJDUMP).exists() else shutil.which("llvm-objdump")
-        self.assertTrue(objdump)
+        if not self.mingw_gcc:
+            self.skipTest("x86_64-w64-mingw32-gcc not installed")
+        objdump = _find_objdump()
+        self.assertTrue(objdump, "llvm-objdump missing")
         out = subprocess.run([objdump, "-d", str(self.dll)], capture_output=True, text=True).stdout
         start = out.find("<mb_user_GetSteamID>:")
         self.assertGreaterEqual(start, 0)
@@ -124,9 +164,10 @@ class SteamClientOfflineBridgeTests(unittest.TestCase):
                       "ISteamUtils", "ISteamFriends", "ISteamInput", "ISteamController",
                       "ISteamScreenshots", "ISteamNetworking", "ISteamHTTP", "ISteamUGC"):
             self.assertIn(f"MB_IFACE({iface});", text)
-        needles = self.dll.read_bytes()
-        self.assertIn(b"schinese", needles)
-        self.assertIn(b"schinese,tchinese,english,japanese", needles)
+        if self.mingw_gcc:
+            needles = self.dll.read_bytes()
+            self.assertIn(b"schinese", needles)
+            self.assertIn(b"schinese,tchinese,english,japanese", needles)
 
     def test_remote_storage_code_paths(self) -> None:
         text = (SRC / "steamclient64.c").read_text()
@@ -156,8 +197,10 @@ class SteamClientOfflineBridgeTests(unittest.TestCase):
         self.assertIn("GetExitCodeProcess", text)
 
     def test_proxy_forwards_full_stock_export_table(self) -> None:
-        objdump = OBJDUMP if Path(OBJDUMP).exists() else shutil.which("llvm-objdump")
-        self.assertTrue(objdump)
+        if not self.mingw_gcc:
+            self.skipTest("x86_64-w64-mingw32-gcc not installed")
+        objdump = _find_objdump()
+        self.assertTrue(objdump, "llvm-objdump missing")
         out = subprocess.run([objdump, "-p", str(self.proxy)], capture_output=True, text=True).stdout
         self.assertIn("Export Table:", out)
         for name in ("SteamAPI_Init", "SteamAPI_RunCallbacks", "SteamAPI_GetHSteamPipe",
@@ -193,12 +236,13 @@ class SteamClientOfflineBridgeTests(unittest.TestCase):
         def_text = (SRC / "steam_api64_proxy.def").read_text()
         self.assertIn("    SteamAPI_RestartAppIfNecessary\n", def_text)
         self.assertNotIn("SteamAPI_RestartAppIfNecessary=", def_text)
-        objdump = OBJDUMP if Path(OBJDUMP).exists() else shutil.which("llvm-objdump")
-        self.assertTrue(objdump)
-        out = subprocess.run([objdump, "-p", str(self.proxy)], capture_output=True, text=True).stdout
-        restart_lines = [ln for ln in out.splitlines() if "SteamAPI_RestartAppIfNecessary" in ln]
-        self.assertTrue(restart_lines)
-        self.assertNotIn("forwarded to", restart_lines[0])
+        if self.mingw_gcc:
+            objdump = _find_objdump()
+            self.assertTrue(objdump, "llvm-objdump missing")
+            out = subprocess.run([objdump, "-p", str(self.proxy)], capture_output=True, text=True).stdout
+            restart_lines = [ln for ln in out.splitlines() if "SteamAPI_RestartAppIfNecessary" in ln]
+            self.assertTrue(restart_lines)
+            self.assertNotIn("forwarded to", restart_lines[0])
 
     def test_host_plugin_c_format_has_no_objc_percent_at(self) -> None:
         plugin = (ROOT / "container" / "madeira_full_plugin.mm").read_text()
@@ -229,6 +273,8 @@ class SteamClientOfflineBridgeTests(unittest.TestCase):
         self.assertIn("build_steam_bridge.py", bc)
 
     def test_wine_harness_optional(self) -> None:
+        if not self.mingw_gcc:
+            self.skipTest("x86_64-w64-mingw32-gcc not installed")
         if os.environ.get("MACHBOX_RUN_WINE_TEST") != "1":
             self.skipTest("set MACHBOX_RUN_WINE_TEST=1 to execute the Win64 harness under Wine")
         wine = shutil.which("wine64") or shutil.which("wine")

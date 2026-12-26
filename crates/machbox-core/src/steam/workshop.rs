@@ -633,6 +633,8 @@ mod tests {
 
         // ARM symlink setup
         let content_dir = prepare_arm_workshop_symlink(&ws_root, 2106840, &game_dir).unwrap();
+        assert!(content_dir.is_dir());
+        #[cfg(unix)]
         assert_eq!(
             game_dir
                 .join("steamapps/workshop/content/2106840")

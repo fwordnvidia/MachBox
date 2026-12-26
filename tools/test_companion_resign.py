@@ -110,7 +110,8 @@ class TestCompanionResign(unittest.TestCase):
             info_candidates = [n for n in names if n.startswith("Payload/") and n.endswith(".app/Info.plist")]
             self.assertTrue(info_candidates, "Missing Payload/*.app/Info.plist")
             info = plistlib.loads(zf.read(info_candidates[0]))
-            self.assertEqual(info.get("CFBundleShortVersionString"), "0.4.0")
+            expected_version = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+            self.assertEqual(info.get("CFBundleShortVersionString"), expected_version)
             schemes = [
                 s
                 for item in info.get("CFBundleURLTypes", [])

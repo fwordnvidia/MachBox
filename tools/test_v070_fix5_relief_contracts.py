@@ -25,6 +25,7 @@ class TestV070Fix5ReliefContracts(unittest.TestCase):
         reveal = hud.split("- (void)revealFromFullHideIfNeeded {", 2)[2].split("if ([NSThread isMainThread])", 1)[0]
         self.assertIn("if (self.window) self.window.hidden = NO;", reveal)
 
+    @unittest.skipUnless(RT.is_dir(), "bloodborne-runtime checkout not present")
     def test_engine_16mib_ring_and_batcher(self):
         ring_h = (RT / "gpu/shadps4/video_core/renderer_vulkan/host_copy_snapshot_ring.h").read_text(encoding="utf-8")
         self.assertIn("kDefaultCapacityMiB = 16u;", ring_h)
@@ -36,6 +37,7 @@ class TestV070Fix5ReliefContracts(unittest.TestCase):
         sched_cpp = (RT / "gpu/shadps4/video_core/renderer_vulkan/vk_scheduler.cpp").read_text(encoding="utf-8")
         self.assertGreaterEqual(sched_cpp.count("FlushSnapshotCopyBatch();"), 10)
 
+    @unittest.skipUnless(RT.is_dir(), "bloodborne-runtime checkout not present")
     def test_engine_ios_texture_waterline_and_jetsam_floor(self):
         tc = (RT / "gpu/shadps4/video_core/texture_cache/texture_cache.cpp").read_text(encoding="utf-8")
         self.assertIn("BB_GC_IOS_WATERLINE", tc)
@@ -46,6 +48,7 @@ class TestV070Fix5ReliefContracts(unittest.TestCase):
         self.assertIn("kTriggerImages = 1280ull * kMiB;", tc)
         self.assertIn("[BB_GC] iOS waterline:", tc)
 
+    @unittest.skipUnless(RT.is_dir(), "bloodborne-runtime checkout not present")
     def test_engine_2p4e_qos_lock_spin_and_capture_720p(self):
         rt_thread = (RT / "src/runtime_thread.c").read_text(encoding="utf-8")
         self.assertIn("return runtime_topology_1plus1() ? 3 : 2;", rt_thread)

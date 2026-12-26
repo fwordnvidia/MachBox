@@ -9,6 +9,7 @@ RT = Path("/Volumes/2tb（游戏）/kurosaki/Developer/_research/bloodborne-nati
 
 
 class TestV070Fix6Contracts(unittest.TestCase):
+    @unittest.skipUnless(RT.is_dir(), "bloodborne-runtime checkout not present")
     def test_snapshot_batcher_passes_flush_fn_unconditionally(self):
         bc = (RT / "gpu/shadps4/video_core/buffer_cache/buffer_cache.cpp").read_text(encoding="utf-8")
         self.assertNotIn("buffer->is_coherent ? nullptr : flush_fn", bc)
@@ -17,6 +18,7 @@ class TestV070Fix6Contracts(unittest.TestCase):
             bc,
         )
 
+    @unittest.skipUnless(RT.is_dir(), "bloodborne-runtime checkout not present")
     def test_driver_present_thread_immediate_flips_when_unlocked(self):
         drv = (RT / "gpu/shadps4/core/libraries/videoout/driver.cpp").read_text(encoding="utf-8")
         pt = drv.split("void VideoOutDriver::PresentThread(std::stop_token token)", 1)[1]
@@ -27,6 +29,7 @@ class TestV070Fix6Contracts(unittest.TestCase):
         # Guest 60 Hz vblank semantics remain intact
         self.assertIn("vblank_status.count++;", pt)
 
+    @unittest.skipUnless(RT.is_dir(), "bloodborne-runtime checkout not present")
     def test_mtl_present_24hz_promotion_and_live_sync(self):
         hdr = (RT / "gpu/shadps4/video_core/renderer_metal/mtl_present.h").read_text(encoding="utf-8")
         self.assertIn("void UpdateTargetFrameRate(int fps_limit, bool fi_on);", hdr)

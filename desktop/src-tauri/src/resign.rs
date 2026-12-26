@@ -689,6 +689,7 @@ where
             }
             entries.sort_by(|a, b| a.0.cmp(&b.0));
             for (rel, path) in entries {
+                #[allow(unused_mut)]
                 let mut file_opts = opts;
                 #[cfg(unix)]
                 {
