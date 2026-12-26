@@ -1063,6 +1063,121 @@ impl LiveSteamCmBackend {
         Err(SteamError::Network(last_err))
     }
 
+    /// Queries public PICS `appinfo` VDF for `app_id` over an anonymous CM WebSocket session.
+    pub async fn fetch_pics_appinfo_anonymous(&self, app_id: u32) -> Result<PicsAppInfo, SteamError> {
+        let hosts = self.get_cm_hosts().await?;
+        let connector = Self::build_rustls_connector()?;
+        let mut last_err = "no CM hosts reachable".to_string();
+
+        for endpoint in &hosts {
+            let (host, port) = if let Some((h, p)) = endpoint.split_once(':') {
+                (h.to_string(), p.parse::<u16>().unwrap_or(443))
+            } else {
+                (endpoint.clone(), 443)
+            };
+            let Ok(Ok(tcp)) =
+                tokio::time::timeout(Duration::from_secs(6), TcpStream::connect((host.as_str(), port)))
+                    .await
+            else {
+                last_err = format!("TCP connect failed to {endpoint}");
+                continue;
+            };
+            let Ok(server_name) = rustls::pki_types::ServerName::try_from(host.clone()) else {
+                continue;
+            };
+            let Ok(Ok(tls)) =
+                tokio::time::timeout(Duration::from_secs(6), connector.connect(server_name, tcp)).await
+            else {
+                last_err = format!("TLS handshake failed to {endpoint}");
+                continue;
+            };
+            let ws_url = format!("wss://{endpoint}/cmsocket/");
+            let Ok(Ok((mut ws, _))) =
+                tokio::time::timeout(Duration::from_secs(6), tokio_tungstenite::client_async(ws_url, tls))
+                    .await
+            else {
+                last_err = format!("WebSocket upgrade failed to {endpoint}");
+                continue;
+            };
+            let logon_pkt = ProtoPacket {
+                emsg: EMSG_CLIENT_LOGON,
+                header: CMsgProtoBufHeader {
+                    steamid: ANON_STEAM_ID,
+                    client_sessionid: 0,
+                    ..Default::default()
+                },
+                body: encode_client_logon("", ""),
+            };
+            if ws.send(Message::Binary(logon_pkt.encode().into())).await.is_err() {
+                last_err = format!("anonymous ClientLogon send failed on {endpoint}");
+                continue;
+            }
+            let logon_resp = tokio::time::timeout(
+                Duration::from_secs(12),
+                Self::wait_for_emsg(&mut ws, EMSG_CLIENT_LOGON_RESPONSE, None),
+            )
+            .await
+            .map_err(|_| SteamError::Network("anonymous ClientLogon timed out".to_string()))??;
+            let (eresult, _hb, assigned_id) = decode_client_logon_resp(&logon_resp.body)?;
+            if eresult != 1 {
+                last_err = format!("anonymous CM logon rejected on {endpoint} (EResult={eresult})");
+                continue;
+            }
+            let session_id = logon_resp.header.client_sessionid;
+            let steam_id = if assigned_id != 0 {
+                assigned_id
+            } else {
+                logon_resp.header.steamid
+            };
+            let tok_pkt = ProtoPacket {
+                emsg: EMSG_CLIENT_PICS_ACCESS_TOKEN_REQ,
+                header: CMsgProtoBufHeader {
+                    steamid: steam_id,
+                    client_sessionid: session_id,
+                    jobid_source: 1,
+                    ..Default::default()
+                },
+                body: encode_pics_access_token_req(app_id),
+            };
+            ws.send(Message::Binary(tok_pkt.encode().into()))
+                .await
+                .map_err(|e| SteamError::Network(format!("PICS token send failed: {e}")))?;
+            let tok_resp = tokio::time::timeout(
+                Duration::from_secs(8),
+                Self::wait_for_emsg(&mut ws, EMSG_CLIENT_PICS_ACCESS_TOKEN_RESP, Some(1)),
+            )
+            .await
+            .map_err(|_| SteamError::Network("PICS token timed out".to_string()))??;
+            let tok = decode_pics_access_token_resp(&tok_resp.body).ok().flatten();
+
+            let info_pkt = ProtoPacket {
+                emsg: EMSG_CLIENT_PICS_PRODUCT_INFO_REQ,
+                header: CMsgProtoBufHeader {
+                    steamid: steam_id,
+                    client_sessionid: session_id,
+                    jobid_source: 2,
+                    ..Default::default()
+                },
+                body: encode_pics_product_info_req(app_id, tok),
+            };
+            ws.send(Message::Binary(info_pkt.encode().into()))
+                .await
+                .map_err(|e| SteamError::Network(format!("PICS info send failed: {e}")))?;
+            let info_resp = tokio::time::timeout(
+                Duration::from_secs(10),
+                Self::wait_for_emsg(&mut ws, EMSG_CLIENT_PICS_PRODUCT_INFO_RESP, Some(2)),
+            )
+            .await
+            .map_err(|_| SteamError::Network("PICS info timed out".to_string()))??;
+            let _ = ws.close(None).await;
+            let vdf = decode_pics_product_info_vdf(&info_resp.body)?.ok_or_else(|| {
+                SteamError::Protocol(format!("PICS returned empty appinfo VDF for app {app_id}"))
+            })?;
+            return Ok(parse_pics_appinfo_vdf(app_id, &vdf));
+        }
+        Err(SteamError::Network(last_err))
+    }
+
     fn build_rustls_connector() -> Result<TlsConnector, SteamError> {
         let mut root_store = rustls::RootCertStore::empty();
         root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());

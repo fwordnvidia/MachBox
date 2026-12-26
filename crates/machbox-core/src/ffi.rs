@@ -156,6 +156,19 @@ pub unsafe extern "C" fn machbox_free_string(ptr: *mut c_char) {
     }));
 }
 
+/// Inspects a Windows game directory for on-device L1/L2 zero-JIT ARM64 shell-swap eligibility.
+/// Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn machbox_inspect_game_engine_json(
+    game_dir_utf8: *const c_char,
+) -> *mut c_char {
+    ffi_guard_json(|| {
+        let dir = read_required_str(game_dir_utf8, "game_dir_utf8").map_err(|e| e.1)?;
+        let rep = crate::engine_inspector::inspect_game_engine(Path::new(&dir));
+        serde_json::to_value(rep).map_err(|e| format!("serialize engine inspect: {e}"))
+    })
+}
+
 /// Inspects a game directory or binary at `path` and returns a JSON string (`InspectResult`).
 /// `compat_index_xz_path` may be `NULL` or empty.
 /// Caller owns the returned string and must free it with `machbox_free_string`.
@@ -1149,7 +1162,7 @@ pub unsafe extern "C" fn machbox_steam_cloud_fetch_list_json(
                 let backend = acquire_shared_cm_backend(session)?;
                 let body = steam::cloud::encode_get_app_file_changelist_req(app_id, synced_change_number);
                 let resp = backend
-                    .call_service_method("Cloud.GetAppFileChangelist#1", body)
+                    .call_service_method_checked("Cloud.GetAppFileChangelist#1", body)
                     .await?;
                 steam::cloud::decode_get_app_file_changelist_resp(&resp)
             })
@@ -1210,13 +1223,24 @@ pub unsafe extern "C" fn machbox_steam_cloud_sync_execute_json(
             policy: Option<String>,
             #[serde(default)]
             ufs: Option<steam::manifest::PicsUfsInfo>,
+            #[serde(default)]
+            mock_gateway_base_url: Option<String>,
         }
         let raw = read_required_str(request_json, "request_json").map_err(|e| e.1)?;
         let req: Req =
             serde_json::from_str(&raw).map_err(|e| format!("bad cloud sync execute req: {e}"))?;
-        let session: SteamSession =
-            serde_json::from_str(&req.session_json).map_err(|e| format!("bad session_json: {e}"))?;
-        let steam_id = auth::resolve_session_steam_id(&session);
+        let mock_base = req
+            .mock_gateway_base_url
+            .filter(|s| !s.trim().is_empty());
+        let session: SteamSession = if mock_base.is_some() && req.session_json.trim().is_empty() {
+            SteamSession::default()
+        } else {
+            serde_json::from_str(&req.session_json).map_err(|e| format!("bad session_json: {e}"))?
+        };
+        let mut steam_id = auth::resolve_session_steam_id(&session);
+        if steam_id == 0 && mock_base.is_some() {
+            steam_id = 76561198000000001;
+        }
         if steam_id == 0 {
             return Err("SteamSession missing valid 64-bit steam_id".to_string());
         }
@@ -1248,20 +1272,6 @@ pub unsafe extern "C" fn machbox_steam_cloud_sync_execute_json(
         let vault_root = PathBuf::from(&req.vault_root);
         let rt = steam::shared_runtime().map_err(|e| e.to_string())?;
         let report = rt.block_on(async move {
-            let backend = match acquire_shared_cm_backend(session) {
-                Ok(b) => b,
-                Err(e) => {
-                    return steam::cloud::CloudExecutionReport {
-                        ok: false,
-                        status: "error".to_string(),
-                        direction,
-                        app_id: ctx.app_id,
-                        steam_id,
-                        error: Some(format!("CM backend init failed: {e}")),
-                        ..Default::default()
-                    };
-                }
-            };
             let client = match steam::build_steam_http_client(60, false, steam::has_env_proxy()) {
                 Ok(c) => c,
                 Err(e) => {
@@ -1272,6 +1282,34 @@ pub unsafe extern "C" fn machbox_steam_cloud_sync_execute_json(
                         app_id: ctx.app_id,
                         steam_id,
                         error: Some(format!("HTTP client init failed: {e}")),
+                        ..Default::default()
+                    };
+                }
+            };
+            if let Some(ref base) = mock_base {
+                return steam::cloud::execute_cloud_sync_mock_http(
+                    &ctx,
+                    req.ufs,
+                    &vault_root,
+                    &req.game_id,
+                    &source_dev,
+                    &direction,
+                    policy,
+                    base,
+                    &client,
+                )
+                .await;
+            }
+            let backend = match acquire_shared_cm_backend(session) {
+                Ok(b) => b,
+                Err(e) => {
+                    return steam::cloud::CloudExecutionReport {
+                        ok: false,
+                        status: "error".to_string(),
+                        direction,
+                        app_id: ctx.app_id,
+                        steam_id,
+                        error: Some(format!("CM backend init failed: {e}")),
                         ..Default::default()
                     };
                 }
@@ -1288,6 +1326,119 @@ pub unsafe extern "C" fn machbox_steam_cloud_sync_execute_json(
                 &client,
             )
             .await
+        });
+        serde_json::to_value(report).map_err(|e| format!("serialize report: {e}"))
+    })
+}
+
+/// Inspects live (or mock-gateway) Steam Cloud metadata + maps every file to its concrete local UFS path.
+/// Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn machbox_steam_cloud_inspect_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    ffi_guard_json(|| {
+        #[derive(Deserialize)]
+        struct Req {
+            app_id: u32,
+            #[serde(default)]
+            session_json: String,
+            #[serde(default)]
+            mode: String,
+            game_dir: String,
+            #[serde(default)]
+            wine_prefix_dir: Option<String>,
+            #[serde(default)]
+            sandbox_docs_dir: Option<String>,
+            #[serde(default)]
+            sandbox_app_support_dir: Option<String>,
+            #[serde(default)]
+            timeout_ms: Option<u64>,
+            #[serde(default)]
+            ufs: Option<steam::manifest::PicsUfsInfo>,
+            #[serde(default)]
+            mock_gateway_base_url: Option<String>,
+        }
+        let raw = read_required_str(request_json, "request_json").map_err(|e| e.1)?;
+        let req: Req =
+            serde_json::from_str(&raw).map_err(|e| format!("bad cloud inspect req: {e}"))?;
+        let mock_base = req
+            .mock_gateway_base_url
+            .filter(|s| !s.trim().is_empty());
+        let timeout_ms = req.timeout_ms.unwrap_or(3500);
+        let session: SteamSession = if mock_base.is_some() && req.session_json.trim().is_empty() {
+            SteamSession::default()
+        } else if req.session_json.trim().is_empty() {
+            let report = steam::cloud::CloudInspectReport {
+                ok: false,
+                status: "offline".to_string(),
+                app_id: req.app_id,
+                checked_at: steam::cloud::now_unix_secs(),
+                source: "offline".to_string(),
+                error: Some("Not signed in to Steam".to_string()),
+                ..Default::default()
+            };
+            return serde_json::to_value(report).map_err(|e| format!("serialize report: {e}"));
+        } else {
+            serde_json::from_str(&req.session_json).map_err(|e| format!("bad session_json: {e}"))?
+        };
+        let mut steam_id = auth::resolve_session_steam_id(&session);
+        if steam_id == 0 && mock_base.is_some() {
+            steam_id = 76561198000000001;
+        }
+        let ctx = steam::cloud::UfsPathContext {
+            app_id: req.app_id,
+            steam_id,
+            mode: steam::cloud::BootArchMode::from_mode_str(&req.mode),
+            game_dir: PathBuf::from(&req.game_dir),
+            wine_prefix_dir: req.wine_prefix_dir.filter(|s| !s.is_empty()).map(PathBuf::from),
+            sandbox_docs_dir: req.sandbox_docs_dir.filter(|s| !s.is_empty()).map(PathBuf::from),
+            sandbox_app_support_dir: req
+                .sandbox_app_support_dir
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
+            overrides: req
+                .ufs
+                .as_ref()
+                .map(|u| u.rootoverrides.clone())
+                .unwrap_or_default(),
+        };
+        let rt = steam::shared_runtime().map_err(|e| e.to_string())?;
+        let report = rt.block_on(async move {
+            if let Some(ref base) = mock_base {
+                let client = match steam::build_steam_http_client(15, false, steam::has_env_proxy()) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return steam::cloud::CloudInspectReport {
+                            ok: false,
+                            status: "offline".to_string(),
+                            app_id: ctx.app_id,
+                            steam_id: ctx.steam_id,
+                            checked_at: steam::cloud::now_unix_secs(),
+                            source: "mock_gateway".to_string(),
+                            error: Some(format!("HTTP client init failed: {e}")),
+                            ..Default::default()
+                        };
+                    }
+                };
+                return steam::cloud::inspect_cloud_status_mock_http(&ctx, req.ufs, base, &client).await;
+            }
+            let backend = match acquire_shared_cm_backend(session) {
+                Ok(b) => b,
+                Err(e) => {
+                    return steam::cloud::CloudInspectReport {
+                        ok: false,
+                        status: "offline".to_string(),
+                        app_id: ctx.app_id,
+                        steam_id: ctx.steam_id,
+                        checked_at: steam::cloud::now_unix_secs(),
+                        source: "valve_cm".to_string(),
+                        error: Some(format!("CM backend init failed: {e}")),
+                        ..Default::default()
+                    };
+                }
+            };
+            steam::cloud::inspect_cloud_status_with_cm(&ctx, req.ufs, timeout_ms, &backend).await
         });
         serde_json::to_value(report).map_err(|e| format!("serialize report: {e}"))
     })

@@ -58,6 +58,7 @@
 #import "shim_loader.h"
 #import "steam_store_ui.h"
 #import "steam_cloud_manager.h"
+#import "steam_cloud_manifest_ui.h"
 #import "steam_workshop_ui.h"
 #import "steam_online_host.h"
 #import "storage_manager.h"
@@ -1023,9 +1024,18 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
 @property (nonatomic, strong) MCGlassButton *heroGfxBtn;
 @property (nonatomic, strong) MCGlassButton *heroMoreBtn;
 
-// Right-Side Engine Telemetry Card
+// Right-Side Engine Telemetry Card + Persistent Steam Cloud Status Bar
+@property (nonatomic, strong) UIStackView *rightDetailColumn;
 @property (nonatomic, strong) MCGlassSurfaceView *engineSummaryCard;
 @property (nonatomic, strong) NSLayoutConstraint *engineCardWidthConstraint;
+@property (nonatomic, strong) MCGlassSurfaceView *steamCloudStatusBar;
+@property (nonatomic, strong) UIImageView *cloudStatusIcon;
+@property (nonatomic, strong) UILabel *cloudStatusLabel;
+@property (nonatomic, strong) UIButton *cloudSyncNowBtn;
+@property (nonatomic, strong) UIButton *cloudManifestBtn;
+@property (nonatomic, strong) UIActivityIndicatorView *cloudSyncSpinner;
+@property (nonatomic, assign) NSUInteger cloudInspectGen;
+@property (nonatomic, copy, nullable) NSString *cloudLastInspectedKey;
 @property (nonatomic, strong) UILabel *engHdrLabel;
 @property (nonatomic, strong) UILabel *engVersionLabel;
 @property (nonatomic, strong) UILabel *engUpscaleTitle;
@@ -1124,6 +1134,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     [nc addObserver:self selector:@selector(onLibraryAsyncUpdate:) name:MCLanServerDidImportNotification object:nil];
     [nc addObserver:self selector:@selector(onStatusAsyncUpdate:) name:MCLanServerStateDidChangeNotification object:nil];
     [nc addObserver:self selector:@selector(onStatusAsyncUpdate:) name:MCCloudSyncDidUpdateNotification object:nil];
+    [nc addObserver:self selector:@selector(onSteamCloudDidSync:) name:MCSteamCloudDidSyncNotification object:nil];
     [nc addObserver:self selector:@selector(onStatusAsyncUpdate:) name:@"SHIMDisplaySnapshotDidChangeNotification" object:nil];
     [nc addObserver:self selector:@selector(onLanguageDidChange:) name:MCAppLanguageDidChangeNotification object:nil];
     [nc addObserver:self selector:@selector(onControllerDidChange:) name:MCInputDeviceStateDidChangeNotification object:nil];
@@ -1720,7 +1731,100 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
         [engRows.trailingAnchor constraintEqualToAnchor:engCard.contentContainer.trailingAnchor constant:-13],
     ]];
 
-    UIStackView *outerStack = [[UIStackView alloc] initWithArrangedSubviews:@[leftWrap, engCard]];
+    // Persistent Steam Cloud Status Bar (only shown when selected game has steam_app_id)
+    MCGlassSurfaceView *cloudBar = [[MCGlassSurfaceView alloc] initWithBlurStyle:UIBlurEffectStyleSystemUltraThinMaterialDark
+                                                                    cornerRadius:14];
+    cloudBar.translatesAutoresizingMaskIntoConstraints = NO;
+    cloudBar.accessibilityIdentifier = @"launcher_steam_cloud_status_bar";
+    [cloudBar setTintBackgroundColor:[UIColor colorWithRed:0.055 green:0.085 blue:0.125 alpha:0.72]];
+    [cloudBar setBorderColor:[UIColor colorWithRed:0.32 green:0.78 blue:0.96 alpha:0.30] width:0.75];
+    cloudBar.hidden = YES;
+
+    UIImageView *cIcon = [UIImageView new];
+    UIImageSymbolConfiguration *cSymCfg = [UIImageSymbolConfiguration configurationWithPointSize:13 weight:UIImageSymbolWeightSemibold];
+    cIcon.image = [[UIImage systemImageNamed:@"cloud.fill" withConfiguration:cSymCfg]
+        imageWithRenderingMode:UIImageRenderingModeAlwaysTemplate];
+    cIcon.tintColor = [UIColor colorWithRed:0.42 green:0.84 blue:1.0 alpha:1.0];
+    cIcon.contentMode = UIViewContentModeScaleAspectFit;
+    [cIcon setContentHuggingPriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [cIcon setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisHorizontal];
+    [cIcon.widthAnchor constraintEqualToConstant:16].active = YES;
+    [cIcon.heightAnchor constraintEqualToConstant:16].active = YES;
+    self.cloudStatusIcon = cIcon;
+
+    UILabel *cLbl = [UILabel new];
+    cLbl.accessibilityIdentifier = @"launcher_steam_cloud_status_label";
+    cLbl.font = [UIFont systemFontOfSize:11.0 weight:UIFontWeightSemibold];
+    cLbl.textColor = [UIColor colorWithWhite:0.94 alpha:1.0];
+    cLbl.numberOfLines = 2;
+    cLbl.adjustsFontSizeToFitWidth = YES;
+    cLbl.minimumScaleFactor = 0.70;
+    cLbl.lineBreakMode = NSLineBreakByTruncatingTail;
+    cLbl.text = MCLoc(@"Steam 云存档：检查中...", @"Steam Cloud: Checking...");
+    self.cloudStatusLabel = cLbl;
+
+    UIActivityIndicatorView *cSpin = [[UIActivityIndicatorView alloc] initWithActivityIndicatorStyle:UIActivityIndicatorViewStyleMedium];
+    cSpin.transform = CGAffineTransformMakeScale(0.72, 0.72);
+    cSpin.color = [UIColor colorWithRed:0.46 green:0.90 blue:1.0 alpha:1.0];
+    cSpin.hidesWhenStopped = YES;
+    self.cloudSyncSpinner = cSpin;
+
+    UIStackView *cTopRow = [[UIStackView alloc] initWithArrangedSubviews:@[cIcon, cLbl, cSpin]];
+    cTopRow.axis = UILayoutConstraintAxisHorizontal;
+    cTopRow.alignment = UIStackViewAlignmentCenter;
+    cTopRow.spacing = 6;
+
+    UIButton *cSyncBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    cSyncBtn.accessibilityIdentifier = @"launcher_steam_cloud_sync_btn";
+    [cSyncBtn setTitle:MCLoc(@"立即同步", @"Sync Now") forState:UIControlStateNormal];
+    [cSyncBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    cSyncBtn.backgroundColor = [UIColor colorWithRed:0.15 green:0.40 blue:0.60 alpha:0.92];
+    cSyncBtn.layer.cornerRadius = 8;
+    cSyncBtn.titleLabel.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
+    cSyncBtn.titleLabel.adjustsFontSizeToFitWidth = YES;
+    cSyncBtn.titleLabel.minimumScaleFactor = 0.75;
+    [cSyncBtn.heightAnchor constraintEqualToConstant:26].active = YES;
+    [cSyncBtn addTarget:self action:@selector(syncCloudNowForSelectedGame) forControlEvents:UIControlEventTouchUpInside];
+    self.cloudSyncNowBtn = cSyncBtn;
+
+    UIButton *cListBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    cListBtn.accessibilityIdentifier = @"launcher_steam_cloud_manifest_btn";
+    [cListBtn setTitle:MCLoc(@"云端清单", @"Cloud List") forState:UIControlStateNormal];
+    [cListBtn setTitleColor:[UIColor colorWithWhite:0.94 alpha:1.0] forState:UIControlStateNormal];
+    cListBtn.backgroundColor = [UIColor colorWithWhite:1.0 alpha:0.13];
+    cListBtn.layer.cornerRadius = 8;
+    cListBtn.titleLabel.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
+    cListBtn.titleLabel.adjustsFontSizeToFitWidth = YES;
+    cListBtn.titleLabel.minimumScaleFactor = 0.75;
+    [cListBtn.heightAnchor constraintEqualToConstant:26].active = YES;
+    [cListBtn addTarget:self action:@selector(openCloudManifestForSelectedGame) forControlEvents:UIControlEventTouchUpInside];
+    self.cloudManifestBtn = cListBtn;
+
+    UIStackView *cBtnRow = [[UIStackView alloc] initWithArrangedSubviews:@[cSyncBtn, cListBtn]];
+    cBtnRow.axis = UILayoutConstraintAxisHorizontal;
+    cBtnRow.distribution = UIStackViewDistributionFillEqually;
+    cBtnRow.spacing = 7;
+
+    UIStackView *cCol = [[UIStackView alloc] initWithArrangedSubviews:@[cTopRow, cBtnRow]];
+    cCol.axis = UILayoutConstraintAxisVertical;
+    cCol.spacing = 6;
+    cCol.translatesAutoresizingMaskIntoConstraints = NO;
+    [cloudBar.contentContainer addSubview:cCol];
+    [NSLayoutConstraint activateConstraints:@[
+        [cCol.topAnchor constraintEqualToAnchor:cloudBar.contentContainer.topAnchor constant:8],
+        [cCol.bottomAnchor constraintEqualToAnchor:cloudBar.contentContainer.bottomAnchor constant:-8],
+        [cCol.leadingAnchor constraintEqualToAnchor:cloudBar.contentContainer.leadingAnchor constant:10],
+        [cCol.trailingAnchor constraintEqualToAnchor:cloudBar.contentContainer.trailingAnchor constant:-10],
+    ]];
+    self.steamCloudStatusBar = cloudBar;
+
+    UIStackView *rightCol = [[UIStackView alloc] initWithArrangedSubviews:@[engCard, cloudBar]];
+    rightCol.axis = UILayoutConstraintAxisVertical;
+    rightCol.alignment = UIStackViewAlignmentFill;
+    rightCol.spacing = 8;
+    self.rightDetailColumn = rightCol;
+
+    UIStackView *outerStack = [[UIStackView alloc] initWithArrangedSubviews:@[leftWrap, rightCol]];
     outerStack.axis = UILayoutConstraintAxisHorizontal;
     outerStack.alignment = UIStackViewAlignmentBottom;
     outerStack.distribution = UIStackViewDistributionFill;
@@ -2224,6 +2328,10 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
 
 - (void)onLibraryAsyncUpdate:(NSNotification *)n { (void)n; [self reloadLibrary]; }
 - (void)onStatusAsyncUpdate:(NSNotification *)n { (void)n; [self updateStatusUI]; }
+- (void)onSteamCloudDidSync:(NSNotification *)n {
+    (void)n;
+    [self refreshSteamCloudStatusBarForSelectedGameForce:NO];
+}
 - (void)onControllerDidChange:(NSNotification *)n {
     (void)n;
     [self updateStatusUI];
@@ -2637,6 +2745,104 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
         self.wideBackdropImageView.image = nil;
     }
     [self syncBBEngineSummaryCardIfSelected];
+    [self refreshSteamCloudStatusBarForSelectedGameForce:NO];
+}
+
+- (void)applyCloudStatusPayload:(NSDictionary * _Nullable)payload {
+    MCSteamCloudManager *mgr = [MCSteamCloudManager shared];
+    BOOL signedIn = ([mgr activeSteamSessionJSON].length > 0 || [mgr hasMockGatewayConfigured]);
+    NSString *st = [payload[@"status"] description] ?: (signedIn ? @"checking" : @"offline");
+    self.cloudStatusLabel.text = [mgr formattedStatusBarTextForPayload:payload signedIn:signedIn];
+    UIColor *tint = [UIColor colorWithRed:0.42 green:0.84 blue:1.0 alpha:1.0];
+    if ([st isEqualToString:@"synced"]) tint = [UIColor colorWithRed:0.35 green:0.94 blue:0.65 alpha:1.0];
+    else if ([st isEqualToString:@"conflict"]) tint = [UIColor colorWithRed:1.0 green:0.42 blue:0.40 alpha:1.0];
+    else if ([st isEqualToString:@"local_newer"]) tint = [UIColor colorWithRed:1.0 green:0.78 blue:0.32 alpha:1.0];
+    else if ([st isEqualToString:@"offline"] || !signedIn) tint = [UIColor colorWithWhite:0.72 alpha:1.0];
+    else if ([st isEqualToString:@"cloud_empty"]) tint = [UIColor colorWithWhite:0.78 alpha:1.0];
+    self.cloudStatusIcon.tintColor = tint;
+    [self.steamCloudStatusBar setBorderColor:[tint colorWithAlphaComponent:0.38] width:0.75];
+}
+
+- (void)refreshSteamCloudStatusBarForSelectedGameForce:(BOOL)force {
+    if (!self.steamCloudStatusBar) return;
+    if (self.selectedIndex < 0 || self.selectedIndex >= (NSInteger)self.games.count) {
+        self.steamCloudStatusBar.hidden = YES;
+        return;
+    }
+    MCGameEntry *g = self.games[(NSUInteger)self.selectedIndex];
+    MCSteamCloudManager *mgr = [MCSteamCloudManager shared];
+    NSString *appId = [mgr steamAppIdFromManifest:g.manifest];
+    if (!appId.length) {
+        self.steamCloudStatusBar.hidden = YES;
+        self.cloudLastInspectedKey = nil;
+        return;
+    }
+    self.steamCloudStatusBar.hidden = NO;
+    [self.cloudSyncNowBtn setTitle:MCLoc(@"立即同步", @"Sync Now") forState:UIControlStateNormal];
+    [self.cloudManifestBtn setTitle:MCLoc(@"云端清单", @"Cloud List") forState:UIControlStateNormal];
+
+    NSDictionary *cached = [mgr cachedStatusForGameDir:g.dirPath manifest:g.manifest];
+    [self applyCloudStatusPayload:cached];
+
+    NSString *key = [NSString stringWithFormat:@"%@:%@", g.gameId ?: @"", appId];
+    if (!force && [self.cloudLastInspectedKey isEqualToString:key]) {
+        return;
+    }
+    self.cloudLastInspectedKey = key;
+    self.cloudInspectGen += 1;
+    NSUInteger gen = self.cloudInspectGen;
+    __weak typeof(self) weakSelf = self;
+    [mgr inspectCloudStatusForGameDir:g.dirPath
+                             manifest:g.manifest
+                            timeoutMs:3500
+                           completion:^(NSDictionary *report) {
+        __strong typeof(weakSelf) ss = weakSelf;
+        if (!ss || ss.cloudInspectGen != gen) return;
+        [ss applyCloudStatusPayload:report];
+    }];
+}
+
+- (void)syncCloudNowForSelectedGame {
+    if (self.selectedIndex < 0 || self.selectedIndex >= (NSInteger)self.games.count) return;
+    MCGameEntry *g = self.games[(NSUInteger)self.selectedIndex];
+    MCSteamCloudManager *mgr = [MCSteamCloudManager shared];
+    if (![mgr steamAppIdFromManifest:g.manifest].length) return;
+    self.cloudSyncNowBtn.enabled = NO;
+    [self.cloudSyncSpinner startAnimating];
+    self.cloudStatusLabel.text = MCLoc(@"Steam 云存档：正在双向同步...", @"Steam Cloud: Syncing...");
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        MCSteamCloudResolution pol = [mgr envConflictPolicy];
+        if (pol == MCSteamCloudResolutionPrompt) pol = MCSteamCloudResolutionPreferCloud;
+        NSDictionary *exec = [mgr executeSyncForGameDir:g.dirPath manifest:g.manifest direction:@"auto" policy:pol];
+        (void)exec;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) ss = weakSelf;
+            if (!ss) return;
+            ss.cloudSyncNowBtn.enabled = YES;
+            [ss.cloudSyncSpinner stopAnimating];
+            [ss refreshSteamCloudStatusBarForSelectedGameForce:YES];
+        });
+    });
+}
+
+- (void)openCloudManifestForSelectedGame {
+    if (self.selectedIndex < 0 || self.selectedIndex >= (NSInteger)self.games.count) return;
+    MCGameEntry *g = self.games[(NSUInteger)self.selectedIndex];
+    if (![[MCSteamCloudManager shared] steamAppIdFromManifest:g.manifest].length) return;
+    MCSteamCloudManifestViewController *vc = [MCSteamCloudManifestViewController new];
+    vc.gameTitle = g.manifest[@"name"] ?: g.gameId;
+    vc.gameDir = g.dirPath;
+    vc.manifest = g.manifest;
+    vc.accentColor = g.artwork.accentColor;
+    __weak typeof(self) weakSelf = self;
+    vc.onSyncCompleted = ^(NSDictionary * _Nullable payload) {
+        __strong typeof(weakSelf) ss = weakSelf;
+        if (!ss || !payload) return;
+        [ss applyCloudStatusPayload:payload];
+    };
+    vc.modalPresentationStyle = UIModalPresentationFormSheet;
+    [self presentViewController:vc animated:YES completion:nil];
 }
 
 - (UIColor *)currentAccentColor {
@@ -3447,6 +3653,7 @@ static dispatch_queue_t mc_library_scan_queue(void) {
             NSString *missingReason = nil;
             BOOL hasDock = [[MCSteamOnlineHostManager shared] hasOnlineDockPayloadForPrefix:prefix missingReason:&missingReason];
             NSDictionary *cloudList = @{@"ok": @NO, @"status": @"not_signed_in"};
+            NSDictionary *cloud1687950 = @{@"ok": @NO, @"status": @"not_signed_in"};
             NSDictionary *friendsRes = @{@"ok": @NO, @"cm_responded": @NO, @"friends_count": @0};
             if (sessJSON.length > 0) {
                 char *cr = machbox_steam_cloud_fetch_list_json(2106840, 0, sessJSON.UTF8String, 6000);
@@ -3455,6 +3662,13 @@ static dispatch_queue_t mc_library_scan_queue(void) {
                     machbox_free_string(cr);
                     id co = [NSJSONSerialization JSONObjectWithData:cd options:0 error:nil];
                     if ([co isKindOfClass:NSDictionary.class]) cloudList = co;
+                }
+                char *p5r = machbox_steam_cloud_fetch_list_json(1687950, 0, sessJSON.UTF8String, 6000);
+                if (p5r) {
+                    NSData *pd = [NSData dataWithBytes:p5r length:strlen(p5r)];
+                    machbox_free_string(p5r);
+                    id po = [NSJSONSerialization JSONObjectWithData:pd options:0 error:nil];
+                    if ([po isKindOfClass:NSDictionary.class]) cloud1687950 = po;
                 }
                 char *fr = machbox_steam_friends_list_json(sessJSON.UTF8String, 6000);
                 if (fr) {
@@ -3494,6 +3708,7 @@ static dispatch_queue_t mc_library_scan_queue(void) {
                 @"has_online_dock_payload": @(hasDock),
                 @"online_dock_missing_reason": missingReason ?: @"",
                 @"cloud_2106840": cloudList,
+                @"cloud_1687950": cloud1687950,
                 @"friends": friendsRes,
                 @"workshop_probe": wsSummary,
             };
@@ -5888,8 +6103,19 @@ static int32_t MCExecuteMadeiraLaunchWithCurrentTicket(const MCPreflightMemorySt
     }
     cfg.exe_path = x86Entry.fileSystemRepresentation;
     cfg.working_dir = x86Work.fileSystemRepresentation;
-    NSString *prefixDir = [MCAppSupportDir() stringByAppendingPathComponent:
-                           [NSString stringWithFormat:@"wineprefix_%s", gBootTicket.game_id]];
+    NSDictionary *x86Manifest = nil;
+    if (x86Work.length) {
+        NSData *md0 = [NSData dataWithContentsOfFile:[x86Work stringByAppendingPathComponent:@"game_manifest.json"]];
+        if (md0) {
+            id obj0 = [NSJSONSerialization JSONObjectWithData:md0 options:0 error:nil];
+            if ([obj0 isKindOfClass:NSDictionary.class]) x86Manifest = (NSDictionary *)obj0;
+        }
+    }
+    NSString *prefixDir = x86Work.length
+        ? [[MCSteamCloudManager shared] winePrefixDirForGameDir:x86Work
+                                                       manifest:(x86Manifest ?: @{@"id": @(gBootTicket.game_id)})]
+        : [MCAppSupportDir() stringByAppendingPathComponent:
+           [NSString stringWithFormat:@"wineprefix_%s", gBootTicket.game_id]];
     [NSFileManager.defaultManager createDirectoryAtPath:prefixDir withIntermediateDirectories:YES attributes:nil error:nil];
     cfg.wine_prefix_dir = prefixDir.fileSystemRepresentation;
     cfg.game_id = gBootTicket.game_id;
@@ -8347,6 +8573,19 @@ int main(int argc, char *argv[]) {
                                            (uint32_t)memSt.availableMB, (uint32_t)(memSt.physicalGB * 1024.0),
                                            jitOk, gMadeiraEarlyBootErr);
             } else if (MCMadeiraIsFullRuntimeLoaded()) {
+                NSString *cw = @(gBootTicket.working_dir);
+                if (cw.length && ![cw hasPrefix:@"/"]) cw = [NSHomeDirectory() stringByAppendingPathComponent:cw];
+                NSData *cm = [NSData dataWithContentsOfFile:[cw stringByAppendingPathComponent:@"game_manifest.json"]];
+                NSDictionary *cMan = cm ? [NSJSONSerialization JSONObjectWithData:cm options:0 error:nil] : nil;
+                if ([cMan isKindOfClass:NSDictionary.class]) {
+                    MCCloudRegisterActiveGame(cw, cMan);
+                    NSString *cSum = nil;
+                    [[MCSteamCloudManager shared] executeColdBootPreLaunchSyncForGameDir:cw
+                                                                                manifest:cMan
+                                                                               timeoutMs:3500
+                                                                              outSummary:&cSum];
+                    NSLog(@"MC X86 cold-boot pre-launch Steam Cloud: %@", cSum ?: @"done");
+                }
                 gMadeiraShouldPresentHost = YES;
             } else {
                 gMadeiraLaunchRc = MCExecuteMadeiraLaunchWithCurrentTicket(
@@ -8380,6 +8619,13 @@ int main(int argc, char *argv[]) {
                 NSData *manData = [NSData dataWithContentsOfFile:[gameDir stringByAppendingPathComponent:@"game_manifest.json"]];
                 NSDictionary *manifest = manData ? [NSJSONSerialization JSONObjectWithData:manData options:0 error:nil] : nil;
                 if ([gameDir length] && [manifest isKindOfClass:NSDictionary.class]) {
+                    MCCloudRegisterActiveGame(gameDir, manifest);
+                    NSString *armCloudSum = nil;
+                    [[MCSteamCloudManager shared] executeColdBootPreLaunchSyncForGameDir:gameDir
+                                                                                manifest:manifest
+                                                                               timeoutMs:3500
+                                                                              outSummary:&armCloudSum];
+                    NSLog(@"MC ARM cold-boot pre-launch Steam Cloud: %@", armCloudSum ?: @"done");
                     NSString *dylibPath = nil, *err = nil;
                     MCGuestMainFn entry = MCLoadAndResolveGuest(gameDir, manifest, &dylibPath, &err);
                     if (entry) {

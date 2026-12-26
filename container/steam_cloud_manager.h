@@ -31,9 +31,29 @@ FOUNDATION_EXPORT NSString *const MCSteamCloudDidSyncNotification;
 - (NSString * _Nullable)steamAppIdFromManifest:(NSDictionary *)manifest;
 - (NSString * _Nullable)activeSteamSessionJSON;
 - (uint64_t)activeSteamId64;
+- (NSString * _Nullable)mockGatewayBaseURL;
+- (BOOL)hasMockGatewayConfigured;
 
 /// Reads `MC_STEAM_CLOUD_CONFLICT_POLICY=prefer_cloud|prefer_local|skip`.
 - (MCSteamCloudResolution)envConflictPolicy;
+
+/// Local non-blocking status cache (`{game_dir}/.machbox_cloud_status_{appid}.json`).
+- (NSDictionary * _Nullable)cachedStatusForGameDir:(NSString *)gameDir
+                                          manifest:(NSDictionary *)manifest;
+- (NSString *)formattedStatusBarTextForPayload:(NSDictionary * _Nullable)payload
+                                      signedIn:(BOOL)signedIn;
+
+/// Asynchronously inspects live (or mock-gateway) Steam Cloud metadata & caches the result.
+- (void)inspectCloudStatusForGameDir:(NSString *)gameDir
+                            manifest:(NSDictionary *)manifest
+                           timeoutMs:(uint64_t)timeoutMs
+                          completion:(void (^)(NSDictionary *report))completion;
+
+/// Synchronous bounded pre-launch cloud sync for cold-boot `BOOT_MODE_X86` / `BOOT_MODE_ARM`.
+- (BOOL)executeColdBootPreLaunchSyncForGameDir:(NSString *)gameDir
+                                      manifest:(NSDictionary *)manifest
+                                     timeoutMs:(uint64_t)timeoutMs
+                                    outSummary:(NSString * _Nullable * _Nullable)outSummary;
 
 /// Evaluates sync plan via Rust `machbox_steam_cloud_plan_json` and enforces zero-byte guard.
 - (NSDictionary *)evaluateLocalPlanForGameDir:(NSString *)gameDir

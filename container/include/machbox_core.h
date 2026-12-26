@@ -58,6 +58,12 @@ void machbox_free_string(char *ptr);
 char *machbox_inspect_path_json(const char *path, const char *compat_index_xz_path);
 
 /**
+ * Inspects a Windows game directory for on-device L1/L2 zero-JIT ARM64 runner eligibility.
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_inspect_game_engine_json(const char *game_dir_utf8);
+
+/**
  * Retargets a Mach-O binary from `src_path` to a brand-new `dst_path` (iOS XNU new-inode contract).
  * Returns `0` (`MACHBOX_OK`) on success, or negative error code (`MACHBOX_ERR_*`).
  * If non-NULL, `*err_out` receives an error string on failure (free with `machbox_free_string`).
@@ -250,6 +256,12 @@ char *machbox_steam_cloud_fetch_list_json(uint32_t app_id,
  * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
  */
 char *machbox_steam_cloud_sync_execute_json(const char *request_json);
+
+/**
+ * Inspects live (or mock-gateway) Steam Cloud file list and maps each entry to local UFS path.
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_steam_cloud_inspect_json(const char *request_json);
 
 /**
  * Fetches real Steam friends list & persona presence via authenticated CM WebSocket.

@@ -1,4 +1,5 @@
 #import "cloud_saves.h"
+#import "steam_cloud_manager.h"
 #import "mc_i18n.h"
 #include "include/machbox_core.h"
 
@@ -1014,12 +1015,8 @@ NSDictionary * _Nullable MCSaveCreateSnapshot(NSString * _Nullable gameDir,
     } mutableCopy];
     // Best-effort DenuvoTokenVault backup alongside every SaveVault snapshot for Wine prefixes.
     {
-        NSString *appSup = [NSHomeDirectory() stringByAppendingPathComponent:@"Library/Application Support/MacContainer"];
-        NSString *prefixDir = [appSup stringByAppendingPathComponent:[NSString stringWithFormat:@"wineprefix_%@", gameId]];
-        if (![fm fileExistsAtPath:prefixDir] && gameDir.length) {
-            NSString *inlinePrefix = [gameDir stringByAppendingPathComponent:@"wine_prefix"];
-            if ([fm fileExistsAtPath:inlinePrefix]) prefixDir = inlinePrefix;
-        }
+        NSMutableDictionary *manHint = [NSMutableDictionary dictionaryWithObject:(gameId ?: @"") forKey:@"id"];
+        NSString *prefixDir = [[MCSteamCloudManager shared] winePrefixDirForGameDir:gameDir manifest:manHint];
         BOOL isDir = NO;
         if ([fm fileExistsAtPath:prefixDir isDirectory:&isDir] && isDir) {
             NSString *vaultTokenDir = [MCSaveGameVaultDir(gameId) stringByAppendingPathComponent:@"denuvo_tokens"];
@@ -1265,11 +1262,21 @@ void MCCloudSyncGame(NSString *gameDir,
 
 void MCCloudTriggerActiveGamePushIfNeeded(const char *reason) {
     NSString *ch = MCSaveSyncChannel();
-    BOOL ready = ([ch isEqualToString:@"webdav"] && MCSaveWebDAVIsConfigured()) || MCCloudIsConfigured();
-    if (!ready) return;
+    BOOL externalReady = ([ch isEqualToString:@"webdav"] && MCSaveWebDAVIsConfigured()) || MCCloudIsConfigured();
+    MCSteamCloudManager *scMgr = [MCSteamCloudManager shared];
+    NSString *snapGameDir = gActiveGameDir;
+    NSDictionary *snapManifest = gActiveManifest;
+    NSString *snapGid = [snapManifest[@"id"] isKindOfClass:NSString.class] ? snapManifest[@"id"] : [snapGameDir lastPathComponent];
+    BOOL hasSteamApp = ([scMgr steamAppIdFromManifest:snapManifest].length > 0);
+    BOOL steamReady = hasSteamApp && [scMgr isCloudEnabledForGameId:snapGid] &&
+                      ([scMgr activeSteamSessionJSON].length > 0 || [scMgr hasMockGatewayConfigured]);
+    if (!externalReady && !steamReady) return;
 
+    BOOL isExitReason = reason && (strcmp(reason, "applicationWillTerminate") == 0 ||
+                                   strcmp(reason, "coldBootArmedExit") == 0 ||
+                                   strcmp(reason, "cleanExit") == 0);
     NSTimeInterval now = CFAbsoluteTimeGetCurrent();
-    if ((now - gLastAutoPushTime) < 10.0) return;
+    if (!isExitReason && (now - gLastAutoPushTime) < 10.0) return;
     gLastAutoPushTime = now;
 
 #if TARGET_OS_IPHONE
@@ -1286,22 +1293,41 @@ void MCCloudTriggerActiveGamePushIfNeeded(const char *reason) {
 #endif
 
     dispatch_async(MCCloudSyncQueue(), ^{
-        NSString *gameDir = gActiveGameDir;
-        NSDictionary *manifest = gActiveManifest;
-        NSString *gid = [manifest[@"id"] isKindOfClass:NSString.class] ? manifest[@"id"] : nil;
+        NSString *gameDir = gActiveGameDir ?: snapGameDir;
+        NSDictionary *manifest = gActiveManifest ?: snapManifest;
+        NSString *gid = [manifest[@"id"] isKindOfClass:NSString.class] ? manifest[@"id"] : [gameDir lastPathComponent];
         if (gid && !MCSaveLastSessionWasClean(gid)) {
             NSLog(@"MCCloudSync auto-push skipped due to crash guard for game=%@", gid);
         } else if (gameDir.length || manifest.count) {
-            NSLog(@"MCCloudSync auto-push reason=%s channel=%@", reason ?: "unknown", ch);
-            if ([ch isEqualToString:@"webdav"] && MCSaveWebDAVIsConfigured()) {
-                dispatch_semaphore_t sem = dispatch_semaphore_create(0);
-                MCSaveWebDAVSyncGame(gameDir, manifest, NO, ^(BOOL ok, NSString *summary) {
-                    (void)ok; (void)summary;
-                    dispatch_semaphore_signal(sem);
+            NSLog(@"MCCloudSync auto-push reason=%s channel=%@ steam=%d", reason ?: "unknown", ch, steamReady ? 1 : 0);
+            if (externalReady) {
+                if ([ch isEqualToString:@"webdav"] && MCSaveWebDAVIsConfigured()) {
+                    dispatch_semaphore_t sem = dispatch_semaphore_create(0);
+                    MCSaveWebDAVSyncGame(gameDir, manifest, NO, ^(BOOL ok, NSString *summary) {
+                        (void)ok; (void)summary;
+                        dispatch_semaphore_signal(sem);
+                    });
+                    dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC));
+                } else if (MCCloudIsConfigured()) {
+                    MCCloudSyncGameSyncInternal(gameDir, manifest, NO, nil);
+                }
+            }
+            if (steamReady && [scMgr steamAppIdFromManifest:manifest].length > 0) {
+                // SaveVault local snapshot + synchronous Steam Cloud PUSH inside background grace task.
+                MCSaveCreateSnapshot(gameDir, manifest, @"pre_steam_cloud_push", NO, nil);
+                MCSteamCloudResolution pol = [scMgr envConflictPolicy];
+                if (pol == MCSteamCloudResolutionPrompt) pol = MCSteamCloudResolutionPreferLocal;
+                NSDictionary *res = [scMgr executeSyncForGameDir:gameDir manifest:manifest direction:@"push" policy:pol];
+                fprintf(stderr, "[MCSteamCloud] auto-push reason=%s ok=%d status=%s ul=%ld\n",
+                        reason ?: "unknown", [res[@"ok"] boolValue] ? 1 : 0,
+                        [[res[@"status"] description] UTF8String],
+                        (long)[res[@"uploaded_count"] integerValue]);
+                fflush(stderr);
+                dispatch_async(dispatch_get_main_queue(), ^{
+                    [NSNotificationCenter.defaultCenter postNotificationName:MCSteamCloudDidSyncNotification
+                                                                      object:gid
+                                                                    userInfo:@{@"status": [res[@"status"] description] ?: @"offline"}];
                 });
-                dispatch_semaphore_wait(sem, dispatch_time(DISPATCH_TIME_NOW, 20 * NSEC_PER_SEC));
-            } else if (MCCloudIsConfigured()) {
-                MCCloudSyncGameSyncInternal(gameDir, manifest, NO, nil);
             }
         }
 #if TARGET_OS_IPHONE

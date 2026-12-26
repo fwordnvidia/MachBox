@@ -1949,6 +1949,9 @@ typedef NS_ENUM(NSInteger, MCPerfOverlayMode) {
 @property (nonatomic, strong) UIButton *exitBtn;
 @property (nonatomic, strong) UIButton *doctorBtn;
 @property (nonatomic, strong) UILabel *steamModeBadgeLabel;
+@property (nonatomic, strong) UIView *hudSteamCloudBar;
+@property (nonatomic, strong) UILabel *hudSteamCloudLabel;
+@property (nonatomic, strong) UIButton *hudSteamCloudSyncBtn;
 @property (nonatomic, strong) UISegmentedControl *x86PerfTierSeg;
 @property (nonatomic, strong) UILabel *x86ProfileBadgeLabel;
 @property (nonatomic, strong) UIStackView *steamFriendsListStack;
@@ -3089,6 +3092,51 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     [tab3 addArrangedSubview:pipeLbl];
 
     [tab3 addArrangedSubview:[self makeSectionLabel:MCLoc(@"会话、收纳与存档", @"Session, Visibility & Saves")]];
+
+    // Solid-dark persistent Steam Cloud status strip inside drawer (ZERO UIVisualEffectView/CABackdropLayer).
+    UIView *hudCloudCard = [UIView new];
+    hudCloudCard.accessibilityIdentifier = @"hud_steam_cloud_status_bar";
+    hudCloudCard.backgroundColor = [UIColor colorWithRed:0.09 green:0.12 blue:0.17 alpha:0.96];
+    hudCloudCard.layer.cornerRadius = 12;
+    hudCloudCard.layer.borderWidth = 0.75;
+    hudCloudCard.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.14].CGColor;
+    hudCloudCard.hidden = YES;
+
+    UILabel *hudCloudLbl = [UILabel new];
+    hudCloudLbl.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
+    hudCloudLbl.textColor = [UIColor colorWithRed:0.74 green:0.90 blue:0.98 alpha:1.0];
+    hudCloudLbl.numberOfLines = 2;
+    hudCloudLbl.adjustsFontSizeToFitWidth = YES;
+    hudCloudLbl.minimumScaleFactor = 0.72;
+    hudCloudLbl.text = MCLoc(@"Steam 云存档：检查中...", @"Steam Cloud: Checking...");
+
+    UIButton *hudCloudBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    hudCloudBtn.backgroundColor = [UIColor colorWithRed:0.16 green:0.38 blue:0.58 alpha:1.0];
+    hudCloudBtn.layer.cornerRadius = 9;
+    [hudCloudBtn.heightAnchor constraintEqualToConstant:30].active = YES;
+    [hudCloudBtn.widthAnchor constraintEqualToConstant:92].active = YES;
+    [hudCloudBtn setTitle:MCLoc(@"立即云同步", @"Sync Cloud") forState:UIControlStateNormal];
+    [hudCloudBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    hudCloudBtn.titleLabel.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
+    [hudCloudBtn addTarget:self action:@selector(onTapHudSteamCloudSync) forControlEvents:UIControlEventTouchUpInside];
+
+    UIStackView *hudCloudRow = [[UIStackView alloc] initWithArrangedSubviews:@[hudCloudLbl, hudCloudBtn]];
+    hudCloudRow.axis = UILayoutConstraintAxisHorizontal;
+    hudCloudRow.alignment = UIStackViewAlignmentCenter;
+    hudCloudRow.spacing = 8;
+    hudCloudRow.translatesAutoresizingMaskIntoConstraints = NO;
+    [hudCloudCard addSubview:hudCloudRow];
+    [NSLayoutConstraint activateConstraints:@[
+        [hudCloudRow.topAnchor constraintEqualToAnchor:hudCloudCard.topAnchor constant:8],
+        [hudCloudRow.bottomAnchor constraintEqualToAnchor:hudCloudCard.bottomAnchor constant:-8],
+        [hudCloudRow.leadingAnchor constraintEqualToAnchor:hudCloudCard.leadingAnchor constant:10],
+        [hudCloudRow.trailingAnchor constraintEqualToAnchor:hudCloudCard.trailingAnchor constant:-10],
+    ]];
+    self.hudSteamCloudBar = hudCloudCard;
+    self.hudSteamCloudLabel = hudCloudLbl;
+    self.hudSteamCloudSyncBtn = hudCloudBtn;
+    [tab3 addArrangedSubview:hudCloudCard];
+    [self refreshHudSteamCloudBar];
 
     UIStackView *btnRow0 = [UIStackView new];
     btnRow0.axis = UILayoutConstraintAxisHorizontal;
@@ -5994,6 +6042,54 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
 
 - (void)showToast:(NSString *)text {
     [self showToast:text duration:1.5];
+}
+
+- (NSDictionary * _Nullable)loadCurrentGameManifest {
+    if (!self.workingDir.length) return nil;
+    NSData *md = [NSData dataWithContentsOfFile:[self.workingDir stringByAppendingPathComponent:@"game_manifest.json"]];
+    if (!md.length) return nil;
+    id obj = [NSJSONSerialization JSONObjectWithData:md options:0 error:nil];
+    return [obj isKindOfClass:NSDictionary.class] ? (NSDictionary *)obj : nil;
+}
+
+- (void)refreshHudSteamCloudBar {
+    if (!self.hudSteamCloudBar) return;
+    NSDictionary *man = [self loadCurrentGameManifest];
+    MCSteamCloudManager *mgr = [MCSteamCloudManager shared];
+    NSString *appId = man ? [mgr steamAppIdFromManifest:man] : nil;
+    if (!appId.length) {
+        self.hudSteamCloudBar.hidden = YES;
+        return;
+    }
+    self.hudSteamCloudBar.hidden = NO;
+    NSDictionary *cached = [mgr cachedStatusForGameDir:self.workingDir manifest:man];
+    BOOL signedIn = ([mgr activeSteamSessionJSON].length > 0 || [mgr hasMockGatewayConfigured]);
+    self.hudSteamCloudLabel.text = [mgr formattedStatusBarTextForPayload:cached signedIn:signedIn];
+}
+
+- (void)onTapHudSteamCloudSync {
+    NSDictionary *man = [self loadCurrentGameManifest];
+    if (!man || !self.workingDir.length) return;
+    self.hudSteamCloudSyncBtn.enabled = NO;
+    self.hudSteamCloudLabel.text = MCLoc(@"Steam 云存档：同步中...", @"Steam Cloud: Syncing...");
+    NSString *wDir = [self.workingDir copy];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        MCSteamCloudResolution pol = [[MCSteamCloudManager shared] envConflictPolicy];
+        if (pol == MCSteamCloudResolutionPrompt) pol = MCSteamCloudResolutionPreferCloud;
+        NSDictionary *res = [[MCSteamCloudManager shared] executeSyncForGameDir:wDir
+                                                                       manifest:man
+                                                                      direction:@"auto"
+                                                                         policy:pol];
+        BOOL ok = [res[@"ok"] boolValue];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) ss = weakSelf;
+            if (!ss) return;
+            ss.hudSteamCloudSyncBtn.enabled = YES;
+            [ss refreshHudSteamCloudBar];
+            [ss showToast:ok ? MCLoc(@"Steam 云同步完成", @"Steam Cloud synced") : ([res[@"error"] description] ?: @"Sync failed") duration:2.2];
+        });
+    });
 }
 
 - (void)onTapSnapshot {
