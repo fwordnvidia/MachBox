@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: GPL-3.0-or-later WITH MachBox-Linking-Runtime-Exception
 #import <Foundation/Foundation.h>
+#import <TargetConditionals.h>
+#if TARGET_OS_IPHONE
 #import <UIKit/UIKit.h>
+#else
+@class UIViewController;
+#endif
 
 NS_ASSUME_NONNULL_BEGIN
 

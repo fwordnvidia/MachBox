@@ -2150,3 +2150,118 @@ pub unsafe extern "C" fn machbox_shader_bundle_unpack_dir_json(
     })
 }
 
+#[cfg(test)]
+mod engine_inspector_ffi_tests {
+    use super::*;
+    use std::ffi::CString;
+    use std::io::Write;
+
+    fn make_pe(il_only: bool) -> Vec<u8> {
+        let mut buf = vec![0u8; 0x600];
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        buf[0x80..0x84].copy_from_slice(b"PE\0\0");
+        buf[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        buf[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        buf[0x94..0x96].copy_from_slice(&0xF0u16.to_le_bytes());
+        buf[0x96..0x98].copy_from_slice(&0x0022u16.to_le_bytes());
+        buf[0x98..0x9A].copy_from_slice(&0x020Bu16.to_le_bytes());
+        buf[0x104..0x108].copy_from_slice(&16u32.to_le_bytes());
+        buf[0x188..0x190].copy_from_slice(b".text\0\0\0");
+        buf[0x190..0x194].copy_from_slice(&0x400u32.to_le_bytes());
+        buf[0x194..0x198].copy_from_slice(&0x1000u32.to_le_bytes());
+        buf[0x198..0x19C].copy_from_slice(&0x400u32.to_le_bytes());
+        buf[0x19C..0x1A0].copy_from_slice(&0x200u32.to_le_bytes());
+        if il_only {
+            buf[0x178..0x17C].copy_from_slice(&0x1000u32.to_le_bytes());
+            buf[0x17C..0x180].copy_from_slice(&0x48u32.to_le_bytes());
+            buf[0x200..0x204].copy_from_slice(&0x48u32.to_le_bytes());
+            buf[0x210..0x214].copy_from_slice(&1u32.to_le_bytes());
+        }
+        buf
+    }
+
+    unsafe fn call_inspect(dir: &Path) -> serde_json::Value {
+        let c = CString::new(dir.to_string_lossy().as_bytes()).unwrap();
+        let ptr = machbox_inspect_game_engine_json(c.as_ptr());
+        assert!(!ptr.is_null());
+        let s = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+        machbox_free_string(ptr);
+        serde_json::from_str(&s).expect("valid JSON")
+    }
+
+    #[test]
+    fn test_ffi_engine_inspector_godot_love_fna_and_null() {
+        unsafe {
+            let nptr = machbox_inspect_game_engine_json(std::ptr::null());
+            assert!(!nptr.is_null());
+            let ns = CStr::from_ptr(nptr).to_string_lossy().into_owned();
+            machbox_free_string(nptr);
+            let nv: serde_json::Value = serde_json::from_str(&ns).unwrap();
+            assert_eq!(nv["ok"], false);
+
+            let base = std::env::temp_dir().join(format!("mb_ffi_eng_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+
+            // Godot 4 embedded PCK
+            let gdir = base.join("godot4");
+            std::fs::create_dir_all(&gdir).unwrap();
+            let mut exe = make_pe(false);
+            let mut pck = Vec::new();
+            pck.extend_from_slice(b"GDPC");
+            pck.extend_from_slice(&2u32.to_le_bytes());
+            pck.extend_from_slice(&4u32.to_le_bytes());
+            pck.extend_from_slice(&6u32.to_le_bytes());
+            pck.extend_from_slice(&3u32.to_le_bytes());
+            pck.extend_from_slice(&[0u8; 64]);
+            exe.extend_from_slice(&pck);
+            exe.extend_from_slice(&(pck.len() as u64).to_le_bytes());
+            exe.extend_from_slice(b"GDPC");
+            std::fs::write(gdir.join("Game.exe"), &exe).unwrap();
+            let gv = call_inspect(&gdir);
+            assert_eq!(gv["ok"], true);
+            assert_eq!(gv["runner"], "godot4");
+            assert_eq!(gv["on_device_arm_ready"], true);
+
+            // Love2D fused PE + ZIP
+            let ldir = base.join("love2d");
+            std::fs::create_dir_all(&ldir).unwrap();
+            let mut lexe = make_pe(false);
+            let mut zbuf = Vec::new();
+            {
+                let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut zbuf));
+                zw.start_file("main.lua", zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                zw.write_all(b"function love.draw() end\n").unwrap();
+                zw.finish().unwrap();
+            }
+            lexe.extend_from_slice(&zbuf);
+            std::fs::write(ldir.join("Demo.exe"), &lexe).unwrap();
+            std::fs::write(ldir.join("love.dll"), make_pe(false)).unwrap();
+            let lv = call_inspect(&ldir);
+            assert_eq!(lv["ok"], true);
+            assert_eq!(lv["runner"], "love2d");
+            assert_eq!(lv["on_device_arm_ready"], true);
+
+            // FNA pure-IL allowlist + unknown DLL veto
+            let fdir = base.join("fna");
+            std::fs::create_dir_all(&fdir).unwrap();
+            std::fs::write(fdir.join("Game.exe"), make_pe(true)).unwrap();
+            std::fs::write(fdir.join("FNA.dll"), make_pe(true)).unwrap();
+            std::fs::write(fdir.join("SDL2.dll"), make_pe(false)).unwrap();
+            std::fs::write(fdir.join("FNA3D.dll"), make_pe(false)).unwrap();
+            std::fs::write(fdir.join("FAudio.dll"), make_pe(false)).unwrap();
+            let fv = call_inspect(&fdir);
+            assert_eq!(fv["ok"], true);
+            assert_eq!(fv["runner"], "fna_interp");
+            assert_eq!(fv["on_device_arm_ready"], true);
+            std::fs::write(fdir.join("UnknownNative.dll"), make_pe(false)).unwrap();
+            let fv2 = call_inspect(&fdir);
+            assert_eq!(fv2["on_device_arm_ready"], false);
+            assert_eq!(fv2["requires_x86_fallback"], true);
+
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
+}
+

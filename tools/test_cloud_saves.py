@@ -21,8 +21,23 @@ HARNESS_OBJC = r"""
 #import <utime.h>
 #include <assert.h>
 #import "cloud_saves.h"
+#import "steam_cloud_manager.h"
 #include <stdlib.h>
 #include <string.h>
+
+NSString *const MCSteamCloudDidSyncNotification = @"MCSteamCloudDidSyncNotification";
+#pragma clang diagnostic push
+#pragma clang diagnostic ignored "-Wincomplete-implementation"
+@implementation MCSteamCloudManager
++ (instancetype)shared { static MCSteamCloudManager *s; if (!s) s = [MCSteamCloudManager new]; return s; }
+- (NSString *)steamAppIdFromManifest:(NSDictionary *)manifest { (void)manifest; return nil; }
+- (BOOL)isCloudEnabledForGameId:(NSString *)gameId { (void)gameId; return NO; }
+- (NSDictionary *)executeSyncForGameDir:(NSString *)d manifest:(NSDictionary *)m direction:(NSString *)dir policy:(MCSteamCloudResolution)p {
+    (void)d; (void)m; (void)dir; (void)p; return @{@"ok": @YES};
+}
+- (NSString *)winePrefixDirForGameDir:(NSString *)d manifest:(NSDictionary *)m { (void)d; (void)m; return @""; }
+@end
+#pragma clang diagnostic pop
 
 char *machbox_denuvo_vault_backup_json(const char *prefix_root, const char *vault_token_dir) {
     (void)prefix_root;

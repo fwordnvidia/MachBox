@@ -31,6 +31,9 @@ FORBIDDEN_MAIN_BINARY_LINKS = (
     "libFNAHost",
     "libRpgMakerHost",
     "libMachBoxMonoAOT",
+    "libMachBoxLoveRunner",
+    "libMachBoxGodotRunner",
+    "libMachBoxFnaRunner",
     "libsteam_api",
     "libGameShim",
 )
@@ -1173,6 +1176,42 @@ def check_v080_rework_contracts(repo_root: str) -> List[CheckResult]:
     return out
 
 
+def check_v081_l1l2_and_cloud_contracts(repo_root: str) -> List[CheckResult]:
+    out: List[CheckResult] = []
+    issues: List[str] = []
+    hdr_txt = read_text(os.path.join(repo_root, "container", "include", "machbox_core.h"))
+    exp_txt = read_text(os.path.join(repo_root, "container", "ffi_plugin_exports.m"))
+    bld_txt = read_text(os.path.join(repo_root, "tools", "build_container.py"))
+    main_txt = read_text(os.path.join(repo_root, "container", "main.m"))
+
+    for sym in ("machbox_inspect_game_engine_json", "machbox_steam_cloud_inspect_json"):
+        if sym not in hdr_txt:
+            issues.append(f"machbox_core.h missing {sym}")
+        if sym not in exp_txt:
+            issues.append(f"ffi_plugin_exports.m missing {sym}")
+        if f"-Wl,-u,_{sym}" not in bld_txt:
+            issues.append(f"build_container.py missing -Wl,-u,_{sym}")
+
+    if main_txt.count("machbox_inspect_game_engine_json(") > main_txt.count("machbox_free_string("):
+        issues.append("main.m may leak machbox_inspect_game_engine_json result (missing machbox_free_string)")
+    if "launcher_steam_cloud_status_bar" not in main_txt:
+        issues.append("main.m missing launcher_steam_cloud_status_bar")
+    if "launcher_arm_native_badge" not in main_txt:
+        issues.append("main.m missing launcher_arm_native_badge")
+    if not os.path.isfile(os.path.join(repo_root, "tools", "build_l1_l2_runners.py")):
+        issues.append("missing tools/build_l1_l2_runners.py")
+    if "自动配平" in main_txt:
+        issues.append("main.m contains forbidden 自动配平 string")
+
+    out.append(CheckResult(
+        id="v081_l1l2_inspector_and_cloud_contracts",
+        title="v0.8.1 L1/L2 engine inspector, zero-JIT runner builder & persistent cloud status bar",
+        status="OK" if not issues else "FAIL",
+        detail="FFI exports/anchors, free_string pairing, cloud status bar, L1 badge & runner builder verified" if not issues else "; ".join(issues),
+    ))
+    return out
+
+
 def run_offline_audit(repo_root: str, app_path: Optional[str]) -> Dict[str, object]:
     checks: List[CheckResult] = []
     checks.extend(check_launch_paths_and_keyboard(repo_root))
@@ -1183,6 +1222,7 @@ def run_offline_audit(repo_root: str, app_path: Optional[str]) -> Dict[str, obje
     checks.extend(check_20261224_regression_gates(repo_root))
     checks.extend(check_no_autobalance_and_safe_overlap(repo_root))
     checks.extend(check_v080_rework_contracts(repo_root))
+    checks.extend(check_v081_l1l2_and_cloud_contracts(repo_root))
     checks.extend(check_app_bundle_hygiene(repo_root, app_path))
     checks.extend(check_desktop_ipc_and_isolation(repo_root))
 

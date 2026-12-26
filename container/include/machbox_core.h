@@ -264,6 +264,12 @@ char *machbox_steam_cloud_sync_execute_json(const char *request_json);
 char *machbox_steam_cloud_inspect_json(const char *request_json);
 
 /**
+ * Pure-Rust on-device L1/L2 Windows game engine fingerprinter (Godot 3/4, Love2D, FNA/MonoGame).
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_inspect_game_engine_json(const char *game_dir);
+
+/**
  * Fetches real Steam friends list & persona presence via authenticated CM WebSocket.
  * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
  */

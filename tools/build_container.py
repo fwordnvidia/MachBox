@@ -627,6 +627,7 @@ def main():
         "-Wl,-u,_machbox_denuvo_derive_hwfp_json",
         "-Wl,-u,_machbox_steam_cloud_sync_execute_json",
         "-Wl,-u,_machbox_steam_cloud_inspect_json",
+        "-Wl,-u,_machbox_inspect_game_engine_json",
         "-Wl,-u,_machbox_steam_friends_list_json",
         "-Wl,-u,_machbox_x86_resolve_compat_profile_json",
         "-Wl,-u,_machbox_shader_bundle_pack_dir_json",

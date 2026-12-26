@@ -1,0 +1,382 @@
+#!/usr/bin/env python3
+"""Idempotent builder & signer for MachBox L1/L2 standalone zero-JIT iOS ARM64 runners.
+
+Builds & signs:
+  - libMachBoxLoveRunner.dylib + libSDL3.dylib  (Love2D 12, pure-interpreter LuaJIT)
+  - libMachBoxGodotRunner.dylib                 (Godot 4.6.3-stable, Metal renderer)
+  - (Optional --engine fna)                     (P1 FNA/Mono interp builder)
+
+Outputs signed runner bundles into:
+  build/runners_ios_ipad/   (Team KJQFM9Q4R2 / 49A7D5F5...)
+  build/runners_ios_iphone/ (Team HKB7798C37 / A44C1AD6...)
+"""
+import argparse
+import os
+import shutil
+import subprocess
+import sys
+
+ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+SRC_DIR = os.path.join(ROOT, "tools", "runners_src")
+INC_DIR = os.path.join(ROOT, "container", "include")
+
+DEFAULT_LOVE_BUILD = "/tmp/love_ios_build/Release-iphoneos"
+DEFAULT_LOVE_SRC = "/tmp/ref_love2d/src"
+DEFAULT_GODOT_DIR = os.path.expanduser(
+    "~/.maccontainer/runners/godot_ios_prebuilt/4.6.3-stable"
+)
+
+IPAD_IDENTITY = "49A7D5F547D113152D5C446A8E921B79EFC66B75"
+IPHONE_IDENTITY = "A44C1AD69700F29D211DAD4831C5D2F4410575CA"
+IOS_MIN_VER = "16.0"
+
+
+def run(cmd, *, cwd=None, check=True):
+    print("+", " ".join(cmd), flush=True)
+    r = subprocess.run(cmd, cwd=cwd, capture_output=True, text=True)
+    if check and r.returncode != 0:
+        sys.stderr.write(r.stdout[-3000:] + "\n" + r.stderr[-4000:] + "\n")
+        raise RuntimeError(f"Command failed (rc={r.returncode}): {cmd[0]}")
+    return r
+
+
+def sdk_path(name="iphoneos"):
+    return run(["xcrun", "--sdk", name, "--show-sdk-path"]).stdout.strip()
+
+
+def verify_dylib(path, expected_team=None):
+    info = run(["lipo", "-info", path]).stdout.strip()
+    assert "arm64" in info, f"{path}: expected arm64, got {info}"
+    vtool = run(["vtool", "-show-build", path]).stdout
+    assert ("platform IOS" in vtool or "IOS" in vtool or "LC_VERSION_MIN_IPHONEOS" in vtool), (
+        f"{path}: not iOS platform\n{vtool}"
+    )
+    otool_id = run(["otool", "-D", path]).stdout
+    otool_l = run(["otool", "-L", path]).stdout
+    otool_deps = "\n".join(otool_l.splitlines()[1:])
+    for bad in ("/Users/", "/Volumes/", "/opt/homebrew/", "@rpath/SDL3.framework"):
+        assert bad not in otool_deps, f"{path}: forbidden dep {bad}\n{otool_deps}"
+    if expected_team:
+        cs = run(["codesign", "--verify", "--strict", "--verbose=2", path])
+        dv = run(["codesign", "-dv", path]).stderr
+        assert f"TeamIdentifier={expected_team}" in dv, f"{path}: wrong team\n{dv}"
+        ents = run(["codesign", "-d", "--entitlements", "-", path], check=False).stdout
+        assert "get-task-allow" not in ents and "dynamic-codesigning" not in ents, (
+            f"{path}: unexpected restricted entitlements"
+        )
+    print(f"  [VERIFIED] {os.path.basename(path)} ({os.path.getsize(path)/1048576:.2f} MiB) -> {otool_id.splitlines()[-1].strip()}")
+
+
+def codesign_copy(src_dylib, dst_dylib, identity, expected_team=None, app_id=None):
+    os.makedirs(os.path.dirname(dst_dylib), exist_ok=True)
+    tmp = dst_dylib + ".tmp"
+    shutil.copy2(src_dylib, tmp)
+    os.chmod(tmp, 0o755)
+    os.replace(tmp, dst_dylib)
+    presign_sh = os.path.join(ROOT, "tools", "presign_bb_runner.sh")
+    if expected_team and os.path.isfile(presign_sh):
+        eff_app_id = app_id or (
+            f"{expected_team}.com.kurosaki.macprobe.hkb7798c37"
+            if expected_team == "HKB7798C37"
+            else f"{expected_team}.com.kurosaki.macprobe"
+        )
+        env = os.environ.copy()
+        env["IDENTITY"] = "TW2J9U83P5" if expected_team == "HKB7798C37" else "CS3NWAM8AX"
+        env["TEAM"] = expected_team
+        env["APPID"] = eff_app_id
+        print(f"+ presign_bb_runner.sh {dst_dylib} (TEAM={expected_team} APPID={eff_app_id})", flush=True)
+        r = subprocess.run(["bash", presign_sh, dst_dylib], env=env, capture_output=True, text=True)
+        if r.returncode != 0:
+            sys.stderr.write(r.stdout + "\n" + r.stderr + "\n")
+            raise RuntimeError(f"presign_bb_runner.sh failed for {dst_dylib}")
+    else:
+        run(["codesign", "--force", "--sign", identity, "--timestamp=none", dst_dylib])
+    verify_dylib(dst_dylib, expected_team=expected_team)
+
+
+def build_love_runner(raw_out_dir, love_build, love_src, sdk):
+    os.makedirs(raw_out_dir, exist_ok=True)
+    sdl_src = os.path.join(love_build, "SDL3.framework", "SDL3")
+    sdl_out = os.path.join(raw_out_dir, "libSDL3.dylib")
+    love_out = os.path.join(raw_out_dir, "libMachBoxLoveRunner.dylib")
+    for req in (
+        sdl_src,
+        os.path.join(love_build, "liblove.a"),
+        os.path.join(love_build, "libluajit_device.a"),
+    ):
+        if not os.path.isfile(req):
+            raise FileNotFoundError(f"Missing Love2D prebuilt artifact: {req}")
+
+    # Copy SDL3 dynamic library with @loader_path install name so dlopen finds it right beside the runner.
+    shutil.copy2(sdl_src, sdl_out)
+    os.chmod(sdl_out, 0o755)
+    run(["install_name_tool", "-id", "@loader_path/libSDL3.dylib", sdl_out])
+
+    static_libs = [
+        "liblove.a",
+        "libluajit_device.a",
+        "libfreetype_device.a",
+        "libharfbuzz_device.a",
+        "libmodplug.a",
+        "libogg.a",
+        "libtheoradec.a",
+        "libvorbis.a",
+    ]
+    lib_flags = []
+    for name in static_libs:
+        p = os.path.join(love_build, name)
+        if os.path.isfile(p):
+            lib_flags.append(p)
+
+    src = os.path.join(SRC_DIR, "love_runner_ios.mm")
+    cmd = [
+        "xcrun", "--sdk", "iphoneos", "clang++",
+        "-arch", "arm64",
+        f"-mios-version-min={IOS_MIN_VER}",
+        "-isysroot", sdk,
+        "-dynamiclib",
+        "-std=c++17",
+        "-O2",
+        "-fobjc-arc",
+        "-DLOVE_IOS=1",
+        "-I", INC_DIR,
+        "-I", love_src,
+        "-I", os.path.join(love_build, "include"),
+        "-F", love_build,
+        "-install_name", "@rpath/libMachBoxLoveRunner.dylib",
+        "-Wl,-headerpad_max_install_names",
+        "-Wl,-u,_machbox_love_runner_launch",
+        "-Wl,-ObjC",
+        src,
+        *lib_flags,
+        "-framework", "SDL3",
+        "-framework", "AVFoundation",
+        "-framework", "AudioToolbox",
+        "-framework", "CoreAudio",
+        "-framework", "CoreBluetooth",
+        "-framework", "CoreGraphics",
+        "-framework", "CoreHaptics",
+        "-framework", "CoreMedia",
+        "-framework", "CoreMotion",
+        "-framework", "CoreText",
+        "-framework", "CoreVideo",
+        "-framework", "Foundation",
+        "-framework", "GameController",
+        "-framework", "IOKit",
+        "-framework", "Metal",
+        "-framework", "MetalKit",
+        "-framework", "OpenAL",
+        "-framework", "OpenGLES",
+        "-framework", "QuartzCore",
+        "-framework", "Security",
+        "-framework", "CoreFoundation",
+        "-framework", "UIKit",
+        "-framework", "UniformTypeIdentifiers",
+        "-lz",
+        "-lbz2",
+        "-liconv",
+        "-lc++",
+        "-o", love_out,
+    ]
+    run(cmd)
+    # Rewrite @rpath/SDL3.framework/SDL3 -> @loader_path/libSDL3.dylib
+    otool_l = run(["otool", "-L", love_out]).stdout
+    for line in otool_l.splitlines()[1:]:
+        dep = line.strip().split(" ", 1)[0]
+        if "SDL3.framework/SDL3" in dep:
+            run(["install_name_tool", "-change", dep, "@loader_path/libSDL3.dylib", love_out])
+    # Re-ensure install name
+    run(["install_name_tool", "-id", "@rpath/libMachBoxLoveRunner.dylib", love_out])
+    return [sdl_out, love_out]
+
+
+def build_godot_runner(raw_out_dir, godot_dir, sdk):
+    os.makedirs(raw_out_dir, exist_ok=True)
+    # Prefer template_debug (compiled with disable_path_overrides=no) so --main-pack works for sandbox PCKs.
+    lib_dbg = os.path.join(
+        godot_dir, "device_debug", "godot-4.6.3-stable", "bin",
+        "libgodot.ios.template_debug.arm64.a",
+    )
+    lib_rel = os.path.join(
+        godot_dir, "device", "godot-4.6.3-stable", "bin",
+        "libgodot.ios.template_release.arm64.a",
+    )
+    lib_a = lib_dbg if os.path.isfile(lib_dbg) else lib_rel
+    if not os.path.isfile(lib_a):
+        raise FileNotFoundError(f"Missing Godot iOS static lib: {lib_dbg} or {lib_rel}")
+    print(f"  Using Godot static lib: {lib_a}", flush=True)
+
+    godot_out = os.path.join(raw_out_dir, "libMachBoxGodotRunner.dylib")
+    src = os.path.join(SRC_DIR, "godot_runner_ios.mm")
+    vk_stubs = os.path.join(SRC_DIR, "godot_vk_stubs.c")
+    vk_stubs_o = os.path.join(raw_out_dir, "godot_vk_stubs.o")
+    run([
+        "xcrun", "--sdk", "iphoneos", "clang",
+        "-arch", "arm64", f"-mios-version-min={IOS_MIN_VER}", "-isysroot", sdk,
+        "-O2", "-c", vk_stubs, "-o", vk_stubs_o,
+    ])
+    dev_dir = run(["xcode-select", "-p"]).stdout.strip()
+    swift_toolchain_lib = os.path.join(
+        dev_dir, "Toolchains", "XcodeDefault.xctoolchain", "usr", "lib", "swift", "iphoneos"
+    )
+    swift_sdk_lib = os.path.join(sdk, "usr", "lib", "swift")
+
+    # CRITICAL: do NOT use -force_load or -all_load (avoids pulling in SwiftUI _main!).
+    cmd = [
+        "xcrun", "--sdk", "iphoneos", "clang++",
+        "-arch", "arm64",
+        f"-mios-version-min={IOS_MIN_VER}",
+        "-isysroot", sdk,
+        "-dynamiclib",
+        "-std=c++17",
+        "-O2",
+        "-fobjc-arc",
+        "-Wl,-ObjC",
+        "-I", INC_DIR,
+        "-L", swift_toolchain_lib,
+        "-L", swift_sdk_lib,
+        "-install_name", "@rpath/libMachBoxGodotRunner.dylib",
+        "-Wl,-headerpad_max_install_names",
+        "-Wl,-u,_machbox_godot_runner_launch",
+        "-Wl,-u,__Z19apple_embedded_mainiPPc",
+        "-Wl,-u,__Z21apple_embedded_finishv",
+        "-Wl,-u,_OBJC_CLASS_$_GDTViewController",
+        "-Wl,-u,_OBJC_CLASS_$_GDTAppDelegateService",
+        "-Wl,-u,_gargc",
+        "-Wl,-u,_gargv",
+        src,
+        vk_stubs_o,
+        lib_a,
+        "-lswiftCompatibility56",
+        "-lswiftCompatibilityConcurrency",
+        "-framework", "Accelerate",
+        "-framework", "AudioToolbox",
+        "-framework", "AVFoundation",
+        "-framework", "CoreAudio",
+        "-framework", "CoreBluetooth",
+        "-framework", "CoreGraphics",
+        "-framework", "CoreHaptics",
+        "-framework", "CoreMedia",
+        "-framework", "CoreMotion",
+        "-framework", "CoreText",
+        "-framework", "CoreVideo",
+        "-framework", "Foundation",
+        "-framework", "GameController",
+        "-framework", "IOSurface",
+        "-framework", "Metal",
+        "-framework", "MetalFX",
+        "-framework", "OpenGLES",
+        "-framework", "QuartzCore",
+        "-framework", "Security",
+        "-framework", "StoreKit",
+        "-framework", "SystemConfiguration",
+        "-framework", "UIKit",
+        "-framework", "UniformTypeIdentifiers",
+        "-framework", "WebKit",
+        "-lz",
+        "-liconv",
+        "-lc++",
+        "-o", godot_out,
+    ]
+    run(cmd)
+    run(["install_name_tool", "-id", "@rpath/libMachBoxGodotRunner.dylib", godot_out])
+    return [godot_out]
+
+
+def build_fna_runner(raw_out_dir, sdk):
+    os.makedirs(raw_out_dir, exist_ok=True)
+    faudio_src = "/tmp/fna_ios_faudio_r1/libFAudio.0.26.12.dylib"
+    fna3d_src = "/tmp/fna_ios_fna3d_r1/libFNA3D.0.26.12.dylib"
+    mono_dev = os.path.expanduser(
+        "~/.maccontainer/runners/fna/FNAHost.app/Contents/Resources/ios_runtime/device"
+    )
+    if not (os.path.isfile(faudio_src) and os.path.isfile(fna3d_src) and os.path.isdir(mono_dev)):
+        raise FileNotFoundError(
+            "Missing iOS arm64 FAudio/FNA3D/Mono artifacts; run cmake iOS builds for FAudio/FNA3D first."
+        )
+    faudio_out = os.path.join(raw_out_dir, "libFAudio.dylib")
+    fna3d_out = os.path.join(raw_out_dir, "libFNA3D.dylib")
+    fna_runner_out = os.path.join(raw_out_dir, "libMachBoxFnaRunner.dylib")
+    shutil.copy2(faudio_src, faudio_out)
+    shutil.copy2(fna3d_src, fna3d_out)
+    os.chmod(faudio_out, 0o755)
+    os.chmod(fna3d_out, 0o755)
+    run(["install_name_tool", "-id", "@loader_path/libFAudio.dylib", faudio_out])
+    run(["install_name_tool", "-id", "@loader_path/libFNA3D.dylib", fna3d_out])
+
+    src = os.path.join(SRC_DIR, "fna_runner_ios.mm")
+    run([
+        "xcrun", "--sdk", "iphoneos", "clang++",
+        "-arch", "arm64",
+        f"-mios-version-min={IOS_MIN_VER}",
+        "-isysroot", sdk,
+        "-dynamiclib",
+        "-std=c++17",
+        "-O2",
+        "-fobjc-arc",
+        "-I", INC_DIR,
+        "-install_name", "@rpath/libMachBoxFnaRunner.dylib",
+        "-Wl,-headerpad_max_install_names",
+        "-Wl,-u,_machbox_fna_runner_launch",
+        src,
+        "-framework", "Foundation",
+        "-framework", "UIKit",
+        "-lc++",
+        "-o", fna_runner_out,
+    ])
+    run(["install_name_tool", "-id", "@rpath/libMachBoxFnaRunner.dylib", fna_runner_out])
+    outs = [faudio_out, fna3d_out, fna_runner_out]
+    for fn in sorted(os.listdir(mono_dev)):
+        if fn.endswith(".dylib"):
+            src_m = os.path.join(mono_dev, fn)
+            dst_m = os.path.join(raw_out_dir, fn)
+            shutil.copy2(src_m, dst_m)
+            os.chmod(dst_m, 0o755)
+            outs.append(dst_m)
+    return outs
+
+
+def main():
+    ap = argparse.ArgumentParser()
+    ap.add_argument("--engines", default="love,godot,fna", help="Comma-separated: love,godot,fna")
+    ap.add_argument("--love-build", default=DEFAULT_LOVE_BUILD)
+    ap.add_argument("--love-src", default=DEFAULT_LOVE_SRC)
+    ap.add_argument("--godot-dir", default=DEFAULT_GODOT_DIR)
+    ap.add_argument("--ipad-identity", default=IPAD_IDENTITY)
+    ap.add_argument("--iphone-identity", default=IPHONE_IDENTITY)
+    ap.add_argument("--skip-iphone-sign", action="store_true")
+    args = ap.parse_args()
+
+    engines = [e.strip().lower() for e in args.engines.split(",") if e.strip()]
+    sdk = sdk_path("iphoneos")
+    raw_dir = os.path.join(ROOT, "build", "runners_ios_raw")
+    ipad_dir = os.path.join(ROOT, "build", "runners_ios_ipad")
+    iphone_dir = os.path.join(ROOT, "build", "runners_ios_iphone")
+
+    built = []
+    if "love" in engines:
+        print("=== Building Love2D 12 iOS ARM64 Runner ===")
+        built.extend(build_love_runner(raw_dir, args.love_build, args.love_src, sdk))
+    if "godot" in engines:
+        print("=== Building Godot 4.6.3 iOS ARM64 Runner ===")
+        built.extend(build_godot_runner(raw_dir, args.godot_dir, sdk))
+    if "fna" in engines:
+        print("=== Building FNA 26.12 + MonoVM 8.0.34 INTERP_ONLY iOS ARM64 Runner ===")
+        built.extend(build_fna_runner(raw_dir, sdk))
+
+    print("=== Signing for iPad Pro M2 (KJQFM9Q4R2) ===")
+    for src in built:
+        dst = os.path.join(ipad_dir, os.path.basename(src))
+        codesign_copy(src, dst, args.ipad_identity, expected_team="KJQFM9Q4R2")
+
+    if not args.skip_iphone_sign:
+        print("=== Signing for iPhone Air (HKB7798C37) ===")
+        for src in built:
+            dst = os.path.join(iphone_dir, os.path.basename(src))
+            codesign_copy(src, dst, args.iphone_identity, expected_team="HKB7798C37")
+
+    print("=== Done ===")
+
+
+if __name__ == "__main__":
+    main()
