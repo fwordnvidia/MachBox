@@ -240,6 +240,7 @@ int bb_machbox_set_vibration_cb(bb_machbox_vibration_cb cb, void *userdata);
 /* ABI v5: Unified telemetry v5, MetalFX FI toggle, extended effects/LOD/FPS, external pad (Switch 2 NS2BLE), native ImeDialog. */
 int bb_machbox_get_telemetry_v5(bb_machbox_telemetry_v5_t *out);
 int bb_machbox_set_metalfx_fi(int enabled);
+int bb_machbox_set_cas_sharpen(int pct);
 int bb_machbox_set_live_effects_v5(const bb_machbox_live_effects_v5_t *fx);
 int bb_machbox_set_external_pad(const bb_machbox_external_pad_t *pad);
 int bb_machbox_set_text_prompt_callback(bb_machbox_text_prompt_cb cb, void *userdata);
@@ -260,6 +261,7 @@ typedef int (*bb_machbox_set_swap_ox_fn)(int enabled);
 typedef int (*bb_machbox_set_vibration_cb_fn)(bb_machbox_vibration_cb cb, void *userdata);
 typedef int (*bb_machbox_get_telemetry_v5_fn)(bb_machbox_telemetry_v5_t *out);
 typedef int (*bb_machbox_set_metalfx_fi_fn)(int enabled);
+typedef int (*bb_machbox_set_cas_sharpen_fn)(int pct);
 typedef int (*bb_machbox_set_live_effects_v5_fn)(const bb_machbox_live_effects_v5_t *fx);
 typedef int (*bb_machbox_set_external_pad_fn)(const bb_machbox_external_pad_t *pad);
 typedef int (*bb_machbox_set_text_prompt_callback_fn)(bb_machbox_text_prompt_cb cb, void *userdata);

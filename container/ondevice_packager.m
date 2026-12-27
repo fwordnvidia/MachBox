@@ -31,11 +31,13 @@
     NSString *sr = [self sandboxRunnersDir];
     NSArray *baseDirs = @[fw, sr];
     BOOL rpgm = [self hasFile:@"libRpgMakerHost.dylib" inDirs:baseDirs];
-    BOOL fnaHost = [self hasFile:@"libFNAHost.dylib" inDirs:baseDirs];
+    BOOL fnaHost = ([self resolvedFnaRunnerDylibPath] != nil) || [self hasFile:@"libFNAHost.dylib" inDirs:baseDirs];
     BOOL godot3 = [self hasFile:@"libGodot3Host.dylib" inDirs:@[fw, [sr stringByAppendingPathComponent:@"godot3"], sr]];
-    BOOL godot4 = [self hasFile:@"libGodot4Host.dylib" inDirs:@[fw, [sr stringByAppendingPathComponent:@"godot4"], sr]]
+    BOOL godot4 = ([self resolvedGodotRunnerDylibPath] != nil)
+               || [self hasFile:@"libGodot4Host.dylib" inDirs:@[fw, [sr stringByAppendingPathComponent:@"godot4"], sr]]
                || [self hasFile:@"libGodotHost.dylib" inDirs:baseDirs];
-    BOOL love = [self hasFile:@"libLoveHost.dylib" inDirs:@[fw, [sr stringByAppendingPathComponent:@"love"], sr]];
+    BOOL love = ([self resolvedLoveRunnerDylibPath] != nil)
+             || [self hasFile:@"libLoveHost.dylib" inDirs:@[fw, [sr stringByAppendingPathComponent:@"love"], sr]];
     BOOL renpy = [self hasFile:@"libRenPyHost.dylib" inDirs:@[fw, [sr stringByAppendingPathComponent:@"renpy"], sr]];
     BOOL gm = [self hasFile:@"libGameMakerHost.dylib" inDirs:@[fw, [sr stringByAppendingPathComponent:@"gamemaker"], sr]];
     BOOL steam = [self hasFile:@"libsteam_api.dylib" inDirs:baseDirs];
@@ -83,6 +85,33 @@
     NSString *sandbox = [[self sandboxRunnersDir] stringByAppendingPathComponent:@"FMOD/libfmod.dylib"];
     if ([fm fileExistsAtPath:sandbox]) return sandbox;
     NSString *bundled = [[self bundledFrameworksDir] stringByAppendingPathComponent:@"libfmod.dylib"];
+    if ([fm fileExistsAtPath:bundled]) return bundled;
+    return nil;
+}
+
++ (nullable NSString *)resolvedLoveRunnerDylibPath {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *sandbox = [[self sandboxRunnersDir] stringByAppendingPathComponent:@"Love/libMachBoxLoveRunner.dylib"];
+    if ([fm fileExistsAtPath:sandbox]) return sandbox;
+    NSString *bundled = [[self bundledFrameworksDir] stringByAppendingPathComponent:@"libMachBoxLoveRunner.dylib"];
+    if ([fm fileExistsAtPath:bundled]) return bundled;
+    return nil;
+}
+
++ (nullable NSString *)resolvedGodotRunnerDylibPath {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *sandbox = [[self sandboxRunnersDir] stringByAppendingPathComponent:@"Godot/libMachBoxGodotRunner.dylib"];
+    if ([fm fileExistsAtPath:sandbox]) return sandbox;
+    NSString *bundled = [[self bundledFrameworksDir] stringByAppendingPathComponent:@"libMachBoxGodotRunner.dylib"];
+    if ([fm fileExistsAtPath:bundled]) return bundled;
+    return nil;
+}
+
++ (nullable NSString *)resolvedFnaRunnerDylibPath {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *sandbox = [[self sandboxRunnersDir] stringByAppendingPathComponent:@"FNA/libMachBoxFnaRunner.dylib"];
+    if ([fm fileExistsAtPath:sandbox]) return sandbox;
+    NSString *bundled = [[self bundledFrameworksDir] stringByAppendingPathComponent:@"libMachBoxFnaRunner.dylib"];
     if ([fm fileExistsAtPath:bundled]) return bundled;
     return nil;
 }

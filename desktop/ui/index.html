@@ -13,7 +13,7 @@
         <img src="icon.png" class="brand-logo" alt="MachBox" />
         <div>
           <h1 data-i18n="app_title">MachBox Desktop</h1>
-          <small data-i18n="app_sub">v0.7.0 桌面伴侣 · 手机已支持独立下载运行 · 7 天无线自动续签 &amp; ARM/x86 存档冷备</small>
+          <small data-i18n="app_sub">v0.8.0 桌面伴侣 · 手机已支持独立下载换壳 · L1/L2 离线预检 &amp; .mbsc 着色器包核验</small>
         </div>
       </div>
       <div class="conn-bar">
@@ -23,7 +23,7 @@
         <span class="pill" id="lanPill">手机: 未连接</span>
         <span class="pill" id="usbPill">USB: 未插线</span>
         <span class="pill" id="certPill">证书: --</span>
-        <span class="pill" id="updatePill" style="cursor:pointer" onclick="switchTab('updates')">v0.7.0</span>
+        <span class="pill" id="updatePill" style="cursor:pointer" onclick="switchTab('updates')">v0.8.0</span>
         <button class="btn sec sm" id="langBtn" onclick="toggleLang()">English</button>
       </div>
     </div>
@@ -174,6 +174,36 @@
             <pre id="jobLog"></pre>
           </details>
         </div>
+      </div>
+
+      <div class="card">
+        <h2 data-i18n="l1l2_title">v0.8 离线 L1/L2 免 JIT 原地换壳预检</h2>
+        <div class="muted" data-i18n="l1l2_desc">输入本地 Windows 游戏文件夹或 .exe / .pck / .love 文件路径，纯离线识别引擎层级（L1/L2/L3/L4）、可替换运行库与阻塞 DLL，判断是否支持手机端免 JIT 原生 ARM64 换壳。</div>
+        <div class="inline-row" style="margin-top:10px;">
+          <input id="l1l2InspectPath" style="flex:1;margin-top:0" data-i18n-ph="l1l2_ph" placeholder="粘贴本地游戏文件夹、Game.exe、game.pck 或 demo.love 路径" />
+          <button class="btn sm" onclick="runOnDeviceL1L2Inspect()" data-i18n="l1l2_btn">开始预检</button>
+        </div>
+        <div id="l1l2InspectResult" class="sub-config-box" style="margin-top:12px;display:none;"></div>
+      </div>
+
+      <div class="card">
+        <h2 data-i18n="mbsc_title">.mbsc 着色器预热包离线解析与核验</h2>
+        <div class="muted" data-i18n="mbsc_desc">读取本地 shader_warmup.mbsc 文件头与 Manifest 清单并校验 SHA-256 完整性；可选填入目标引擎构建号与 GPU 架构（如 apple9 / apple8）做设备兼容性比对。</div>
+        <div class="inline-row" style="margin-top:10px;">
+          <input id="mbscBundlePath" style="flex:1;margin-top:0" data-i18n-ph="mbsc_ph" placeholder="粘贴本地 shader_warmup.mbsc 文件路径" />
+          <button class="btn sm" onclick="runShaderBundleInspect()" data-i18n="mbsc_btn">解析与校验</button>
+        </div>
+        <div class="grid2" style="margin-top:8px;">
+          <div>
+            <label class="lbl" data-i18n="mbsc_build_lbl">期望引擎构建号（可选）</label>
+            <input id="mbscExpectedBuild" placeholder="例如 v0.8.0-..." />
+          </div>
+          <div>
+            <label class="lbl" data-i18n="mbsc_gpu_lbl">期望 GPU 架构（可选）</label>
+            <input id="mbscExpectedGpu" placeholder="例如 apple9 或 apple8" />
+          </div>
+        </div>
+        <div id="mbscInspectResult" class="sub-config-box" style="margin-top:12px;display:none;"></div>
       </div>
     </section>
 

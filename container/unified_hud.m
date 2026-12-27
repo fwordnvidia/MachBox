@@ -1949,6 +1949,9 @@ typedef NS_ENUM(NSInteger, MCPerfOverlayMode) {
 @property (nonatomic, strong) UIButton *exitBtn;
 @property (nonatomic, strong) UIButton *doctorBtn;
 @property (nonatomic, strong) UILabel *steamModeBadgeLabel;
+@property (nonatomic, strong) UIView *hudSteamCloudBar;
+@property (nonatomic, strong) UILabel *hudSteamCloudLabel;
+@property (nonatomic, strong) UIButton *hudSteamCloudSyncBtn;
 @property (nonatomic, strong) UISegmentedControl *x86PerfTierSeg;
 @property (nonatomic, strong) UILabel *x86ProfileBadgeLabel;
 @property (nonatomic, strong) UIStackView *steamFriendsListStack;
@@ -3090,6 +3093,51 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
 
     [tab3 addArrangedSubview:[self makeSectionLabel:MCLoc(@"会话、收纳与存档", @"Session, Visibility & Saves")]];
 
+    // Solid-dark persistent Steam Cloud status strip inside drawer (ZERO UIVisualEffectView/CABackdropLayer).
+    UIView *hudCloudCard = [UIView new];
+    hudCloudCard.accessibilityIdentifier = @"hud_steam_cloud_status_bar";
+    hudCloudCard.backgroundColor = [UIColor colorWithRed:0.09 green:0.12 blue:0.17 alpha:0.96];
+    hudCloudCard.layer.cornerRadius = 12;
+    hudCloudCard.layer.borderWidth = 0.75;
+    hudCloudCard.layer.borderColor = [UIColor colorWithWhite:1.0 alpha:0.14].CGColor;
+    hudCloudCard.hidden = YES;
+
+    UILabel *hudCloudLbl = [UILabel new];
+    hudCloudLbl.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
+    hudCloudLbl.textColor = [UIColor colorWithRed:0.74 green:0.90 blue:0.98 alpha:1.0];
+    hudCloudLbl.numberOfLines = 2;
+    hudCloudLbl.adjustsFontSizeToFitWidth = YES;
+    hudCloudLbl.minimumScaleFactor = 0.72;
+    hudCloudLbl.text = MCLoc(@"Steam 云存档：检查中...", @"Steam Cloud: Checking...");
+
+    UIButton *hudCloudBtn = [UIButton buttonWithType:UIButtonTypeSystem];
+    hudCloudBtn.backgroundColor = [UIColor colorWithRed:0.16 green:0.38 blue:0.58 alpha:1.0];
+    hudCloudBtn.layer.cornerRadius = 9;
+    [hudCloudBtn.heightAnchor constraintEqualToConstant:30].active = YES;
+    [hudCloudBtn.widthAnchor constraintEqualToConstant:92].active = YES;
+    [hudCloudBtn setTitle:MCLoc(@"立即云同步", @"Sync Cloud") forState:UIControlStateNormal];
+    [hudCloudBtn setTitleColor:UIColor.whiteColor forState:UIControlStateNormal];
+    hudCloudBtn.titleLabel.font = [UIFont systemFontOfSize:11.5 weight:UIFontWeightSemibold];
+    [hudCloudBtn addTarget:self action:@selector(onTapHudSteamCloudSync) forControlEvents:UIControlEventTouchUpInside];
+
+    UIStackView *hudCloudRow = [[UIStackView alloc] initWithArrangedSubviews:@[hudCloudLbl, hudCloudBtn]];
+    hudCloudRow.axis = UILayoutConstraintAxisHorizontal;
+    hudCloudRow.alignment = UIStackViewAlignmentCenter;
+    hudCloudRow.spacing = 8;
+    hudCloudRow.translatesAutoresizingMaskIntoConstraints = NO;
+    [hudCloudCard addSubview:hudCloudRow];
+    [NSLayoutConstraint activateConstraints:@[
+        [hudCloudRow.topAnchor constraintEqualToAnchor:hudCloudCard.topAnchor constant:8],
+        [hudCloudRow.bottomAnchor constraintEqualToAnchor:hudCloudCard.bottomAnchor constant:-8],
+        [hudCloudRow.leadingAnchor constraintEqualToAnchor:hudCloudCard.leadingAnchor constant:10],
+        [hudCloudRow.trailingAnchor constraintEqualToAnchor:hudCloudCard.trailingAnchor constant:-10],
+    ]];
+    self.hudSteamCloudBar = hudCloudCard;
+    self.hudSteamCloudLabel = hudCloudLbl;
+    self.hudSteamCloudSyncBtn = hudCloudBtn;
+    [tab3 addArrangedSubview:hudCloudCard];
+    [self refreshHudSteamCloudBar];
+
     UIStackView *btnRow0 = [UIStackView new];
     btnRow0.axis = UILayoutConstraintAxisHorizontal;
     btnRow0.spacing = 10;
@@ -3474,12 +3522,14 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     if (self.bbShowFpsSwitch) self.bbShowFpsSwitch.on = (p.show_fps_bar != 0);
     if (self.bbLowPhysicsSwitch) self.bbLowPhysicsSwitch.on = (p.low_physics != 0);
     if (self.bbResSeg) {
-        NSInteger resIdx = 1;
+        NSInteger resIdx = UISegmentedControlNoSegment;
         switch (p.preset) {
-            case BBProfilePresetCompat540: resIdx = 0; break;
-            case BBProfilePresetLow1080: resIdx = 1; break;
-            case BBProfilePresetBal1080: resIdx = 2; break;
-            case BBProfilePresetRet1260: resIdx = 3; break;
+            case BBProfilePresetCompat540: resIdx = UISegmentedControlNoSegment; break;
+            case BBProfilePresetLow1080: resIdx = 0; break;
+            case BBProfilePresetBal1080: resIdx = 1; break;
+            case BBProfilePresetHigh1080: resIdx = 2; break;
+            case BBProfilePresetNative1080: resIdx = 3; break;
+            case BBProfilePresetRet1260: resIdx = 4; break;
         }
         self.bbResSeg.selectedSegmentIndex = resIdx;
     }
@@ -3609,7 +3659,8 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     float presentFps = (rc5 == 0) ? t5.present_fps : tel.fps;
     if (presentFps <= 0.5f) presentFps = simFps;
     BOOL fiOn = (rc5 == 0) && (t5.fi_active != 0);
-    BOOL fiEffective = fiOn && simFps > 1.0f && presentFps > simFps * 1.25f;
+    BOOL fiEncodedActive = (rc5 == 0) && (t5.fi_encoded_frames > 0);
+    BOOL fiEffective = fiOn && fiEncodedActive && simFps > 1.0f && presentFps > simFps * 1.25f;
     self.bbLastSimFPS = simFps;
     self.bbLastPresentFPS = presentFps;
     self.bbLastFPS = presentFps;
@@ -3685,9 +3736,20 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
                                                   @[[self rowLabeled:MCLoc(@"性能 ↔ 画质", @"Performance ↔ Quality") control:preset]])];
 
     UISegmentedControl *res = [[UISegmentedControl alloc] initWithItems:@[
-        MCLoc(@"360→540", @"360→540"), MCLoc(@"360→1080", @"360→1080"),
-        MCLoc(@"540→1080", @"540→1080"), MCLoc(@"630→1260", @"630→1260"),
+        MCLoc(@"360p", @"360p"), MCLoc(@"540p", @"540p"),
+        MCLoc(@"720p", @"720p"), MCLoc(@"1080p", @"1080p"),
+        MCLoc(@"视网膜", @"Retina"),
     ]];
+    res.apportionsSegmentWidthsByContent = YES;
+    UIFont *resFont = [UIFont systemFontOfSize:11.0 weight:UIFontWeightSemibold];
+    [res setTitleTextAttributes:@{
+        NSFontAttributeName: resFont,
+        NSForegroundColorAttributeName: [UIColor colorWithWhite:0.90 alpha:1.0],
+    } forState:UIControlStateNormal];
+    [res setTitleTextAttributes:@{
+        NSFontAttributeName: resFont,
+        NSForegroundColorAttributeName: UIColor.blackColor,
+    } forState:UIControlStateSelected];
     res.accessibilityIdentifier = @"bb_hud_resolution";
     [res addTarget:self action:@selector(onBBResChanged:) forControlEvents:UIControlEventValueChanged];
     self.bbResSeg = res;
@@ -3850,24 +3912,12 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     next.metalfx_fi = sw.isOn ? 1 : 0;
     BBMachBoxProfile active = self.bbActiveProfile;
     active.metalfx_fi = next.metalfx_fi;
-    BOOL autoPaired30 = NO;
-    if (next.metalfx_fi && next.fps_limit >= 50) {
-        /* s2arm-style pairing: pair MetalFX 2x FI with native 30 FPS -> steady 60 FPS output. */
-        next.fps_limit = 30;
-        active.fps_limit = 30;
-        autoPaired30 = YES;
-    }
     self.bbEditedProfile = next;
     self.bbActiveProfile = active;
     [self saveBBProfile];
     if (self.bbContext.setMetalFxFiFn) self.bbContext.setMetalFxFiFn(next.metalfx_fi);
     [self pushBBLiveEffects];
     [self reloadBloodborneControls];
-    if (autoPaired30) {
-        [self showToast:MCLoc(@"MetalFX 2× 已自动配平原生 30 → 插帧 60 FPS",
-                              @"MetalFX 2× paired with native 30 → 60 FPS output")
-               duration:2.0];
-    }
 }
 
 - (void)onBBPresetChanged:(UISegmentedControl *)seg {
@@ -3910,9 +3960,14 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
 }
 
 - (void)onBBResChanged:(UISegmentedControl *)seg {
-    static const BBProfilePreset presets[] = {BBProfilePresetCompat540, BBProfilePresetLow1080,
-                                              BBProfilePresetBal1080, BBProfilePresetRet1260};
-    NSInteger idx = MAX(0, MIN(3, seg.selectedSegmentIndex));
+    static const BBProfilePreset presets[5] = {
+        BBProfilePresetLow1080,
+        BBProfilePresetBal1080,
+        BBProfilePresetHigh1080,
+        BBProfilePresetNative1080,
+        BBProfilePresetRet1260,
+    };
+    NSInteger idx = MAX(0, MIN(4, seg.selectedSegmentIndex));
     BBMachBoxProfile next = self.bbEditedProfile;
     BBMachBoxProfile before = next;
     next.preset = presets[idx];
@@ -3996,22 +4051,11 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     next.fps_limit = lim;
     BBMachBoxProfile active = self.bbActiveProfile;
     active.fps_limit = lim;
-    BOOL turnedOffFi = NO;
-    if (lim >= 50 && next.metalfx_fi != 0) {
-        next.metalfx_fi = 0;
-        active.metalfx_fi = 0;
-        turnedOffFi = YES;
-        if (self.bbContext.setMetalFxFiFn) self.bbContext.setMetalFxFiFn(0);
-    }
     self.bbEditedProfile = next;
     self.bbActiveProfile = active;
+    [self saveBBProfile];
     [self pushBBLiveEffects];
-    if (turnedOffFi) {
-        [self reloadBloodborneControls];
-        [self showToast:MCLoc(@"高帧率档已自动关闭 MetalFX 2× 插帧",
-                              @"High-FPS cap disabled MetalFX 2× interpolation")
-               duration:1.8];
-    }
+    [self reloadBloodborneControls];
 }
 
 - (void)onBBHdrChanged:(UISegmentedControl *)seg {
@@ -5544,7 +5588,7 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
     NSString *compactMode = [self isBloodborneEngine] ? (self.bbCompactMode ?: @"JIT")
         : ([self isX86Engine] ? @"x86" : @"ARM");
     if ([self isBloodborneEngine]) {
-        if (self.bbFiEffective) compactMode = @"2×";
+        if (self.bbFiEffective) compactMode = @"2×FI";
         else if (self.bbFiOn) compactMode = @"2×待机";
         else compactMode = self.bbCompactMode ?: @"JIT";
     }
@@ -5998,6 +6042,54 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
 
 - (void)showToast:(NSString *)text {
     [self showToast:text duration:1.5];
+}
+
+- (NSDictionary * _Nullable)loadCurrentGameManifest {
+    if (!self.workingDir.length) return nil;
+    NSData *md = [NSData dataWithContentsOfFile:[self.workingDir stringByAppendingPathComponent:@"game_manifest.json"]];
+    if (!md.length) return nil;
+    id obj = [NSJSONSerialization JSONObjectWithData:md options:0 error:nil];
+    return [obj isKindOfClass:NSDictionary.class] ? (NSDictionary *)obj : nil;
+}
+
+- (void)refreshHudSteamCloudBar {
+    if (!self.hudSteamCloudBar) return;
+    NSDictionary *man = [self loadCurrentGameManifest];
+    MCSteamCloudManager *mgr = [MCSteamCloudManager shared];
+    NSString *appId = man ? [mgr steamAppIdFromManifest:man] : nil;
+    if (!appId.length) {
+        self.hudSteamCloudBar.hidden = YES;
+        return;
+    }
+    self.hudSteamCloudBar.hidden = NO;
+    NSDictionary *cached = [mgr cachedStatusForGameDir:self.workingDir manifest:man];
+    BOOL signedIn = ([mgr activeSteamSessionJSON].length > 0 || [mgr hasMockGatewayConfigured]);
+    self.hudSteamCloudLabel.text = [mgr formattedStatusBarTextForPayload:cached signedIn:signedIn];
+}
+
+- (void)onTapHudSteamCloudSync {
+    NSDictionary *man = [self loadCurrentGameManifest];
+    if (!man || !self.workingDir.length) return;
+    self.hudSteamCloudSyncBtn.enabled = NO;
+    self.hudSteamCloudLabel.text = MCLoc(@"Steam 云存档：同步中...", @"Steam Cloud: Syncing...");
+    NSString *wDir = [self.workingDir copy];
+    __weak typeof(self) weakSelf = self;
+    dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+        MCSteamCloudResolution pol = [[MCSteamCloudManager shared] envConflictPolicy];
+        if (pol == MCSteamCloudResolutionPrompt) pol = MCSteamCloudResolutionPreferCloud;
+        NSDictionary *res = [[MCSteamCloudManager shared] executeSyncForGameDir:wDir
+                                                                       manifest:man
+                                                                      direction:@"auto"
+                                                                         policy:pol];
+        BOOL ok = [res[@"ok"] boolValue];
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) ss = weakSelf;
+            if (!ss) return;
+            ss.hudSteamCloudSyncBtn.enabled = YES;
+            [ss refreshHudSteamCloudBar];
+            [ss showToast:ok ? MCLoc(@"Steam 云同步完成", @"Steam Cloud synced") : ([res[@"error"] description] ?: @"Sync failed") duration:2.2];
+        });
+    });
 }
 
 - (void)onTapSnapshot {
@@ -7011,8 +7103,12 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
         double rotSecs = (rotSecsEnv && rotSecsEnv[0]) ? atof(rotSecsEnv) : 60.0;
         const char *rotRxEnv = getenv("MC_AUTO_ROTATE_RX");
         int rxRaw = (rotRxEnv && rotRxEnv[0]) ? atoi(rotRxEnv) : 12000;
+        const char *rotLyEnv = getenv("MC_AUTO_ROTATE_LY");
+        int lyRaw = (rotLyEnv && rotLyEnv[0]) ? atoi(rotLyEnv) : 0;
         if (rxRaw < -32767) rxRaw = -32767;
         if (rxRaw > 32767) rxRaw = 32767;
+        if (lyRaw < -32767) lyRaw = -32767;
+        if (lyRaw > 32767) lyRaw = 32767;
         if (rotStart >= 0.0 && rotStart < 3600.0 && rotSecs > 0.0 && rotSecs <= 600.0) {
             __weak typeof(vc) weakRotVC = vc;
             dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(rotStart * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
@@ -7021,9 +7117,10 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
                 MachBoxGamepadState st;
                 memset(&st, 0, sizeof(st));
                 st.rx = (int16_t)rxRaw;
+                st.ly = (int16_t)lyRaw;
                 st.connected = 1;
                 [[MCGamepadBus shared] setVirtualPadState:st connected:YES];
-                fprintf(stderr, "[MC_AUTO_ROTATE] start rx=%d at=%.2fs dur=%.2fs\n", rxRaw, rotStart, rotSecs);
+                fprintf(stderr, "[MC_AUTO_ROTATE] start rx=%d ly=%d at=%.2fs dur=%.2fs\n", rxRaw, lyRaw, rotStart, rotSecs);
                 fflush(stderr);
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(rotSecs * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                     MachBoxGamepadState neutral;
@@ -7033,6 +7130,20 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
                     fprintf(stderr, "[MC_AUTO_ROTATE] stop at=%.2fs\n", rotStart + rotSecs);
                     fflush(stderr);
                 });
+            });
+        }
+    }
+    const char *hudExpandEnv = getenv("MC_BB_HUD_EXPAND_AT");
+    if (hudExpandEnv && hudExpandEnv[0]) {
+        double expDelay = atof(hudExpandEnv);
+        if (expDelay >= 0.0 && expDelay < 3600.0) {
+            __weak typeof(vc) weakExpVC = vc;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(expDelay * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                MCUnifiedHUDViewController *strongVC = weakExpVC;
+                if (!strongVC) return;
+                strongVC.expanded = YES;
+                fprintf(stderr, "[MC_BB_HUD_EXPAND] at=%.2fs\n", expDelay);
+                fflush(stderr);
             });
         }
     }

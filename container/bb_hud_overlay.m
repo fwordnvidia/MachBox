@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later WITH MachBox-Linking-Runtime-Exception
 #import "bb_hud_overlay.h"
+#import <Metal/Metal.h>
 #import <GameController/GameController.h>
 #import "bb_haptics.h"
 #import "bb_fingerprint.h"
@@ -110,6 +111,8 @@ static NSString *BBPresetKey(BBProfilePreset preset) {
         case BBProfilePresetBal1080: return @"bal_1080";
         case BBProfilePresetRet1260: return @"ret_1260";
         case BBProfilePresetCompat540: return @"compat_540";
+        case BBProfilePresetHigh1080: return @"high_1080";
+        case BBProfilePresetNative1080: return @"native_1080";
     }
     return @"bal_1080";
 }
@@ -117,6 +120,8 @@ static NSString *BBPresetKey(BBProfilePreset preset) {
 static BBProfilePreset BBPresetFromString(NSString *s, BOOL highMem) {
     if ([s isEqualToString:@"low_1080"]) return highMem ? BBProfilePresetLow1080 : BBProfilePresetCompat540;
     if ([s isEqualToString:@"bal_1080"]) return highMem ? BBProfilePresetBal1080 : BBProfilePresetCompat540;
+    if ([s isEqualToString:@"high_1080"]) return highMem ? BBProfilePresetHigh1080 : BBProfilePresetCompat540;
+    if ([s isEqualToString:@"native_1080"]) return highMem ? BBProfilePresetNative1080 : BBProfilePresetCompat540;
     if ([s isEqualToString:@"ret_1260"]) return highMem ? BBProfilePresetRet1260 : BBProfilePresetCompat540;
     if ([s isEqualToString:@"compat_540"]) return BBProfilePresetCompat540;
     return highMem ? BBProfilePresetBal1080 : BBProfilePresetCompat540;
@@ -135,6 +140,12 @@ void BBMachBoxComputeDimensions(BBProfilePreset preset,
             break;
         case BBProfilePresetBal1080:
             rw = 960; rh = 540; ow = 1920; oh = 1080;
+            break;
+        case BBProfilePresetHigh1080:
+            rw = 1280; rh = 720; ow = 1920; oh = 1080;
+            break;
+        case BBProfilePresetNative1080:
+            rw = 1920; rh = 1080; ow = 1920; oh = 1080;
             break;
         case BBProfilePresetRet1260:
             /* 1124x632 aligns height to multiple of 4 (matches MetalFX / Gnm alignment). */
@@ -405,11 +416,13 @@ static uint32_t BBAudioModeFromObject(id obj) {
 
 NSString *BBMachBoxPresetDisplayTitle(BBProfilePreset preset, BOOL highMemoryAvailable) {
     switch (preset) {
-        case BBProfilePresetLow1080: return MCLoc(@"低温省电 1080p", @"Eco 1080p");
-        case BBProfilePresetBal1080: return MCLoc(@"高清均衡 1080p", @"Balanced 1080p");
-        case BBProfilePresetRet1260: return MCLoc(@"视网膜 1260p", @"Retina 1260p");
+        case BBProfilePresetLow1080: return MCLoc(@"低温长续航 360p→1080p", @"Eco 360p→1080p");
+        case BBProfilePresetBal1080: return MCLoc(@"均衡清晰 540p→1080p", @"Balanced 540p→1080p");
+        case BBProfilePresetHigh1080: return MCLoc(@"高清 720p→1080p", @"HD 720p→1080p");
+        case BBProfilePresetNative1080: return MCLoc(@"原生 1080p", @"Native 1080p");
+        case BBProfilePresetRet1260: return MCLoc(@"视网膜 632p→1260p", @"Retina 632p→1260p");
         case BBProfilePresetCompat540:
-            return highMemoryAvailable ? MCLoc(@"高帧竞技 540p", @"High-FPS 540p") : MCLoc(@"兼容基准 540p", @"Compat 540p");
+            return highMemoryAvailable ? MCLoc(@"高帧竞技 360p→540p", @"High-FPS 360p→540p") : MCLoc(@"兼容基准 360p→540p", @"Compat 360p→540p");
     }
     return @"1080p";
 }
@@ -484,6 +497,7 @@ void BBMachBoxLoadProfile(NSString *dataDir, BOOL highMemoryAvailable, BBMachBox
     outProfile->show_debug_imgui_btn = 0;
     outProfile->show_fps_bar = 1;
     outProfile->low_physics = 1;
+    outProfile->cas_sharpen = -1; /* resolved below based on preset (<1080p -> 45, native -> 0) */
     outProfile->auto_hide_vpad = MCAutoHideVirtualPadEnabled() ? 1 : 0;
     outProfile->vpad_opacity = 0.75f;
     outProfile->vpad_global_scale = 1.0f;
@@ -567,6 +581,12 @@ void BBMachBoxLoadProfile(NSString *dataDir, BOOL highMemoryAvailable, BBMachBox
         if ([dict[@"low_physics"] isKindOfClass:NSNumber.class]) {
             outProfile->low_physics = [dict[@"low_physics"] intValue] ? 1 : 0;
         }
+        if ([dict[@"cas_sharpen"] isKindOfClass:NSNumber.class]) {
+            int cs = [dict[@"cas_sharpen"] intValue];
+            if (cs < 0) cs = 0;
+            if (cs > 100) cs = 100;
+            outProfile->cas_sharpen = cs;
+        }
         if ([dict[@"auto_hide_vpad"] isKindOfClass:NSNumber.class]) {
             outProfile->auto_hide_vpad = [dict[@"auto_hide_vpad"] intValue] ? 1 : 0;
         }
@@ -588,6 +608,9 @@ void BBMachBoxLoadProfile(NSString *dataDir, BOOL highMemoryAvailable, BBMachBox
     BBMachBoxComputeDimensions(outProfile->preset, outProfile->aspect_mode,
                                &outProfile->render_width, &outProfile->render_height,
                                &outProfile->output_width, &outProfile->output_height);
+    if (outProfile->cas_sharpen < 0) {
+        outProfile->cas_sharpen = (outProfile->render_height > 0 && outProfile->render_height < 1070u) ? 45 : 0;
+    }
     if (isCustom) {
         uint32_t rw = [dict[@"render_width"] unsignedIntValue];
         uint32_t rh = [dict[@"render_height"] unsignedIntValue];
@@ -637,6 +660,7 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
         @"show_debug_imgui_btn": @(profile->show_debug_imgui_btn ? 1 : 0),
         @"show_fps_bar": @(profile->show_fps_bar ? 1 : 0),
         @"low_physics": @(profile->low_physics ? 1 : 0),
+        @"cas_sharpen": @(MAX(0, MIN(100, profile->cas_sharpen))),
         @"auto_hide_vpad": @(profile->auto_hide_vpad ? 1 : 0),
         @"vpad_opacity": @(roundf(op * 1000.0f) / 1000.0f),
         @"vpad_global_scale": @(roundf(gs * 1000.0f) / 1000.0f),
@@ -645,4 +669,21 @@ BOOL BBMachBoxSaveProfile(NSString *dataDir, const BBMachBoxProfile *profile) {
     NSData *json = [NSJSONSerialization dataWithJSONObject:dict options:NSJSONWritingPrettyPrinted error:nil];
     if (!json) return NO;
     return [json writeToFile:BBProfilePath(dataDir) atomically:YES];
+}
+
+NSString *BBMachBoxCurrentGpuFamily(void) {
+    static NSString *cached = nil;
+    if (cached) return cached;
+    id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
+    if (!dev) return @"unknown";
+    if ([dev supportsFamily:MTLGPUFamilyApple9]) cached = @"apple9";
+    else if ([dev supportsFamily:MTLGPUFamilyApple8]) cached = @"apple8";
+    else if ([dev supportsFamily:MTLGPUFamilyApple7]) cached = @"apple7";
+    else if ([dev supportsFamily:MTLGPUFamilyApple6]) cached = @"apple6";
+    else cached = @"apple";
+    return cached;
+}
+
+NSString *BBMachBoxEngineBuildId(void) {
+    return @"v0.8.0-bb-perf";
 }

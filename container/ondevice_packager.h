@@ -17,6 +17,9 @@ typedef NS_ENUM(NSInteger, MCStageSignStatus) {
 + (nullable NSString *)resolvedMadeiraEngineDylibPath;
 + (nullable NSString *)resolvedMonoAotPluginPath;
 + (nullable NSString *)resolvedFmodDylibPath;
++ (nullable NSString *)resolvedLoveRunnerDylibPath;
++ (nullable NSString *)resolvedGodotRunnerDylibPath;
++ (nullable NSString *)resolvedFnaRunnerDylibPath;
 + (NSString *)runnerStatusSummary;
 @end
 

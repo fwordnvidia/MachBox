@@ -90,11 +90,12 @@ class FiLiveToggleTests(unittest.TestCase):
     def test_hud_leads_with_present_fps_and_explains_2x(self) -> None:
         self.assertIn("float presentFps = (rc5 == 0) ? t5.present_fps : tel.fps;", self.hud)
         self.assertIn("self.bbLastFPS = presentFps;", self.hud)
-        self.assertIn("BOOL fiEffective = fiOn && simFps > 1.0f && presentFps > simFps * 1.25f;",
+        self.assertIn("BOOL fiEncodedActive = (rc5 == 0) && (t5.fi_encoded_frames > 0);", self.hud)
+        self.assertIn("BOOL fiEffective = fiOn && fiEncodedActive && simFps > 1.0f && presentFps > simFps * 1.25f;",
                       self.hud)
         self.assertIn("FPS %.1f (原生 %.1f ×2)", self.hud)
         self.assertIn("FPS %.1f (2× 待机)", self.hud)
-        self.assertIn('if (self.bbFiEffective) compactMode = @"2×";', self.hud)
+        self.assertIn('if (self.bbFiEffective) compactMode = @"2×FI";', self.hud)
         self.assertIn('else if (self.bbFiOn) compactMode = @"2×待机";', self.hud)
         # The one unique line remains a single label; no duplicated telemetry block.
         self.assertEqual(self.hud.count('@"bb_hud_live_status"'), 1)

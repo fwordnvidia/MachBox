@@ -3,6 +3,27 @@
 All notable changes to **MachBox** are documented in this file.  
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/). 中文与 English 并列记录。
 
+## [0.8.0] - 2026-12-27
+
+Full release notes: [`docs/RELEASE_NOTES_v0.8.0.md`](docs/RELEASE_NOTES_v0.8.0.md).
+
+### Added & Changed
+- **Bloodborne pure-static AOT stability, visual sharpening & Apple Silicon tuning** — 中文：《血源诅咒》纯静态 AOT 稳定性、零 Pass 锐化与大小核异构调优：
+  - **16-segment `NoteReuse` texture barrier** (`BB_FRAME_OVERLAP=0`) eliminating sustained-run texture blackening; **32K 8-way `StreamUploadDedupCache` V2** (`99.6570%` static hit, `+36%` device dedup hits, `-99.8%` snapshot ring copies) paired with **48 KiB 64 KiB page-region churn `XXH3` bypass** (`BB_STREAM_DEDUP_HEAP_BYPASS=1`, skipping `24.9–52.2` drifting-heap hashes/frame).
+  - **Zero-pass, zero-VRAM fused AMD CAS sharpening** embedded directly in `present_fragment` (`BB_CAS_SHARPEN=0..100`, default `45` below 1080p, 20th bridge symbol `bb_machbox_set_cas_sharpen`), verified halo-free.
+  - **4 pure-leaf ARM64 NEON HLE hooks** (`RendCam::testBox` + `Gnm::DataFormat`, `23/26` armed, `mismatch=0`) verified with **`149,152 / 149,152 PASS`** register-level CANARY parity against real `dlopen(librecomp.dylib)`.
+  - **`.mbsc` offline shader warmup bundles** (`machbox_shader_bundle_{pack_dir,verify_file,unpack_dir}_json`), **orthogonal FPS cap & `2×FI` controls** (no forced auto-balance), **`BB_GUEST_QOS_STEER=0` default** (`-3.5 °C` cooler on iPhone Air; `2.5×` lower `all_lag p50` on iPad Pro M2), and heterogeneous **`p_cores >= 4` default guard** for `BindHelper` parallel texture binding (`+3.73 FPS / +15.5%`, `gpu_encode_cpu_ms -4.89 ms / -29.6%`, `all_lag p95 -10.50 ms / -18.0%` on iPhone Air vs baseline).
+- **PC x86 / Denuvo / DXMT double-slot async readback & ARM64 debug/AVX hardening** — 中文：DXMT 4 MiB 双槽固定内存异步回读与 Wine ARM64 硬件调试/AVX 验收：
+  - Fixed double-slot `4 MiB` async shadow readback (`DXMT_ASYNC_READBACK_OPT=1`, `0` `vector::resize()`) cutting *Persona 5 Royal* (`1687950`) `readback Map waits` count by **`-50.0%`** (`1.00 → 0.50/f`) and wait time by **`-42.8%`** (`32.7 → 18.5–18.9 ms/f`) at steady `30.0 FPS`.
+  - Wine ARM64 `Dr0..Dr7` shadow debug registers & real 256-bit AVX `vaddps` passed **`6/6`** on iPhone Air (`anti-debug 10/10`).
+- **Persistent Steam Cloud status bar & CoreHaptics suspend lockless guard** — 中文：常驻 Steam 云存档状态栏与锁屏震动无锁防崩：
+  - Added persistent launcher cloud status bar (`launcher_steam_cloud_status_bar`) with `6.5s` in-flight inspect coalescing dedup, `mythic`/`mobile`/`steamuser` multi-user Wine profile auto-detection, live `valve_cm` *P5R* `SYSTEM.DAT` (`560 B`) bidirectional `Change #1` verification, mandatory `SaveVault` pre-pull snapshots, and empty-dir auto-PUSH guard.
+  - Added lockless atomic `engine_running` gate + synchronous resign-active/audio-interruption disarm + `@catch (NSException)` recovery in `container/controller_haptics.m` and `shim/overrides/AppKit_HapticsEngine.m`.
+- **On-device L1/L2 zero-JIT runner pipeline** — 中文：端侧 L1/L2 免 JIT 三大引擎 Runner 全链打通：
+  - Pure-Rust `engine_inspector` (`machbox_inspect_game_engine_json`) plus dynamic AMFI pre-signed runners (`0` hard links in `MacContainer`): **Love2D 12.0** (`118 FPS`, Dynamic Island `SafeArea` dynamic calibration), **custom SCons Godot 4.6.3** (`--main-pack` Metal 4.0, steady `60 FPS`), and **FNA 26.12 + `.NET 8` MonoVM** (`MC_MONO_AOT_MODE_INTERP=5` + `libSystem.Private.CoreLib.aot.dylib` trampoline + `PINVOKE_OVERRIDE` fullscreen landscape sync, steady `60 FPS`, zero black margin).
+- **MachBox Desktop `v0.8.0` (Tauri 2.0, MIT) & 23-gate `machbox_doctor.py`** — 中文：桌面伴侣离线预检工具与 23 项健康门禁：
+  - Added offline L1/L2 Zero-JIT eligibility inspector (`inspect_ondevice_l1l2_eligibility`) and `.mbsc` shader warmup verifier (`inspect_shader_warmup_bundle`), aligned all workspace/desktop/relay/UI versions to **`0.8.0`**, hardened `tools/release_v080_publish.sh` with `fwordnvidia` remote ownership guard, and verified **`OK=23 WARN=0 FAIL=0`** + `bloodborne-runtime` **`15/15 PASS`**.
+
 ## [0.7.0] - 2026-12-25
 
 Full release notes: [`docs/RELEASE_NOTES_v0.7.0.md`](docs/RELEASE_NOTES_v0.7.0.md).

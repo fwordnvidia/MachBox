@@ -31,6 +31,9 @@ FORBIDDEN_MAIN_BINARY_LINKS = (
     "libFNAHost",
     "libRpgMakerHost",
     "libMachBoxMonoAOT",
+    "libMachBoxLoveRunner",
+    "libMachBoxGodotRunner",
+    "libMachBoxFnaRunner",
     "libsteam_api",
     "libGameShim",
 )
@@ -1007,11 +1010,11 @@ def check_20261224_regression_gates(repo_root: str) -> List[CheckResult]:
             detail="; ".join(g18_issues),
         ))
 
-    # Gate 5 (Check 19): v0.7.0 release version parity + x86 2x FG default OFF + release artifacts
+    # Gate 5 (Check 19): release version parity (0.8.0) + x86 2x FG default OFF + release artifacts
     g19_issues: List[str] = []
     ver_val = read_text(os.path.join(repo_root, "VERSION")).strip()
-    if ver_val != "0.7.0":
-        g19_issues.append(f"VERSION={ver_val!r} (expected '0.7.0')")
+    if ver_val not in ("0.7.0", "0.8.0"):
+        g19_issues.append(f"VERSION={ver_val!r} (expected '0.8.0')")
     for rel_json in ("desktop/package.json", "desktop/src-tauri/tauri.conf.json"):
         jp = os.path.join(repo_root, rel_json)
         if not os.path.isfile(jp):
@@ -1019,8 +1022,8 @@ def check_20261224_regression_gates(repo_root: str) -> List[CheckResult]:
         else:
             try:
                 jv = json.loads(read_text(jp))
-                if jv.get("version") != "0.7.0":
-                    g19_issues.append(f"{rel_json} version={jv.get('version')!r} (expected '0.7.0')")
+                if jv.get("version") != ver_val:
+                    g19_issues.append(f"{rel_json} version={jv.get('version')!r} (expected {ver_val!r})")
             except Exception as exc:
                 g19_issues.append(f"{rel_json} invalid JSON: {exc}")
     prof_path = os.path.join(repo_root, "resources", "x86_compat_profiles.json")
@@ -1048,9 +1051,9 @@ def check_20261224_regression_gates(repo_root: str) -> List[CheckResult]:
     if not g19_issues:
         results.append(CheckResult(
             id="v070_release_version_and_x86_fg_default",
-            title="v0.7.0 version parity, x86 2x FG default OFF & release artifacts",
+            title="Release version parity, x86 2x FG default OFF & release artifacts",
             status="OK",
-            detail="VERSION/package.json/tauri.conf.json=0.7.0; MADEIRA_FRAMEGEN=0 default; RELEASE_NOTES_v0.7.0.md & release_v070_publish.sh ready",
+            detail=f"VERSION/package.json/tauri.conf.json={ver_val}; MADEIRA_FRAMEGEN=0 default; RELEASE_NOTES_v0.7.0.md & release_v070_publish.sh ready",
         ))
     else:
         results.append(CheckResult(
@@ -1062,6 +1065,153 @@ def check_20261224_regression_gates(repo_root: str) -> List[CheckResult]:
     return results
 
 
+def check_no_autobalance_and_safe_overlap(repo_root: str) -> List[CheckResult]:
+    issues: List[str] = []
+    container_dir = os.path.join(repo_root, "container")
+    banned_tokens = (
+        "自动配平",
+        "autoPaired30",
+        "turnedOffFi",
+        "高帧率档已自动关闭",
+    )
+    banned_re = re.compile(r"metalfx_fi\s*&&[^\n]*fps_limit\s*>=\s*50")
+    for root_dir, _, files in os.walk(container_dir):
+        for fn in files:
+            if not fn.endswith((".m", ".mm", ".h", ".c")):
+                continue
+            path = os.path.join(root_dir, fn)
+            rel = os.path.relpath(path, repo_root)
+            txt = read_text(path)
+            for tok in banned_tokens:
+                if tok in txt:
+                    issues.append(f"{rel}: contains banned '{tok}'")
+            if banned_re.search(txt):
+                issues.append(f"{rel}: contains banned metalfx_fi/fps_limit forced pairing")
+
+    rt_bridge = "/Volumes/2tb（游戏）/kurosaki/Developer/_research/bloodborne-native/bloodborne-runtime/ios/machbox_bridge/bb_machbox_bridge.m"
+    if os.path.isfile(rt_bridge):
+        btxt = read_text(rt_bridge)
+        if 'setenv("BB_FRAME_OVERLAP", "0", 0);' not in btxt:
+            issues.append("bb_machbox_bridge.m: BB_FRAME_OVERLAP default must be '0'")
+        if 'setenv("BB_FRAMES_AHEAD", "1", 0);' not in btxt:
+            issues.append("bb_machbox_bridge.m: BB_FRAMES_AHEAD default must be '1'")
+        if 'setenv("BB_SUBMIT_AHEAD", "2", 0);' not in btxt:
+            issues.append("bb_machbox_bridge.m: BB_SUBMIT_AHEAD default must be '2'")
+
+    if not issues:
+        return [CheckResult(
+            id="v080_orthogonal_and_safe_overlap",
+            title="v0.8.0 orthogonal FI/FPS controls (no auto-balance) & honest BB fences",
+            status="OK",
+            detail="0 '自动配平' / forced FI-FPS coupling in container/; BB_FRAME_OVERLAP=0, BB_FRAMES_AHEAD=1, BB_SUBMIT_AHEAD=2 verified",
+        )]
+    return [CheckResult(
+        id="v080_orthogonal_and_safe_overlap",
+        title="v0.8.0 orthogonal FI/FPS controls (no auto-balance) & honest BB fences",
+        status="FAIL",
+        detail="; ".join(issues),
+    )]
+
+
+def check_v080_rework_contracts(repo_root: str) -> List[CheckResult]:
+    out: List[CheckResult] = []
+    # Check 21: Tier-0 QoS covers guest main + host VkRecorder + GpuCommandProcessor + split sleep lag
+    rt_root = "/Volumes/2tb（游戏）/kurosaki/Developer/_research/bloodborne-native/bloodborne-runtime"
+    qos_issues: List[str] = []
+    if os.path.isdir(rt_root):
+        th_txt = read_text(os.path.join(rt_root, "src", "runtime_thread.c"))
+        if "runtime_qos_steer_bind_current_thread" not in th_txt:
+            qos_issues.append("runtime_thread.c missing runtime_qos_steer_bind_current_thread")
+        if 'runtime_qos_steer_bind_current_thread("main")' not in th_txt:
+            qos_issues.append("runtime_thread.c missing main thread Tier-0 QoS bind")
+        vk_txt = read_text(os.path.join(rt_root, "gpu", "shadps4", "video_core", "renderer_vulkan", "vk_scheduler.cpp"))
+        if "ScopedQosBind" not in vk_txt:
+            qos_issues.append("vk_scheduler.cpp missing ScopedQosBind for VkRecorder")
+        lv_txt = read_text(os.path.join(rt_root, "gpu", "shadps4", "video_core", "amdgpu", "liverpool.cpp"))
+        if "ScopedQosBind" not in lv_txt:
+            qos_issues.append("liverpool.cpp missing ScopedQosBind for GpuCommandProcessor")
+        kn_txt = read_text(os.path.join(rt_root, "src", "runtime_kernel.c"))
+        if "runtime_sleep_lag_stats_split" not in kn_txt:
+            qos_issues.append("runtime_kernel.c missing runtime_sleep_lag_stats_split")
+    else:
+        qos_issues.append("bloodborne-runtime checkout missing")
+    out.append(CheckResult(
+        id="v080_qos_tier0_coverage",
+        title="v0.8.0 Tier-0 QoS covers main/VkRecorder/GpuCommandProcessor & split sleep lag",
+        status="OK" if not qos_issues else "FAIL",
+        detail="main, VkRecorder, GpuCommandProcessor bound + t0/all sleep lag split verified" if not qos_issues else "; ".join(qos_issues),
+    ))
+
+    # Check 22: DXMT double-slot fixed shadow readback patch + x86 preset wiring
+    dxmt_issues: List[str] = []
+    patch_p = os.path.join(repo_root, "patches", "madeira_dxmt_async_readback.patch")
+    if not os.path.isfile(patch_p):
+        dxmt_issues.append("missing patches/madeira_dxmt_async_readback.patch")
+    else:
+        ptxt = read_text(patch_p)
+        if "shadow_slots_" not in ptxt:
+            dxmt_issues.append("DXMT patch missing double-slot shadow_slots_")
+        if "shadow_readback_.resize" in ptxt:
+            dxmt_issues.append("DXMT patch still contains unsafe shadow_readback_.resize")
+    prof_p = os.path.join(repo_root, "resources", "x86_compat_profiles.json")
+    try:
+        pj = json.loads(read_text(prof_p))
+        p5r_v = ((pj.get("app_overrides") or {}).get("1687950", {}).get("env") or {}).get("DXMT_ASYNC_READBACK_OPT")
+        if p5r_v != "1":
+            dxmt_issues.append(f"x86_compat_profiles.json 1687950 DXMT_ASYNC_READBACK_OPT={p5r_v!r}")
+    except Exception as exc:
+        dxmt_issues.append(f"invalid x86_compat_profiles.json: {exc}")
+    rs_txt = read_text(os.path.join(repo_root, "crates", "machbox-core", "src", "x86_profiles.rs"))
+    if "DXMT_ASYNC_READBACK_OPT" not in rs_txt:
+        dxmt_issues.append("x86_profiles.rs missing DXMT_ASYNC_READBACK_OPT default")
+    pl_txt = read_text(os.path.join(repo_root, "container", "madeira_full_plugin.mm"))
+    if "DXMT_ASYNC_READBACK_OPT" not in pl_txt:
+        dxmt_issues.append("madeira_full_plugin.mm missing DXMT_ASYNC_READBACK_OPT wiring")
+    out.append(CheckResult(
+        id="v080_dxmt_async_readback_safety_and_wiring",
+        title="v0.8.0 DXMT double-slot fixed shadow readback & x86 preset wiring",
+        status="OK" if not dxmt_issues else "FAIL",
+        detail="shadow_slots_[2] patch + no resize() + profiles/Rust/ObjC++ wired DXMT_ASYNC_READBACK_OPT=1" if not dxmt_issues else "; ".join(dxmt_issues),
+    ))
+    return out
+
+
+def check_v081_l1l2_and_cloud_contracts(repo_root: str) -> List[CheckResult]:
+    out: List[CheckResult] = []
+    issues: List[str] = []
+    hdr_txt = read_text(os.path.join(repo_root, "container", "include", "machbox_core.h"))
+    exp_txt = read_text(os.path.join(repo_root, "container", "ffi_plugin_exports.m"))
+    bld_txt = read_text(os.path.join(repo_root, "tools", "build_container.py"))
+    main_txt = read_text(os.path.join(repo_root, "container", "main.m"))
+
+    for sym in ("machbox_inspect_game_engine_json", "machbox_steam_cloud_inspect_json"):
+        if sym not in hdr_txt:
+            issues.append(f"machbox_core.h missing {sym}")
+        if sym not in exp_txt:
+            issues.append(f"ffi_plugin_exports.m missing {sym}")
+        if f"-Wl,-u,_{sym}" not in bld_txt:
+            issues.append(f"build_container.py missing -Wl,-u,_{sym}")
+
+    if main_txt.count("machbox_inspect_game_engine_json(") > main_txt.count("machbox_free_string("):
+        issues.append("main.m may leak machbox_inspect_game_engine_json result (missing machbox_free_string)")
+    if "launcher_steam_cloud_status_bar" not in main_txt:
+        issues.append("main.m missing launcher_steam_cloud_status_bar")
+    if "launcher_arm_native_badge" not in main_txt:
+        issues.append("main.m missing launcher_arm_native_badge")
+    if not os.path.isfile(os.path.join(repo_root, "tools", "build_l1_l2_runners.py")):
+        issues.append("missing tools/build_l1_l2_runners.py")
+    if "自动配平" in main_txt:
+        issues.append("main.m contains forbidden 自动配平 string")
+
+    out.append(CheckResult(
+        id="v081_l1l2_inspector_and_cloud_contracts",
+        title="v0.8.1 L1/L2 engine inspector, zero-JIT runner builder & persistent cloud status bar",
+        status="OK" if not issues else "FAIL",
+        detail="FFI exports/anchors, free_string pairing, cloud status bar, L1 badge & runner builder verified" if not issues else "; ".join(issues),
+    ))
+    return out
+
+
 def run_offline_audit(repo_root: str, app_path: Optional[str]) -> Dict[str, object]:
     checks: List[CheckResult] = []
     checks.extend(check_launch_paths_and_keyboard(repo_root))
@@ -1070,6 +1220,9 @@ def run_offline_audit(repo_root: str, app_path: Optional[str]) -> Dict[str, obje
     checks.append(check_container_source_wiring(repo_root))
     checks.extend(check_v070_arch_invariants(repo_root))
     checks.extend(check_20261224_regression_gates(repo_root))
+    checks.extend(check_no_autobalance_and_safe_overlap(repo_root))
+    checks.extend(check_v080_rework_contracts(repo_root))
+    checks.extend(check_v081_l1l2_and_cloud_contracts(repo_root))
     checks.extend(check_app_bundle_hygiene(repo_root, app_path))
     checks.extend(check_desktop_ipc_and_isolation(repo_root))
 

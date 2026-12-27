@@ -590,7 +590,149 @@ static void mc_check_dealloc_after(UIViewController * __weak weakModal,
                         else [reopened dismissViewControllerAnimated:NO completion:nil];
                         dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                             if (launcher.presentedViewController) [launcher dismissViewControllerAnimated:NO completion:nil];
-                            mc_check_dealloc_after(weakReopen, @"ControlCenter_Reopen", deallocChecks, bugs, finish);
+                            mc_check_dealloc_after(weakReopen, @"ControlCenter_Reopen", deallocChecks, bugs, ^{
+                                // 3. Bloodborne tab (tab 3) real 5-tier preset (720p -> high_1080) round-trip + dealloc + restore
+                                if ([launcher respondsToSelector:openSel]) {
+                                    ((void (*)(id, SEL, NSInteger))objc_msgSend)(launcher, openSel, 3);
+                                }
+                                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.85 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                                    UIViewController *bbModal = mc_top_presented(launcher);
+                                    __weak UIViewController *weakBBModal = (bbModal != launcher) ? bbModal : nil;
+                                    if (!weakBBModal) {
+                                        [bugs addObject:@{@"type": @"MODAL_OPEN_FAIL", @"modal": @"ControlCenter_BBTab"}];
+                                        finish();
+                                        return;
+                                    }
+                                    UIWindow *bbw = bbModal.view.window ?: win;
+                                    UISegmentedControl *presetSeg = nil;
+                                    NSString *bbDataDir = nil;
+                                    @try { presetSeg = [bbModal valueForKey:@"bbPresetSeg"]; } @catch (__unused NSException *e) {}
+                                    @try { bbDataDir = [bbModal valueForKey:@"bbDataDir"]; } @catch (__unused NSException *e) {}
+                                    if (presetSeg) mc_scroll_view_into_visible(presetSeg);
+                                    [bbModal.view layoutIfNeeded];
+                                    [bugs addObjectsFromArray:[self scanLayoutAndClippingInView:bbModal.view referenceWindow:bbw]];
+                                    NSString *profPath = bbDataDir.length ? [bbDataDir stringByAppendingPathComponent:@"machbox_bb_profile.json"] : nil;
+                                    NSData *origProfData = profPath ? [NSData dataWithContentsOfFile:profPath] : nil;
+                                    BOOL canToggleBBPreset = (presetSeg && presetSeg.numberOfSegments == 5 && presetSeg.isEnabled && [presetSeg isEnabledForSegmentAtIndex:2]);
+                                    NSInteger origPresetIdx = presetSeg ? presetSeg.selectedSegmentIndex : -1;
+                                    if (!canToggleBBPreset) {
+                                        [checks addObject:@{
+                                            @"step": @"bb_preset_720p_roundtrip",
+                                            @"ok": @(presetSeg != nil && presetSeg.numberOfSegments == 5),
+                                            @"skipped_toggle": @YES,
+                                            @"num_segments": @(presetSeg ? presetSeg.numberOfSegments : 0),
+                                        }];
+                                        if (!presetSeg || presetSeg.numberOfSegments != 5) {
+                                            [bugs addObject:@{@"type": @"BB_PRESET_SEG_INVALID", @"num_segments": @(presetSeg ? presetSeg.numberOfSegments : 0)}];
+                                        }
+                                        [bbModal dismissViewControllerAnimated:NO completion:nil];
+                                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                                            if (launcher.presentedViewController) [launcher dismissViewControllerAnimated:NO completion:nil];
+                                            mc_check_dealloc_after(weakBBModal, @"ControlCenter_BBTab", deallocChecks, bugs, finish);
+                                        });
+                                        return;
+                                    }
+                                    presetSeg.selectedSegmentIndex = 2; // 720p -> high_1080
+                                    [presetSeg sendActionsForControlEvents:UIControlEventValueChanged];
+                                    // Orthogonal control verification: enable 2x FI, sweep FPS (30 -> 60 -> Unlimited) & presets (360p -> 540p -> 720p), ensure FI stays ON
+                                    UISwitch *fiSw = nil;
+                                    UISegmentedControl *fpsSeg = nil;
+                                    @try { fiSw = [bbModal valueForKey:@"bbFiSwitch"]; } @catch (__unused NSException *e) {}
+                                    @try { fpsSeg = [bbModal valueForKey:@"bbFpsSeg"]; } @catch (__unused NSException *e) {}
+                                    BOOL orthoOk = YES;
+                                    if (fiSw && fpsSeg) {
+                                        [fiSw setOn:YES animated:NO];
+                                        [fiSw sendActionsForControlEvents:UIControlEventValueChanged];
+                                        for (NSNumber *fiIdx in @[@0, @1, @2]) {
+                                            fpsSeg.selectedSegmentIndex = fiIdx.integerValue;
+                                            [fpsSeg sendActionsForControlEvents:UIControlEventValueChanged];
+                                            if (!fiSw.isOn) orthoOk = NO;
+                                        }
+                                        fpsSeg.selectedSegmentIndex = 1; // 60 FPS
+                                        [fpsSeg sendActionsForControlEvents:UIControlEventValueChanged];
+                                        for (NSNumber *pi in @[@0, @1, @2]) {
+                                            presetSeg.selectedSegmentIndex = pi.integerValue;
+                                            [presetSeg sendActionsForControlEvents:UIControlEventValueChanged];
+                                            if (!fiSw.isOn) orthoOk = NO;
+                                        }
+                                    } else {
+                                        orthoOk = NO;
+                                    }
+                                    [checks addObject:@{@"step": @"bb_orthogonal_fi_fps_preset", @"ok": @(orthoOk)}];
+                                    if (!orthoOk) {
+                                        [bugs addObject:@{@"type": @"BB_ORTHOGONAL_CONTROL_BROKEN"}];
+                                    }
+                                    [bbModal.view layoutIfNeeded];
+                                    [bbModal dismissViewControllerAnimated:NO completion:nil];
+                                    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                                        if (launcher.presentedViewController) [launcher dismissViewControllerAnimated:NO completion:nil];
+                                        mc_check_dealloc_after(weakBBModal, @"ControlCenter_BBTab", deallocChecks, bugs, ^{
+                                            if ([launcher respondsToSelector:openSel]) {
+                                                ((void (*)(id, SEL, NSInteger))objc_msgSend)(launcher, openSel, 3);
+                                            }
+                                            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.85 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                                                UIViewController *bbRe = mc_top_presented(launcher);
+                                                __weak UIViewController *weakBBRe = (bbRe != launcher) ? bbRe : nil;
+                                                UISegmentedControl *presetSeg2 = nil;
+                                                @try { presetSeg2 = [bbRe valueForKey:@"bbPresetSeg"]; } @catch (__unused NSException *e) {}
+                                                NSString *diskPreset = @"";
+                                                if (profPath) {
+                                                    NSData *d = [NSData dataWithContentsOfFile:profPath];
+                                                    if (d) {
+                                                        NSDictionary *j = [NSJSONSerialization JSONObjectWithData:d options:0 error:nil];
+                                                        if ([j isKindOfClass:NSDictionary.class] && [j[@"preset"] isKindOfClass:NSString.class]) {
+                                                            diskPreset = j[@"preset"];
+                                                        }
+                                                    }
+                                                }
+                                                BOOL bbOk = (presetSeg2 && presetSeg2.selectedSegmentIndex == 2 && [diskPreset isEqualToString:@"high_1080"]);
+                                                NSDictionary *diskJson = nil;
+                                                if (profPath) {
+                                                    NSData *d2 = [NSData dataWithContentsOfFile:profPath];
+                                                    if (d2) diskJson = [NSJSONSerialization JSONObjectWithData:d2 options:0 error:nil];
+                                                }
+                                                BOOL orthoDiskOk = ([diskJson isKindOfClass:NSDictionary.class] &&
+                                                                    [diskJson[@"metalfx_fi"] intValue] == 1 &&
+                                                                    [diskJson[@"fps_limit"] intValue] == 60);
+                                                [checks addObject:@{
+                                                    @"step": @"bb_orthogonal_disk_persist",
+                                                    @"ok": @(orthoDiskOk),
+                                                    @"metalfx_fi": diskJson[@"metalfx_fi"] ?: @-1,
+                                                    @"fps_limit": diskJson[@"fps_limit"] ?: @-1,
+                                                }];
+                                                if (!orthoDiskOk) {
+                                                    [bugs addObject:@{@"type": @"BB_ORTHOGONAL_DISK_FAIL", @"metalfx_fi": diskJson[@"metalfx_fi"] ?: @-1, @"fps_limit": diskJson[@"fps_limit"] ?: @-1}];
+                                                }
+                                                [checks addObject:@{
+                                                    @"step": @"bb_preset_720p_roundtrip",
+                                                    @"ok": @(bbOk),
+                                                    @"reopen_idx": @(presetSeg2 ? presetSeg2.selectedSegmentIndex : -1),
+                                                    @"disk_preset": diskPreset,
+                                                }];
+                                                if (!bbOk) {
+                                                    [bugs addObject:@{
+                                                        @"type": @"BB_PRESET_PERSIST_FAIL",
+                                                        @"reopen_idx": @(presetSeg2 ? presetSeg2.selectedSegmentIndex : -1),
+                                                        @"disk_preset": diskPreset,
+                                                    }];
+                                                }
+                                                // Restore original profile cleanly
+                                                if (origProfData && profPath) {
+                                                    [origProfData writeToFile:profPath atomically:YES];
+                                                } else if (presetSeg2 && origPresetIdx >= 0 && origPresetIdx < presetSeg2.numberOfSegments) {
+                                                    presetSeg2.selectedSegmentIndex = origPresetIdx;
+                                                    [presetSeg2 sendActionsForControlEvents:UIControlEventValueChanged];
+                                                }
+                                                if (bbRe && bbRe != launcher) [bbRe dismissViewControllerAnimated:NO completion:nil];
+                                                dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.3 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                                                    if (launcher.presentedViewController) [launcher dismissViewControllerAnimated:NO completion:nil];
+                                                    mc_check_dealloc_after(weakBBRe, @"ControlCenter_BBTab_Reopen", deallocChecks, bugs, finish);
+                                                });
+                                            });
+                                        });
+                                    });
+                                });
+                            });
                         });
                     });
                 });
@@ -621,7 +763,7 @@ static void mc_check_dealloc_after(UIViewController * __weak weakModal,
             @try {
                 UILabel *titleLbl = [modal valueForKey:@"headerTitleLabel"];
                 NSString *title = titleLbl.text ?: @"";
-                BOOL verOk = [title containsString:@"v0.7"] && ![title containsString:@"v0.4.0"];
+                BOOL verOk = ([title containsString:@"v0.8"] || [title containsString:@"v0.7"]) && ![title containsString:@"v0.4.0"];
                 [checks addObject:@{@"step": @"steam_store_dynamic_version", @"ok": @(verOk), @"title": title}];
                 if (!verOk) [bugs addObject:@{@"type": @"STALE_VERSION", @"title": title}];
             } @catch (__unused NSException *e) {}

@@ -978,7 +978,7 @@ mod tests {
         let ver = ver.trim();
         let pkg: Value = serde_json::from_str(&fs::read_to_string("../package.json").unwrap()).unwrap();
         let tauri_cfg: Value = serde_json::from_str(&fs::read_to_string("tauri.conf.json").unwrap()).unwrap();
-        assert_eq!(ver, "0.7.0");
+        assert_eq!(ver, "0.8.0");
         assert_eq!(pkg["version"], ver);
         assert_eq!(tauri_cfg["version"], ver);
     }

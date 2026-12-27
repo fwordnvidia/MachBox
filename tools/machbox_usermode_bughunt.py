@@ -180,21 +180,32 @@ def run_journey_e(udid: str, bundle_id: str) -> dict:
     return res
 
 
-def run_journey_f(udid: str, bundle_id: str) -> dict:
-    """Real Bloodborne same-PID BOOT_MODE_BB launch -> Central Yharnam 3D >= 45s @ 30 FPS."""
+def bb_confirm_button_for_title(title_id: str) -> str:
+    """Return PS4 confirm button mask: Asia CUSA03023 uses Circle (0x2000); US/EU CUSA03173 uses Cross (0x4000)."""
+    tid = (title_id or "").strip().upper()
+    if tid in ("CUSA03023", "CUSA03014", "CUSA01363"):
+        return "0x2000"
+    return "0x4000"
+
+
+def run_journey_f(udid: str, bundle_id: str, title_id: str = "CUSA03023") -> dict:
+    """Real Bloodborne same-PID BOOT_MODE_BB launch -> Central Yharnam 3D >= 45s @ 30 FPS (pure_static)."""
     SHOT_DIR.mkdir(parents=True, exist_ok=True)
     log_path = Path("/tmp/machbox_r2_journey_f_bb.log")
+    confirm_mask = bb_confirm_button_for_title(title_id)
     env = {
         "MC_AUTO_LAUNCH": "Bloodborne",
         "MC_AUTO_LAUNCH_DELAY": "1.0",
         "MC_AUTO_CONFIRM_PAD": "1",
-        "MC_AUTO_CONFIRM_BUTTONS": "0x2000",
+        "MC_AUTO_CONFIRM_BUTTONS": confirm_mask,
         "MC_AUTO_CONFIRM_DELAYS": "10,16,22,26,30,34",
         "MC_AUTO_CONFIRM_HOLD_MS": "260",
         "MC_AUTO_ROTATE_START": "38",
         "MC_AUTO_ROTATE_SECS": "55",
         "MC_AUTO_ROTATE_RX": "10000",
         "BB_FRAME_STATS": "1",
+        "BB_JIT": "0",
+        "BB_CPU_JIT": "0",
     }
     cmd = [
         "xcrun", "devicectl", "device", "process", "launch",

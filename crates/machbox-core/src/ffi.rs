@@ -156,6 +156,19 @@ pub unsafe extern "C" fn machbox_free_string(ptr: *mut c_char) {
     }));
 }
 
+/// Inspects a Windows game directory for on-device L1/L2 zero-JIT ARM64 shell-swap eligibility.
+/// Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn machbox_inspect_game_engine_json(
+    game_dir_utf8: *const c_char,
+) -> *mut c_char {
+    ffi_guard_json(|| {
+        let dir = read_required_str(game_dir_utf8, "game_dir_utf8").map_err(|e| e.1)?;
+        let rep = crate::engine_inspector::inspect_game_engine(Path::new(&dir));
+        serde_json::to_value(rep).map_err(|e| format!("serialize engine inspect: {e}"))
+    })
+}
+
 /// Inspects a game directory or binary at `path` and returns a JSON string (`InspectResult`).
 /// `compat_index_xz_path` may be `NULL` or empty.
 /// Caller owns the returned string and must free it with `machbox_free_string`.
@@ -1149,7 +1162,7 @@ pub unsafe extern "C" fn machbox_steam_cloud_fetch_list_json(
                 let backend = acquire_shared_cm_backend(session)?;
                 let body = steam::cloud::encode_get_app_file_changelist_req(app_id, synced_change_number);
                 let resp = backend
-                    .call_service_method("Cloud.GetAppFileChangelist#1", body)
+                    .call_service_method_checked("Cloud.GetAppFileChangelist#1", body)
                     .await?;
                 steam::cloud::decode_get_app_file_changelist_resp(&resp)
             })
@@ -1210,13 +1223,24 @@ pub unsafe extern "C" fn machbox_steam_cloud_sync_execute_json(
             policy: Option<String>,
             #[serde(default)]
             ufs: Option<steam::manifest::PicsUfsInfo>,
+            #[serde(default)]
+            mock_gateway_base_url: Option<String>,
         }
         let raw = read_required_str(request_json, "request_json").map_err(|e| e.1)?;
         let req: Req =
             serde_json::from_str(&raw).map_err(|e| format!("bad cloud sync execute req: {e}"))?;
-        let session: SteamSession =
-            serde_json::from_str(&req.session_json).map_err(|e| format!("bad session_json: {e}"))?;
-        let steam_id = auth::resolve_session_steam_id(&session);
+        let mock_base = req
+            .mock_gateway_base_url
+            .filter(|s| !s.trim().is_empty());
+        let session: SteamSession = if mock_base.is_some() && req.session_json.trim().is_empty() {
+            SteamSession::default()
+        } else {
+            serde_json::from_str(&req.session_json).map_err(|e| format!("bad session_json: {e}"))?
+        };
+        let mut steam_id = auth::resolve_session_steam_id(&session);
+        if steam_id == 0 && mock_base.is_some() {
+            steam_id = 76561198000000001;
+        }
         if steam_id == 0 {
             return Err("SteamSession missing valid 64-bit steam_id".to_string());
         }
@@ -1248,20 +1272,6 @@ pub unsafe extern "C" fn machbox_steam_cloud_sync_execute_json(
         let vault_root = PathBuf::from(&req.vault_root);
         let rt = steam::shared_runtime().map_err(|e| e.to_string())?;
         let report = rt.block_on(async move {
-            let backend = match acquire_shared_cm_backend(session) {
-                Ok(b) => b,
-                Err(e) => {
-                    return steam::cloud::CloudExecutionReport {
-                        ok: false,
-                        status: "error".to_string(),
-                        direction,
-                        app_id: ctx.app_id,
-                        steam_id,
-                        error: Some(format!("CM backend init failed: {e}")),
-                        ..Default::default()
-                    };
-                }
-            };
             let client = match steam::build_steam_http_client(60, false, steam::has_env_proxy()) {
                 Ok(c) => c,
                 Err(e) => {
@@ -1272,6 +1282,34 @@ pub unsafe extern "C" fn machbox_steam_cloud_sync_execute_json(
                         app_id: ctx.app_id,
                         steam_id,
                         error: Some(format!("HTTP client init failed: {e}")),
+                        ..Default::default()
+                    };
+                }
+            };
+            if let Some(ref base) = mock_base {
+                return steam::cloud::execute_cloud_sync_mock_http(
+                    &ctx,
+                    req.ufs,
+                    &vault_root,
+                    &req.game_id,
+                    &source_dev,
+                    &direction,
+                    policy,
+                    base,
+                    &client,
+                )
+                .await;
+            }
+            let backend = match acquire_shared_cm_backend(session) {
+                Ok(b) => b,
+                Err(e) => {
+                    return steam::cloud::CloudExecutionReport {
+                        ok: false,
+                        status: "error".to_string(),
+                        direction,
+                        app_id: ctx.app_id,
+                        steam_id,
+                        error: Some(format!("CM backend init failed: {e}")),
                         ..Default::default()
                     };
                 }
@@ -1288,6 +1326,158 @@ pub unsafe extern "C" fn machbox_steam_cloud_sync_execute_json(
                 &client,
             )
             .await
+        });
+        serde_json::to_value(report).map_err(|e| format!("serialize report: {e}"))
+    })
+}
+
+/// Inspects live (or mock-gateway) Steam Cloud metadata + maps every file to its concrete local UFS path.
+/// Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn machbox_steam_cloud_inspect_json(
+    request_json: *const c_char,
+) -> *mut c_char {
+    ffi_guard_json(|| {
+        #[derive(Deserialize)]
+        struct Req {
+            app_id: u32,
+            #[serde(default)]
+            session_json: String,
+            #[serde(default)]
+            mode: String,
+            game_dir: String,
+            #[serde(default)]
+            wine_prefix_dir: Option<String>,
+            #[serde(default)]
+            sandbox_docs_dir: Option<String>,
+            #[serde(default)]
+            sandbox_app_support_dir: Option<String>,
+            #[serde(default)]
+            timeout_ms: Option<u64>,
+            #[serde(default)]
+            ufs: Option<steam::manifest::PicsUfsInfo>,
+            #[serde(default)]
+            mock_gateway_base_url: Option<String>,
+        }
+        let raw = read_required_str(request_json, "request_json").map_err(|e| e.1)?;
+        let req: Req =
+            serde_json::from_str(&raw).map_err(|e| format!("bad cloud inspect req: {e}"))?;
+        let mock_base = req
+            .mock_gateway_base_url
+            .filter(|s| !s.trim().is_empty());
+        let timeout_ms = req.timeout_ms.unwrap_or(6500);
+        let session: SteamSession = if mock_base.is_some() && req.session_json.trim().is_empty() {
+            SteamSession::default()
+        } else if req.session_json.trim().is_empty() {
+            let game_dir = PathBuf::from(&req.game_dir);
+            let (ufs, ufs_source) = match req
+                .ufs
+                .clone()
+                .filter(|u| !u.savefiles.is_empty() || !u.rootoverrides.is_empty())
+            {
+                Some(u) => (u, "request"),
+                None => match steam::cloud::load_cached_ufs(&game_dir, req.app_id) {
+                    Some(c) => (c, "cache"),
+                    None => (steam::manifest::PicsUfsInfo::default(), "none"),
+                },
+            };
+            let ctx_off = steam::cloud::UfsPathContext {
+                app_id: req.app_id,
+                steam_id: 0,
+                mode: steam::cloud::BootArchMode::from_mode_str(&req.mode),
+                game_dir: game_dir.clone(),
+                wine_prefix_dir: req.wine_prefix_dir.filter(|s| !s.is_empty()).map(PathBuf::from),
+                sandbox_docs_dir: req.sandbox_docs_dir.filter(|s| !s.is_empty()).map(PathBuf::from),
+                sandbox_app_support_dir: req
+                    .sandbox_app_support_dir
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from),
+                overrides: ufs.rootoverrides.clone(),
+            };
+            let state = steam::cloud::load_cloud_sync_state(&game_dir, req.app_id);
+            let report = steam::cloud::build_offline_cloud_inspect_report(
+                &ctx_off,
+                &ufs,
+                ufs_source,
+                &state,
+                "offline",
+                "Not signed in to Steam".to_string(),
+            );
+            return serde_json::to_value(report).map_err(|e| format!("serialize report: {e}"));
+        } else {
+            serde_json::from_str(&req.session_json).map_err(|e| format!("bad session_json: {e}"))?
+        };
+        let mut steam_id = auth::resolve_session_steam_id(&session);
+        if steam_id == 0 && mock_base.is_some() {
+            steam_id = 76561198000000001;
+        }
+        let ctx = steam::cloud::UfsPathContext {
+            app_id: req.app_id,
+            steam_id,
+            mode: steam::cloud::BootArchMode::from_mode_str(&req.mode),
+            game_dir: PathBuf::from(&req.game_dir),
+            wine_prefix_dir: req.wine_prefix_dir.filter(|s| !s.is_empty()).map(PathBuf::from),
+            sandbox_docs_dir: req.sandbox_docs_dir.filter(|s| !s.is_empty()).map(PathBuf::from),
+            sandbox_app_support_dir: req
+                .sandbox_app_support_dir
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from),
+            overrides: req
+                .ufs
+                .as_ref()
+                .map(|u| u.rootoverrides.clone())
+                .unwrap_or_default(),
+        };
+        let rt = steam::shared_runtime().map_err(|e| e.to_string())?;
+        let report = rt.block_on(async move {
+            if let Some(ref base) = mock_base {
+                let client = match steam::build_steam_http_client(15, false, steam::has_env_proxy()) {
+                    Ok(c) => c,
+                    Err(e) => {
+                        return steam::cloud::CloudInspectReport {
+                            ok: false,
+                            status: "offline".to_string(),
+                            app_id: ctx.app_id,
+                            steam_id: ctx.steam_id,
+                            checked_at: steam::cloud::now_unix_secs(),
+                            source: "mock_gateway".to_string(),
+                            error: Some(format!("HTTP client init failed: {e}")),
+                            ..Default::default()
+                        };
+                    }
+                };
+                return steam::cloud::inspect_cloud_status_mock_http(&ctx, req.ufs, base, &client).await;
+            }
+            let backend = match acquire_shared_cm_backend(session) {
+                Ok(b) => b,
+                Err(e) => {
+                    let (ufs, ufs_source) = match req
+                        .ufs
+                        .clone()
+                        .filter(|u| !u.savefiles.is_empty() || !u.rootoverrides.is_empty())
+                    {
+                        Some(u) => (u, "request"),
+                        None => match steam::cloud::load_cached_ufs(&ctx.game_dir, ctx.app_id) {
+                            Some(c) => (c, "cache"),
+                            None => (steam::manifest::PicsUfsInfo::default(), "none"),
+                        },
+                    };
+                    let mut ctx_off = ctx.clone();
+                    if ctx_off.overrides.is_empty() && !ufs.rootoverrides.is_empty() {
+                        ctx_off.overrides = ufs.rootoverrides.clone();
+                    }
+                    let state = steam::cloud::load_cloud_sync_state(&ctx_off.game_dir, ctx_off.app_id);
+                    return steam::cloud::build_offline_cloud_inspect_report(
+                        &ctx_off,
+                        &ufs,
+                        ufs_source,
+                        &state,
+                        "valve_cm",
+                        format!("CM backend init failed: {e}"),
+                    );
+                }
+            };
+            steam::cloud::inspect_cloud_status_with_cm(&ctx, req.ufs, timeout_ms, &backend).await
         });
         serde_json::to_value(report).map_err(|e| format!("serialize report: {e}"))
     })
@@ -1852,5 +2042,265 @@ pub unsafe extern "C" fn machbox_x86_resolve_compat_profile_json(
         }
         Ok(val)
     })
+}
+
+/// Packs all `*.binaryarchive` files in `dir_path` into an `MBSC` bundle at `out_bundle_path`.
+/// Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn machbox_shader_bundle_pack_dir_json(
+    dir_path: *const c_char,
+    out_bundle_path: *const c_char,
+    engine_build_id: *const c_char,
+    gpu_family: *const c_char,
+    os_version: *const c_char,
+) -> *mut c_char {
+    ffi_guard_json(|| {
+        let dir_s = read_required_str(dir_path, "dir_path").map_err(|(_, m)| m)?;
+        let out_s = read_required_str(out_bundle_path, "out_bundle_path").map_err(|(_, m)| m)?;
+        let eng_s = read_required_str(engine_build_id, "engine_build_id").map_err(|(_, m)| m)?;
+        let gpu_s = read_required_str(gpu_family, "gpu_family").map_err(|(_, m)| m)?;
+        let os_s = if os_version.is_null() {
+            "unknown".to_string()
+        } else {
+            CStr::from_ptr(os_version).to_string_lossy().into_owned()
+        };
+
+        let mut raw_entries: Vec<(String, Vec<u8>)> = Vec::new();
+        for entry in std::fs::read_dir(&dir_s).map_err(|e| format!("read_dir({dir_s}): {e}"))? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let name = match path.file_name().and_then(|n| n.to_str()) {
+                Some(n) => n.to_string(),
+                None => continue,
+            };
+            if !name.ends_with(".binaryarchive") {
+                continue;
+            }
+            let bytes = std::fs::read(&path).map_err(|e| format!("read({name}): {e}"))?;
+            if !bytes.is_empty() {
+                raw_entries.push((name, bytes));
+            }
+        }
+        raw_entries.sort_by(|a, b| a.0.cmp(&b.0));
+        if raw_entries.is_empty() {
+            return Err("no non-empty .binaryarchive files found".to_string());
+        }
+        let refs: Vec<(&str, &[u8])> = raw_entries
+            .iter()
+            .map(|(n, b)| (n.as_str(), b.as_slice()))
+            .collect();
+        let spec = crate::shader_cache_bundle::BundleSpec {
+            engine_build_id: eng_s,
+            gpu_family: gpu_s,
+            os_version: os_s,
+        };
+        let blob = crate::shader_cache_bundle::pack_bundle(&spec, &refs)
+            .map_err(|e| e.to_string())?;
+        let tmp_path = format!("{out_s}.tmp");
+        std::fs::write(&tmp_path, &blob).map_err(|e| format!("write({tmp_path}): {e}"))?;
+        std::fs::rename(&tmp_path, &out_s).map_err(|e| format!("rename({out_s}): {e}"))?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "entry_count": raw_entries.len(),
+            "bundle_bytes": blob.len(),
+            "out_bundle_path": out_s,
+        }))
+    })
+}
+
+/// Verifies an `MBSC` bundle file against `expected_engine_build_id` and `expected_gpu_family`.
+/// Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn machbox_shader_bundle_verify_file_json(
+    bundle_path: *const c_char,
+    expected_engine_build_id: *const c_char,
+    expected_gpu_family: *const c_char,
+) -> *mut c_char {
+    ffi_guard_json(|| {
+        let bp = read_required_str(bundle_path, "bundle_path").map_err(|(_, m)| m)?;
+        let eng_s = read_required_str(expected_engine_build_id, "expected_engine_build_id")
+            .map_err(|(_, m)| m)?;
+        let gpu_s =
+            read_required_str(expected_gpu_family, "expected_gpu_family").map_err(|(_, m)| m)?;
+        let blob = std::fs::read(&bp).map_err(|e| format!("read({bp}): {e}"))?;
+        let target = crate::shader_cache_bundle::ExpectedTarget {
+            engine_build_id: eng_s,
+            gpu_family: gpu_s,
+        };
+        let manifest = crate::shader_cache_bundle::verify_bundle(&blob, &target)
+            .map_err(|e| e.to_string())?;
+        Ok(serde_json::json!({
+            "ok": true,
+            "entry_count": manifest.entry_count,
+            "engine_build_id": manifest.engine_build_id,
+            "gpu_family": manifest.gpu_family,
+            "os_version": manifest.os_version,
+            "bundle_bytes": blob.len(),
+        }))
+    })
+}
+
+/// Verifies and unpacks an `MBSC` bundle into `dest_dir_path` (atomic temp + rename per entry).
+/// Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+#[no_mangle]
+pub unsafe extern "C" fn machbox_shader_bundle_unpack_dir_json(
+    bundle_path: *const c_char,
+    dest_dir_path: *const c_char,
+    expected_engine_build_id: *const c_char,
+    expected_gpu_family: *const c_char,
+) -> *mut c_char {
+    ffi_guard_json(|| {
+        let bp = read_required_str(bundle_path, "bundle_path").map_err(|(_, m)| m)?;
+        let dest = read_required_str(dest_dir_path, "dest_dir_path").map_err(|(_, m)| m)?;
+        let eng_s = read_required_str(expected_engine_build_id, "expected_engine_build_id")
+            .map_err(|(_, m)| m)?;
+        let gpu_s =
+            read_required_str(expected_gpu_family, "expected_gpu_family").map_err(|(_, m)| m)?;
+        let blob = std::fs::read(&bp).map_err(|e| format!("read({bp}): {e}"))?;
+        let target = crate::shader_cache_bundle::ExpectedTarget {
+            engine_build_id: eng_s,
+            gpu_family: gpu_s,
+        };
+        let (manifest, entries) = crate::shader_cache_bundle::unpack_bundle(&blob, &target)
+            .map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&dest).map_err(|e| format!("create_dir_all({dest}): {e}"))?;
+        let mut unpacked_bytes: u64 = 0;
+        for (name, bytes) in entries {
+            // Strict single-segment filename check (prevent path traversal).
+            if name.is_empty() || name.contains('/') || name.contains('\\') || name == "." || name == ".." {
+                return Err(format!("unsafe entry name in bundle: '{name}'"));
+            }
+            let final_path = std::path::Path::new(&dest).join(&name);
+            let tmp_path = std::path::Path::new(&dest).join(format!("{name}.tmp"));
+            std::fs::write(&tmp_path, &bytes).map_err(|e| format!("write({name}.tmp): {e}"))?;
+            std::fs::rename(&tmp_path, &final_path).map_err(|e| format!("rename({name}): {e}"))?;
+            unpacked_bytes += bytes.len() as u64;
+        }
+        Ok(serde_json::json!({
+            "ok": true,
+            "entry_count": manifest.entry_count,
+            "unpacked_bytes": unpacked_bytes,
+            "dest_dir_path": dest,
+            "gpu_family": manifest.gpu_family,
+        }))
+    })
+}
+
+#[cfg(test)]
+mod engine_inspector_ffi_tests {
+    use super::*;
+    use std::ffi::CString;
+    use std::io::Write;
+
+    fn make_pe(il_only: bool) -> Vec<u8> {
+        let mut buf = vec![0u8; 0x600];
+        buf[0..2].copy_from_slice(b"MZ");
+        buf[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+        buf[0x80..0x84].copy_from_slice(b"PE\0\0");
+        buf[0x84..0x86].copy_from_slice(&0x8664u16.to_le_bytes());
+        buf[0x86..0x88].copy_from_slice(&1u16.to_le_bytes());
+        buf[0x94..0x96].copy_from_slice(&0xF0u16.to_le_bytes());
+        buf[0x96..0x98].copy_from_slice(&0x0022u16.to_le_bytes());
+        buf[0x98..0x9A].copy_from_slice(&0x020Bu16.to_le_bytes());
+        buf[0x104..0x108].copy_from_slice(&16u32.to_le_bytes());
+        buf[0x188..0x190].copy_from_slice(b".text\0\0\0");
+        buf[0x190..0x194].copy_from_slice(&0x400u32.to_le_bytes());
+        buf[0x194..0x198].copy_from_slice(&0x1000u32.to_le_bytes());
+        buf[0x198..0x19C].copy_from_slice(&0x400u32.to_le_bytes());
+        buf[0x19C..0x1A0].copy_from_slice(&0x200u32.to_le_bytes());
+        if il_only {
+            buf[0x178..0x17C].copy_from_slice(&0x1000u32.to_le_bytes());
+            buf[0x17C..0x180].copy_from_slice(&0x48u32.to_le_bytes());
+            buf[0x200..0x204].copy_from_slice(&0x48u32.to_le_bytes());
+            buf[0x210..0x214].copy_from_slice(&1u32.to_le_bytes());
+        }
+        buf
+    }
+
+    unsafe fn call_inspect(dir: &Path) -> serde_json::Value {
+        let c = CString::new(dir.to_string_lossy().as_bytes()).unwrap();
+        let ptr = machbox_inspect_game_engine_json(c.as_ptr());
+        assert!(!ptr.is_null());
+        let s = CStr::from_ptr(ptr).to_string_lossy().into_owned();
+        machbox_free_string(ptr);
+        serde_json::from_str(&s).expect("valid JSON")
+    }
+
+    #[test]
+    fn test_ffi_engine_inspector_godot_love_fna_and_null() {
+        unsafe {
+            let nptr = machbox_inspect_game_engine_json(std::ptr::null());
+            assert!(!nptr.is_null());
+            let ns = CStr::from_ptr(nptr).to_string_lossy().into_owned();
+            machbox_free_string(nptr);
+            let nv: serde_json::Value = serde_json::from_str(&ns).unwrap();
+            assert_eq!(nv["ok"], false);
+
+            let base = std::env::temp_dir().join(format!("mb_ffi_eng_{}", std::process::id()));
+            let _ = std::fs::remove_dir_all(&base);
+
+            // Godot 4 embedded PCK
+            let gdir = base.join("godot4");
+            std::fs::create_dir_all(&gdir).unwrap();
+            let mut exe = make_pe(false);
+            let mut pck = Vec::new();
+            pck.extend_from_slice(b"GDPC");
+            pck.extend_from_slice(&2u32.to_le_bytes());
+            pck.extend_from_slice(&4u32.to_le_bytes());
+            pck.extend_from_slice(&6u32.to_le_bytes());
+            pck.extend_from_slice(&3u32.to_le_bytes());
+            pck.extend_from_slice(&[0u8; 64]);
+            exe.extend_from_slice(&pck);
+            exe.extend_from_slice(&(pck.len() as u64).to_le_bytes());
+            exe.extend_from_slice(b"GDPC");
+            std::fs::write(gdir.join("Game.exe"), &exe).unwrap();
+            let gv = call_inspect(&gdir);
+            assert_eq!(gv["ok"], true);
+            assert_eq!(gv["runner"], "godot4");
+            assert_eq!(gv["on_device_arm_ready"], true);
+
+            // Love2D fused PE + ZIP
+            let ldir = base.join("love2d");
+            std::fs::create_dir_all(&ldir).unwrap();
+            let mut lexe = make_pe(false);
+            let mut zbuf = Vec::new();
+            {
+                let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut zbuf));
+                zw.start_file("main.lua", zip::write::SimpleFileOptions::default())
+                    .unwrap();
+                zw.write_all(b"function love.draw() end\n").unwrap();
+                zw.finish().unwrap();
+            }
+            lexe.extend_from_slice(&zbuf);
+            std::fs::write(ldir.join("Demo.exe"), &lexe).unwrap();
+            std::fs::write(ldir.join("love.dll"), make_pe(false)).unwrap();
+            let lv = call_inspect(&ldir);
+            assert_eq!(lv["ok"], true);
+            assert_eq!(lv["runner"], "love2d");
+            assert_eq!(lv["on_device_arm_ready"], true);
+
+            // FNA pure-IL allowlist + unknown DLL veto
+            let fdir = base.join("fna");
+            std::fs::create_dir_all(&fdir).unwrap();
+            std::fs::write(fdir.join("Game.exe"), make_pe(true)).unwrap();
+            std::fs::write(fdir.join("FNA.dll"), make_pe(true)).unwrap();
+            std::fs::write(fdir.join("SDL2.dll"), make_pe(false)).unwrap();
+            std::fs::write(fdir.join("FNA3D.dll"), make_pe(false)).unwrap();
+            std::fs::write(fdir.join("FAudio.dll"), make_pe(false)).unwrap();
+            let fv = call_inspect(&fdir);
+            assert_eq!(fv["ok"], true);
+            assert_eq!(fv["runner"], "fna_interp");
+            assert_eq!(fv["on_device_arm_ready"], true);
+            std::fs::write(fdir.join("UnknownNative.dll"), make_pe(false)).unwrap();
+            let fv2 = call_inspect(&fdir);
+            assert_eq!(fv2["on_device_arm_ready"], false);
+            assert_eq!(fv2["requires_x86_fallback"], true);
+
+            let _ = std::fs::remove_dir_all(&base);
+        }
+    }
 }
 

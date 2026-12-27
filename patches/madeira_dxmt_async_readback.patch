@@ -1,0 +1,324 @@
+diff --git a/dxmt/src/d3d11/d3d11_context_imm.cpp b/dxmt/src/d3d11/d3d11_context_imm.cpp
+index 0635a0d..3063862 100644
+--- a/dxmt/src/d3d11/d3d11_context_imm.cpp
++++ b/dxmt/src/d3d11/d3d11_context_imm.cpp
+@@ -270,6 +270,14 @@ public:
+         }
+         if (result == StagingMapResult::Mappable) {
+           TRACE("staging map ready");
++          static const bool async_rb_on = [] {
++            const char *e = std::getenv("DXMT_ASYNC_READBACK_OPT");
++            return e && e[0] == '1';
++          }();
++          if (async_rb_on && (MapType & D3D11_MAP_READ) &&
++              staging->length <= StagingResource::asyncReadbackMaxBytes()) {
++            staging->saveCompletedReadbackSnapshot(coherent_seq_id);
++          }
+           pMappedResource->pData = staging->mappedImmediateMemory();
+           pMappedResource->RowPitch = staging->bytesPerRow;
+           pMappedResource->DepthPitch = staging->bytesPerImage;
+@@ -291,6 +299,24 @@ public:
+         // only the first flush will have effect
+         // and the following calls are essentially no-op
+         Flush();
++        /* MachBox v0.8.2: DXMT_ASYNC_READBACK_OPT=1 returns the last GPU-completed
++         * shadow snapshot for recurring read-only staging maps (<=4 MiB default, configurable
++         * via DXMT_ASYNC_READBACK_MAX_BYTES) instead of stalling on WaitCPUFence. */
++        static const bool async_rb_opt = [] {
++          const char *e = std::getenv("DXMT_ASYNC_READBACK_OPT");
++          return e && e[0] == '1';
++        }();
++        if (async_rb_opt && MapType == D3D11_MAP_READ &&
++            staging->length <= StagingResource::asyncReadbackMaxBytes()) {
++          void *shadow_ptr = nullptr;
++          if (staging->tryGetShadowReadback(current_seq_id, coherent_seq_id, &shadow_ptr)) {
++            g_perf.map_waits_avoided.fetch_add(1, std::memory_order_relaxed);
++            pMappedResource->pData = shadow_ptr;
++            pMappedResource->RowPitch = staging->bytesPerRow;
++            pMappedResource->DepthPitch = staging->bytesPerImage;
++            return S_OK;
++          }
++        }
+         TRACE("staging map block");
+         auto& statistics = cmd_queue.CurrentFrameStatistics();
+         auto t0 = clock::now();
+diff --git a/dxmt/src/dxmt/dxmt_command_queue.cpp b/dxmt/src/dxmt/dxmt_command_queue.cpp
+index 210ca6a..70ba230 100644
+--- a/dxmt/src/dxmt/dxmt_command_queue.cpp
++++ b/dxmt/src/dxmt/dxmt_command_queue.cpp
+@@ -241,22 +241,23 @@ CommandQueue::AccountGpuTime(obj_handle_t cmdbuf, uint64_t frame) {
+   const double busy_ms = perf_.busy * 1000.0;
+   auto take = [](std::atomic<uint64_t> &c) { return double(c.exchange(0, std::memory_order_relaxed)); };
+   const double waits = take(g_perf.map_waits), wait_ms = take(g_perf.map_wait_ns) / 1e6,
+-               unsubmitted = take(g_perf.map_waits_unsubmitted);
++               unsubmitted = take(g_perf.map_waits_unsubmitted),
++               avoided = take(g_perf.map_waits_avoided);
+   const double pe = take(g_perf.polls_event), po = take(g_perf.polls_other);
+   const double draws = take(g_perf.draws), tess = take(g_perf.draws_tess), gs = take(g_perf.draws_gs);
+   const double dec_ms = take(g_perf.decode_ns) / 1e6, refill_ms = take(g_perf.refill_ns) / 1e6;
+   const double rw_ms = take(g_perf.refill_worker_ns) / 1e6, rq = take(g_perf.refill_queued),
+                ra = take(g_perf.refill_applied), rs = take(g_perf.refill_stale), ro = take(g_perf.refill_overbudget);
+-  char line[800];
++  char line[860];
+   snprintf(line, sizeof(line),
+            "[gpu-perf] ml1254 %.0f frames in %.0f ms (%.1f fps): GPU busy %.0f ms = %.0f%% (%.1f ms/frame), "
+-           "%.1f cmdbufs/frame | readback Map waits %.2f/frame, %.1f ms/frame (%.2f/frame on unsubmitted work) | "
++           "%.1f cmdbufs/frame | readback Map waits %.2f/frame, %.1f ms/frame (%.2f/frame on unsubmitted work, %.2f/frame avoided) | "
+            "not-ready polls/frame: event %.1f, other %.1f | draws/frame %.0f, tess %.0f, GS %.0f | "
+            "game-thread BC decode %.2f ms/frame (%.0f ms per 64 frames), lost-level refill %.2f ms/frame | "
+            "async refill: worker %.2f ms/frame, queued %.0f applied %.0f stale %.0f over-budget %.0f",
+            frames, wall_ms, wall_ms > 0 ? frames * 1000.0 / wall_ms : 0.0, busy_ms,
+            wall_ms > 0 ? busy_ms * 100.0 / wall_ms : 0.0, busy_ms / frames, perf_.cmdbufs / frames, waits / frames,
+-           wait_ms / frames, unsubmitted / frames, pe / frames, po / frames, draws / frames, tess / frames, gs / frames,
++           wait_ms / frames, unsubmitted / frames, avoided / frames, pe / frames, po / frames, draws / frames, tess / frames, gs / frames,
+            dec_ms / frames, dec_ms, refill_ms / frames, rw_ms / frames, rq, ra, rs, ro);
+   ERR(line);
+   perf_.window_frame = frame;
+diff --git a/dxmt/src/dxmt/dxmt_command_queue.hpp b/dxmt/src/dxmt/dxmt_command_queue.hpp
+index 3a0a0bf..4426b3d 100644
+--- a/dxmt/src/dxmt/dxmt_command_queue.hpp
++++ b/dxmt/src/dxmt/dxmt_command_queue.hpp
+@@ -97,7 +97,7 @@ constexpr uint32_t kCommandChunkCount = 32;
+  * side bumps these on the immediate context; the finish thread adds the GPU
+  * time of every command buffer and prints one [gpu-perf] line per 64 frames. */
+ struct PerfCounters {
+-  std::atomic<uint64_t> map_wait_ns{0}, map_waits{0}, map_waits_unsubmitted{0};
++  std::atomic<uint64_t> map_wait_ns{0}, map_waits{0}, map_waits_unsubmitted{0}, map_waits_avoided{0};
+   std::atomic<uint64_t> polls_event{0}, polls_other{0};
+   std::atomic<uint64_t> draws{0}, draws_tess{0}, draws_gs{0};
+   std::atomic<uint64_t> decode_ns{0}, refill_ns{0};   /* BC work on the game thread */
+diff --git a/dxmt/src/dxmt/dxmt_presenter.cpp b/dxmt/src/dxmt/dxmt_presenter.cpp
+index 2ab0f09..d25e96f 100644
+--- a/dxmt/src/dxmt/dxmt_presenter.cpp
++++ b/dxmt/src/dxmt/dxmt_presenter.cpp
+@@ -6,6 +6,20 @@
+ #include "util_likely.hpp"
+ #include "dxmt_mem_census.hpp"
+ 
++/* MachBox x86 presentation services (implemented in container/madeira_full_plugin.mm,
++ * linked into the same libMadeiraEngine.dylib). They are ordinary native calls; the
++ * host object handles are the real Objective-C Metal objects on iOS. */
++#ifndef _WIN32
++extern "C" int machbox_madeira_present_config(int *w, int *h, int *hdr, int *upscale, int *rcas);
++extern "C" int machbox_madeira_present_postprocess(
++    void *cmdbuf, void *src, void *drawable, void *fence,
++    double src_w, double src_h, double dst_w, double dst_h
++);
++#else
++static inline int machbox_madeira_present_config(int *, int *, int *, int *, int *) { return 0; }
++static inline int machbox_madeira_present_postprocess(
++    void *, void *, void *, void *, double, double, double, double) { return 0; }
++#endif
+ 
+ namespace dxmt {
+ 
+@@ -45,9 +59,22 @@ Presenter::changeLayerProperties(
+   source_format_ = format;
+   should_invalidated |= sample_count_ != sample_count;
+   sample_count_ = sample_count;
+-  layer_props_.pixel_format = Forget_sRGB(format);
+-  layer_props_.drawable_height = height;
+-  layer_props_.drawable_width = width;
++  source_width_ = width;
++  source_height_ = height;
++  int target_w = 0, target_h = 0, host_hdr = 0, host_upscale = 0, host_rcas = 0;
++  const int host_cfg = machbox_madeira_present_config(
++      &target_w, &target_h, &host_hdr, &host_upscale, &host_rcas);
++  const bool use_host_target = host_cfg && host_upscale && target_w > 0 && target_h > 0;
++  const WMTPixelFormat host_fmt = (host_cfg && host_hdr)
++      ? WMTPixelFormatBGR10_XR : Forget_sRGB(format);
++  if (host_cfg) {
++    should_invalidated |= layer_props_.pixel_format != host_fmt;
++    should_invalidated |= layer_props_.drawable_width != (use_host_target ? target_w : width);
++    should_invalidated |= layer_props_.drawable_height != (use_host_target ? target_h : height);
++  }
++  layer_props_.pixel_format = host_fmt;
++  layer_props_.drawable_height = use_host_target ? target_h : height;
++  layer_props_.drawable_width = use_host_target ? target_w : width;
+   colorspace_ = colorspace;
+   if (should_invalidated)
+     pso_valid.clear(); // defer changes
+@@ -130,6 +157,31 @@ Presenter::synchronizeLayerProperties() {
+   auto hdr_metadata = display_setting_version_ > 0 ? &display_hdr_metadata_
+                       : has_hdr_metadata_          ? &hdr_metadata_
+                                                    : nullptr;
++  /* MachBox: the host's drawer selects live MetalFX spatial/RCAS/Auto-HDR. The
++   * swapchain size stays the game's; only the final drawable grows to the
++   * retina fit target, and HDR uses the same 32-bit BGR10_XR EDR path as BB. */
++  int target_w = 0, target_h = 0, host_hdr = 0, host_upscale = 0, host_rcas = 0;
++  const int host_cfg = machbox_madeira_present_config(
++      &target_w, &target_h, &host_hdr, &host_upscale, &host_rcas);
++  if (host_cfg) {
++    const double base_w = source_width_ > 0.0 ? source_width_ : layer_props_.drawable_width;
++    const double base_h = source_height_ > 0.0 ? source_height_ : layer_props_.drawable_height;
++    const double want_w = (host_upscale && target_w > 0) ? target_w : base_w;
++    const double want_h = (host_upscale && target_h > 0) ? target_h : base_h;
++    const WMTPixelFormat want_fmt = host_hdr ? WMTPixelFormatBGR10_XR : WMTPixelFormatBGRA8Unorm;
++    if (layer_props_.drawable_width != want_w || layer_props_.drawable_height != want_h ||
++        layer_props_.pixel_format != want_fmt) {
++      layer_props_.drawable_width = want_w;
++      layer_props_.drawable_height = want_h;
++      layer_props_.pixel_format = want_fmt;
++      pso_valid.clear();
++    }
++    if (host_hdr) {
++      final_colorspace = WMTColorSpaceHDR_scRGB;
++      is_hdr = true;
++      hdr_metadata = nullptr;
++    }
++  }
+   if (unlikely(!pso_valid.test_and_set())) {
+     frame_presented_.wait(frame_requested_);
+     buildRenderPipelineState(final_colorspace == WMTColorSpaceHDR_PQ, is_hdr && hdr_metadata != nullptr, sample_count_ > 1, gamma_version_ != 0);
+@@ -172,6 +224,17 @@ Presenter::encodeCommands(
+   if (!drawable)
+     return drawable;
+ 
++  /* Let the host run MetalFX spatial + AMD RCAS + 32-bit Auto-HDR into the drawable.
++   * It returns 0 when none of those are active, so the original DXMT present pass
++   * remains the fallback (and still does a bilinear scale if the target is larger). */
++  if (machbox_madeira_present_postprocess(
++          (void *)cmdbuf.handle, (void *)backbuffer.handle, (void *)drawable.handle,
++          (void *)fence.handle,
++          (double)backbuffer.width(), (double)backbuffer.height(),
++          layer_props_.drawable_width, layer_props_.drawable_height)) {
++    return drawable;
++  }
++
+   WMTRenderPassInfo info;
+   WMT::InitializeRenderPassInfo(info);
+   info.colors[0].load_action = WMTLoadActionDontCare;
+diff --git a/dxmt/src/dxmt/dxmt_staging.cpp b/dxmt/src/dxmt/dxmt_staging.cpp
+index 4bddb96..f2c9c5b 100644
+--- a/dxmt/src/dxmt/dxmt_staging.cpp
++++ b/dxmt/src/dxmt/dxmt_staging.cpp
+@@ -1,5 +1,8 @@
+ #include "dxmt_staging.hpp"
++#include <algorithm>
+ #include <cassert>
++#include <cstdlib>
++#include <cstring>
+ 
+ namespace dxmt {
+ 
+@@ -110,4 +113,78 @@ StagingResource::updateImmediateName(uint64_t current_seq_id, uint64_t allocatio
+   gpu_occupied_until_finished_seq_id = 0;
+ }
+ 
++uint64_t
++StagingResource::asyncReadbackMaxBytes() {
++  static const uint64_t cached = []() -> uint64_t {
++    const char *e = std::getenv("DXMT_ASYNC_READBACK_MAX_BYTES");
++    if (!e || !e[0])
++      return kMaxAsyncReadbackBytes;
++    const unsigned long long parsed = std::strtoull(e, nullptr, 10);
++    if (parsed == 0)
++      return kMaxAsyncReadbackBytes;
++    return std::clamp<uint64_t>(parsed, 65536u, 16777216u);
++  }();
++  return cached;
++}
++
++uint64_t
++StagingResource::asyncReadbackMaxSeqLag() {
++  static const uint64_t cached = []() -> uint64_t {
++    const char *e = std::getenv("DXMT_ASYNC_READBACK_MAX_SEQ_LAG");
++    if (!e || !e[0])
++      return kMaxAsyncReadbackSeqLag;
++    const unsigned long long parsed = std::strtoull(e, nullptr, 10);
++    if (parsed == 0)
++      return kMaxAsyncReadbackSeqLag;
++    return std::clamp<uint64_t>(parsed, 1u, 64u);
++  }();
++  return cached;
++}
++
++void
++StagingResource::saveCompletedReadbackSnapshot(uint64_t completed_seq) {
++  const uint64_t max_bytes = asyncReadbackMaxBytes();
++  if (length == 0 || length > max_bytes)
++    return;
++  std::lock_guard<dxmt::mutex> lock(mutex_);
++  if (!shadow_slots_[0]) {
++    shadow_slots_[0] = std::make_unique<uint8_t[]>(max_bytes);
++    shadow_slot_cap_[0] = max_bytes;
++  }
++  if (!shadow_slots_[1]) {
++    shadow_slots_[1] = std::make_unique<uint8_t[]>(max_bytes);
++    shadow_slot_cap_[1] = max_bytes;
++  }
++  const uint32_t next_slot = shadow_valid_.load(std::memory_order_relaxed)
++                                 ? (1u - shadow_active_slot_.load(std::memory_order_relaxed))
++                                 : 0u;
++  if (!shadow_slots_[next_slot] || shadow_slot_cap_[next_slot] < length)
++    return;
++  std::memcpy(shadow_slots_[next_slot].get(), buffer_pool[immediate_name_]->mappedMemory(0), length);
++  shadow_slot_len_[next_slot] = length;
++  shadow_slot_seq_[next_slot] = completed_seq;
++  shadow_active_slot_.store(next_slot, std::memory_order_release);
++  shadow_valid_.store(true, std::memory_order_release);
++}
++
++bool
++StagingResource::tryGetShadowReadback(uint64_t current_seq_id, uint64_t coherent_seq_id, void **out_ptr) {
++  if (!out_ptr || length == 0 || length > asyncReadbackMaxBytes())
++    return false;
++  std::lock_guard<dxmt::mutex> lock(mutex_);
++  if (!shadow_valid_.load(std::memory_order_acquire))
++    return false;
++  const uint32_t slot = shadow_active_slot_.load(std::memory_order_acquire);
++  if (!shadow_slots_[slot] || shadow_slot_len_[slot] != length)
++    return false;
++  const uint64_t completed_seq = shadow_slot_seq_[slot];
++  if (completed_seq > coherent_seq_id)
++    return false;
++  if (current_seq_id > completed_seq &&
++      (current_seq_id - completed_seq) > asyncReadbackMaxSeqLag())
++    return false;
++  *out_ptr = shadow_slots_[slot].get();
++  return true;
++}
++
+ } // namespace dxmt
+diff --git a/dxmt/src/dxmt/dxmt_staging.hpp b/dxmt/src/dxmt/dxmt_staging.hpp
+index fc78022..0ce4333 100644
+--- a/dxmt/src/dxmt/dxmt_staging.hpp
++++ b/dxmt/src/dxmt/dxmt_staging.hpp
+@@ -4,6 +4,7 @@
+ #include "thread.hpp"
+ #include <cstdint>
+ #include <atomic>
++#include <memory>
+ #include <queue>
+ 
+ namespace dxmt {
+@@ -44,6 +45,16 @@ public:
+   }
+   /* ml1254: the seq whose completion makes a GPU write visible to a read map */
+   uint64_t readableAfterSeq() const { return cpu_coherent_after_finished_seq_id; }
++  /* MachBox v0.8.2: fixed double-slot shadow readback cache for recurring MAP_READ
++   * staging resources up to 4 MiB (covers P5R 960x540x4 = 2,073,600 B frame readbacks).
++   * Env overrides: DXMT_ASYNC_READBACK_MAX_BYTES [64 KiB..16 MiB], DXMT_ASYNC_READBACK_MAX_SEQ_LAG [1..64].
++   * Strictly sync fallback on cold start or stale seq lag; zero vector::resize(). */
++  static constexpr uint64_t kMaxAsyncReadbackBytes = 4194304u;
++  static constexpr uint64_t kMaxAsyncReadbackSeqLag = 16u;
++  static uint64_t asyncReadbackMaxBytes();
++  static uint64_t asyncReadbackMaxSeqLag();
++  void saveCompletedReadbackSnapshot(uint64_t completed_seq);
++  bool tryGetShadowReadback(uint64_t current_seq_id, uint64_t coherent_seq_id, void **out_ptr);
+   /* bytes held by buffers beyond each live resource's first one */
+   static std::atomic<uint64_t> spare_bytes;
+ 
+@@ -101,6 +112,12 @@ private:
+   uint64_t cpu_coherent_after_finished_seq_id = 0;
+   // prevent write to staging before
+   uint64_t gpu_occupied_until_finished_seq_id = 0;
++  std::unique_ptr<uint8_t[]> shadow_slots_[2];
++  uint64_t shadow_slot_cap_[2] = {0, 0};
++  uint64_t shadow_slot_len_[2] = {0, 0};
++  uint64_t shadow_slot_seq_[2] = {0, 0};
++  std::atomic<uint32_t> shadow_active_slot_{0};
++  std::atomic<bool> shadow_valid_{false};
+   WMT::Device device_;
+ };
+ 

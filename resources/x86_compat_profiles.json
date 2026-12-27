@@ -38,6 +38,7 @@
         "MADEIRA_PCORE_QOS": "1",
         "MADEIRA_JIT_PREALLOC_DETACH": "1",
         "MADEIRA_JIT_DETACH_AFTER_SECS": "0",
+        "DXMT_ASYNC_READBACK_OPT": "1",
         "MADEIRA_FRAMEGEN": "0"
       }
     },
@@ -116,6 +117,7 @@
         "FEX_X87REDUCEDPRECISION": "1",
         "FEX_SMCCHECKS": "mtrack",
         "MADEIRA_PCORE_QOS": "1",
+        "DXMT_ASYNC_READBACK_OPT": "1",
         "MADEIRA_FRAMEGEN": "0"
       }
     },
@@ -133,6 +135,7 @@
         "MADEIRA_CPU_COUNT": "4",
         "MADEIRA_FASTSYNC": "1",
         "MADEIRA_FASTSYNC_SEM": "1",
+        "DXMT_ASYNC_READBACK_OPT": "1",
         "MADEIRA_FRAMEGEN": "0"
       }
     }
@@ -191,6 +194,7 @@
         "FEX_MAXINST": "5000",
         "FEX_X87REDUCEDPRECISION": "1",
         "FEX_SMCCHECKS": "mtrack",
+        "DXMT_ASYNC_READBACK_OPT": "1",
         "MADEIRA_FRAMEGEN": "0"
       }
     },
@@ -206,6 +210,7 @@
         "MADEIRA_JIT_POOL_MB": "512",
         "MADEIRA_FASTSYNC": "1",
         "MADEIRA_FASTSYNC_SEM": "1",
+        "DXMT_ASYNC_READBACK_OPT": "1",
         "MADEIRA_FRAMEGEN": "0"
       }
     },

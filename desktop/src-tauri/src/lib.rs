@@ -1075,6 +1075,133 @@ async fn plan_steam_pure_rust(app_id: u32, session_json: String) -> Result<Value
     .map_err(|e| e.to_string())?
 }
 
+fn trim_user_path(raw: &str) -> String {
+    raw.trim().trim_matches(|c| c == '"' || c == '\'').trim().to_string()
+}
+
+pub(crate) fn inspect_ondevice_l1l2_eligibility_impl(path: &str) -> Result<Value, String> {
+    let trimmed = trim_user_path(path);
+    if trimmed.is_empty() {
+        return Err("请输入本地 Windows 游戏目录或 .exe / .pck / .love 路径".to_string());
+    }
+    let p = Path::new(&trimmed);
+    if !p.exists() {
+        return Err(format!("找不到目标路径: {}", p.display()));
+    }
+    let report = machbox_core::engine_inspector::inspect_game_engine(p);
+    if !report.ok {
+        return Err(report.error.unwrap_or_else(|| "引擎预检失败".to_string()));
+    }
+    serde_json::to_value(&report).map_err(|e| format!("序列化预检结果失败: {e}"))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn inspect_ondevice_l1l2_eligibility(path: String) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || inspect_ondevice_l1l2_eligibility_impl(&path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn peek_mbsc_manifest(
+    bytes: &[u8],
+) -> Option<machbox_core::shader_cache_bundle::ShaderCacheManifest> {
+    const HEADER_LEN: usize = 8 + 4;
+    const SHA256_LEN: usize = 32;
+    if bytes.len() < HEADER_LEN + SHA256_LEN {
+        return None;
+    }
+    if bytes[0..8] != machbox_core::shader_cache_bundle::BUNDLE_MAGIC {
+        return None;
+    }
+    let body_end = bytes.len() - SHA256_LEN;
+    let manifest_len = u32::from_le_bytes([bytes[8], bytes[9], bytes[10], bytes[11]]) as usize;
+    let manifest_end = HEADER_LEN.checked_add(manifest_len)?;
+    if manifest_end > body_end {
+        return None;
+    }
+    serde_json::from_slice(&bytes[HEADER_LEN..manifest_end]).ok()
+}
+
+pub(crate) fn inspect_shader_warmup_bundle_impl(
+    path: &str,
+    expected_engine_build_id: Option<&str>,
+    expected_gpu_family: Option<&str>,
+) -> Result<Value, String> {
+    let trimmed = trim_user_path(path);
+    if trimmed.is_empty() {
+        return Err("请输入本地 .mbsc 着色器预热包文件路径".to_string());
+    }
+    let p = Path::new(&trimmed);
+    if !p.is_file() {
+        return Err(format!("找不到 .mbsc 文件: {}", p.display()));
+    }
+    let bytes = std::fs::read(p).map_err(|e| format!("读取 .mbsc 文件失败: {e}"))?;
+
+    let req_build = expected_engine_build_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+    let req_gpu = expected_gpu_family
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let peeked = if req_build.is_none() || req_gpu.is_none() {
+        peek_mbsc_manifest(&bytes)
+    } else {
+        None
+    };
+
+    let target = machbox_core::shader_cache_bundle::ExpectedTarget {
+        engine_build_id: req_build
+            .clone()
+            .or_else(|| peeked.as_ref().map(|m| m.engine_build_id.clone()))
+            .unwrap_or_default(),
+        gpu_family: req_gpu
+            .clone()
+            .or_else(|| peeked.as_ref().map(|m| m.gpu_family.clone()))
+            .unwrap_or_default(),
+    };
+
+    let manifest = machbox_core::shader_cache_bundle::verify_bundle(&bytes, &target)
+        .map_err(|e| format!("着色器包校验失败: {e}"))?;
+    let payload_bytes: u64 = manifest.entries.iter().map(|e| e.len).sum();
+
+    Ok(json!({
+        "ok": true,
+        "verified": true,
+        "path": trimmed,
+        "file_size_bytes": bytes.len() as u64,
+        "payload_bytes": payload_bytes,
+        "format_version": manifest.format_version,
+        "engine_build_id": manifest.engine_build_id,
+        "gpu_family": manifest.gpu_family,
+        "os_version": manifest.os_version,
+        "entry_count": manifest.entry_count,
+        "entries": manifest.entries,
+        "target_checked": req_build.is_some() || req_gpu.is_some(),
+        "expected_engine_build_id": req_build,
+        "expected_gpu_family": req_gpu,
+    }))
+}
+
+#[tauri::command(rename_all = "snake_case")]
+async fn inspect_shader_warmup_bundle(
+    path: String,
+    expected_engine_build_id: Option<String>,
+    expected_gpu_family: Option<String>,
+) -> Result<Value, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        inspect_shader_warmup_bundle_impl(
+            &path,
+            expected_engine_build_id.as_deref(),
+            expected_gpu_family.as_deref(),
+        )
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     let app = tauri::Builder::default()
@@ -1118,6 +1245,8 @@ pub fn run() {
             plan_save_sync,
             backup_wine_prefix_save,
             plan_steam_pure_rust,
+            inspect_ondevice_l1l2_eligibility,
+            inspect_shader_warmup_bundle,
         ])
         .setup(|app| {
             let res_dir = app.path().resource_dir().ok();
@@ -1222,5 +1351,197 @@ mod tests {
         let loc = ResourceLocator::new(None);
         let idx = CompatIndex::load_xz(loc.compat_index().as_deref());
         assert!(!idx.official_godot_minors.is_empty());
+    }
+
+    fn make_test_godot_pck(maj: u32, minv: u32, pat: u32) -> Vec<u8> {
+        let mut pck = Vec::new();
+        pck.extend_from_slice(b"GDPC");
+        pck.extend_from_slice(&2u32.to_le_bytes());
+        pck.extend_from_slice(&maj.to_le_bytes());
+        pck.extend_from_slice(&minv.to_le_bytes());
+        pck.extend_from_slice(&pat.to_le_bytes());
+        pck.extend_from_slice(&[0u8; 64]);
+        pck
+    }
+
+    fn make_test_love_zip() -> Vec<u8> {
+        use std::io::Write;
+        let mut zbuf = Vec::new();
+        {
+            let mut zw = zip::ZipWriter::new(std::io::Cursor::new(&mut zbuf));
+            zw.start_file("main.lua", zip::write::SimpleFileOptions::default())
+                .unwrap();
+            zw.write_all(b"function love.draw() end\n").unwrap();
+            zw.finish().unwrap();
+        }
+        zbuf
+    }
+
+    #[test]
+    fn inspect_l1l2_handles_valid_veto_and_bad_paths() {
+        assert!(inspect_ondevice_l1l2_eligibility_impl("").is_err());
+        assert!(inspect_ondevice_l1l2_eligibility_impl("   ").is_err());
+        assert!(inspect_ondevice_l1l2_eligibility_impl("/nonexistent/machbox/game_dir").is_err());
+
+        let tmp = std::env::temp_dir().join(format!("mb_desk_l1l2_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let pck_path = tmp.join("game.pck");
+        std::fs::write(&pck_path, make_test_godot_pck(4, 6, 3)).unwrap();
+
+        let rep_file = inspect_ondevice_l1l2_eligibility_impl(&pck_path.to_string_lossy()).unwrap();
+        assert_eq!(rep_file.get("tier").and_then(|v| v.as_str()), Some("L1"));
+        assert_eq!(rep_file.get("runner").and_then(|v| v.as_str()), Some("godot4"));
+        assert_eq!(
+            rep_file.get("on_device_arm_ready").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert_eq!(
+            rep_file.get("engine_version").and_then(|v| v.as_str()),
+            Some("4.6.3")
+        );
+
+        let rep_dir = inspect_ondevice_l1l2_eligibility_impl(&tmp.to_string_lossy()).unwrap();
+        assert_eq!(rep_dir.get("tier").and_then(|v| v.as_str()), Some("L1"));
+        assert_eq!(rep_dir.get("runner").and_then(|v| v.as_str()), Some("godot4"));
+
+        // Add .gdextension to trigger x86 fallback veto
+        std::fs::write(tmp.join("native.gdextension"), "[configuration]\n").unwrap();
+        let rep_veto = inspect_ondevice_l1l2_eligibility_impl(&tmp.to_string_lossy()).unwrap();
+        assert_eq!(
+            rep_veto.get("on_device_arm_ready").and_then(|v| v.as_bool()),
+            Some(false)
+        );
+        assert_eq!(
+            rep_veto.get("requires_x86_fallback").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+        assert!(!rep_veto
+            .get("blocking_dlls")
+            .and_then(|v| v.as_array())
+            .unwrap()
+            .is_empty());
+
+        let love_dir = tmp.join("love_game");
+        std::fs::create_dir_all(&love_dir).unwrap();
+        let love_path = love_dir.join("demo.love");
+        std::fs::write(&love_path, make_test_love_zip()).unwrap();
+        let rep_love = inspect_ondevice_l1l2_eligibility_impl(&love_path.to_string_lossy()).unwrap();
+        assert_eq!(rep_love.get("tier").and_then(|v| v.as_str()), Some("L1"));
+        assert_eq!(rep_love.get("runner").and_then(|v| v.as_str()), Some("love2d"));
+        assert_eq!(
+            rep_love.get("on_device_arm_ready").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn inspect_shader_bundle_verifies_and_rejects_bad_inputs() {
+        use machbox_core::shader_cache_bundle::{pack_bundle, BundleSpec};
+
+        assert!(inspect_shader_warmup_bundle_impl("", None, None).is_err());
+        assert!(inspect_shader_warmup_bundle_impl("   ", None, None).is_err());
+        assert!(
+            inspect_shader_warmup_bundle_impl("/nonexistent/machbox/shader_warmup.mbsc", None, None)
+                .is_err()
+        );
+
+        let tmp = std::env::temp_dir().join(format!("mb_desk_mbsc_{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let spec = BundleSpec {
+            engine_build_id: "v0.8.0-test".to_string(),
+            gpu_family: "apple9".to_string(),
+            os_version: "27.0".to_string(),
+        };
+        let entries = [
+            ("pso_graphics.binaryarchive", b"METAL_GFX_PAYLOAD_01".as_slice()),
+            ("pso_compute.binaryarchive", b"METAL_CS_PAYLOAD_02".as_slice()),
+        ];
+        let blob = pack_bundle(&spec, &entries).unwrap();
+        let good_path = tmp.join("shader_warmup.mbsc");
+        std::fs::write(&good_path, &blob).unwrap();
+
+        // Parse & self-verify without expected overrides
+        let res = inspect_shader_warmup_bundle_impl(&good_path.to_string_lossy(), None, None)
+            .unwrap();
+        assert_eq!(res.get("ok").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(res.get("verified").and_then(|v| v.as_bool()), Some(true));
+        assert_eq!(res.get("target_checked").and_then(|v| v.as_bool()), Some(false));
+        assert_eq!(res.get("gpu_family").and_then(|v| v.as_str()), Some("apple9"));
+        assert_eq!(
+            res.get("engine_build_id").and_then(|v| v.as_str()),
+            Some("v0.8.0-test")
+        );
+        assert_eq!(res.get("os_version").and_then(|v| v.as_str()), Some("27.0"));
+        assert_eq!(res.get("entry_count").and_then(|v| v.as_u64()), Some(2));
+        assert_eq!(
+            res.get("file_size_bytes").and_then(|v| v.as_u64()),
+            Some(blob.len() as u64)
+        );
+        assert_eq!(
+            res.get("payload_bytes").and_then(|v| v.as_u64()),
+            Some((b"METAL_GFX_PAYLOAD_01".len() + b"METAL_CS_PAYLOAD_02".len()) as u64)
+        );
+
+        // Matching explicit expectations
+        let res_match = inspect_shader_warmup_bundle_impl(
+            &good_path.to_string_lossy(),
+            Some("v0.8.0-test"),
+            Some("apple9"),
+        )
+        .unwrap();
+        assert_eq!(
+            res_match.get("target_checked").and_then(|v| v.as_bool()),
+            Some(true)
+        );
+
+        // Mismatched GPU family
+        let err_gpu = inspect_shader_warmup_bundle_impl(
+            &good_path.to_string_lossy(),
+            Some("v0.8.0-test"),
+            Some("apple8"),
+        )
+        .unwrap_err();
+        assert!(err_gpu.contains("GPU family mismatch"), "got: {err_gpu}");
+
+        // Mismatched engine build id
+        let err_build = inspect_shader_warmup_bundle_impl(
+            &good_path.to_string_lossy(),
+            Some("v0.7.0-old"),
+            Some("apple9"),
+        )
+        .unwrap_err();
+        assert!(err_build.contains("engine build mismatch"), "got: {err_build}");
+
+        // Tampered payload byte
+        let mut tampered = blob.clone();
+        let mid = tampered.len() - 34;
+        tampered[mid] ^= 0xFF;
+        let bad_path = tmp.join("tampered.mbsc");
+        std::fs::write(&bad_path, &tampered).unwrap();
+        let err_tamper =
+            inspect_shader_warmup_bundle_impl(&bad_path.to_string_lossy(), None, None).unwrap_err();
+        assert!(err_tamper.contains("checksum mismatch"), "got: {err_tamper}");
+
+        // Truncated file
+        let trunc_path = tmp.join("truncated.mbsc");
+        std::fs::write(&trunc_path, b"MBSC").unwrap();
+        assert!(
+            inspect_shader_warmup_bundle_impl(&trunc_path.to_string_lossy(), None, None).is_err()
+        );
+
+        // Bad magic file
+        let mut bad_magic = blob;
+        bad_magic[0..4].copy_from_slice(b"XXXX");
+        let magic_path = tmp.join("bad_magic.mbsc");
+        std::fs::write(&magic_path, &bad_magic).unwrap();
+        assert!(
+            inspect_shader_warmup_bundle_impl(&magic_path.to_string_lossy(), None, None).is_err()
+        );
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

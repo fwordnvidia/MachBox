@@ -1000,7 +1000,18 @@ fn find_unknown_native_plugins(native_files: &[String], index: &CompatIndex) -> 
         "fna3d",
         "faudio",
         "theorafile",
+        "libtheorafile",
+        "mojoshader",
         "libpng16",
+        "love",
+        "lua51",
+        "mpg123",
+        "msvcp120",
+        "msvcr120",
+        "msvcp140",
+        "vcruntime140",
+        "vcruntime140_1",
+        "ucrtbase",
     ]
     .into_iter()
     .map(String::from)

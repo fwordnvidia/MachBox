@@ -2375,6 +2375,9 @@ int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
                 }
             }
         }
+        if (!getenv("DXMT_ASYNC_READBACK_OPT")) {
+            setenv("DXMT_ASYNC_READBACK_OPT", "1", 0);
+        }
 
         // Stage 2 DenuvoCompat runtime setup (legitimate Steam EncryptedAppTicket, constant HW fingerprint,
         // DenuvoTokenVault restore, strict FEX SMC tracking). Zero hard links via dlsym(RTLD_DEFAULT).

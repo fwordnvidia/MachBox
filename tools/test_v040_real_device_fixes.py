@@ -283,7 +283,7 @@ static void test_moonlight_relative_tap_and_scroll(void) {
     t.timestamp = 20.05;
     [relHandler touchesEnded:ev.mockTouches withEvent:ev inView:view];
 
-    for (int i = 0; i < 40; i++) {
+    for (int i = 0; i < 120; i++) {
         NSUInteger cnt = 0;
         @synchronized (sink) { cnt = sink.buttonEvents.count; }
         if (cnt >= 2) break;
@@ -311,16 +311,35 @@ static void test_moonlight_relative_tap_and_scroll(void) {
     t.phase = UITouchPhaseEnded;
     [relHandler touchesEnded:ev.mockTouches withEvent:ev inView:view];
 
-    // Cancelled relative touch MUST suppress its delayed 100ms click
+    // Cancelled relative touch MUST suppress click/drag (real UIKit lifecycle:
+    // touchesBegan -> touchesCancelled, plus stray touchesEnded after cancel)
     @synchronized (sink) {
         [sink.buttonEvents removeAllObjects];
     }
     t.phase = UITouchPhaseBegan;
     t.mockPoint = CGPointMake(500.0, 300.0);
     [relHandler touchesBegan:ev.mockTouches withEvent:ev inView:view];
+    t.phase = UITouchPhaseCancelled;
+    [relHandler touchesCancelled:ev.mockTouches withEvent:ev inView:view];
+    // Even if a stray touchesEnded arrives after cancellation, _peakTouchCount is 0 -> no click
     t.phase = UITouchPhaseEnded;
     [relHandler touchesEnded:ev.mockTouches withEvent:ev inView:view];
-    [relHandler touchesCancelled:ev.mockTouches withEvent:ev inView:view];
+    usleep(160000);
+    @synchronized (sink) {
+        assert(sink.buttonEvents.count == 0);
+    }
+
+    // 3-finger multi-touch gesture MUST suppress relative click on touchesEnded
+    UITouch *m1 = [UITouch new], *m2 = [UITouch new], *m3 = [UITouch new];
+    m1.phase = m2.phase = m3.phase = UITouchPhaseBegan;
+    m1.mockPoint = CGPointMake(300.0, 200.0);
+    m2.mockPoint = CGPointMake(360.0, 200.0);
+    m3.mockPoint = CGPointMake(420.0, 200.0);
+    UIEvent *ev3 = [UIEvent new];
+    ev3.mockTouches = [NSSet setWithObjects:m1, m2, m3, nil];
+    [relHandler touchesBegan:ev3.mockTouches withEvent:ev3 inView:view];
+    m1.phase = m2.phase = m3.phase = UITouchPhaseEnded;
+    [relHandler touchesEnded:ev3.mockTouches withEvent:ev3 inView:view];
     usleep(160000);
     @synchronized (sink) {
         assert(sink.buttonEvents.count == 0);

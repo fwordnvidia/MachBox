@@ -8,6 +8,7 @@
 //! VDF/appinfo parsing, Save Vault 6-layer protection, and a panic-safe C FFI.
 
 pub mod archive;
+pub mod engine_inspector;
 pub mod gap;
 pub mod inspector;
 pub mod macho;

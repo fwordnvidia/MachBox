@@ -4,6 +4,7 @@
 #import "mc_i18n.h"
 
 #import <UIKit/UIKit.h>
+#import <AVFoundation/AVFoundation.h>
 #import <CoreHaptics/CoreHaptics.h>
 #import <GameController/GameController.h>
 #import <dlfcn.h>
@@ -38,6 +39,9 @@ static _Atomic uint64_t g_hp_pcm_dwell_max_ns = 0;
 static _Atomic uint64_t g_hp_burst_calls = 0;
 static _Atomic uint64_t g_hp_burst_alloc_players = 0;
 static _Atomic uint64_t g_hp_last_perf_log_ms = 0;
+static _Atomic uint64_t g_hp_exception_count = 0;
+static _Atomic uint64_t g_hp_exception_suppressed = 0;
+static _Atomic uint64_t g_hp_last_exception_log_ms = 0;
 
 static inline uint64_t mc_now_ns(void) { return mc_haptics_now_ns(); }
 static inline uint64_t mc_now_ms(void) { return mc_haptics_now_ms(); }
@@ -45,6 +49,31 @@ static inline uint64_t mc_now_ms(void) { return mc_haptics_now_ms(); }
 static MCHapticsLockFreeAudioState g_hc_lf_audio;
 static dispatch_queue_t g_hc_wake_queue = nil;
 static __unsafe_unretained MCControllerHaptics *g_hc_wake_inst = nil;
+
+static void mc_haptics_handle_exception(const char *site, NSException *ex) {
+    mc_haptics_lf_set_engine_running(&g_hc_lf_audio, false);
+    uint64_t total = atomic_fetch_add_explicit(&g_hp_exception_count, 1, memory_order_relaxed) + 1;
+    uint64_t nowMs = mc_now_ms();
+    uint64_t lastMs = atomic_load_explicit(&g_hp_last_exception_log_ms, memory_order_relaxed);
+    if (total <= 8ULL || nowMs >= lastMs + 5000ULL) {
+        if (total <= 8ULL ||
+            atomic_compare_exchange_strong_explicit(&g_hp_last_exception_log_ms, &lastMs, nowMs,
+                                                    memory_order_acq_rel, memory_order_relaxed)) {
+            uint64_t supp = atomic_exchange_explicit(&g_hp_exception_suppressed, 0, memory_order_relaxed);
+            fprintf(stderr, "[MCControllerHaptics] caught NSException in %s: name=%s reason=%s (suppressed=%llu total=%llu)\n",
+                    site ?: "unknown",
+                    (ex.name ?: @"").UTF8String,
+                    (ex.reason ?: @"").UTF8String,
+                    (unsigned long long)supp,
+                    (unsigned long long)total);
+            fflush(stderr);
+        } else {
+            atomic_fetch_add_explicit(&g_hp_exception_suppressed, 1, memory_order_relaxed);
+        }
+    } else {
+        atomic_fetch_add_explicit(&g_hp_exception_suppressed, 1, memory_order_relaxed);
+    }
+}
 
 static inline void mc_atomic_max_u64(_Atomic uint64_t *slot, uint64_t val) {
     uint64_t cur = atomic_load_explicit(slot, memory_order_relaxed);
@@ -251,16 +280,40 @@ static void mc_haptics_wake_worker(void) {
         _leftBurstPool = mc_make_empty_burst_pool();
         _rightBurstPool = mc_make_empty_burst_pool();
         _hardwareSummaryText = MCLoc(@"未连接震动手柄", @"No Haptic Controller");
+        atomic_store_explicit(&g_hc_lf_audio.app_active, false, memory_order_release);
+        mc_haptics_lf_set_engine_running(&g_hc_lf_audio, false);
+        atomic_store_explicit(&g_hc_lf_audio.in_background, 1, memory_order_release);
+        _inBackground = YES;
         [self reloadPreferences];
 
         NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
         [nc addObserver:self selector:@selector(onControllersChanged:) name:GCControllerDidConnectNotification object:nil];
         [nc addObserver:self selector:@selector(onControllersChanged:) name:GCControllerDidDisconnectNotification object:nil];
+        [nc addObserver:self selector:@selector(onWillResignActive:) name:UIApplicationWillResignActiveNotification object:nil];
+        [nc addObserver:self selector:@selector(onDidEnterBackground:) name:UIApplicationDidEnterBackgroundNotification object:nil];
         [nc addObserver:self selector:@selector(onDidBecomeActive:) name:UIApplicationDidBecomeActiveNotification object:nil];
+        [nc addObserver:self selector:@selector(onAudioSessionInterruption:) name:AVAudioSessionInterruptionNotification object:nil];
 
         dispatch_async(_hapticQueue, ^{
             [self refreshTopologyLocked];
         });
+        __weak typeof(self) weakSelf = self;
+        void (^activateIfActive)(void) = ^{
+            MCControllerHaptics *ss = weakSelf;
+            if (!ss) return;
+            if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive) {
+                [ss resumeForForeground];
+            }
+        };
+        if (NSThread.isMainThread) {
+            activateIfActive();
+        } else {
+            dispatch_async(dispatch_get_main_queue(), activateIfActive);
+        }
+        const char *stressEnv = getenv("MC_HAPTICS_SUSPEND_STRESS");
+        if (stressEnv && stressEnv[0] == '1') {
+            [self scheduleDiagnosticSuspendStress];
+        }
     }
     return self;
 }
@@ -376,9 +429,79 @@ static void mc_haptics_wake_worker(void) {
     [self refreshTopology];
 }
 
+- (void)onWillResignActive:(NSNotification *)note {
+    (void)note;
+    [self pauseForBackground];
+}
+
+- (void)onDidEnterBackground:(NSNotification *)note {
+    (void)note;
+    [self pauseForBackground];
+}
+
 - (void)onDidBecomeActive:(NSNotification *)note {
     (void)note;
     [self resumeForForeground];
+}
+
+- (void)onAudioSessionInterruption:(NSNotification *)note {
+    NSNumber *typeVal = note.userInfo[AVAudioSessionInterruptionTypeKey];
+    if (!typeVal) return;
+    AVAudioSessionInterruptionType t = (AVAudioSessionInterruptionType)[typeVal unsignedIntegerValue];
+    if (t == AVAudioSessionInterruptionTypeBegan) {
+        [self pauseForBackground];
+    } else if (t == AVAudioSessionInterruptionTypeEnded) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            MCControllerHaptics *ss = weakSelf;
+            if (!ss) return;
+            if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive) {
+                [ss resumeForForeground];
+            }
+        });
+    }
+}
+
+- (void)scheduleDiagnosticSuspendStress {
+    static _Atomic bool s_scheduled = false;
+    if (atomic_exchange_explicit(&s_scheduled, true, memory_order_acq_rel)) return;
+    __weak typeof(self) weakSelf = self;
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(8.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+        MCControllerHaptics *ss = weakSelf;
+        if (!ss) return;
+        uint64_t exBefore = atomic_load_explicit(&g_hp_exception_count, memory_order_relaxed);
+        [NSNotificationCenter.defaultCenter postNotificationName:UIApplicationWillResignActiveNotification object:UIApplication.sharedApplication];
+        int pausedRunning = mc_haptics_lf_is_engine_running(&g_hc_lf_audio) ? 1 : 0;
+        dispatch_group_t grp = dispatch_group_create();
+        for (int t = 0; t < 2; ++t) {
+            dispatch_group_async(grp, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                float pcm[256 * 2];
+                for (int f = 0; f < 256; ++f) {
+                    float v = sinf(2.0f * (float)M_PI * 80.0f * ((float)f / 48000.0f)) * 0.85f;
+                    pcm[f * 2] = v;
+                    pcm[f * 2 + 1] = v;
+                }
+                for (int i = 0; i < 250; ++i) {
+                    machbox_haptics_submit_audio_pcm_f32(pcm, 256, 2, 48000);
+                    machbox_haptics_submit_native_f32(0.85f, 0.70f);
+                }
+            });
+        }
+        dispatch_group_notify(grp, dispatch_get_main_queue(), ^{
+            uint64_t exPaused = atomic_load_explicit(&g_hp_exception_count, memory_order_relaxed) - exBefore;
+            fprintf(stderr, "[MCControllerHaptics] suspend_stress: paused_running=%d dropped_ok=1 exceptions=%llu\n",
+                    pausedRunning, (unsigned long long)exPaused);
+            fflush(stderr);
+            [NSNotificationCenter.defaultCenter postNotificationName:UIApplicationDidBecomeActiveNotification object:UIApplication.sharedApplication];
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(400 * NSEC_PER_MSEC)), dispatch_get_main_queue(), ^{
+                uint64_t exTotal = atomic_load_explicit(&g_hp_exception_count, memory_order_relaxed) - exBefore;
+                int resumedRunning = mc_haptics_lf_is_engine_running(&g_hc_lf_audio) ? 1 : 0;
+                fprintf(stderr, "[MCControllerHaptics] suspend_stress: resumed_running=%d exceptions=%llu\n",
+                        resumedRunning, (unsigned long long)exTotal);
+                fflush(stderr);
+            });
+        });
+    });
 }
 
 - (void)refreshTopology {
@@ -391,11 +514,17 @@ static void mc_haptics_wake_worker(void) {
                                               locality:(nullable GCHapticsLocality)loc
                                                isRight:(BOOL)isRight {
     if (!gc || !gc.haptics) return nil;
-    CHHapticEngine *eng = loc.length
-        ? [gc.haptics createEngineWithLocality:loc]
-        : [gc.haptics createEngineWithLocality:GCHapticsLocalityDefault];
-    if (!eng && loc.length && ![loc isEqualToString:GCHapticsLocalityDefault]) {
-        eng = [gc.haptics createEngineWithLocality:GCHapticsLocalityDefault];
+    CHHapticEngine *eng = nil;
+    @try {
+        eng = loc.length
+            ? [gc.haptics createEngineWithLocality:loc]
+            : [gc.haptics createEngineWithLocality:GCHapticsLocalityDefault];
+        if (!eng && loc.length && ![loc isEqualToString:GCHapticsLocalityDefault]) {
+            eng = [gc.haptics createEngineWithLocality:GCHapticsLocalityDefault];
+        }
+    } @catch (NSException *ex) {
+        mc_haptics_handle_exception("createEngineWithLocality", ex);
+        return nil;
     }
     if (!eng) return nil;
     eng.playsHapticsOnly = YES;
@@ -404,6 +533,7 @@ static void mc_haptics_wake_worker(void) {
     __weak CHHapticEngine *weakEng = eng;
     eng.stoppedHandler = ^(CHHapticEngineStoppedReason reason) {
         (void)reason;
+        mc_haptics_lf_set_engine_running(&g_hc_lf_audio, false);
         MCControllerHaptics *ss = weakSelf;
         if (!ss) return;
         dispatch_async(ss.hapticQueue, ^{
@@ -423,6 +553,7 @@ static void mc_haptics_wake_worker(void) {
         });
     };
     eng.resetHandler = ^{
+        mc_haptics_lf_set_engine_running(&g_hc_lf_audio, false);
         MCControllerHaptics *ss = weakSelf;
         if (!ss) return;
         dispatch_async(ss.hapticQueue, ^{
@@ -447,16 +578,17 @@ static void mc_haptics_wake_worker(void) {
 }
 
 - (void)teardownExternalEnginesLocked {
-    [self.leftPlayer stopAtTime:CHHapticTimeImmediate error:nil];
-    [self.rightPlayer stopAtTime:CHHapticTimeImmediate error:nil];
+    mc_haptics_lf_set_engine_running(&g_hc_lf_audio, false);
+    @try { [self.leftPlayer stopAtTime:CHHapticTimeImmediate error:nil]; } @catch (NSException *ex) { mc_haptics_handle_exception("leftPlayer.stopAtTime(teardown)", ex); }
+    @try { [self.rightPlayer stopAtTime:CHHapticTimeImmediate error:nil]; } @catch (NSException *ex) { mc_haptics_handle_exception("rightPlayer.stopAtTime(teardown)", ex); }
     self.leftPlayer = nil;
     self.rightPlayer = nil;
     mc_clear_burst_pool(self.leftBurstPool);
     mc_clear_burst_pool(self.rightBurstPool);
     self.leftPlayerPlaying = NO;
     self.rightPlayerPlaying = NO;
-    [self.leftEngine stopWithCompletionHandler:nil];
-    [self.rightEngine stopWithCompletionHandler:nil];
+    @try { [self.leftEngine stopWithCompletionHandler:nil]; } @catch (NSException *ex) { mc_haptics_handle_exception("leftEngine.stop(teardown)", ex); }
+    @try { [self.rightEngine stopWithCompletionHandler:nil]; } @catch (NSException *ex) { mc_haptics_handle_exception("rightEngine.stop(teardown)", ex); }
     self.leftEngine = nil;
     self.rightEngine = nil;
     self.leftEngineStarted = NO;
@@ -683,10 +815,14 @@ static void mc_haptics_wake_worker(void) {
     NSError *err = nil;
     CHHapticPattern *pat = [[CHHapticPattern alloc] initWithEvents:@[ev] parameters:@[] error:&err];
     if (!pat || err) return nil;
-    id<CHHapticAdvancedPatternPlayer> p = [engine createAdvancedPlayerWithPattern:pat error:&err];
-    if (p && !err) {
-        p.loopEnabled = YES;
-        return p;
+    @try {
+        id<CHHapticAdvancedPatternPlayer> p = [engine createAdvancedPlayerWithPattern:pat error:&err];
+        if (p && !err) {
+            p.loopEnabled = YES;
+            return p;
+        }
+    } @catch (NSException *ex) {
+        mc_haptics_handle_exception("createAdvancedPlayerWithPattern", ex);
     }
     return nil;
 }
@@ -734,8 +870,18 @@ static void mc_haptics_wake_worker(void) {
     const char *sideTag = isRight ? "R" : "L";
     const char *locTag = (loc ?: GCHapticsLocalityDefault).UTF8String;
     if (!*startedFlag) {
+        if (self.inBackground || !atomic_load_explicit(&g_hc_lf_audio.app_active, memory_order_acquire)) {
+            return NO;
+        }
         NSError *startErr = nil;
-        BOOL ok = [eng startAndReturnError:&startErr];
+        BOOL ok = NO;
+        @try {
+            ok = [eng startAndReturnError:&startErr];
+        } @catch (NSException *ex) {
+            mc_haptics_handle_exception("external.startAndReturnError", ex);
+            *startedFlag = NO;
+            return NO;
+        }
         if (!ok || startErr) {
             if (_burstErrorLogged < 16) {
                 _burstErrorLogged++;
@@ -746,6 +892,10 @@ static void mc_haptics_wake_worker(void) {
             return NO;
         }
         *startedFlag = YES;
+        mc_haptics_lf_set_engine_running(&g_hc_lf_audio, true);
+    }
+    if (!mc_haptics_lf_is_engine_running(&g_hc_lf_audio)) {
+        return NO;
     }
     atomic_fetch_add_explicit(&g_hp_burst_calls, 1, memory_order_relaxed);
     NSError *playErr = nil;
@@ -783,7 +933,14 @@ static void mc_haptics_wake_worker(void) {
             return NO;
         }
         atomic_fetch_add_explicit(&g_hp_burst_alloc_players, 1, memory_order_relaxed);
-        player = [eng createPlayerWithPattern:pat error:&playErr];
+        @try {
+            player = [eng createPlayerWithPattern:pat error:&playErr];
+        } @catch (NSException *ex) {
+            mc_haptics_handle_exception("external.createPlayerWithPattern", ex);
+            *startedFlag = NO;
+            if (canUsePool) mc_clear_burst_pool(pool);
+            return NO;
+        }
         if (!player || playErr) {
             if (_burstErrorLogged < 16) {
                 _burstErrorLogged++;
@@ -797,7 +954,16 @@ static void mc_haptics_wake_worker(void) {
             pool[poolIdx] = player;
         }
     }
-    if (![player startAtTime:CHHapticTimeImmediate error:&playErr] || playErr) {
+    BOOL startedOk = NO;
+    @try {
+        startedOk = [player startAtTime:CHHapticTimeImmediate error:&playErr];
+    } @catch (NSException *ex) {
+        mc_haptics_handle_exception("external.startAtTime", ex);
+        *startedFlag = NO;
+        if (canUsePool) mc_clear_burst_pool(pool);
+        return NO;
+    }
+    if (!startedOk || playErr) {
         if (canUsePool) {
             pool[poolIdx] = NSNull.null;
         }
@@ -824,12 +990,24 @@ static void mc_haptics_wake_worker(void) {
           playerSlot:(__strong id<CHHapticAdvancedPatternPlayer> *)playerSlot
            sharpness:(float)sharpness {
     if (!eng) return NO;
+    if (self.inBackground || !atomic_load_explicit(&g_hc_lf_audio.app_active, memory_order_acquire)) {
+        return NO;
+    }
     if (!*startedFlag) {
         NSError *err = nil;
-        if (![eng startAndReturnError:&err] || err) {
+        BOOL ok = NO;
+        @try {
+            ok = [eng startAndReturnError:&err];
+        } @catch (NSException *ex) {
+            mc_haptics_handle_exception("ensureEngine.startAndReturnError", ex);
+            *startedFlag = NO;
+            return NO;
+        }
+        if (!ok || err) {
             return NO;
         }
         *startedFlag = YES;
+        mc_haptics_lf_set_engine_running(&g_hc_lf_audio, true);
     }
     if (!*playerSlot) {
         *playerSlot = [self makeContinuousPlayerForEngine:eng sharpness:sharpness];
@@ -839,15 +1017,25 @@ static void mc_haptics_wake_worker(void) {
 
 - (BOOL)ensureTapticReadyLocked {
     if (!CHHapticEngine.capabilitiesForHardware.supportsHaptics) return NO;
+    if (self.inBackground || !atomic_load_explicit(&g_hc_lf_audio.app_active, memory_order_acquire)) {
+        return NO;
+    }
     if (!self.tapticEngine) {
         NSError *err = nil;
-        CHHapticEngine *eng = [[CHHapticEngine alloc] initAndReturnError:&err];
+        CHHapticEngine *eng = nil;
+        @try {
+            eng = [[CHHapticEngine alloc] initAndReturnError:&err];
+        } @catch (NSException *ex) {
+            mc_haptics_handle_exception("taptic.initAndReturnError", ex);
+            return NO;
+        }
         if (!eng || err) return NO;
         eng.playsHapticsOnly = YES;
         eng.autoShutdownEnabled = NO;
         __weak typeof(self) weakSelf = self;
         eng.stoppedHandler = ^(CHHapticEngineStoppedReason reason) {
             (void)reason;
+            mc_haptics_lf_set_engine_running(&g_hc_lf_audio, false);
             MCControllerHaptics *ss = weakSelf;
             if (!ss) return;
             dispatch_async(ss.hapticQueue, ^{
@@ -856,6 +1044,7 @@ static void mc_haptics_wake_worker(void) {
             });
         };
         eng.resetHandler = ^{
+            mc_haptics_lf_set_engine_running(&g_hc_lf_audio, false);
             MCControllerHaptics *ss = weakSelf;
             if (!ss) return;
             dispatch_async(ss.hapticQueue, ^{
@@ -870,6 +1059,28 @@ static void mc_haptics_wake_worker(void) {
                   startedFlag:&_tapticStarted
                    playerSlot:&_tapticPlayer
                     sharpness:0.35f];
+}
+
+- (void)startActiveEnginesLocked {
+    if (self.inBackground || !atomic_load_explicit(&g_hc_lf_audio.app_active, memory_order_acquire)) {
+        mc_haptics_lf_set_engine_running(&g_hc_lf_audio, false);
+        return;
+    }
+    if (self.topologyKind == MCHapticsTopologyJoyConDual || self.topologyKind == MCHapticsTopologyDualHandles) {
+        BOOL okL = [self ensureEngine:self.leftEngine startedFlag:&_leftEngineStarted playerSlot:&_leftPlayer sharpness:0.20f];
+        BOOL okR = [self ensureEngine:self.rightEngine startedFlag:&_rightEngineStarted playerSlot:&_rightPlayer sharpness:0.72f];
+        mc_haptics_lf_set_engine_running(&g_hc_lf_audio, (okL || okR || self.leftEngineStarted || self.rightEngineStarted));
+    } else if (self.topologyKind == MCHapticsTopologyExternalSingle) {
+        BOOL ok = [self ensureEngine:self.leftEngine startedFlag:&_leftEngineStarted playerSlot:&_leftPlayer sharpness:0.35f];
+        mc_haptics_lf_set_engine_running(&g_hc_lf_audio, (ok || self.leftEngineStarted));
+    } else if (self.topologyKind == MCHapticsTopologyNS2BLE) {
+        mc_haptics_lf_set_engine_running(&g_hc_lf_audio, true);
+    } else if (self.topologyKind == MCHapticsTopologyTapticOnly) {
+        BOOL ok = [self ensureTapticReadyLocked];
+        mc_haptics_lf_set_engine_running(&g_hc_lf_audio, (ok && self.tapticStarted));
+    } else {
+        mc_haptics_lf_set_engine_running(&g_hc_lf_audio, false);
+    }
 }
 
 #pragma mark - ALPS Curve Mapping, Continuous Drive & Step-Edge Transient Punch
@@ -887,17 +1098,30 @@ static inline float mc_map_intensity(float raw, BOOL isAlps, float strengthScale
                   playingFlag:(BOOL *)playingFlag
                     intensity:(float)intensity
                     sharpness:(float)sharpness {
-    if (!player) return;
+    if (!player || self.inBackground || !mc_haptics_lf_is_engine_running(&g_hc_lf_audio)) return;
     NSError *err = nil;
     if (intensity <= 0.01f) {
         if (*playingFlag) {
-            [player stopAtTime:CHHapticTimeImmediate error:&err];
+            @try {
+                [player stopAtTime:CHHapticTimeImmediate error:&err];
+            } @catch (NSException *ex) {
+                mc_haptics_handle_exception("driveContinuous.stopAtTime", ex);
+            }
             *playingFlag = NO;
         }
         return;
     }
     if (!*playingFlag) {
-        if (![player startAtTime:CHHapticTimeImmediate error:&err] || err) {
+        BOOL started = NO;
+        @try {
+            started = [player startAtTime:CHHapticTimeImmediate error:&err];
+        } @catch (NSException *ex) {
+            mc_haptics_handle_exception("driveContinuous.startAtTime", ex);
+            *playingFlag = NO;
+            self.tapticStarted = NO;
+            return;
+        }
+        if (!started || err) {
             *playingFlag = NO;
             return;
         }
@@ -909,13 +1133,22 @@ static inline float mc_map_intensity(float raw, BOOL isAlps, float strengthScale
     CHHapticDynamicParameter *pShp = [[CHHapticDynamicParameter alloc] initWithParameterID:CHHapticDynamicParameterIDHapticSharpnessControl
                                                                                      value:sharpness
                                                                               relativeTime:0.0];
-    if (![player sendParameters:@[pInt, pShp] atTime:CHHapticTimeImmediate error:&err] || err) {
+    BOOL sent = NO;
+    @try {
+        sent = [player sendParameters:@[pInt, pShp] atTime:CHHapticTimeImmediate error:&err];
+    } @catch (NSException *ex) {
+        mc_haptics_handle_exception("driveContinuous.sendParameters", ex);
+        *playingFlag = NO;
+        self.tapticStarted = NO;
+        return;
+    }
+    if (!sent || err) {
         *playingFlag = NO;
     }
 }
 
 - (void)fireTransientOnEngine:(CHHapticEngine *)eng intensity:(float)intensity sharpness:(float)sharpness {
-    if (!eng || intensity < 0.08f) return;
+    if (!eng || intensity < 0.08f || self.inBackground || !mc_haptics_lf_is_engine_running(&g_hc_lf_audio)) return;
     CHHapticEventParameter *pInt = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:mc_clamp01(intensity)];
     CHHapticEventParameter *pShp = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:mc_clamp01(sharpness)];
     CHHapticEvent *ev = [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticTransient
@@ -924,17 +1157,29 @@ static inline float mc_map_intensity(float raw, BOOL isAlps, float strengthScale
     NSError *err = nil;
     CHHapticPattern *pat = [[CHHapticPattern alloc] initWithEvents:@[ev] parameters:@[] error:&err];
     if (pat && !err) {
-        id<CHHapticPatternPlayer> p = [eng createPlayerWithPattern:pat error:&err];
-        if (p && !err) {
-            [p startAtTime:CHHapticTimeImmediate error:nil];
+        @try {
+            id<CHHapticPatternPlayer> p = [eng createPlayerWithPattern:pat error:&err];
+            if (p && !err) {
+                [p startAtTime:CHHapticTimeImmediate error:nil];
+            }
+        } @catch (NSException *ex) {
+            mc_haptics_handle_exception("fireTransientOnEngine", ex);
+            self.tapticStarted = NO;
+            self.tapticPlaying = NO;
         }
     }
 }
 
 - (void)stopAllOutputsLocked {
-    [self.leftPlayer stopAtTime:CHHapticTimeImmediate error:nil];
-    [self.rightPlayer stopAtTime:CHHapticTimeImmediate error:nil];
-    [self.tapticPlayer stopAtTime:CHHapticTimeImmediate error:nil];
+    if (self.leftPlayerPlaying) {
+        @try { [self.leftPlayer stopAtTime:CHHapticTimeImmediate error:nil]; } @catch (NSException *ex) { mc_haptics_handle_exception("stopAll.leftPlayer", ex); }
+    }
+    if (self.rightPlayerPlaying) {
+        @try { [self.rightPlayer stopAtTime:CHHapticTimeImmediate error:nil]; } @catch (NSException *ex) { mc_haptics_handle_exception("stopAll.rightPlayer", ex); }
+    }
+    if (self.tapticPlaying) {
+        @try { [self.tapticPlayer stopAtTime:CHHapticTimeImmediate error:nil]; } @catch (NSException *ex) { mc_haptics_handle_exception("stopAll.tapticPlayer", ex); }
+    }
     self.leftPlayerPlaying = NO;
     self.rightPlayerPlaying = NO;
     self.tapticPlaying = NO;
@@ -973,7 +1218,9 @@ static inline float mc_map_intensity(float raw, BOOL isAlps, float strengthScale
     mode = _mode;
     scale = _strengthScale;
     BOOL testOverride = (_testOverrideUntilMs != 0 && nowMs <= _testOverrideUntilMs);
-    if ((mode == MCHapticsRouteModeOff && !testOverride) || self.inBackground) {
+    if ((mode == MCHapticsRouteModeOff && !testOverride) ||
+        self.inBackground ||
+        !mc_haptics_lf_is_engine_running(&g_hc_lf_audio)) {
         _peakHoldLarge = 0.0f;
         _peakHoldSmall = 0.0f;
         _lastSentLarge = 0.0f;
@@ -982,7 +1229,9 @@ static inline float mc_map_intensity(float raw, BOOL isAlps, float strengthScale
         _audioHighPeak = 0.0f;
         shouldSuspend = YES;
         pthread_mutex_unlock(&_lock);
-        [self stopAllOutputsLocked];
+        if (self.leftPlayerPlaying || self.rightPlayerPlaying || self.tapticPlaying || self.ns2Active) {
+            [self stopAllOutputsLocked];
+        }
         atomic_store_explicit(&g_hc_lf_audio.worker_armed, 0, memory_order_release);
         if (self.coalesceTimer && self.timerRunning) {
             dispatch_suspend(self.coalesceTimer);
@@ -1139,6 +1388,10 @@ static inline float mc_map_intensity(float raw, BOOL isAlps, float strengthScale
 #pragma mark - Input Submissions
 
 - (void)submitNativeLarge:(float)large small:(float)small {
+    if (atomic_load_explicit(&g_hc_lf_audio.in_background, memory_order_relaxed) ||
+        !mc_haptics_lf_is_engine_running(&g_hc_lf_audio)) {
+        return;
+    }
     float l = mc_clamp01(large);
     float s = mc_clamp01(small);
     uint64_t nowMs = mc_now_ms();
@@ -1277,26 +1530,43 @@ static inline float mc_map_intensity(float raw, BOOL isAlps, float strengthScale
 }
 
 - (void)pauseForBackground {
+    mc_haptics_lf_set_engine_running(&g_hc_lf_audio, false);
+    atomic_store_explicit(&g_hc_lf_audio.app_active, false, memory_order_release);
     atomic_store_explicit(&g_hc_lf_audio.in_background, 1, memory_order_release);
     dispatch_async(_hapticQueue, ^{
         self.inBackground = YES;
         [self stopAllOutputsLocked];
-        [self.leftEngine stopWithCompletionHandler:nil];
-        [self.rightEngine stopWithCompletionHandler:nil];
-        [self.tapticEngine stopWithCompletionHandler:nil];
+        @try { [self.leftEngine stopWithCompletionHandler:nil]; } @catch (NSException *ex) { mc_haptics_handle_exception("pause.leftEngine.stop", ex); }
+        @try { [self.rightEngine stopWithCompletionHandler:nil]; } @catch (NSException *ex) { mc_haptics_handle_exception("pause.rightEngine.stop", ex); }
+        @try { [self.tapticEngine stopWithCompletionHandler:nil]; } @catch (NSException *ex) { mc_haptics_handle_exception("pause.tapticEngine.stop", ex); }
         mc_clear_burst_pool(self.leftBurstPool);
         mc_clear_burst_pool(self.rightBurstPool);
         self.leftEngineStarted = NO;
         self.rightEngineStarted = NO;
         self.tapticStarted = NO;
+        self.tapticPlaying = NO;
     });
 }
 
 - (void)resumeForForeground {
+    if (!NSThread.isMainThread) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [weakSelf resumeForForeground];
+        });
+        return;
+    }
+    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) {
+        mc_haptics_lf_set_engine_running(&g_hc_lf_audio, false);
+        atomic_store_explicit(&g_hc_lf_audio.app_active, false, memory_order_release);
+        return;
+    }
+    atomic_store_explicit(&g_hc_lf_audio.app_active, true, memory_order_release);
     atomic_store_explicit(&g_hc_lf_audio.in_background, 0, memory_order_release);
     dispatch_async(_hapticQueue, ^{
         self.inBackground = NO;
         [self refreshTopologyLocked];
+        [self startActiveEnginesLocked];
     });
 }
 
@@ -1315,10 +1585,11 @@ void machbox_haptics_submit_audio_impulse(float low, float high) {
 
 void machbox_haptics_submit_audio_pcm_f32(const float *pcm, int frames, int channels, int sample_rate) {
     (void)sample_rate;
-    /* Off/Native mode (or background) must cost zero: do not even take timestamps or touch
-       the diagnostic counters. The core keeps the same guard for direct callers. */
+    /* Off/Native mode (or background / stopped engine) must cost zero: do not even take timestamps
+       or touch the diagnostic counters. The core keeps the same guard for direct callers. */
     if (!atomic_load_explicit(&g_hc_lf_audio.audio_enabled, memory_order_relaxed) ||
-        atomic_load_explicit(&g_hc_lf_audio.in_background, memory_order_relaxed)) {
+        atomic_load_explicit(&g_hc_lf_audio.in_background, memory_order_relaxed) ||
+        !mc_haptics_lf_is_engine_running(&g_hc_lf_audio)) {
         return;
     }
     const int perf = mc_haptics_perf_enabled();
@@ -1338,7 +1609,8 @@ void machbox_haptics_submit_audio_pcm_f32(const float *pcm, int frames, int chan
 void machbox_haptics_submit_audio_pcm_s16(const int16_t *pcm, int frames, int channels, int sample_rate) {
     (void)sample_rate;
     if (!atomic_load_explicit(&g_hc_lf_audio.audio_enabled, memory_order_relaxed) ||
-        atomic_load_explicit(&g_hc_lf_audio.in_background, memory_order_relaxed)) {
+        atomic_load_explicit(&g_hc_lf_audio.in_background, memory_order_relaxed) ||
+        !mc_haptics_lf_is_engine_running(&g_hc_lf_audio)) {
         return;
     }
     const int perf = mc_haptics_perf_enabled();

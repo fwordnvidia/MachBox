@@ -245,6 +245,7 @@ class UserModeAuditorAndDenuvoCompatTests(unittest.TestCase):
         self.assertEqual(p5r["jit_pool_mb"], 512)
         self.assertNotIn("MADEIRA_CPU_COUNT", p5r["env"])
         self.assertEqual(p5r["env"]["MADEIRA_FASTSYNC_SEM"], "1")
+        self.assertEqual(p5r["env"]["DXMT_ASYNC_READBACK_OPT"], "1")
         fam_map = {f["id"]: f for f in prof_json["family_profiles"]}
         for req in ("denuvo_d3d11_perf", "criware_jrpg_d3d11", "unreal_engine_4_5", "unity_x64_fallback", "general_x64_fast"):
             self.assertIn(req, fam_map)

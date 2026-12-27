@@ -17,3 +17,4 @@ env.local.sh
 desktop/src-tauri/target/
 desktop/src-tauri/gen/
 /target/
+container/libmachbox_core.a

@@ -21,7 +21,7 @@ def read(p: Path) -> str:
 class HostContract(unittest.TestCase):
     def test_version_is_060(self) -> None:
         v = read(ROOT / "VERSION").strip()
-        self.assertTrue(v.startswith("0.6.0") or v.startswith("0.7.0"), v)
+        self.assertTrue(v.startswith("0.6.0") or v.startswith("0.7.0") or v.startswith("0.8.0"), v)
 
     def test_atomic_install_is_name_agnostic(self) -> None:
         main = read(ROOT / "container" / "main.m")
@@ -168,7 +168,8 @@ class RuntimeContract(unittest.TestCase):
     def test_bridge_abi_unchanged(self) -> None:
         exports = read(RUNTIME / "ios" / "machbox_bridge" / "exports.txt")
         names = [l for l in exports.splitlines() if l.strip().startswith("_bb_machbox_")]
-        self.assertEqual(len(names), 19)
+        self.assertEqual(len(names), 20)
+        self.assertIn("_bb_machbox_set_cas_sharpen", names)
         host_h = read(ROOT / "container" / "include" / "bb_machbox_bridge.h")
         rt_h = read(RUNTIME / "ios" / "machbox_bridge" / "bb_machbox_bridge.h")
         self.assertEqual(host_h, rt_h)

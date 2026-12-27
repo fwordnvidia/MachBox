@@ -56,7 +56,7 @@
 
 | Channel | Tag Pattern | Target Audience | Default Behavior |
 | :--- | :--- | :--- | :--- |
-| **Stable (`Latest`)** | `v0.7.x` | Everyday play | Zero-JIT pure-static *Bloodborne* AOT (`30 FPS`), native zero-jump Steam suite, legitimate Denuvo x64 compatibility + declarative `x86_compat_profiles.json` (2× FG default OFF per-game), dual Apple ID wireless auto-resign, and `19/19` `machbox_doctor.py` gates. See [`docs/RELEASE_NOTES_v0.7.0.md`](docs/RELEASE_NOTES_v0.7.0.md). |
+| **Stable (`Latest`)** | `v0.8.x` | Everyday play | Pure-static *Bloodborne* AOT (`NoteReuse` 16-seg, 32K Dedup V2 + 48 KiB churn bypass, fused AMD CAS, 23/26 NEON HLE, `.mbsc` warmup, `QoS=0` default & `>=4P` parallel texture helper), DXMT 4 MiB double-slot async readback (`-42.8%` wait), persistent Steam Cloud status bar (`6.5s` coalescing) + CoreHaptics lockless suspend guard, on-device L1/L2 zero-JIT runners (Love2D 12.0 / Godot 4.6.3 / FNA 26.12 `.NET 8`), Tauri 2.0 desktop offline inspectors, and `23/23` `machbox_doctor.py` gates. See [`docs/RELEASE_NOTES_v0.8.0.md`](docs/RELEASE_NOTES_v0.8.0.md). |
 | **Beta (`Pre-release`)** | `v0.5.x-beta.x` | Early testers | Previews upcoming graphics/audio pipeline tuning and store/engine compatibility fixes. |
 
 ---

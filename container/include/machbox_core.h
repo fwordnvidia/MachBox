@@ -58,6 +58,12 @@ void machbox_free_string(char *ptr);
 char *machbox_inspect_path_json(const char *path, const char *compat_index_xz_path);
 
 /**
+ * Inspects a Windows game directory for on-device L1/L2 zero-JIT ARM64 runner eligibility.
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_inspect_game_engine_json(const char *game_dir_utf8);
+
+/**
  * Retargets a Mach-O binary from `src_path` to a brand-new `dst_path` (iOS XNU new-inode contract).
  * Returns `0` (`MACHBOX_OK`) on success, or negative error code (`MACHBOX_ERR_*`).
  * If non-NULL, `*err_out` receives an error string on failure (free with `machbox_free_string`).
@@ -252,6 +258,18 @@ char *machbox_steam_cloud_fetch_list_json(uint32_t app_id,
 char *machbox_steam_cloud_sync_execute_json(const char *request_json);
 
 /**
+ * Inspects live (or mock-gateway) Steam Cloud file list and maps each entry to local UFS path.
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_steam_cloud_inspect_json(const char *request_json);
+
+/**
+ * Pure-Rust on-device L1/L2 Windows game engine fingerprinter (Godot 3/4, Love2D, FNA/MonoGame).
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_inspect_game_engine_json(const char *game_dir);
+
+/**
  * Fetches real Steam friends list & persona presence via authenticated CM WebSocket.
  * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
  */
@@ -327,6 +345,33 @@ char *machbox_steam_connection_gate_set_json(bool held_for_dock);
  */
 char *machbox_x86_resolve_compat_profile_json(const char *input_json,
                                               const char *profiles_json_path);
+
+/**
+ * Packs `*.binaryarchive` files from `dir_path` into an `MBSC` bundle at `out_bundle_path`.
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_shader_bundle_pack_dir_json(const char *dir_path,
+                                          const char *out_bundle_path,
+                                          const char *engine_build_id,
+                                          const char *gpu_family,
+                                          const char *os_version);
+
+/**
+ * Verifies an `MBSC` bundle file against `expected_engine_build_id` and `expected_gpu_family`.
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_shader_bundle_verify_file_json(const char *bundle_path,
+                                             const char *expected_engine_build_id,
+                                             const char *expected_gpu_family);
+
+/**
+ * Verifies and unpacks an `MBSC` bundle into `dest_dir_path`.
+ * Ownership: Heap-allocated JSON string — caller MUST free with `machbox_free_string`.
+ */
+char *machbox_shader_bundle_unpack_dir_json(const char *bundle_path,
+                                            const char *dest_dir_path,
+                                            const char *expected_engine_build_id,
+                                            const char *expected_gpu_family);
 
 #ifdef __cplusplus
 }  // extern "C"
