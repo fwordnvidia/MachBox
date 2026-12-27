@@ -57,7 +57,7 @@ class UserModeAuditorAndDenuvoCompatTests(unittest.TestCase):
         self.assertIn("pub async fn request_encrypted_app_ticket", cm)
         self.assertIn("mb_user_RequestEncryptedAppTicket", sc)
         self.assertIn("mb_user_GetEncryptedAppTicket", sc)
-        self.assertIn("m_iCallback = 154", sc)
+        self.assertIn("mb_complete_apicall(call_id, 154", sc)
 
     def test_wine_ntdll_antidebug_and_hwfp_denuvo_vault_wiring(self) -> None:
         patch_note = (ROOT / "patches" / "madeira_denuvo_ntdll_antidebug.patch").read_text(encoding="utf-8")
@@ -178,7 +178,7 @@ class UserModeAuditorAndDenuvoCompatTests(unittest.TestCase):
         sc = (ROOT / "tools" / "steam_bridge" / "steamclient64.c").read_text(encoding="utf-8")
         plugin = (ROOT / "container" / "madeira_full_plugin.mm").read_text(encoding="utf-8")
         # Steam_BGetCallback must dispatch 703 (SteamAPICallCompleted_t), not raw 154
-        self.assertIn("m->m_iCallback = 703;", sc)
+        self.assertIn("mb_enqueue_callback(703", sc)
         self.assertIn("MBSteamAPICallCompleted", sc)
         self.assertIn("g_enc_ticket_api_ready", sc)
         # 1-byte bool* ABI (uint8_t *failed) on all three API-call methods

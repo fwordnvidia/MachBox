@@ -6686,6 +6686,7 @@ static int32_t MCExecuteMadeiraLaunchWithCurrentTicket(const MCPreflightMemorySt
 
     NSArray<NSDictionary *> *items = @[
         @{@"t": @"ESC",                              @"k": @(0x1B)},
+        @{@"t": MCLoc(@"中文输入", @"CJK"),          @"k": @(-3)},
         @{@"t": @"Tab",                              @"k": @(0x09)},
         @{@"t": MCLoc(@"回车 Enter", @"Enter"),      @"k": @(0x0D)},
         @{@"t": MCLoc(@"退格 Backspace", @"Backspace"), @"k": @(0x08)},
@@ -6705,9 +6706,11 @@ static int32_t MCExecuteMadeiraLaunchWithCurrentTicket(const MCPreflightMemorySt
         cfg.title = item[@"t"];
         cfg.contentInsets = NSDirectionalEdgeInsetsMake(4, 10, 4, 10);
         cfg.baseForegroundColor = UIColor.whiteColor;
-        cfg.background.backgroundColor = (code == -2)
-            ? [UIColor colorWithRed:0.12 green:0.55 blue:0.48 alpha:1.0]
-            : [UIColor colorWithWhite:1.0 alpha:0.12];
+        cfg.background.backgroundColor = (code == -3)
+            ? [UIColor colorWithRed:0.12 green:0.52 blue:0.46 alpha:0.96]
+            : (code == -2)
+                ? [UIColor colorWithRed:0.12 green:0.55 blue:0.48 alpha:1.0]
+                : [UIColor colorWithWhite:1.0 alpha:0.12];
         cfg.background.cornerRadius = 8;
         btn.configuration = cfg;
         [btn addTarget:self action:@selector(onAccessoryButtonTap:) forControlEvents:UIControlEventTouchUpInside];
@@ -6718,6 +6721,13 @@ static int32_t MCExecuteMadeiraLaunchWithCurrentTicket(const MCPreflightMemorySt
 
 - (void)onAccessoryButtonTap:(UIButton *)btn {
     NSInteger code = btn.tag;
+    if (code == -3) {
+        if (self.onDismissRequested) self.onDismissRequested();
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [NSNotificationCenter.defaultCenter postNotificationName:MCGameKeyboardCJKPromptNotification object:nil];
+        });
+        return;
+    }
     if (code == -2) {
         if (self.onDismissRequested) self.onDismissRequested();
         return;
@@ -6990,14 +7000,47 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
     [nc addObserver:self selector:@selector(onKeyboardTextInjectNotification:) name:MCGameKeyboardTextInjectNotification object:nil];
     [nc addObserver:self selector:@selector(onKeyboardKeyVKNotification:) name:MCGameKeyboardKeyVKNotification object:nil];
     [nc addObserver:self selector:@selector(onKeyboardForceSystemNotification:) name:MCGameKeyboardForceSystemNotification object:nil];
+    [nc addObserver:self selector:@selector(onKeyboardCJKPromptNotification:) name:MCGameKeyboardCJKPromptNotification object:nil];
     [nc addObserver:self selector:@selector(onMadeiraDisplayModeChangedNotification:) name:@"MadeiraDisplayModeChanged" object:nil];
     [nc addObserver:self selector:@selector(onSystemKeyboardWillShow:) name:UIKeyboardWillShowNotification object:nil];
     [nc addObserver:self selector:@selector(onSystemKeyboardWillChangeFrame:) name:UIKeyboardWillChangeFrameNotification object:nil];
     [nc addObserver:self selector:@selector(onSystemKeyboardWillHide:) name:UIKeyboardWillHideNotification object:nil];
 }
 
+- (void)injectUnicodeTextIntoMadeira:(NSString *)text {
+    if (!text.length || !gMadeiraHandle) return;
+    typedef void (*unicode_fn_t)(const uint16_t *, size_t);
+    static void *cachedHandle = NULL;
+    static unicode_fn_t unicodeFn = NULL;
+    if (cachedHandle != gMadeiraHandle) {
+        cachedHandle = gMadeiraHandle;
+        unicodeFn = (unicode_fn_t)dlsym(gMadeiraHandle, "machbox_madeira_inject_unicode_text");
+    }
+    if (unicodeFn) {
+        NSUInteger len = text.length;
+        uint16_t stackBuf[128];
+        uint16_t *buf = (len <= 128) ? stackBuf : (uint16_t *)malloc(len * sizeof(uint16_t));
+        if (buf) {
+            [text getCharacters:buf range:NSMakeRange(0, len)];
+            unicodeFn(buf, (size_t)len);
+            if (buf != stackBuf) free(buf);
+            return;
+        }
+    }
+    typedef void (*text_fn_t)(const char *);
+    text_fn_t textFn = (text_fn_t)dlsym(gMadeiraHandle, "machbox_madeira_text_event");
+    if (textFn) textFn(text.UTF8String);
+}
+
 - (void)injectTextIntoMadeira:(NSString *)text {
     if (!text.length || !gMadeiraHandle) return;
+    NSUInteger len = text.length;
+    for (NSUInteger i = 0; i < len; i++) {
+        if ([text characterAtIndex:i] > 0x7E) {
+            [self injectUnicodeTextIntoMadeira:text];
+            return;
+        }
+    }
     typedef void (*text_fn_t)(const char *);
     static void *cachedHandle = NULL;
     static text_fn_t textFn = NULL;
@@ -7199,6 +7242,44 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
     (void)n;
     self.forceSystemKbdOnce = YES;
     [self showSoftKeyboardAuto:NO];
+}
+
+- (void)onKeyboardCJKPromptNotification:(NSNotification *)n {
+    (void)n;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.keyboardField && [self.keyboardField isFirstResponder]) {
+            [self.keyboardField resignFirstResponder];
+        }
+        UIViewController *presenter = self;
+        while (presenter.presentedViewController && !presenter.presentedViewController.isBeingDismissed) {
+            presenter = presenter.presentedViewController;
+        }
+        if ([presenter isKindOfClass:UIAlertController.class]) return;
+        UIAlertController *ac = [UIAlertController alertControllerWithTitle:MCLoc(@"中文 / Unicode 输入", @"CJK / Unicode Input")
+                                                                    message:MCLoc(@"使用系统拼音、手写或语音输入后点发送，将直接注入当前游戏焦点窗口。",
+                                                                                  @"Compose text with the system IME and tap Send to inject Unicode characters directly into the active window.")
+                                                             preferredStyle:UIAlertControllerStyleAlert];
+        [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+            tf.placeholder = MCLoc(@"例如：雨宫莲", @"e.g. 雨宫莲");
+            tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+            tf.returnKeyType = UIReturnKeySend;
+            tf.autocorrectionType = UITextAutocorrectionTypeDefault;
+            tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        }];
+        __weak typeof(self) weakSelf = self;
+        [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"取消", @"Cancel")
+                                               style:UIAlertActionStyleCancel
+                                             handler:nil]];
+        [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"发送", @"Send")
+                                               style:UIAlertActionStyleDefault
+                                             handler:^(__unused UIAlertAction *act) {
+            NSString *val = ac.textFields.firstObject.text ?: @"";
+            if (val.length > 0) {
+                [weakSelf injectUnicodeTextIntoMadeira:val];
+            }
+        }]];
+        [presenter presentViewController:ac animated:YES completion:nil];
+    });
 }
 
 - (void)onSystemKeyboardWillShow:(NSNotification *)n {
@@ -7455,6 +7536,29 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
             if (!s) return;
             if (rc == MACHBOX_MADEIRA_OK) {
                 [s startExitMonitor];
+                const char *stTextEnv = getenv("MACHBOX_UNICODE_SELFTEST_TEXT");
+                if (stTextEnv && stTextEnv[0] != '\0') {
+                    NSString *stText = [NSString stringWithUTF8String:stTextEnv];
+                    if (stText.length > 0) {
+                        double delaySec = 16.0;
+                        const char *stDelayEnv = getenv("MACHBOX_UNICODE_SELFTEST_DELAY");
+                        if (stDelayEnv && stDelayEnv[0] != '\0') {
+                            double parsed = atof(stDelayEnv);
+                            if (parsed >= 2.0 && parsed <= 90.0) delaySec = parsed;
+                        }
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySec * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                            __strong typeof(weakSelf) s2 = weakSelf;
+                            if (!s2) return;
+                            [s2 injectUnicodeTextIntoMadeira:stText];
+                            const char *modeEnv = getenv("MADEIRA_UNICODE_INJECT_MODE");
+                            fprintf(stderr, "[unicode-selftest] injected len=%lu mode=%s text=%s\n",
+                                    (unsigned long)stText.length,
+                                    (modeEnv && modeEnv[0]) ? modeEnv : "wm_char",
+                                    stText.UTF8String ?: "");
+                            fflush(stderr);
+                        });
+                    }
+                }
             } else {
                 [[MCUnifiedHUDController shared] detachHUD];
                 s.statusPill.hidden = YES;
@@ -8915,6 +9019,9 @@ int main(int argc, char *argv[]) {
         MCReserveHostEarlyBBVA();
     }
 
+    // Install staged atomic runner updates (.machbox-new) BEFORE any dlopen().
+    MCMainAtomicInstallRunners(home);
+
     if (gBootMode == BOOT_MODE_X86) {
         // Branch C: Madeira x86_madeira cold boot — reserve early VA BEFORE Objective-C / UIKit allocations.
         // NEVER loads libMachBoxShim.dylib (strict isolation).
@@ -8947,6 +9054,28 @@ int main(int argc, char *argv[]) {
         char madeiraPath[2048];
         if (MCResolveMadeiraEnginePathC(home, madeiraPath, sizeof(madeiraPath))) {
             gMadeiraHandle = dlopen(madeiraPath, RTLD_NOW | RTLD_GLOBAL);
+            if (!gMadeiraHandle) {
+                const char *dlerr = dlerror();
+                fprintf(stderr, "[DLOPEN-BOOT] %s failed: %s\n", madeiraPath, dlerr ? dlerr : "unknown");
+                fflush(stderr);
+                char exePath[2048];
+                uint32_t sz = (uint32_t)sizeof(exePath);
+                if (_NSGetExecutablePath(exePath, &sz) == 0) {
+                    char *slash = strrchr(exePath, '/');
+                    if (slash) {
+                        *slash = '\0';
+                        char fwPath[2048];
+                        snprintf(fwPath, sizeof(fwPath), "%s/Frameworks/libMadeiraEngine.dylib", exePath);
+                        if (strcmp(fwPath, madeiraPath) != 0 && access(fwPath, R_OK) == 0) {
+                            gMadeiraHandle = dlopen(fwPath, RTLD_NOW | RTLD_GLOBAL);
+                            if (gMadeiraHandle) {
+                                fprintf(stderr, "[DLOPEN-BOOT] fallback loaded %s\n", fwPath);
+                                fflush(stderr);
+                            }
+                        }
+                    }
+                }
+            }
             if (gMadeiraHandle) {
                 typedef int32_t (*reserve_fn_t)(uint64_t *, char *, size_t);
                 reserve_fn_t reserveFn = (reserve_fn_t)dlsym(gMadeiraHandle, "machbox_madeira_reserve_early_va");
@@ -8969,8 +9098,6 @@ int main(int argc, char *argv[]) {
                      "libMadeiraEngine.dylib not found in Frameworks or Documents/Runners/Madeira");
         }
     }
-
-    MCMainAtomicInstallRunners(home);
 
     if (gBootMode == BOOT_MODE_BB) {
         // Strict isolation: NEVER calls MCReserveHostEarlyVA(), MCShimEnsureLoaded(), or libMadeiraEngine.

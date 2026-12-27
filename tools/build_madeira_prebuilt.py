@@ -173,6 +173,61 @@ def ensure_x86_fi_async_pacer_patch(work: str) -> None:
     print(f"applied {os.path.relpath(patch_path, ROOT)} to {work}")
 
 
+def ensure_cjk_diag_and_unicode_input_patch(work: str) -> None:
+    """Idempotently ensure patches/madeira_cjk_diag_and_unicode_input.patch is applied in `work`."""
+    patch_path = os.path.join(ROOT, "patches", "madeira_cjk_diag_and_unicode_input.patch")
+    if not os.path.isfile(patch_path):
+        sys.exit(f"ERROR: missing CJK diag & unicode input patch: {patch_path}")
+    rev_check = subprocess.run(
+        ["patch", "--dry-run", "--batch", "-R", "-p1", "-d", work, "-i", patch_path],
+        capture_output=True,
+        text=True,
+    )
+    if rev_check.returncode == 0:
+        print("cjk diag & unicode input patch already applied.")
+    else:
+        fwd_check = subprocess.run(
+            ["patch", "--dry-run", "--batch", "-p1", "-d", work, "-i", patch_path],
+            capture_output=True,
+            text=True,
+        )
+        if fwd_check.returncode != 0:
+            sys.exit(
+                f"ERROR: {patch_path} neither cleanly applied nor applicable to {work}.\n"
+                f"--- rev stderr ---\n{rev_check.stderr}\n--- fwd stderr ---\n{fwd_check.stderr}"
+            )
+        apply_res = subprocess.run(
+            ["patch", "--batch", "-p1", "-d", work, "-i", patch_path],
+            capture_output=True,
+            text=True,
+        )
+        if apply_res.returncode != 0:
+            sys.exit(f"ERROR applying {patch_path}:\n{apply_res.stdout}\n{apply_res.stderr}")
+        print(f"applied {os.path.relpath(patch_path, ROOT)} to {work}")
+
+    win32u_lib = os.path.join(work, "app", "Madeira", "libwin32u_unix.a")
+    win32u_srcs = [
+        os.path.join(work, "build", "win32u-unix", "driver_ios.c"),
+        os.path.join(work, "wine", "dlls", "win32u", "freetype.c"),
+        os.path.join(work, "build", "win32u-unix", "build.sh"),
+        os.path.join(work, "build", "freetype-ios", "build", "libfreetype.a"),
+    ]
+    stale_src = None
+    if os.path.isfile(win32u_lib):
+        lib_mtime = os.path.getmtime(win32u_lib)
+        for src in win32u_srcs:
+            if os.path.isfile(src) and os.path.getmtime(src) > lib_mtime:
+                stale_src = os.path.basename(src)
+                break
+    if stale_src is not None:
+        build_sh = os.path.join(work, "build", "win32u-unix", "build.sh")
+        if os.path.isfile(build_sh):
+            print(f"rebuilding libwin32u_unix.a ({stale_src} newer than archive)...")
+            run(["bash", build_sh])
+        else:
+            sys.exit(f"ERROR: libwin32u_unix.a stale and {build_sh} missing")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Build prebuilt libMadeiraEngine.dylib from build/madeira-work")
     ap.add_argument(
@@ -196,6 +251,7 @@ def main():
     ensure_x86_perf_tuning_patch(work)
     ensure_dxmt_async_readback_patch(work)
     ensure_x86_fi_async_pacer_patch(work)
+    ensure_cjk_diag_and_unicode_input_patch(work)
     obj_dir = os.path.join(work, "obj_madeira_engine")
     os.makedirs(obj_dir, exist_ok=True)
 
@@ -330,6 +386,7 @@ def main():
         "-lz",
         "-lsqlite3",
         "-llzma",
+        "-weak-lhvf",
         "-o", out_dylib,
     ]
     print(f"linking {out_dylib}...")
@@ -353,6 +410,7 @@ def main():
         "_machbox_madeira_set_rumble_enabled",
         "_machbox_madeira_set_rumble_callback",
         "_machbox_madeira_bind_gamepad_slot",
+        "_machbox_madeira_inject_unicode_text",
         "_macdrv_functions",
     ):
         if sym not in exports:

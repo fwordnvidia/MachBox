@@ -3363,6 +3363,9 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
         weakHudSelf.builtinKbdView.hidden = YES;
         [NSNotificationCenter.defaultCenter postNotificationName:MCGameKeyboardForceSystemNotification object:nil];
     };
+    bkbd.onRequestCJKInput = ^{
+        [NSNotificationCenter.defaultCenter postNotificationName:MCGameKeyboardCJKPromptNotification object:nil];
+    };
     [self.view insertSubview:bkbd belowSubview:backdrop];
     self.builtinKbdView = bkbd;
 

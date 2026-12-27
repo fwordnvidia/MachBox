@@ -198,6 +198,11 @@ void machbox_madeira_text_event(const char *utf8_text) {
     (void)utf8_text;
 }
 
+void machbox_madeira_inject_unicode_text(const uint16_t *utf16_chars, size_t count) {
+    (void)utf16_chars;
+    (void)count;
+}
+
 void machbox_madeira_set_text_input_callback(MachBoxMadeiraTextInputCallback cb, void *ctx) {
     (void)cb;
     (void)ctx;

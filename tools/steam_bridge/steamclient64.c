@@ -42,11 +42,146 @@ static char g_workshop_root[1024] = "";
 static char g_workshop_guest_content[1024] = "";
 static char g_name_buf[512];
 static volatile LONG g_init_state = 0; /* 0=not, 1=busy, 2=done */
+static int g_trace_enabled = 0;
+static int g_offline_lb_ok = 0;
+static CRITICAL_SECTION g_cb_cs;
+static volatile LONG g_cb_cs_init = 0;
 static MBWorkshopItemEntry g_ugc_items[MB_MAX_UGC_ITEMS];
 static int g_ugc_count = 0;
 static int g_ugc_loaded = 0;
 static MBAsyncCallSlot g_async_calls[MB_MAX_ASYNC_CALLS];
 static uint64_t g_next_apicall_id = 1001ULL;
+static volatile LONG64 g_next_generic_call_id = 0x4D430001LL;
+static volatile LONG g_next_auth_ticket = 1;
+static volatile LONG g_next_http_handle = 1;
+static volatile LONG g_next_gpt_seq = 0;
+
+/* ---------------- Generic 64-slot Callback Queue & APICall Result Table ---------------- */
+#define MB_CB_QUEUE_CAP 64
+#define MB_CB_PAYLOAD_MAX 512
+#define MB_APICALL_TABLE_CAP 64
+
+typedef struct {
+    int32_t m_hSteamUser;
+    int32_t m_iCallback;
+    uint32_t m_cubParam;
+    uint8_t payload[MB_CB_PAYLOAD_MAX];
+    uint8_t *ext_payload; /* non-NULL for >512B structs such as callback 168 */
+} MBCallbackEntry;
+
+typedef struct {
+    uint64_t call_id;
+    int32_t i_callback;
+    uint32_t cub_param;
+    uint8_t io_failed;
+    uint8_t ready;
+    uint8_t payload[MB_CB_PAYLOAD_MAX];
+} MBAPICallResultEntry;
+
+static MBCallbackEntry g_cb_queue[MB_CB_QUEUE_CAP];
+static int g_cb_head = 0;
+static int g_cb_tail = 0;
+static int g_cb_count = 0;
+static uint8_t g_last_cb_payload[MB_CB_PAYLOAD_MAX];
+static MBAPICallResultEntry g_apicall_table[MB_APICALL_TABLE_CAP];
+static int g_apicall_next_slot = 0;
+
+static void mb_ensure_cb_cs(void) {
+    if (InterlockedCompareExchange(&g_cb_cs_init, 1, 0) == 0) {
+        InitializeCriticalSection(&g_cb_cs);
+        InterlockedExchange(&g_cb_cs_init, 2);
+    } else {
+        while (InterlockedCompareExchange(&g_cb_cs_init, 2, 2) != 2) Sleep(0);
+    }
+}
+
+static uint64_t mb_alloc_call_id(void) {
+    return (uint64_t)InterlockedIncrement64(&g_next_generic_call_id);
+}
+
+static int mb_enqueue_callback_ext(int32_t cb_id, const void *data, uint32_t size, uint8_t *ext_ptr) {
+    MBCallbackEntry *e;
+    mb_ensure_cb_cs();
+    EnterCriticalSection(&g_cb_cs);
+    if (g_cb_count >= MB_CB_QUEUE_CAP) {
+        /* Drop oldest callback to prevent deadlock/unbounded growth */
+        g_cb_head = (g_cb_head + 1) % MB_CB_QUEUE_CAP;
+        g_cb_count--;
+    }
+    e = &g_cb_queue[g_cb_tail];
+    e->m_hSteamUser = 1;
+    e->m_iCallback = cb_id;
+    e->m_cubParam = size;
+    e->ext_payload = ext_ptr;
+    if (!ext_ptr && data && size > 0) {
+        uint32_t copy_len = size <= MB_CB_PAYLOAD_MAX ? size : MB_CB_PAYLOAD_MAX;
+        memcpy(e->payload, data, copy_len);
+    }
+    g_cb_tail = (g_cb_tail + 1) % MB_CB_QUEUE_CAP;
+    g_cb_count++;
+    LeaveCriticalSection(&g_cb_cs);
+    return 1;
+}
+
+static int mb_enqueue_callback(int32_t cb_id, const void *data, uint32_t size) {
+    if (size > MB_CB_PAYLOAD_MAX) return 0;
+    return mb_enqueue_callback_ext(cb_id, data, size, NULL);
+}
+
+#pragma pack(push, 8)
+typedef struct {
+    uint64_t m_hAsyncCall;
+    int32_t m_iCallback;
+    uint32_t m_cubParam;
+} MBSteamAPICallCompleted;
+#pragma pack(pop)
+
+static uint64_t mb_complete_apicall(uint64_t call_id, int32_t cb_id, const void *data, uint32_t size, uint8_t io_failed) {
+    MBAPICallResultEntry *slot;
+    MBSteamAPICallCompleted completed;
+    if (!call_id) call_id = mb_alloc_call_id();
+    mb_ensure_cb_cs();
+    EnterCriticalSection(&g_cb_cs);
+    slot = &g_apicall_table[g_apicall_next_slot];
+    g_apicall_next_slot = (g_apicall_next_slot + 1) % MB_APICALL_TABLE_CAP;
+    memset(slot, 0, sizeof(*slot));
+    slot->call_id = call_id;
+    slot->i_callback = cb_id;
+    slot->cub_param = size <= MB_CB_PAYLOAD_MAX ? size : MB_CB_PAYLOAD_MAX;
+    slot->io_failed = io_failed;
+    slot->ready = 1;
+    if (data && slot->cub_param > 0) memcpy(slot->payload, data, slot->cub_param);
+    LeaveCriticalSection(&g_cb_cs);
+
+    completed.m_hAsyncCall = call_id;
+    completed.m_iCallback = cb_id;
+    completed.m_cubParam = slot->cub_param;
+    mb_enqueue_callback(703 /* SteamAPICallCompleted_t */, &completed, (uint32_t)sizeof(completed));
+    return call_id;
+}
+
+static int mb_lookup_apicall(uint64_t call_id, MBAPICallResultEntry *out) {
+    int i, found = 0;
+    if (!call_id) return 0;
+    mb_ensure_cb_cs();
+    EnterCriticalSection(&g_cb_cs);
+    for (i = 0; i < MB_APICALL_TABLE_CAP; i++) {
+        if (g_apicall_table[i].ready && g_apicall_table[i].call_id == call_id) {
+            if (out) *out = g_apicall_table[i];
+            found = 1;
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_cb_cs);
+    return found;
+}
+
+#define MB_TRACE(fmt, ...) do { \
+    if (g_trace_enabled) { \
+        fprintf(stderr, "[SteamBridge][TRACE] " fmt "\n", ##__VA_ARGS__); \
+        fflush(stderr); \
+    } \
+} while (0)
 
 static void copy_out(char *dst, unsigned cap, const char *src) {
     size_t n;
@@ -188,6 +323,24 @@ static void steam_init_once(void) {
     }
     snprintf(g_workshop_guest_content, sizeof(g_workshop_guest_content),
              "%.980s\\content\\%u", g_workshop_root, g_appid);
+    n = GetEnvironmentVariableA("MACHBOX_STEAM_BRIDGE_TRACE", buf, sizeof(buf));
+    if (n && buf[0] && buf[0] != '0') {
+        g_trace_enabled = 1;
+    } else if (GetFileAttributesA("C:\\Program Files (x86)\\Steam\\machbox_steam_trace.flag") != INVALID_FILE_ATTRIBUTES) {
+        g_trace_enabled = 1;
+    }
+    n = GetEnvironmentVariableA("MACHBOX_STEAM_OFFLINE_LEADERBOARD_OK", buf, sizeof(buf));
+    if (n && buf[0] && buf[0] != '0') {
+        g_offline_lb_ok = 1;
+    } else if (GetFileAttributesA("C:\\Program Files (x86)\\Steam\\machbox_offline_lb_ok.flag") != INVALID_FILE_ATTRIBUTES) {
+        g_offline_lb_ok = 1;
+    }
+    mb_ensure_cb_cs();
+    if (g_trace_enabled) {
+        fprintf(stderr, "[SteamBridge][TRACE] enabled appid=%u sid=%llu lang=%s lb_ok=%d game_dir=%s\n",
+                (unsigned)g_appid, (unsigned long long)g_steamid, g_language, g_offline_lb_ok, g_game_dir);
+        fflush(stderr);
+    }
     g_ugc_loaded = 0;
     InterlockedExchange(&g_init_state, 2);
 }
@@ -222,11 +375,64 @@ MB_EXPORT uint64_t *mb_user_GetSteamID(void *self, uint64_t *out) {
     if (out) *out = g_steamid;
     return out;
 }
+#pragma pack(push, 8)
+typedef struct {
+    uint32_t m_hAuthTicket;
+    int32_t m_eResult;
+} MBGetAuthSessionTicketResponse;
+
+typedef struct {
+    uint32_t m_hAuthTicket;
+    int32_t m_eResult;
+    int32_t m_cubTicket;
+    uint8_t m_rgubTicket[2560];
+} MBGetTicketForWebApiResponse;
+
+typedef struct {
+    uint32_t m_hRequest;
+    uint64_t m_ulContextValue;
+    uint8_t m_bRequestSuccessful;
+    int32_t m_eStatusCode;
+    uint32_t m_unBodySize;
+} MBHTTPRequestCompleted;
+
+typedef struct {
+    uint64_t m_hSteamLeaderboard;
+    uint8_t m_bLeaderboardFound;
+} MBLeaderboardFindResult;
+
+typedef struct {
+    uint64_t m_hSteamLeaderboard;
+    uint64_t m_hSteamLeaderboardEntries;
+    int32_t m_cEntryCount;
+} MBLeaderboardScoresDownloaded;
+
+typedef struct {
+    uint8_t m_bSuccess;
+    uint64_t m_hSteamLeaderboard;
+    int32_t m_nScore;
+    uint8_t m_bScoreChanged;
+    int32_t m_nGlobalRankNew;
+    int32_t m_nGlobalRankPrevious;
+} MBLeaderboardScoreUploaded;
+
+typedef struct {
+    uint8_t m_bSubmitted;
+    uint32_t m_unSubmittedText;
+} MBGamepadTextInputDismissed;
+#pragma pack(pop)
+
+static MBGetTicketForWebApiResponse g_webapi_ticket_resp;
+
 MB_EXPORT uint32_t mb_user_GetAuthSessionTicket(void *self, void *ticket, int cb_max, uint32_t *out_size) {
     (void)self;
     unsigned char *p = (unsigned char *)ticket;
     int n;
+    uint32_t h;
+    MBGetAuthSessionTicketResponse resp;
     steam_init_once();
+    h = (uint32_t)InterlockedIncrement(&g_next_auth_ticket);
+    MB_TRACE("ISteamUser::GetAuthSessionTicket(cb_max=%d) -> h=%u (enqueue 163 k_EResultNoConnection)", cb_max, (unsigned)h);
     n = cb_max < 16 ? cb_max : 16;
     if (n < 0) n = 0;
     if (p && n > 0) {
@@ -234,15 +440,29 @@ MB_EXPORT uint32_t mb_user_GetAuthSessionTicket(void *self, void *ticket, int cb
         for (i = 0; i < n; i++) p[i] = (unsigned char)(0xA0 + i);
     }
     if (out_size) *out_size = (uint32_t)n;
-    return 1u; /* non-zero offline HAuthTicket */
+    resp.m_hAuthTicket = h;
+    resp.m_eResult = 3; /* k_EResultNoConnection */
+    mb_enqueue_callback(163 /* GetAuthSessionTicketResponse_t */, &resp, (uint32_t)sizeof(resp));
+    return h;
 }
 MB_EXPORT uint32_t mb_user_GetAuthTicketForWebApi(void *self, const char *identity) {
-    /* SDK 1.57+ (SteamUser023, slot 14): the ticket arrives later via the
-       GetTicketForWebApiResponse_t callback; an offline non-zero handle keeps
-       the caller's session flow alive. */
-    (void)self; (void)identity;
+    uint32_t h;
+    (void)self;
     steam_init_once();
-    return 1u;
+    h = (uint32_t)InterlockedIncrement(&g_next_auth_ticket);
+    MB_TRACE("ISteamUser::GetAuthTicketForWebApi(identity=%s) -> h=%u (enqueue 168 k_EResultNoConnection)",
+             identity ? identity : "", (unsigned)h);
+    memset(&g_webapi_ticket_resp, 0, sizeof(g_webapi_ticket_resp));
+    g_webapi_ticket_resp.m_hAuthTicket = h;
+    g_webapi_ticket_resp.m_eResult = 3; /* k_EResultNoConnection */
+    g_webapi_ticket_resp.m_cubTicket = 0;
+    mb_enqueue_callback_ext(168 /* GetTicketForWebApiResponse_t */, NULL,
+                            (uint32_t)sizeof(g_webapi_ticket_resp), (uint8_t *)&g_webapi_ticket_resp);
+    return h;
+}
+MB_EXPORT void mb_user_CancelAuthTicket(void *self, uint32_t h) {
+    (void)self;
+    MB_TRACE("ISteamUser::CancelAuthTicket(h=%u)", (unsigned)h);
 }
 MB_EXPORT int mb_user_BeginAuthSession(void *self, const void *ticket, int cb, uint64_t steamid) {
     (void)self; (void)ticket; (void)cb; (void)steamid;
@@ -260,21 +480,11 @@ typedef struct {
     int32_t m_eResult;
 } MBEncryptedAppTicketResponse;
 
-#pragma pack(push, 8)
-typedef struct {
-    uint64_t m_hAsyncCall;
-    int32_t m_iCallback;
-    uint32_t m_cubParam;
-} MBSteamAPICallCompleted;
-#pragma pack(pop)
-
 static unsigned char g_enc_ticket[8192];
 static uint32_t g_enc_ticket_len = 0;
-static volatile LONG g_enc_ticket_cb_pending = 0;
 static volatile LONG g_enc_ticket_req_seq = 0;
 static int32_t g_enc_ticket_eresult = 2; /* k_EResultFail */
 static MBEncryptedAppTicketResponse g_enc_ticket_cb_payload;
-static MBSteamAPICallCompleted g_enc_ticket_apicall_completed;
 static uint64_t g_enc_ticket_call_id = 0x4D420001ULL;
 static volatile LONG g_enc_ticket_api_ready = 0;
 
@@ -405,11 +615,9 @@ MB_EXPORT uint64_t mb_user_RequestEncryptedAppTicket(void *self, const void *use
     g_enc_ticket_call_id = call_id;
     g_enc_ticket_eresult = got_resp ? eresult : (loaded ? 1 /* k_EResultOK */ : 2 /* k_EResultFail */);
     g_enc_ticket_cb_payload.m_eResult = g_enc_ticket_eresult;
-    g_enc_ticket_apicall_completed.m_hAsyncCall = call_id;
-    g_enc_ticket_apicall_completed.m_iCallback = 154; /* EncryptedAppTicketResponse_t */
-    g_enc_ticket_apicall_completed.m_cubParam = (uint32_t)sizeof(MBEncryptedAppTicketResponse);
     InterlockedExchange(&g_enc_ticket_api_ready, 1);
-    InterlockedExchange(&g_enc_ticket_cb_pending, 1);
+    mb_complete_apicall(call_id, 154 /* EncryptedAppTicketResponse_t */,
+                        &g_enc_ticket_cb_payload, (uint32_t)sizeof(g_enc_ticket_cb_payload), 0);
     fprintf(stderr, "[SteamBridge] RequestEncryptedAppTicket appid=%u sid=%llu call=0x%llx eresult=%d tlen=%u\n",
             (unsigned)g_appid, (unsigned long long)g_steamid,
             (unsigned long long)call_id, (int)g_enc_ticket_eresult, (unsigned)g_enc_ticket_len);
@@ -718,6 +926,178 @@ MB_EXPORT int mb_stats_IndicateAchievementProgress(void *self, const char *name,
     (void)self; (void)name; (void)cur; (void)max;
     return 1;
 }
+MB_EXPORT uint64_t mb_stats_FindOrCreateLeaderboard(void *self, const char *name, int sort, int display) {
+    MBLeaderboardFindResult r;
+    uint64_t call_id;
+    (void)self; (void)sort; (void)display;
+    steam_init_once();
+    call_id = mb_alloc_call_id();
+    memset(&r, 0, sizeof(r));
+    if (g_offline_lb_ok) {
+        r.m_hSteamLeaderboard = 0x4D420100ULL;
+        r.m_bLeaderboardFound = 1;
+    }
+    MB_TRACE("ISteamUserStats::FindOrCreateLeaderboard(%s) -> call=0x%llx found=%d",
+             name ? name : "", (unsigned long long)call_id, (int)r.m_bLeaderboardFound);
+    mb_complete_apicall(call_id, 1104 /* LeaderboardFindResult_t */, &r, (uint32_t)sizeof(r), 0);
+    return call_id;
+}
+MB_EXPORT uint64_t mb_stats_FindLeaderboard(void *self, const char *name) {
+    MBLeaderboardFindResult r;
+    uint64_t call_id;
+    (void)self;
+    steam_init_once();
+    call_id = mb_alloc_call_id();
+    memset(&r, 0, sizeof(r));
+    if (g_offline_lb_ok) {
+        r.m_hSteamLeaderboard = 0x4D420100ULL;
+        r.m_bLeaderboardFound = 1;
+    }
+    MB_TRACE("ISteamUserStats::FindLeaderboard(%s) -> call=0x%llx found=%d",
+             name ? name : "", (unsigned long long)call_id, (int)r.m_bLeaderboardFound);
+    mb_complete_apicall(call_id, 1104 /* LeaderboardFindResult_t */, &r, (uint32_t)sizeof(r), 0);
+    return call_id;
+}
+MB_EXPORT const char *mb_stats_GetLeaderboardName(void *self, uint64_t lb) {
+    (void)self; (void)lb;
+    return "";
+}
+MB_EXPORT int mb_stats_GetLeaderboardEntryCount(void *self, uint64_t lb) {
+    (void)self; (void)lb;
+    return 0;
+}
+MB_EXPORT uint64_t mb_stats_DownloadLeaderboardEntries(void *self, uint64_t lb, int req, int start, int end) {
+    MBLeaderboardScoresDownloaded r;
+    uint64_t call_id = mb_alloc_call_id();
+    (void)self; (void)req; (void)start; (void)end;
+    memset(&r, 0, sizeof(r));
+    r.m_hSteamLeaderboard = lb;
+    r.m_hSteamLeaderboardEntries = 0;
+    r.m_cEntryCount = 0;
+    MB_TRACE("ISteamUserStats::DownloadLeaderboardEntries(lb=0x%llx) -> call=0x%llx",
+             (unsigned long long)lb, (unsigned long long)call_id);
+    mb_complete_apicall(call_id, 1105 /* LeaderboardScoresDownloaded_t */, &r, (uint32_t)sizeof(r), 0);
+    return call_id;
+}
+MB_EXPORT uint64_t mb_stats_DownloadLeaderboardEntriesForUsers(void *self, uint64_t lb, void *users, int count) {
+    (void)users; (void)count;
+    return mb_stats_DownloadLeaderboardEntries(self, lb, 0, 0, 0);
+}
+MB_EXPORT uint64_t mb_stats_UploadLeaderboardScore(void *self, uint64_t lb, int method, int32_t score, const int32_t *details, int details_count) {
+    MBLeaderboardScoreUploaded r;
+    uint64_t call_id = mb_alloc_call_id();
+    (void)self; (void)method; (void)details; (void)details_count;
+    memset(&r, 0, sizeof(r));
+    r.m_bSuccess = 0;
+    r.m_hSteamLeaderboard = lb;
+    r.m_nScore = score;
+    MB_TRACE("ISteamUserStats::UploadLeaderboardScore(lb=0x%llx score=%d) -> call=0x%llx",
+             (unsigned long long)lb, (int)score, (unsigned long long)call_id);
+    mb_complete_apicall(call_id, 1106 /* LeaderboardScoreUploaded_t */, &r, (uint32_t)sizeof(r), 0);
+    return call_id;
+}
+
+/* ---------------- ISteamHTTP (Offline graceful fallback -> 2101) ---------------- */
+typedef struct {
+    uint32_t handle;
+    uint64_t ctx;
+    uint8_t used;
+} MBHttpSlot;
+
+static MBHttpSlot g_http_slots[32];
+
+static MBHttpSlot *mb_find_http_slot(uint32_t h) {
+    int i;
+    if (!h) return NULL;
+    for (i = 0; i < 32; i++) {
+        if (g_http_slots[i].used && g_http_slots[i].handle == h) return &g_http_slots[i];
+    }
+    return NULL;
+}
+
+MB_EXPORT uint32_t mb_http_CreateHTTPRequest(void *self, int method, const char *url) {
+    uint32_t h;
+    int i;
+    (void)self;
+    steam_init_once();
+    h = (uint32_t)InterlockedIncrement(&g_next_http_handle);
+    mb_ensure_cb_cs();
+    EnterCriticalSection(&g_cb_cs);
+    for (i = 0; i < 32; i++) {
+        if (!g_http_slots[i].used) {
+            g_http_slots[i].used = 1;
+            g_http_slots[i].handle = h;
+            g_http_slots[i].ctx = 0;
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_cb_cs);
+    MB_TRACE("ISteamHTTP::CreateHTTPRequest(method=%d url=%s) -> h=%u", method, url ? url : "", (unsigned)h);
+    return h;
+}
+MB_EXPORT int mb_http_SetHTTPRequestContextValue(void *self, uint32_t h, uint64_t ctx) {
+    MBHttpSlot *s;
+    (void)self;
+    mb_ensure_cb_cs();
+    EnterCriticalSection(&g_cb_cs);
+    s = mb_find_http_slot(h);
+    if (s) s->ctx = ctx;
+    LeaveCriticalSection(&g_cb_cs);
+    return s ? 1 : 0;
+}
+MB_EXPORT int mb_http_SetterOK(void *self, uint32_t h) { (void)self; (void)h; return 1; }
+MB_EXPORT int mb_http_SendHTTPRequest(void *self, uint32_t h, uint64_t *out_call) {
+    MBHTTPRequestCompleted r;
+    uint64_t ctx = 0;
+    uint64_t call_id;
+    MBHttpSlot *s;
+    (void)self;
+    mb_ensure_cb_cs();
+    EnterCriticalSection(&g_cb_cs);
+    s = mb_find_http_slot(h);
+    if (s) ctx = s->ctx;
+    LeaveCriticalSection(&g_cb_cs);
+    call_id = mb_alloc_call_id();
+    memset(&r, 0, sizeof(r));
+    r.m_hRequest = h;
+    r.m_ulContextValue = ctx;
+    r.m_bRequestSuccessful = 0;
+    r.m_eStatusCode = 0;
+    r.m_unBodySize = 0;
+    MB_TRACE("ISteamHTTP::SendHTTPRequest(h=%u) -> call=0x%llx (2101 failed/offline)",
+             (unsigned)h, (unsigned long long)call_id);
+    mb_complete_apicall(call_id, 2101 /* HTTPRequestCompleted_t */, &r, (uint32_t)sizeof(r), 0);
+    if (out_call) *out_call = call_id;
+    return 1;
+}
+MB_EXPORT int mb_http_GetHTTPResponseBodySize(void *self, uint32_t h, uint32_t *out_size) {
+    (void)self; (void)h;
+    if (out_size) *out_size = 0;
+    return 0;
+}
+MB_EXPORT int mb_http_GetHTTPResponseBodyData(void *self, uint32_t h, uint8_t *buf, uint32_t size) {
+    (void)self; (void)h; (void)buf; (void)size;
+    return 0;
+}
+MB_EXPORT int mb_http_ReleaseHTTPRequest(void *self, uint32_t h) {
+    int i;
+    (void)self;
+    mb_ensure_cb_cs();
+    EnterCriticalSection(&g_cb_cs);
+    for (i = 0; i < 32; i++) {
+        if (g_http_slots[i].used && g_http_slots[i].handle == h) {
+            memset(&g_http_slots[i], 0, sizeof(g_http_slots[i]));
+            break;
+        }
+    }
+    LeaveCriticalSection(&g_cb_cs);
+    return 1;
+}
+MB_EXPORT int mb_http_GetHTTPRequestWasTimedOut(void *self, uint32_t h, uint8_t *out_timeout) {
+    (void)self; (void)h;
+    if (out_timeout) *out_timeout = 1;
+    return 1;
+}
 
 /* ---------------- ISteamUGC (Local Workshop Enumeration) ---------------- */
 static void mb_ugc_ensure_loaded(void) {
@@ -787,9 +1167,133 @@ MB_EXPORT int mb_utils_IsSteamRunningInVR(void *self) { (void)self; return 0; }
 MB_EXPORT int mb_utils_IsSteamInBigPictureMode(void *self) { (void)self; return 0; }
 MB_EXPORT int mb_utils_IsSteamRunningOnSteamDeck(void *self) { (void)self; return 0; }
 MB_EXPORT int mb_utils_IsSteamChinaLauncher(void *self) { (void)self; return 0; }
+static char g_gamepad_text_buf[4096];
+static uint32_t g_gamepad_text_len = 0;
+static int g_gamepad_text_submitted = 0;
+static uint32_t g_gamepad_text_pending_seq = 0;
+static ULONGLONG g_gamepad_text_last_poll_ms = 0;
+
+static void mb_poll_gamepad_text_response(void) {
+    char resp_path[1024];
+    ULONGLONG now;
+    HANDLE h;
+    uint8_t buf[16 + sizeof(g_gamepad_text_buf)];
+    DWORD got = 0;
+    uint32_t magic = 0, seq = 0, sub = 0, text_len = 0;
+    MBGamepadTextInputDismissed cb;
+
+    if (!g_gamepad_text_pending_seq || !g_game_dir[0]) return;
+    now = GetTickCount64();
+    if (now - g_gamepad_text_last_poll_ms < 40) return;
+    g_gamepad_text_last_poll_ms = now;
+
+    snprintf(resp_path, sizeof(resp_path), "%s\\.machbox_gamepad_text_resp.bin", g_game_dir);
+    h = CreateFileA(resp_path, GENERIC_READ, FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                    NULL, OPEN_EXISTING, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (h == INVALID_HANDLE_VALUE) return;
+    BOOL ok = ReadFile(h, buf, sizeof(buf), &got, NULL);
+    CloseHandle(h);
+    if (!ok || got < 16) return;
+    memcpy(&magic, buf, 4);
+    memcpy(&seq, buf + 4, 4);
+    memcpy(&sub, buf + 8, 4);
+    memcpy(&text_len, buf + 12, 4);
+    if (magic != 0x4F54424Du /* "MBTO" */ || seq != g_gamepad_text_pending_seq) return;
+    if (text_len >= sizeof(g_gamepad_text_buf) || 16u + text_len > got) return;
+    DeleteFileA(resp_path);
+
+    g_gamepad_text_pending_seq = 0;
+    if (sub && text_len > 0) {
+        memcpy(g_gamepad_text_buf, buf + 16, text_len);
+        g_gamepad_text_buf[text_len] = '\0';
+        g_gamepad_text_len = text_len;
+        g_gamepad_text_submitted = 1;
+    } else {
+        g_gamepad_text_buf[0] = '\0';
+        g_gamepad_text_len = 0;
+        g_gamepad_text_submitted = 0;
+    }
+    memset(&cb, 0, sizeof(cb));
+    cb.m_bSubmitted = (uint8_t)(g_gamepad_text_submitted ? 1 : 0);
+    cb.m_unSubmittedText = g_gamepad_text_submitted ? g_gamepad_text_len : 0;
+    MB_TRACE("GamepadTextInputDismissed(submitted=%d len=%u)", (int)cb.m_bSubmitted, (unsigned)cb.m_unSubmittedText);
+    mb_enqueue_callback(704 /* GamepadTextInputDismissed_t */, &cb, (uint32_t)sizeof(cb));
+}
+
+static int mb_post_gamepad_text_req(const char *desc, uint32_t char_max, const char *existing) {
+    char req_path[1024], tmp_path[1024], resp_path[1024];
+    uint32_t req_seq, desc_len, ex_len, hdr[5];
+    HANDLE hf;
+    DWORD wr = 0;
+    BOOL ok;
+    steam_init_once();
+    if (!g_game_dir[0]) return 0;
+    req_seq = (uint32_t)InterlockedIncrement(&g_next_gpt_seq);
+    desc_len = desc ? (uint32_t)strlen(desc) : 0;
+    ex_len = existing ? (uint32_t)strlen(existing) : 0;
+    if (desc_len > 256) desc_len = 256;
+    if (ex_len > 1024) ex_len = 1024;
+    snprintf(req_path, sizeof(req_path), "%s\\.machbox_gamepad_text_req.bin", g_game_dir);
+    snprintf(tmp_path, sizeof(tmp_path), "%s\\.machbox_gamepad_text_req.bin.tmp", g_game_dir);
+    snprintf(resp_path, sizeof(resp_path), "%s\\.machbox_gamepad_text_resp.bin", g_game_dir);
+    DeleteFileA(resp_path);
+
+    hf = CreateFileA(tmp_path, GENERIC_WRITE, 0, NULL, CREATE_ALWAYS, FILE_ATTRIBUTE_NORMAL, NULL);
+    if (hf == INVALID_HANDLE_VALUE) return 0;
+    hdr[0] = 0x4954424Du; /* "MBTI" */
+    hdr[1] = req_seq;
+    hdr[2] = char_max;
+    hdr[3] = desc_len;
+    hdr[4] = ex_len;
+    ok = WriteFile(hf, hdr, sizeof(hdr), &wr, NULL) && wr == sizeof(hdr);
+    if (ok && desc_len > 0) ok = WriteFile(hf, desc, desc_len, &wr, NULL) && wr == desc_len;
+    if (ok && ex_len > 0) ok = WriteFile(hf, existing, ex_len, &wr, NULL) && wr == ex_len;
+    if (ok) FlushFileBuffers(hf);
+    CloseHandle(hf);
+    if (ok && MoveFileExA(tmp_path, req_path, MOVEFILE_REPLACE_EXISTING)) {
+        g_gamepad_text_pending_seq = req_seq;
+        g_gamepad_text_last_poll_ms = 0;
+        MB_TRACE("ShowGamepadTextInput posted req_seq=%u max=%u desc=\"%s\"",
+                 (unsigned)req_seq, (unsigned)char_max, desc ? desc : "");
+        return 1;
+    }
+    DeleteFileA(tmp_path);
+    return 0;
+}
+
+MB_EXPORT int mb_utils_ShowGamepadTextInput(void *self, int input_mode, int line_mode,
+                                            const char *desc, uint32_t char_max, const char *existing) {
+    (void)self; (void)input_mode; (void)line_mode;
+    return mb_post_gamepad_text_req(desc, char_max, existing);
+}
+MB_EXPORT uint32_t mb_utils_GetEnteredGamepadTextLength(void *self) {
+    (void)self;
+    return g_gamepad_text_submitted ? (g_gamepad_text_len + 1u) : 0u;
+}
+MB_EXPORT int mb_utils_GetEnteredGamepadTextInput(void *self, char *buf, uint32_t cap) {
+    (void)self;
+    if (!g_gamepad_text_submitted || !buf || cap == 0) return 0;
+    copy_out(buf, cap, g_gamepad_text_buf);
+    return 1;
+}
+MB_EXPORT int mb_utils_ShowFloatingGamepadTextInput(void *self, int mode, int x, int y, int w, int h) {
+    (void)self; (void)mode; (void)x; (void)y; (void)w; (void)h;
+    return mb_post_gamepad_text_req("输入文本", 64, "");
+}
+MB_EXPORT int mb_utils_DismissFloatingGamepadTextInput(void *self) {
+    (void)self;
+    g_gamepad_text_pending_seq = 0;
+    return 1;
+}
+
 MB_EXPORT int mb_utils_IsAPICallCompleted(void *self, uint64_t call, uint8_t *failed) {
     MBAsyncCallSlot *slot;
+    MBAPICallResultEntry entry;
     (void)self;
+    if (mb_lookup_apicall(call, &entry)) {
+        if (failed) *failed = entry.io_failed;
+        return 1;
+    }
     if (call != 0 && call == g_enc_ticket_call_id && InterlockedCompareExchange(&g_enc_ticket_api_ready, 1, 1) == 1) {
         if (failed) *failed = 0;
         return 1;
@@ -808,7 +1312,19 @@ MB_EXPORT uint32_t mb_utils_GetAPICallFailureReason(void *self, uint64_t call) {
 }
 MB_EXPORT int mb_utils_GetAPICallResult(void *self, uint64_t call, void *cb, int cap, int expected, uint8_t *failed) {
     MBAsyncCallSlot *slot;
+    MBAPICallResultEntry entry;
     (void)self;
+    if (mb_lookup_apicall(call, &entry)) {
+        if ((expected == 0 || expected == entry.i_callback) && cb && cap >= (int)entry.cub_param) {
+            if (entry.cub_param > 0) memcpy(cb, entry.payload, entry.cub_param);
+            if (failed) *failed = entry.io_failed;
+            MB_TRACE("ISteamUtils::GetAPICallResult call=0x%llx cb=%d cub=%u",
+                     (unsigned long long)call, (int)entry.i_callback, (unsigned)entry.cub_param);
+            return 1;
+        }
+        if (failed) *failed = 1;
+        return 0;
+    }
     if (call != 0 && call == g_enc_ticket_call_id &&
         InterlockedCompareExchange(&g_enc_ticket_api_ready, 1, 1) == 1 &&
         (expected == 0 || expected == 154) && cb && cap >= (int)sizeof(MBEncryptedAppTicketResponse)) {
@@ -888,7 +1404,10 @@ MB_EXPORT uint32_t mb_client_CreateLocalUser(void *self, uint32_t *pipe, int acc
 }
 MB_EXPORT void mb_client_ReleaseUser(void *self, uint32_t pipe, uint32_t user) { (void)self; (void)pipe; (void)user; }
 MB_EXPORT void mb_client_SetLocalIPBinding(void *self, uint32_t ip, uint16_t port) { (void)self; (void)ip; (void)port; }
-MB_EXPORT void mb_client_RunFrame(void *self) { (void)self; }
+MB_EXPORT void mb_client_RunFrame(void *self) {
+    (void)self;
+    mb_poll_gamepad_text_response();
+}
 MB_EXPORT uint32_t mb_client_GetIPCCallCount(void *self) { (void)self; return 0; }
 MB_EXPORT void mb_client_SetWarningMessageHook(void *self, void *fn) { (void)self; (void)fn; }
 MB_EXPORT int mb_client_BShutdownIfAllPipesClosed(void *self) { (void)self; return 0; }
@@ -956,6 +1475,7 @@ static int str_starts(const char *s, const char *p) {
 
 static void *dispatch_name(const char *name) {
     if (!name || !*name) return NULL;
+    MB_TRACE("CreateInterface(%s)", name);
     if (str_eq(name, "SteamClient020") || str_eq(name, "SteamClient017") ||
         str_starts(name, "SteamClient") || str_starts(name, "STEAMCLIENT_INTERFACE_VERSION"))
         return &g_iface_ISteamClient;
@@ -1008,14 +1528,75 @@ static void *dispatch_name(const char *name) {
 int mb_user_GetGameBadgeLevel(void *self, int series, int foil);
 int mb_zero_bool(void *self);
 
+#define MB_TRACE_STUB(iface, slot) \
+    static uintptr_t mb_tr_##iface##_##slot(void *a0, uintptr_t a1, uintptr_t a2, uintptr_t a3, uintptr_t a4, uintptr_t a5) { \
+        static volatile LONG s_cnt = 0; \
+        LONG c = InterlockedIncrement(&s_cnt); \
+        if (g_trace_enabled && (c <= 8 || (c % 256) == 0)) { \
+            fprintf(stderr, "[SteamBridge][TRACE] %s[slot=%d] #%ld (a1=0x%llx a2=0x%llx a3=0x%llx)\n", \
+                    #iface, slot, (long)c, (unsigned long long)a1, (unsigned long long)a2, (unsigned long long)a3); \
+            fflush(stderr); \
+        } \
+        (void)a0; (void)a4; (void)a5; \
+        return 0; \
+    }
+
+#define MB_TRACE_INSTALL_RANGE(iface, n) \
+    do { \
+        static void *s_tr_##iface[n] = { \
+            mb_tr_##iface##_0, mb_tr_##iface##_1, mb_tr_##iface##_2, mb_tr_##iface##_3, \
+            mb_tr_##iface##_4, mb_tr_##iface##_5, mb_tr_##iface##_6, mb_tr_##iface##_7, \
+            mb_tr_##iface##_8, mb_tr_##iface##_9, mb_tr_##iface##_10, mb_tr_##iface##_11, \
+            mb_tr_##iface##_12, mb_tr_##iface##_13, mb_tr_##iface##_14, mb_tr_##iface##_15, \
+            mb_tr_##iface##_16, mb_tr_##iface##_17, mb_tr_##iface##_18, mb_tr_##iface##_19, \
+            mb_tr_##iface##_20, mb_tr_##iface##_21, mb_tr_##iface##_22, mb_tr_##iface##_23, \
+            mb_tr_##iface##_24, mb_tr_##iface##_25, mb_tr_##iface##_26, mb_tr_##iface##_27, \
+            mb_tr_##iface##_28, mb_tr_##iface##_29, mb_tr_##iface##_30, mb_tr_##iface##_31, \
+            mb_tr_##iface##_32, mb_tr_##iface##_33, mb_tr_##iface##_34, mb_tr_##iface##_35, \
+            mb_tr_##iface##_36, mb_tr_##iface##_37, mb_tr_##iface##_38, mb_tr_##iface##_39 \
+        }; \
+        int _ti; \
+        if (g_trace_enabled) { \
+            for (_ti = 0; _ti < (n); _ti++) { \
+                Vtbl_##iface[_ti] = s_tr_##iface[_ti]; \
+            } \
+        } \
+    } while (0)
+
+#define MB_DEF_40_TRACE_STUBS(iface) \
+    MB_TRACE_STUB(iface,0) MB_TRACE_STUB(iface,1) MB_TRACE_STUB(iface,2) MB_TRACE_STUB(iface,3) \
+    MB_TRACE_STUB(iface,4) MB_TRACE_STUB(iface,5) MB_TRACE_STUB(iface,6) MB_TRACE_STUB(iface,7) \
+    MB_TRACE_STUB(iface,8) MB_TRACE_STUB(iface,9) MB_TRACE_STUB(iface,10) MB_TRACE_STUB(iface,11) \
+    MB_TRACE_STUB(iface,12) MB_TRACE_STUB(iface,13) MB_TRACE_STUB(iface,14) MB_TRACE_STUB(iface,15) \
+    MB_TRACE_STUB(iface,16) MB_TRACE_STUB(iface,17) MB_TRACE_STUB(iface,18) MB_TRACE_STUB(iface,19) \
+    MB_TRACE_STUB(iface,20) MB_TRACE_STUB(iface,21) MB_TRACE_STUB(iface,22) MB_TRACE_STUB(iface,23) \
+    MB_TRACE_STUB(iface,24) MB_TRACE_STUB(iface,25) MB_TRACE_STUB(iface,26) MB_TRACE_STUB(iface,27) \
+    MB_TRACE_STUB(iface,28) MB_TRACE_STUB(iface,29) MB_TRACE_STUB(iface,30) MB_TRACE_STUB(iface,31) \
+    MB_TRACE_STUB(iface,32) MB_TRACE_STUB(iface,33) MB_TRACE_STUB(iface,34) MB_TRACE_STUB(iface,35) \
+    MB_TRACE_STUB(iface,36) MB_TRACE_STUB(iface,37) MB_TRACE_STUB(iface,38) MB_TRACE_STUB(iface,39)
+
+MB_DEF_40_TRACE_STUBS(ISteamUser)
+MB_DEF_40_TRACE_STUBS(ISteamHTTP)
+MB_DEF_40_TRACE_STUBS(ISteamUserStats)
+MB_DEF_40_TRACE_STUBS(ISteamFriends)
+MB_DEF_40_TRACE_STUBS(ISteamNetworking)
+MB_DEF_40_TRACE_STUBS(ISteamUtils)
+
 static void init_vtables_once(void) {
     steam_init_once();
+    MB_TRACE_INSTALL_RANGE(ISteamUser, 40);
+    MB_TRACE_INSTALL_RANGE(ISteamHTTP, 40);
+    MB_TRACE_INSTALL_RANGE(ISteamUserStats, 40);
+    MB_TRACE_INSTALL_RANGE(ISteamFriends, 40);
+    MB_TRACE_INSTALL_RANGE(ISteamNetworking, 40);
+    MB_TRACE_INSTALL_RANGE(ISteamUtils, 40);
     /* ISteamUser */
     Vtbl_ISteamUser[IDX_ISteamUser_GetHSteamUser] = (void *)mb_user_GetHSteamUser;
     Vtbl_ISteamUser[IDX_ISteamUser_BLoggedOn] = (void *)mb_user_BLoggedOn;
     Vtbl_ISteamUser[IDX_ISteamUser_GetSteamID] = (void *)mb_user_GetSteamID;
     Vtbl_ISteamUser[IDX_ISteamUser_GetAuthSessionTicket] = (void *)mb_user_GetAuthSessionTicket;
     Vtbl_ISteamUser[IDX_ISteamUser_BeginAuthSession] = (void *)mb_user_BeginAuthSession;
+    Vtbl_ISteamUser[IDX_ISteamUser_CancelAuthTicket] = (void *)mb_user_CancelAuthTicket;
     Vtbl_ISteamUser[IDX_ISteamUser_UserHasLicenseForApp] = (void *)mb_user_UserHasLicenseForApp;
     Vtbl_ISteamUser[IDX_ISteamUser_GetGameBadgeLevel] = (void *)mb_user_GetGameBadgeLevel;
     Vtbl_ISteamUser[IDX_ISteamUser_BIsBehindNAT] = (void *)mb_zero_bool;
@@ -1083,6 +1664,29 @@ static void init_vtables_once(void) {
     Vtbl_ISteamUserStats[IDX_ISteamUserStats_GetNumAchievements] = (void *)mb_stats_GetNumAchievements;
     Vtbl_ISteamUserStats[IDX_ISteamUserStats_GetAchievementName] = (void *)mb_stats_GetAchievementName;
     Vtbl_ISteamUserStats[IDX_ISteamUserStats_ResetAllStats] = (void *)mb_stats_ResetAllStats;
+    Vtbl_ISteamUserStats[IDX_ISteamUserStats_FindOrCreateLeaderboard] = (void *)mb_stats_FindOrCreateLeaderboard;
+    Vtbl_ISteamUserStats[IDX_ISteamUserStats_FindLeaderboard] = (void *)mb_stats_FindLeaderboard;
+    Vtbl_ISteamUserStats[IDX_ISteamUserStats_GetLeaderboardName] = (void *)mb_stats_GetLeaderboardName;
+    Vtbl_ISteamUserStats[IDX_ISteamUserStats_GetLeaderboardEntryCount] = (void *)mb_stats_GetLeaderboardEntryCount;
+    Vtbl_ISteamUserStats[IDX_ISteamUserStats_DownloadLeaderboardEntries] = (void *)mb_stats_DownloadLeaderboardEntries;
+    Vtbl_ISteamUserStats[IDX_ISteamUserStats_DownloadLeaderboardEntriesForUsers] = (void *)mb_stats_DownloadLeaderboardEntriesForUsers;
+    Vtbl_ISteamUserStats[IDX_ISteamUserStats_UploadLeaderboardScore] = (void *)mb_stats_UploadLeaderboardScore;
+    /* ISteamHTTP */
+    Vtbl_ISteamHTTP[IDX_ISteamHTTP_CreateHTTPRequest] = (void *)mb_http_CreateHTTPRequest;
+    Vtbl_ISteamHTTP[IDX_ISteamHTTP_SetHTTPRequestContextValue] = (void *)mb_http_SetHTTPRequestContextValue;
+    Vtbl_ISteamHTTP[IDX_ISteamHTTP_SetHTTPRequestNetworkActivityTimeout] = (void *)mb_http_SetterOK;
+    Vtbl_ISteamHTTP[IDX_ISteamHTTP_SetHTTPRequestHeaderValue] = (void *)mb_http_SetterOK;
+    Vtbl_ISteamHTTP[IDX_ISteamHTTP_SetHTTPRequestGetOrPostParameter] = (void *)mb_http_SetterOK;
+    Vtbl_ISteamHTTP[IDX_ISteamHTTP_SendHTTPRequest] = (void *)mb_http_SendHTTPRequest;
+    Vtbl_ISteamHTTP[IDX_ISteamHTTP_SendHTTPRequestAndStreamResponse] = (void *)mb_http_SendHTTPRequest;
+    Vtbl_ISteamHTTP[IDX_ISteamHTTP_GetHTTPResponseBodySize] = (void *)mb_http_GetHTTPResponseBodySize;
+    Vtbl_ISteamHTTP[IDX_ISteamHTTP_GetHTTPResponseBodyData] = (void *)mb_http_GetHTTPResponseBodyData;
+    Vtbl_ISteamHTTP[IDX_ISteamHTTP_ReleaseHTTPRequest] = (void *)mb_http_ReleaseHTTPRequest;
+    Vtbl_ISteamHTTP[IDX_ISteamHTTP_SetHTTPRequestRawPostBody] = (void *)mb_http_SetterOK;
+    Vtbl_ISteamHTTP[IDX_ISteamHTTP_SetHTTPRequestUserAgentInfo] = (void *)mb_http_SetterOK;
+    Vtbl_ISteamHTTP[IDX_ISteamHTTP_SetHTTPRequestRequiresVerifiedCertificate] = (void *)mb_http_SetterOK;
+    Vtbl_ISteamHTTP[IDX_ISteamHTTP_SetHTTPRequestAbsoluteTimeoutMS] = (void *)mb_http_SetterOK;
+    Vtbl_ISteamHTTP[IDX_ISteamHTTP_GetHTTPRequestWasTimedOut] = (void *)mb_http_GetHTTPRequestWasTimedOut;
     /* ISteamUtils */
     Vtbl_ISteamUtils[IDX_ISteamUtils_GetSecondsSinceAppActive] = (void *)mb_utils_GetSecondsSinceAppActive;
     Vtbl_ISteamUtils[IDX_ISteamUtils_GetSecondsSinceComputerActive] = (void *)mb_utils_GetSecondsSinceComputerActive;
@@ -1102,6 +1706,11 @@ static void init_vtables_once(void) {
     Vtbl_ISteamUtils[IDX_ISteamUtils_IsSteamInBigPictureMode] = (void *)mb_utils_IsSteamInBigPictureMode;
     Vtbl_ISteamUtils[IDX_ISteamUtils_IsSteamChinaLauncher] = (void *)mb_utils_IsSteamChinaLauncher;
     Vtbl_ISteamUtils[IDX_ISteamUtils_IsSteamRunningOnSteamDeck] = (void *)mb_utils_IsSteamRunningOnSteamDeck;
+    Vtbl_ISteamUtils[IDX_ISteamUtils_ShowGamepadTextInput] = (void *)mb_utils_ShowGamepadTextInput;
+    Vtbl_ISteamUtils[IDX_ISteamUtils_GetEnteredGamepadTextLength] = (void *)mb_utils_GetEnteredGamepadTextLength;
+    Vtbl_ISteamUtils[IDX_ISteamUtils_GetEnteredGamepadTextInput] = (void *)mb_utils_GetEnteredGamepadTextInput;
+    Vtbl_ISteamUtils[IDX_ISteamUtils_ShowFloatingGamepadTextInput] = (void *)mb_utils_ShowFloatingGamepadTextInput;
+    Vtbl_ISteamUtils[IDX_ISteamUtils_DismissFloatingGamepadTextInput] = (void *)mb_utils_DismissFloatingGamepadTextInput;
     /* ISteamFriends */
     Vtbl_ISteamFriends[IDX_ISteamFriends_GetPersonaName] = (void *)mb_friends_GetPersonaName;
     Vtbl_ISteamFriends[IDX_ISteamFriends_SetPersonaName] = (void *)mb_friends_SetPersonaName;
@@ -1267,24 +1876,59 @@ MB_EXPORT uint32_t Steam_ConnectToGlobalUser(uint32_t pipe) { (void)pipe; return
 MB_EXPORT void Steam_ReleaseUser(uint32_t pipe, uint32_t user) { (void)pipe; (void)user; }
 MB_EXPORT void Steam_ReleaseSteamPipe(uint32_t pipe) { (void)pipe; }
 MB_EXPORT int Steam_BGetCallback(uint32_t pipe, void *callback_msg) {
+    MBCallbackMsg *m = (MBCallbackMsg *)callback_msg;
+    int got = 0;
     (void)pipe;
-    if (callback_msg && InterlockedCompareExchange(&g_enc_ticket_cb_pending, 0, 1) == 1) {
-        MBCallbackMsg *m = (MBCallbackMsg *)callback_msg;
-        m->m_hSteamUser = 1;
-        m->m_iCallback = 703; /* SteamAPICallCompleted_t */
-        m->m_pubParam = (uint8_t *)&g_enc_ticket_apicall_completed;
-        m->m_cubParam = (int32_t)sizeof(g_enc_ticket_apicall_completed);
-        fprintf(stderr, "[SteamBridge] Steam_BGetCallback -> 703 call=0x%llx inner=154 cub=%u\n",
-                (unsigned long long)g_enc_ticket_apicall_completed.m_hAsyncCall,
-                (unsigned)g_enc_ticket_apicall_completed.m_cubParam);
-        fflush(stderr);
+    mb_poll_gamepad_text_response();
+    if (!m) return 0;
+    mb_ensure_cb_cs();
+    EnterCriticalSection(&g_cb_cs);
+    if (g_cb_count > 0) {
+        MBCallbackEntry *e = &g_cb_queue[g_cb_head];
+        m->m_hSteamUser = e->m_hSteamUser;
+        m->m_iCallback = e->m_iCallback;
+        m->m_cubParam = (int32_t)e->m_cubParam;
+        if (e->ext_payload) {
+            m->m_pubParam = e->ext_payload;
+        } else {
+            if (e->m_cubParam > 0) {
+                memcpy(g_last_cb_payload, e->payload,
+                       e->m_cubParam <= MB_CB_PAYLOAD_MAX ? e->m_cubParam : MB_CB_PAYLOAD_MAX);
+            }
+            m->m_pubParam = g_last_cb_payload;
+        }
+        g_cb_head = (g_cb_head + 1) % MB_CB_QUEUE_CAP;
+        g_cb_count--;
+        got = 1;
+    }
+    LeaveCriticalSection(&g_cb_cs);
+    if (got) {
+        if (m->m_iCallback == 703 && m->m_cubParam >= (int32_t)sizeof(MBSteamAPICallCompleted)) {
+            const MBSteamAPICallCompleted *cc = (const MBSteamAPICallCompleted *)m->m_pubParam;
+            MB_TRACE("Steam_BGetCallback -> 703 call=0x%llx inner=%d cub=%u",
+                     (unsigned long long)cc->m_hAsyncCall, (int)cc->m_iCallback, (unsigned)cc->m_cubParam);
+        } else {
+            MB_TRACE("Steam_BGetCallback -> cb=%d cub=%d", (int)m->m_iCallback, (int)m->m_cubParam);
+        }
         return 1;
     }
     return 0;
 }
 MB_EXPORT void Steam_FreeLastCallback(uint32_t pipe) { (void)pipe; }
 MB_EXPORT int Steam_GetAPICallResult(uint32_t pipe, uint64_t call, void *cb, int cap, int expected, uint8_t *failed) {
+    MBAPICallResultEntry entry;
     (void)pipe;
+    if (mb_lookup_apicall(call, &entry)) {
+        if ((expected == 0 || expected == entry.i_callback) && cb && cap >= (int)entry.cub_param) {
+            if (entry.cub_param > 0) memcpy(cb, entry.payload, entry.cub_param);
+            if (failed) *failed = entry.io_failed;
+            MB_TRACE("Steam_GetAPICallResult -> 1 call=0x%llx cb=%d cub=%u",
+                     (unsigned long long)call, (int)entry.i_callback, (unsigned)entry.cub_param);
+            return 1;
+        }
+        if (failed) *failed = 1;
+        return 0;
+    }
     if (call != 0 && call == g_enc_ticket_call_id &&
         InterlockedCompareExchange(&g_enc_ticket_api_ready, 1, 1) == 1 &&
         (expected == 0 || expected == 154) && cb && cap >= (int)sizeof(MBEncryptedAppTicketResponse)) {

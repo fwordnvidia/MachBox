@@ -20,11 +20,15 @@ extern NSString *const MCGameKeyboardKeyVKNotification;
 /// Asks the active game host to force-retry the iOS system keyboard directly.
 extern NSString *const MCGameKeyboardForceSystemNotification;
 
+/// Requests a lightweight native CJK / Unicode input prompt that injects straight via Unicode path.
+extern NSString *const MCGameKeyboardCJKPromptNotification;
+
 @interface MCBuiltinFloatingKeyboardView : UIView
 
 @property (nonatomic, copy, nullable) void (^onCommitText)(NSString *text);
 @property (nonatomic, copy, nullable) void (^onKeyVK)(int32_t vk, BOOL down);
 @property (nonatomic, copy, nullable) void (^onRequestSystemKeyboard)(void);
+@property (nonatomic, copy, nullable) void (^onRequestCJKInput)(void);
 @property (nonatomic, copy, nullable) void (^onRequestHide)(void);
 @property (nonatomic, assign, readonly) BOOL shiftActive;
 

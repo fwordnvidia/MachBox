@@ -1,0 +1,416 @@
+--- a/build/win32u-unix/driver_ios.c
++++ b/build/win32u-unix/driver_ios.c
+@@ -314,7 +314,62 @@
+         send_hardware_message( NULL, 0, &input, 0 );
+     }
+ }
++
++/* Direct UTF-16 code-unit injection for CJK / IME committed strings.
++ * Mode selectable via MADEIRA_UNICODE_INJECT_MODE:
++ *   "wm_char"     (default) -> PostMessageW(hwndFocus, WM_CHAR, ch, 1)
++ *   "sendinput"             -> INPUT_KEYBOARD + KEYEVENTF_UNICODE down/up
++ *   "wm_ime_char"           -> PostMessageW(hwndFocus, WM_IME_CHAR, ch, 1) */
++void winios_drv_post_unicode(unsigned short ch)
++{
++    static int s_mode = -1; /* 0=wm_char, 1=sendinput, 2=wm_ime_char */
++    static unsigned s_log_cnt = 0;
++    GUITHREADINFO gti;
++    HWND target = NULL;
++
++    if (s_mode < 0)
++    {
++        const char *m = getenv( "MADEIRA_UNICODE_INJECT_MODE" );
++        if (m && strcmp( m, "sendinput" ) == 0) s_mode = 1;
++        else if (m && strcmp( m, "wm_ime_char" ) == 0) s_mode = 2;
++        else s_mode = 0;
++    }
++
++    ios_foreground_if_none( "unicode text" );
++    memset( &gti, 0, sizeof(gti) );
++    gti.cbSize = sizeof(gti);
++    if (NtUserGetGUIThreadInfo( 0, &gti ))
++    {
++        if (gti.hwndFocus) target = gti.hwndFocus;
++        else if (gti.hwndActive) target = gti.hwndActive;
++    }
++    if (!target) target = NtUserGetForegroundWindow();
+ 
++    if (++s_log_cnt <= 32 || (s_log_cnt % 64) == 0)
++        dprintf( 2, "[unicode-inject] #%u ch=0x%04x hwnd=%p mode=%s\n",
++                 s_log_cnt, (unsigned)ch, target,
++                 s_mode == 1 ? "sendinput" : (s_mode == 2 ? "wm_ime_char" : "wm_char") );
++
++    if (s_mode == 1 || !target)
++    {
++        INPUT input = {0};
++        input.type = INPUT_KEYBOARD;
++        input.ki.wScan = ch;
++        input.ki.dwFlags = KEYEVENTF_UNICODE;
++        send_hardware_message( NULL, 0, &input, 0 );
++        input.ki.dwFlags = KEYEVENTF_UNICODE | KEYEVENTF_KEYUP;
++        send_hardware_message( NULL, 0, &input, 0 );
++    }
++    else if (s_mode == 2)
++    {
++        NtUserPostMessage( target, WM_IME_CHAR, (WPARAM)ch, 1 );
++    }
++    else
++    {
++        NtUserPostMessage( target, WM_CHAR, (WPARAM)ch, 1 );
++    }
++}
++
+ /* [winios-tree] window-tree dump: every top-level window with class,
+  * title, style and rects. Driven from the app side (Winios.m
+  * ProcessEvents drain) every few seconds in desktop mode — ground truth
+@@ -1405,6 +1460,126 @@
+     free( children );
+ }
+ 
++/* Lightweight UTF-16LE -> UTF-8 helper for diagnostic logging (handles surrogate pairs). */
++static size_t winios_utf16_to_utf8( const WCHAR *src, int len, char *dst, size_t cap )
++{
++    size_t out = 0;
++    int i;
++    if (!dst || cap == 0) return 0;
++    if (!src || len <= 0) { dst[0] = 0; return 0; }
++    for (i = 0; i < len && out + 1 < cap; i++)
++    {
++        unsigned int cp = (unsigned short)src[i];
++        if (cp >= 0xd800 && cp <= 0xdbff && i + 1 < len)
++        {
++            unsigned int lo = (unsigned short)src[i + 1];
++            if (lo >= 0xdc00 && lo <= 0xdfff)
++            {
++                cp = 0x10000 + (((cp - 0xd800) << 10) | (lo - 0xdc00));
++                i++;
++            }
++        }
++        if (cp < 0x80)
++        {
++            if (cp < 0x20 && cp != '\n' && cp != '\r' && cp != '\t') continue;
++            if (cp == '\n' || cp == '\r') cp = ' ';
++            dst[out++] = (char)cp;
++        }
++        else if (cp < 0x800)
++        {
++            if (out + 2 >= cap) break;
++            dst[out++] = (char)(0xc0 | (cp >> 6));
++            dst[out++] = (char)(0x80 | (cp & 0x3f));
++        }
++        else if (cp < 0x10000)
++        {
++            if (out + 3 >= cap) break;
++            dst[out++] = (char)(0xe0 | (cp >> 12));
++            dst[out++] = (char)(0x80 | ((cp >> 6) & 0x3f));
++            dst[out++] = (char)(0x80 | (cp & 0x3f));
++        }
++        else
++        {
++            if (out + 4 >= cap) break;
++            dst[out++] = (char)(0xf0 | (cp >> 18));
++            dst[out++] = (char)(0x80 | ((cp >> 12) & 0x3f));
++            dst[out++] = (char)(0x80 | ((cp >> 6) & 0x3f));
++            dst[out++] = (char)(0x80 | (cp & 0x3f));
++        }
++    }
++    dst[out] = 0;
++    return out;
++}
++
++static unsigned int winios_fnv1a( const char *s )
++{
++    unsigned int h = 2166136261u;
++    if (!s) return h;
++    while (*s) { h ^= (unsigned char)*s++; h *= 16777619u; }
++    return h;
++}
++
++/* [msgbox-diag] Non-intrusive UTF-8 dump for visible #32770 dialogs (uncapped by pos_n). */
++static void winios_diag_log_msgbox( HWND hwnd, UINT swp_flags, const RECT *vis )
++{
++    static struct { HWND hwnd; unsigned int hash; } seen[16];
++    static int seen_next;
++    WCHAR clsW[64], titleW[256];
++    char cls[128], title[512];
++    UNICODE_STRING us = { 0, sizeof(clsW), clsW };
++    DWORD style = get_window_long( hwnd, GWL_STYLE );
++    HWND kids[48];
++    ULONG ksize = ARRAY_SIZE(kids), k;
++    unsigned int hash;
++    int tn, i;
++
++    if ((swp_flags & SWP_HIDEWINDOW) || !(style & WS_VISIBLE) || IsRectEmpty( vis )) return;
++    cls[0] = 0;
++    if (NtUserGetClassName( hwnd, FALSE, &us ) > 0)
++        winios_utf16_to_utf8( clsW, us.Length / (int)sizeof(WCHAR), cls, sizeof(cls) );
++    if (strcmp( cls, "#32770" ) != 0)
++    {
++        /* Also catch dialogs when GetClassName returns empty (atom quirk) if style is WS_DLGFRAME popup */
++        HWND parent = NtUserGetAncestor( hwnd, GA_PARENT );
++        if (cls[0] != 0 || parent != get_desktop_window() || (style & 0x00C80000u) != 0x00C80000u)
++            return;
++    }
++    tn = NtUserInternalGetWindowText( hwnd, titleW, ARRAY_SIZE(titleW) );
++    winios_utf16_to_utf8( titleW, tn, title, sizeof(title) );
++    hash = winios_fnv1a( title );
++    if (hash == 0) hash = 1;
++
++    for (i = 0; i < 16; i++)
++        if (seen[i].hwnd == hwnd && seen[i].hash == hash) return;
++
++    dprintf( 2, "[msgbox-diag] hwnd=%p class='%s' style=%08x rect={%d,%d,%d,%d} caption=\"%s\"\n",
++             hwnd, cls, (unsigned)style, (int)vis->left, (int)vis->top, (int)vis->right, (int)vis->bottom, title );
++    if (!NtUserBuildHwndList( 0, hwnd, TRUE, TRUE, 0, ARRAY_SIZE(kids), kids, &ksize ))
++    {
++        for (k = 0; k + 1 < ksize && k < ARRAY_SIZE(kids); k++)
++        {
++            WCHAR kclsW[64], ktxtW[512];
++            char kcls[128], ktxt[1024];
++            UNICODE_STRING kus = { 0, sizeof(kclsW), kclsW };
++            int kn;
++            kcls[0] = 0;
++            if (NtUserGetClassName( kids[k], FALSE, &kus ) > 0)
++                winios_utf16_to_utf8( kclsW, kus.Length / (int)sizeof(WCHAR), kcls, sizeof(kcls) );
++            kn = NtUserInternalGetWindowText( kids[k], ktxtW, ARRAY_SIZE(ktxtW) );
++            winios_utf16_to_utf8( ktxtW, kn, ktxt, sizeof(ktxt) );
++            if (ktxt[0] || strcmp( kcls, "Static" ) == 0 || strcmp( kcls, "Button" ) == 0 || strcmp( kcls, "Edit" ) == 0)
++            {
++                DWORD kstyle = get_window_long( kids[k], GWL_STYLE );
++                dprintf( 2, "[msgbox-diag]   child hwnd=%p class='%s' vis=%d text=\"%s\"\n",
++                         kids[k], kcls, (kstyle & WS_VISIBLE) ? 1 : 0, ktxt );
++            }
++        }
++    }
++    seen[seen_next].hwnd = hwnd;
++    seen[seen_next].hash = hash;
++    seen_next = (seen_next + 1) % 16;
++}
++
+ /* pWindowPosChanged wrapper: dereference window_rects HERE (Winios.m
+  * cannot include wine headers) and forward plain ints for the layer
+  * frame; chain to the Winios.m hook afterwards. */
+@@ -1463,6 +1638,7 @@
+     {
+         static unsigned pos_n;
+         unsigned n = ++pos_n;
++        winios_diag_log_msgbox( hwnd, swp_flags, &new_rects->visible );
+         /* ml529: 200 was too tight — the Steam login popup's events land at
+          * #190-200, i.e. exactly where the log ran out, which made a
+          * swp=0 signature indistinguishable from absence. */
+@@ -1475,26 +1651,17 @@
+                      (int)v->left, (int)v->top, (int)v->right, (int)v->bottom, surface,
+                      (unsigned)get_window_long( hwnd, GWL_STYLE ), (unsigned)is_window_visible( hwnd ),
+                      NtUserGetAncestor( hwnd, GA_PARENT ) );
+-            /* ml853: name the window. A dialog nobody can see (nothing is
+-             * presenting) is otherwise just a rectangle; the class and the
+-             * text of every window, children included, make it readable
+-             * from the log. Static controls carry a message box's body. */
++            /* ml853: name the window in UTF-8 so CJK dialog text is readable. */
+             {
+-                WCHAR clsW[64], txtW[200];
+-                char cls[64], txt[200];
++                WCHAR clsW[64], txtW[256];
++                char cls[128], txt[768];
+                 UNICODE_STRING us = { 0, sizeof(clsW), clsW };
+-                int j, tn;
++                int tn;
+                 cls[0] = 0;
+                 if (NtUserGetClassName( hwnd, FALSE, &us ) > 0)
+-                {
+-                    for (j = 0; j < us.Length / (int)sizeof(WCHAR) && j < 63; j++)
+-                        cls[j] = (clsW[j] >= 32 && clsW[j] < 127) ? (char)clsW[j] : '?';
+-                    cls[j] = 0;
+-                }
++                    winios_utf16_to_utf8( clsW, us.Length / (int)sizeof(WCHAR), cls, sizeof(cls) );
+                 tn = NtUserInternalGetWindowText( hwnd, txtW, ARRAY_SIZE(txtW) );
+-                for (j = 0; j < tn && j < 199; j++)
+-                    txt[j] = (txtW[j] >= 32 && txtW[j] < 127) ? (char)txtW[j] : '?';
+-                txt[j] = 0;
++                winios_utf16_to_utf8( txtW, tn, txt, sizeof(txt) );
+                 if (cls[0] || txt[0])
+                     dprintf( 2, "[win-name] #%u hwnd=%p class='%s' text=\"%s\" rev=ml853\n", n, hwnd, cls, txt );
+             }
+--- a/build/win32u-unix/build.sh
++++ b/build/win32u-unix/build.sh
+@@ -164,6 +164,7 @@
+ 
+ echo ""
+ echo "=== Building libwin32u_unix.a ==="
++rm -f "$OBJ_DIR/libwin32u_unix.a"
+ ar rcs "$OBJ_DIR/libwin32u_unix.a" "$OBJ_DIR"/*.o
+ 
+ # Merge the static freetype so the app link needs no project changes.
+--- a/app/Madeira/Winios/Winios.h
++++ b/app/Madeira/Winios/Winios.h
+@@ -47,6 +47,7 @@
+  * virtual key. Returns 0 when the queue is busy; retry without advancing.
+  * Cancel invalidates text already queued, without discarding physical input. */
+ int winios_try_post_text(unsigned int scalar, int vk, int shift, int interval_ms);
++int winios_post_unicode_utf16(const unsigned short *chars, unsigned long count);
+ void winios_cancel_text(void);
+ 
+ /* S2 desktop compositor placement. Called by the Swift presentation
+--- a/app/Madeira/Winios/Winios.m
++++ b/app/Madeira/Winios/Winios.m
+@@ -846,6 +846,7 @@
+ extern void winios_drv_post_mouse(int x, int y, unsigned int flags, unsigned int mouse_data, void *hwnd);
+ extern void winios_drv_post_key(unsigned short vk, unsigned int flags);
+ extern void winios_drv_post_text(unsigned int scalar, unsigned short vk, int shift);
++extern void winios_drv_post_unicode(unsigned short code_unit);
+ extern void winios_dump_window_tree(void);
+ extern void ios_dump_all_thread_stacks(void);
+ extern int winios_drv_size_game_window(void *hwnd, int width, int height);
+@@ -864,10 +865,11 @@
+         atomic_store(&g_size_game_hwnd, (uintptr_t)hwnd);
+ }
+ 
+-#define WINIOS_RING_SIZE 256
+-#define WINIOS_EV_MOUSE 0
+-#define WINIOS_EV_KEY   1
+-#define WINIOS_EV_TEXT  2
++#define WINIOS_RING_SIZE 512
++#define WINIOS_EV_MOUSE   0
++#define WINIOS_EV_KEY     1
++#define WINIOS_EV_TEXT    2
++#define WINIOS_EV_UNICODE 3
+ #define KEYEVENTF_KEYUP 0x0002
+ typedef struct {
+     unsigned int type;       /* WINIOS_EV_MOUSE / WINIOS_EV_KEY */
+@@ -910,6 +912,23 @@
+ 
+ void winios_cancel_text(void) {
+     atomic_fetch_add(&g_text_generation, 1);
++}
++
++int winios_post_unicode_utf16(const unsigned short *chars, unsigned long count) {
++    unsigned long pushed = 0;
++    if (!chars || count == 0) return 0;
++    pthread_mutex_lock(&g_input_q.lock);
++    for (unsigned long i = 0; i < count; i++) {
++        unsigned int used = (g_input_q.head + WINIOS_RING_SIZE - g_input_q.tail) % WINIOS_RING_SIZE;
++        if (used >= WINIOS_RING_SIZE - 16) break;
++        g_input_q.buf[g_input_q.head] = (winios_input_event_t){
++            WINIOS_EV_UNICODE, (int)chars[i], 0, 0, atomic_load(&g_text_generation)
++        };
++        g_input_q.head = (g_input_q.head + 1) % WINIOS_RING_SIZE;
++        pushed++;
++    }
++    pthread_mutex_unlock(&g_input_q.lock);
++    return (int)pushed;
+ }
+ 
+ static int winios_drain_text(const winios_input_event_t *e) {
+@@ -985,6 +1004,13 @@
+         g_input_q.tail = (g_input_q.tail + 1) % WINIOS_RING_SIZE;
+         pthread_mutex_unlock(&g_input_q.lock);
+ 
++        if (e.type == WINIOS_EV_UNICODE) {
++            if (e.data == atomic_load(&g_text_generation)) {
++                winios_drv_post_unicode((unsigned short)e.x);
++            }
++            drained = TRUE;
++            continue;
++        }
+         if (winios_drain_text(&e)) {
+             if (e.data == atomic_load(&g_text_generation)) {
+                 g_text_paced_generation = e.data;
+--- a/build/freetype-ios/build.sh
++++ b/build/freetype-ios/build.sh
+@@ -3,9 +3,9 @@
+ # which compiles freetype_ios.c against these headers and merges
+ # build/libfreetype.a into libwin32u_unix.a (no Xcode project changes).
+ #
+-# Source: shallow clone of freetype 2.13.3 in research/freetype
+-#   git clone --depth 1 --branch VER-2-13-3 https://github.com/freetype/freetype.git research/freetype
+-# All optional deps disabled — fonts are plain TTFs from wine/fonts/.
++# Source: shallow clone of freetype 2.15.0 (adds Apple hvgl outline support for PingFangUI.ttc)
++#   git clone --depth 1 --branch VER-2-15-0 https://github.com/freetype/freetype.git research/freetype
++# All optional deps disabled — fonts are plain TTFs from wine/fonts/ and system CJK TTCs.
+ set -e
+ 
+ BUILD_DIR="$(cd "$(dirname "$0")" && pwd)"
+@@ -15,7 +15,7 @@
+ if [ ! -f "$SRC/CMakeLists.txt" ]; then
+     [ ! -e "$SRC" ] || { echo "ERROR: $SRC exists without CMakeLists.txt; preserve or repair it first" >&2; exit 1; }
+     mkdir -p "$(dirname "$SRC")"
+-    git clone --depth 1 --branch VER-2-13-3 https://github.com/freetype/freetype.git "$SRC"
++    git clone --depth 1 --branch VER-2-15-0 https://github.com/freetype/freetype.git "$SRC"
+ fi
+ 
+ 
+diff --git a/wine/dlls/win32u/freetype.c b/wine/dlls/win32u/freetype.c
+index a660b16..1a3825d 100644
+--- a/wine/dlls/win32u/freetype.c
++++ b/wine/dlls/win32u/freetype.c
+@@ -1027,7 +1027,9 @@ static int add_unix_face( const char *unix_name, const WCHAR *file, void *data_p
+     if (!(unix_face = unix_face_create( unix_name, data_ptr, data_size, face_index, flags )))
+         return 0;
+ 
+-    if (unix_face->family_name[0] == '.') /* Ignore fonts with names beginning with a dot */
++    if (num_faces) *num_faces = unix_face->num_faces;
++
++    if (!unix_face->family_name || unix_face->family_name[0] == '.') /* Ignore fonts with names beginning with a dot */
+     {
+         TRACE("Ignoring %s since its family name begins with a dot\n", debugstr_a(unix_name));
+         unix_face_destroy( unix_face );
+@@ -1045,7 +1047,6 @@ static int add_unix_face( const char *unix_name, const WCHAR *file, void *data_p
+           unix_face->fs.fsUsb[0], unix_face->fs.fsUsb[1],
+           unix_face->fs.fsUsb[2], unix_face->fs.fsUsb[3]);
+ 
+-    if (num_faces) *num_faces = unix_face->num_faces;
+     unix_face_destroy( unix_face );
+     return ret;
+ }
+@@ -2056,7 +2057,6 @@ static BOOL freetype_load_font( struct gdi_font *font )
+     SIZE_T data_size;
+ 
+     if (!(data = calloc( 1, sizeof(*data) ))) return FALSE;
+-    font->private = data;
+ 
+     if (font->file[0])
+     {
+@@ -2069,6 +2069,8 @@ static BOOL freetype_load_font( struct gdi_font *font )
+         if (!data->mapping)
+         {
+             WARN("failed to map %s\n", debugstr_w(font->file));
++            dprintf( 2, "[fonts] freetype_load_font fail face=%u map failed\n", font->face_index );
++            free( data );
+             return FALSE;
+         }
+         data_ptr = data->mapping->data;
+@@ -2080,9 +2082,20 @@ static BOOL freetype_load_font( struct gdi_font *font )
+         data_size = font->data_size;
+     }
+ 
+-    if (pFT_New_Memory_Face( library, data_ptr, data_size, font->face_index, &ft_face )) return FALSE;
++    {
++        FT_Error ft_err = pFT_New_Memory_Face( library, data_ptr, data_size, font->face_index, &ft_face );
++        if (ft_err)
++        {
++            dprintf( 2, "[fonts] freetype_load_font fail face=%u data_ptr=%p size=%zu ft_err=%d\n",
++                     font->face_index, data_ptr, (size_t)data_size, (int)ft_err );
++            if (data->mapping) unmap_font_file( data->mapping );
++            free( data );
++            return FALSE;
++        }
++    }
+ 
+     data->ft_face = ft_face;
++    font->private = data;
+     font->scalable = FT_IS_SCALABLE( ft_face );
+     if (!font->fs.fsCsb[0]) get_fontsig( ft_face, &font->fs );
+     if (!font->ntmFlags) font->ntmFlags = get_ntm_flags( ft_face );
+@@ -2182,7 +2195,11 @@ static FT_UInt get_glyph_index_symbol( struct gdi_font *font, UINT glyph )
+  */
+ static BOOL freetype_get_glyph_index( struct gdi_font *font, UINT *glyph, BOOL use_encoding )
+ {
+-    FT_Face ft_face = get_ft_face( font );
++    FT_Face ft_face;
++
++    if (!font || !font->private) return FALSE;
++    ft_face = get_ft_face( font );
++    if (!ft_face || !ft_face->charmap) return FALSE;
+ 
+     if (!use_encoding ^ (ft_face->charmap->encoding == FT_ENCODING_NONE)) return FALSE;
+ 
