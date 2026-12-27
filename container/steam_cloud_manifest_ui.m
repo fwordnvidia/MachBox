@@ -240,7 +240,7 @@ static NSString *mc_cloud_fmt_time(uint64_t unixTs) {
     __weak typeof(self) weakSelf = self;
     [[MCSteamCloudManager shared] inspectCloudStatusForGameDir:self.gameDir
                                                       manifest:self.manifest
-                                                     timeoutMs:5000
+                                                     timeoutMs:6500
                                                     completion:^(NSDictionary *report) {
         __strong typeof(weakSelf) ss = weakSelf;
         if (!ss) return;

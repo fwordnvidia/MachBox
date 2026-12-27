@@ -4,6 +4,7 @@
 #import "keychain_vault.h"
 #import "mc_i18n.h"
 #include "include/machbox_core.h"
+#include <pthread.h>
 #include <stdlib.h>
 
 NSString *const MCSteamCloudDidSyncNotification = @"MCSteamCloudDidSyncNotification";
@@ -63,6 +64,12 @@ static NSDictionary *mc_parse_rust_json(char *raw) {
     return res;
 }
 
+@interface MCSteamCloudManager () {
+    pthread_mutex_t _inspectLock;
+    NSMutableDictionary<NSString *, NSMutableArray<void (^)(NSDictionary *)> *> *_inFlightInspectCallbacks;
+}
+@end
+
 @implementation MCSteamCloudManager
 
 + (instancetype)shared {
@@ -72,6 +79,19 @@ static NSDictionary *mc_parse_rust_json(char *raw) {
         sInst = [[MCSteamCloudManager alloc] init];
     });
     return sInst;
+}
+
+- (instancetype)init {
+    self = [super init];
+    if (self) {
+        pthread_mutex_init(&_inspectLock, NULL);
+        _inFlightInspectCallbacks = [NSMutableDictionary dictionary];
+    }
+    return self;
+}
+
+- (void)dealloc {
+    pthread_mutex_destroy(&_inspectLock);
 }
 
 - (NSString *)prefKeyForGameId:(NSString *)gameId {
@@ -218,6 +238,13 @@ static NSString *mc_fmt_hhmm(uint64_t ts) {
                                                 @"Steam Cloud: %ld newer file(s) ready to pull"), (long)n];
     }
     if ([st isEqualToString:@"local_newer"]) {
+        NSInteger ln = [payload[@"local_file_count"] integerValue];
+        uint64_t lsz = [payload[@"local_total_bytes"] unsignedLongLongValue];
+        if (ln > 0) {
+            return [NSString stringWithFormat:MCLoc(@"Steam 云存档：本机有未上传修改（%ld 个文件 · %@）",
+                                                    @"Steam Cloud: Local changes (%ld file(s) · %@)"),
+                    (long)ln, mc_fmt_cloud_size_short(lsz)];
+        }
         return MCLoc(@"Steam 云存档：本机有未上传修改", @"Steam Cloud: Local changes ready to push");
     }
     return [NSString stringWithFormat:MCLoc(@"Steam 云存档：已同步 · 云端 %ld 个文件（%@ · %@）",
@@ -236,32 +263,55 @@ static NSString *mc_fmt_hhmm(uint64_t ts) {
     }
     NSString *sessJSON = [self activeSteamSessionJSON] ?: @"";
     NSString *mockBase = [self mockGatewayBaseURL];
-    if (!sessJSON.length && !mockBase.length) {
-        NSDictionary *off = @{
-            @"ok": @NO,
-            @"status": @"offline",
-            @"app_id": @((uint32_t)strtoul(appIdStr.UTF8String, NULL, 10)),
-            @"checked_at": @((uint64_t)time(NULL)),
-            @"source": @"offline",
-            @"error": @"Not signed in to Steam",
-            @"entries": @[],
-        };
-        [self writeStatusCache:off gameDir:gameDir manifest:manifest];
-        if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(off); });
-        return;
-    }
     uint32_t appId = (uint32_t)strtoul(appIdStr.UTF8String, NULL, 10);
     NSString *mode = [[manifest[@"execution_mode"] description] lowercaseString] ?: @"arm_native";
     NSString *gameId = [manifest[@"id"] description] ?: [gameDir lastPathComponent];
     NSString *gDir = [gameDir copy];
     NSDictionary *manCopy = [manifest copy];
+
+    if (!sessJSON.length && !mockBase.length) {
+        NSDictionary *prev = [self cachedStatusForGameDir:gDir manifest:manCopy];
+        NSDictionary *off = @{
+            @"ok": @NO,
+            @"status": @"offline",
+            @"app_id": @(appId),
+            @"checked_at": @((uint64_t)time(NULL)),
+            @"source": @"offline",
+            @"error": @"Not signed in to Steam",
+            @"entries": @[],
+        };
+        if (!(prev && [prev[@"ok"] boolValue])) {
+            [self writeStatusCache:off gameDir:gDir manifest:manCopy];
+        }
+        if (completion) dispatch_async(dispatch_get_main_queue(), ^{ completion(off); });
+        return;
+    }
+
+    NSString *coalesceKey = [NSString stringWithFormat:@"%@|%@", gDir, appIdStr];
+    BOOL shouldLaunch = NO;
+    pthread_mutex_lock(&_inspectLock);
+    NSMutableArray<void (^)(NSDictionary *)> *callbacks = _inFlightInspectCallbacks[coalesceKey];
+    if (callbacks) {
+        if (completion) [callbacks addObject:[completion copy]];
+    } else {
+        callbacks = [NSMutableArray array];
+        if (completion) [callbacks addObject:[completion copy]];
+        _inFlightInspectCallbacks[coalesceKey] = callbacks;
+        shouldLaunch = YES;
+    }
+    pthread_mutex_unlock(&_inspectLock);
+    if (!shouldLaunch) {
+        return;
+    }
+
+    uint64_t effTimeoutMs = timeoutMs > 0 ? timeoutMs : 6500;
     dispatch_async(dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
         NSMutableDictionary *req = [@{
             @"app_id": @(appId),
             @"session_json": sessJSON,
             @"mode": mode,
             @"game_dir": gDir,
-            @"timeout_ms": @(timeoutMs > 0 ? timeoutMs : 3500),
+            @"timeout_ms": @(effTimeoutMs),
         } mutableCopy];
         if ([mode containsString:@"x86"] || [mode containsString:@"madeira"]) {
             req[@"wine_prefix_dir"] = [self winePrefixDirForGameDir:gDir manifest:manCopy];
@@ -275,22 +325,40 @@ static NSString *mc_fmt_hhmm(uint64_t ts) {
         NSData *rd = [NSJSONSerialization dataWithJSONObject:req options:0 error:nil];
         NSString *rs = [[NSString alloc] initWithData:rd encoding:NSUTF8StringEncoding] ?: @"{}";
         NSDictionary *rep = mc_parse_rust_json(machbox_steam_cloud_inspect_json(rs.UTF8String));
-        [self writeStatusCache:rep gameDir:gDir manifest:manCopy];
-        fprintf(stderr, "[MCSteamCloud] inspect app=%u status=%s cloud=%ld(%lluB) local=%ld src=%s err=%s\n",
+        BOOL repOk = [rep[@"ok"] boolValue];
+        if (repOk) {
+            [self writeStatusCache:rep gameDir:gDir manifest:manCopy];
+        } else {
+            NSDictionary *prev = [self cachedStatusForGameDir:gDir manifest:manCopy];
+            if (!(prev && [prev[@"ok"] boolValue])) {
+                [self writeStatusCache:rep gameDir:gDir manifest:manCopy];
+            }
+        }
+        fprintf(stderr, "[MCSteamCloud] inspect app=%u status=%s ok=%d cloud=%ld(%lluB) local=%ld src=%s timeout=%llums err=%s\n",
                 appId,
                 [[rep[@"status"] description] UTF8String],
+                repOk ? 1 : 0,
                 (long)[rep[@"cloud_file_count"] integerValue],
                 (unsigned long long)[rep[@"cloud_total_bytes"] unsignedLongLongValue],
                 (long)[rep[@"local_file_count"] integerValue],
                 [[rep[@"source"] description] UTF8String],
+                (unsigned long long)effTimeoutMs,
                 [rep[@"error"] isKindOfClass:NSString.class] ? [(NSString *)rep[@"error"] UTF8String] : "");
         fflush(stderr);
+
+        pthread_mutex_lock(&self->_inspectLock);
+        NSArray<void (^)(NSDictionary *)> *doneCallbacks = [self->_inFlightInspectCallbacks[coalesceKey] copy] ?: @[];
+        [self->_inFlightInspectCallbacks removeObjectForKey:coalesceKey];
+        pthread_mutex_unlock(&self->_inspectLock);
+
         dispatch_async(dispatch_get_main_queue(), ^{
             [NSNotificationCenter.defaultCenter postNotificationName:MCSteamCloudDidSyncNotification
                                                               object:gameId
                                                             userInfo:@{@"status": [rep[@"status"] description] ?: @"offline",
                                                                        @"report": rep}];
-            if (completion) completion(rep);
+            for (void (^cb)(NSDictionary *) in doneCallbacks) {
+                cb(rep);
+            }
         });
     });
 }

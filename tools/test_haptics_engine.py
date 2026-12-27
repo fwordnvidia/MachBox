@@ -19,6 +19,7 @@ SHIM_OVERRIDES = os.path.join(ROOT, "shim", "overrides")
 
 C_HARNESS = r"""
 #include <math.h>
+#include <pthread.h>
 #include <stdint.h>
 #include "HapticsCore.h"
 #include "controller_haptics_core.h"
@@ -103,6 +104,75 @@ int test_device_taptic_fallback_decision(void) {
     return 0;
 }
 
+typedef struct {
+    MCHapticsLockFreeAudioState *st;
+    _Atomic int wakes;
+    _Atomic int stop;
+    int id;
+} HapticsStressCtx;
+
+static void *haptics_stress_worker(void *arg) {
+    HapticsStressCtx *ctx = (HapticsStressCtx *)arg;
+    float pcm_f32[128 * 2];
+    int16_t pcm_s16[128 * 2];
+    for (int i = 0; i < 128; ++i) {
+        float v = 0.85f * sinf(2.0f * 3.14159f * 90.0f * ((float)i / 48000.0f));
+        pcm_f32[i * 2] = v;
+        pcm_f32[i * 2 + 1] = v;
+        pcm_s16[i * 2] = (int16_t)(v * 30000.0f);
+        pcm_s16[i * 2 + 1] = (int16_t)(v * 30000.0f);
+    }
+    for (int it = 0; it < 600; ++it) {
+        uint64_t t = 5000ULL + (uint64_t)it * 60ULL + (uint64_t)ctx->id;
+        if ((it % 3) == 0) {
+            if (mc_haptics_lf_submit_pcm_f32(ctx->st, pcm_f32, 128, 2, t)) {
+                atomic_fetch_add(&ctx->wakes, 1);
+            }
+        } else if ((it % 3) == 1) {
+            if (mc_haptics_lf_submit_pcm_s16(ctx->st, pcm_s16, 128, 2, t)) {
+                atomic_fetch_add(&ctx->wakes, 1);
+            }
+        } else {
+            if (mc_haptics_lf_publish_impulse(ctx->st, 0.90f, 0.80f, t)) {
+                atomic_fetch_add(&ctx->wakes, 1);
+            }
+        }
+    }
+    return NULL;
+}
+
+int test_atomic_engine_running_gate_concurrent_suspend_resume(void) {
+    MCHapticsLockFreeAudioState st;
+    mc_haptics_lf_init(&st);
+    /* Stopped / suspended engine MUST drop every concurrent PCM & impulse event with 0 wakes */
+    mc_haptics_lf_set_engine_running(&st, false);
+    if (mc_haptics_lf_is_engine_running(&st)) return -50;
+    pthread_t th[4];
+    HapticsStressCtx ctx[4];
+    for (int i = 0; i < 4; ++i) {
+        ctx[i].st = &st;
+        atomic_init(&ctx[i].wakes, 0);
+        atomic_init(&ctx[i].stop, 0);
+        ctx[i].id = i;
+        if (pthread_create(&th[i], NULL, haptics_stress_worker, &ctx[i]) != 0) return -51;
+    }
+    for (int i = 0; i < 4; ++i) {
+        pthread_join(th[i], NULL);
+        if (atomic_load(&ctx[i].wakes) != 0) return -52;
+    }
+    float lo = 0.0f, hi = 0.0f;
+    mc_haptics_lf_consume_peaks(&st, 50000ULL, &lo, &hi);
+    if (lo != 0.0f || hi != 0.0f) return -53;
+
+    /* Resume foreground: engine_running = true MUST accept impulses again */
+    mc_haptics_lf_set_engine_running(&st, true);
+    if (!mc_haptics_lf_is_engine_running(&st)) return -54;
+    if (!mc_haptics_lf_publish_impulse(&st, 0.75f, 0.55f, 60000ULL)) return -55;
+    mc_haptics_lf_consume_peaks(&st, 60010ULL, &lo, &hi);
+    if (lo < 0.70f || hi < 0.50f) return -56;
+    return 0;
+}
+
 int test_audio_transient_snr_gate(void) {
     float l[480], r[480];
     ShimAudioTransientGate g;
@@ -169,7 +239,7 @@ class HapticsEngineTests(unittest.TestCase):
         with open(c_path, "w", encoding="utf-8") as f:
             f.write(C_HARNESS)
         subprocess.run(
-            ["clang", "-std=c99", "-O2", "-Wall", "-Werror", "-shared", "-I", SHIM_OVERRIDES, "-I", os.path.join(ROOT, "container"), c_path, "-o", so_path],
+            ["clang", "-std=c11", "-O2", "-Wall", "-Werror", "-shared", "-I", SHIM_OVERRIDES, "-I", os.path.join(ROOT, "container"), c_path, "-lpthread", "-lm", "-o", so_path],
             check=True,
         )
         cls.lib = ctypes.CDLL(so_path)
@@ -177,6 +247,7 @@ class HapticsEngineTests(unittest.TestCase):
         cls.lib.test_fingerprint_rules_and_cooldown.restype = ctypes.c_int
         cls.lib.test_audio_transient_snr_gate.restype = ctypes.c_int
         cls.lib.test_device_taptic_fallback_decision.restype = ctypes.c_int
+        cls.lib.test_atomic_engine_running_gate_concurrent_suspend_resume.restype = ctypes.c_int
 
     @classmethod
     def tearDownClass(cls):
@@ -202,6 +273,113 @@ class HapticsEngineTests(unittest.TestCase):
         self.assertIn("mc_haptics_should_use_device_fallback", src)
         self.assertIn("回退机身 Taptic Engine", src)
         self.assertIn("externalEngineMissing", src)
+
+    def test_atomic_engine_running_gate_concurrent_suspend_resume(self):
+        rc = self.lib.test_atomic_engine_running_gate_concurrent_suspend_resume()
+        self.assertEqual(rc, 0, f"atomic engine_running suspend/resume test failed rc={rc}")
+
+    def test_corehaptics_exception_guard_and_lifecycle_recovery(self):
+        # Verify production sources carry synchronous lifecycle disarm & @catch guards.
+        for rel in ("container/controller_haptics.m", "shim/overrides/AppKit_HapticsEngine.m"):
+            src = open(os.path.join(ROOT, rel), encoding="utf-8").read()
+            self.assertIn("UIApplicationWillResignActiveNotification", src, rel)
+            self.assertIn("AVAudioSessionInterruptionNotification", src, rel)
+            self.assertIn("engine_running", src, rel)
+            self.assertIn("@catch (NSException", src, rel)
+
+        # Objective-C mock test reproducing Apple's uncaught CoreHaptics exception on lock/suspend.
+        objc_src = r"""
+#import <Foundation/Foundation.h>
+#include <stdatomic.h>
+#include <stdio.h>
+#include "controller_haptics_core.h"
+
+static MCHapticsLockFreeAudioState g_st;
+static _Atomic uint64_t g_caught = 0;
+
+@interface MockCHPlayer : NSObject
+@property (nonatomic, assign) BOOL shouldThrow;
+- (BOOL)startAtTime:(double)t error:(NSError **)err;
+- (BOOL)sendParameters:(NSArray *)p atTime:(double)t error:(NSError **)err;
+@end
+
+@implementation MockCHPlayer
+- (BOOL)startAtTime:(double)t error:(NSError **)err {
+    (void)t; (void)err;
+    if (self.shouldThrow) {
+        @throw [NSException exceptionWithName:@"com.apple.CoreHaptics"
+                                       reason:@"-[CHHapticEngine(CHHapticEngineInternal) checkEngineRunning:]: self.running"
+                                     userInfo:nil];
+    }
+    return YES;
+}
+- (BOOL)sendParameters:(NSArray *)p atTime:(double)t error:(NSError **)err {
+    (void)p; (void)t; (void)err;
+    if (self.shouldThrow) {
+        @throw [NSException exceptionWithName:@"com.apple.CoreHaptics"
+                                       reason:@"-[CHHapticEngine(CHHapticEngineInternal) checkEngineRunning:]: self.running"
+                                     userInfo:nil];
+    }
+    return YES;
+}
+@end
+
+static BOOL safe_burst(MockCHPlayer *p) {
+    if (!mc_haptics_lf_is_engine_running(&g_st)) return NO;
+    @try {
+        return [p startAtTime:0.0 error:nil] && [p sendParameters:@[] atTime:0.0 error:nil];
+    } @catch (NSException *ex) {
+        (void)ex;
+        mc_haptics_lf_set_engine_running(&g_st, false);
+        atomic_fetch_add(&g_caught, 1);
+        return NO;
+    }
+}
+
+int main(void) {
+    @autoreleasepool {
+        mc_haptics_lf_init(&g_st);
+        MockCHPlayer *player = [MockCHPlayer new];
+        player.shouldThrow = YES;
+
+        /* 1. Simulate sudden mid-flight CoreHaptics exception during suspend */
+        dispatch_group_t grp = dispatch_group_create();
+        for (int t = 0; t < 4; ++t) {
+            dispatch_group_async(grp, dispatch_get_global_queue(QOS_CLASS_USER_INITIATED, 0), ^{
+                for (int i = 0; i < 200; ++i) {
+                    safe_burst(player);
+                }
+            });
+        }
+        dispatch_group_wait(grp, DISPATCH_TIME_FOREVER);
+        if (mc_haptics_lf_is_engine_running(&g_st)) return 10;
+        uint64_t caught = atomic_load(&g_caught);
+        if (caught == 0 || caught > 8) return 11;
+
+        /* 2. Subsequent bursts while stopped MUST NOT even invoke throwing player */
+        if (safe_burst(player)) return 12;
+        if (atomic_load(&g_caught) != caught) return 13;
+
+        /* 3. Foreground resume succeeds and clears throwing state */
+        player.shouldThrow = NO;
+        mc_haptics_lf_set_engine_running(&g_st, true);
+        if (!safe_burst(player)) return 14;
+        printf("COREHAPTICS_MOCK_OK caught=%llu\n", (unsigned long long)caught);
+    }
+    return 0;
+}
+"""
+        m_path = os.path.join(self.tmp, "mock_ch.m")
+        exe_path = os.path.join(self.tmp, "mock_ch")
+        with open(m_path, "w", encoding="utf-8") as f:
+            f.write(objc_src)
+        subprocess.run(
+            ["clang", "-fobjc-arc", "-std=c11", "-O2", "-Wall", "-Werror",
+             "-I", os.path.join(ROOT, "container"), m_path, "-framework", "Foundation", "-o", exe_path],
+            check=True,
+        )
+        res = subprocess.run([exe_path], check=True, capture_output=True, text=True)
+        self.assertIn("COREHAPTICS_MOCK_OK", res.stdout)
 
 
 if __name__ == "__main__":

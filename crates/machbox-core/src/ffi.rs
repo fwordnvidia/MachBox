@@ -1365,19 +1365,44 @@ pub unsafe extern "C" fn machbox_steam_cloud_inspect_json(
         let mock_base = req
             .mock_gateway_base_url
             .filter(|s| !s.trim().is_empty());
-        let timeout_ms = req.timeout_ms.unwrap_or(3500);
+        let timeout_ms = req.timeout_ms.unwrap_or(6500);
         let session: SteamSession = if mock_base.is_some() && req.session_json.trim().is_empty() {
             SteamSession::default()
         } else if req.session_json.trim().is_empty() {
-            let report = steam::cloud::CloudInspectReport {
-                ok: false,
-                status: "offline".to_string(),
-                app_id: req.app_id,
-                checked_at: steam::cloud::now_unix_secs(),
-                source: "offline".to_string(),
-                error: Some("Not signed in to Steam".to_string()),
-                ..Default::default()
+            let game_dir = PathBuf::from(&req.game_dir);
+            let (ufs, ufs_source) = match req
+                .ufs
+                .clone()
+                .filter(|u| !u.savefiles.is_empty() || !u.rootoverrides.is_empty())
+            {
+                Some(u) => (u, "request"),
+                None => match steam::cloud::load_cached_ufs(&game_dir, req.app_id) {
+                    Some(c) => (c, "cache"),
+                    None => (steam::manifest::PicsUfsInfo::default(), "none"),
+                },
             };
+            let ctx_off = steam::cloud::UfsPathContext {
+                app_id: req.app_id,
+                steam_id: 0,
+                mode: steam::cloud::BootArchMode::from_mode_str(&req.mode),
+                game_dir: game_dir.clone(),
+                wine_prefix_dir: req.wine_prefix_dir.filter(|s| !s.is_empty()).map(PathBuf::from),
+                sandbox_docs_dir: req.sandbox_docs_dir.filter(|s| !s.is_empty()).map(PathBuf::from),
+                sandbox_app_support_dir: req
+                    .sandbox_app_support_dir
+                    .filter(|s| !s.is_empty())
+                    .map(PathBuf::from),
+                overrides: ufs.rootoverrides.clone(),
+            };
+            let state = steam::cloud::load_cloud_sync_state(&game_dir, req.app_id);
+            let report = steam::cloud::build_offline_cloud_inspect_report(
+                &ctx_off,
+                &ufs,
+                ufs_source,
+                &state,
+                "offline",
+                "Not signed in to Steam".to_string(),
+            );
             return serde_json::to_value(report).map_err(|e| format!("serialize report: {e}"));
         } else {
             serde_json::from_str(&req.session_json).map_err(|e| format!("bad session_json: {e}"))?
@@ -1426,16 +1451,30 @@ pub unsafe extern "C" fn machbox_steam_cloud_inspect_json(
             let backend = match acquire_shared_cm_backend(session) {
                 Ok(b) => b,
                 Err(e) => {
-                    return steam::cloud::CloudInspectReport {
-                        ok: false,
-                        status: "offline".to_string(),
-                        app_id: ctx.app_id,
-                        steam_id: ctx.steam_id,
-                        checked_at: steam::cloud::now_unix_secs(),
-                        source: "valve_cm".to_string(),
-                        error: Some(format!("CM backend init failed: {e}")),
-                        ..Default::default()
+                    let (ufs, ufs_source) = match req
+                        .ufs
+                        .clone()
+                        .filter(|u| !u.savefiles.is_empty() || !u.rootoverrides.is_empty())
+                    {
+                        Some(u) => (u, "request"),
+                        None => match steam::cloud::load_cached_ufs(&ctx.game_dir, ctx.app_id) {
+                            Some(c) => (c, "cache"),
+                            None => (steam::manifest::PicsUfsInfo::default(), "none"),
+                        },
                     };
+                    let mut ctx_off = ctx.clone();
+                    if ctx_off.overrides.is_empty() && !ufs.rootoverrides.is_empty() {
+                        ctx_off.overrides = ufs.rootoverrides.clone();
+                    }
+                    let state = steam::cloud::load_cloud_sync_state(&ctx_off.game_dir, ctx_off.app_id);
+                    return steam::cloud::build_offline_cloud_inspect_report(
+                        &ctx_off,
+                        &ufs,
+                        ufs_source,
+                        &state,
+                        "valve_cm",
+                        format!("CM backend init failed: {e}"),
+                    );
                 }
             };
             steam::cloud::inspect_cloud_status_with_cm(&ctx, req.ufs, timeout_ms, &backend).await

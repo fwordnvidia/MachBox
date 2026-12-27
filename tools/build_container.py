@@ -289,6 +289,7 @@ def main():
             "-I", os.path.join(CONTAINER_DIR, "include"),
             "-DGLES_SILENCE_DEPRECATION=1",
             "-framework", "CoreHaptics",
+            "-framework", "AVFoundation",
             "-framework", "CoreBluetooth",
             "-framework", "OpenGLES",
         ]),

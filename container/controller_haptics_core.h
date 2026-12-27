@@ -55,6 +55,8 @@ typedef struct {
     _Atomic uint64_t last_dsp_high_fire_ms;
     _Atomic int32_t audio_enabled;
     _Atomic int32_t in_background;
+    _Atomic bool app_active;
+    _Atomic bool engine_running;
     _Atomic int32_t worker_armed;
     // Sequential audio-callback DSP state (touched only on the single audio producer thread,
     // reset atomically via generation bump if needed)
@@ -74,12 +76,22 @@ static inline void mc_haptics_lf_init(MCHapticsLockFreeAudioState *st) {
     atomic_store_explicit(&st->last_dsp_high_fire_ms, 0, memory_order_relaxed);
     atomic_store_explicit(&st->audio_enabled, 1, memory_order_relaxed);
     atomic_store_explicit(&st->in_background, 0, memory_order_relaxed);
+    atomic_store_explicit(&st->app_active, true, memory_order_relaxed);
+    atomic_store_explicit(&st->engine_running, true, memory_order_relaxed);
     atomic_store_explicit(&st->worker_armed, 0, memory_order_relaxed);
     st->lp_state = 0.0f;
     st->hp_prev_in = 0.0f;
     st->hp_state = 0.0f;
     st->low_ema = 0.015f;
     st->high_ema = 0.012f;
+}
+
+static inline void mc_haptics_lf_set_engine_running(MCHapticsLockFreeAudioState *st, bool running) {
+    atomic_store_explicit(&st->engine_running, running, memory_order_release);
+}
+
+static inline bool mc_haptics_lf_is_engine_running(const MCHapticsLockFreeAudioState *st) {
+    return atomic_load_explicit(&st->engine_running, memory_order_acquire);
 }
 
 static inline void mc_haptics_atomic_fetch_max_u32(_Atomic uint32_t *slot, uint32_t val) {
@@ -97,7 +109,8 @@ static inline bool mc_haptics_lf_publish_impulse(MCHapticsLockFreeAudioState *st
     float h = mc_haptics_clamp01(high);
     if (l <= 0.02f && h <= 0.02f) return false;
     if (!atomic_load_explicit(&st->audio_enabled, memory_order_relaxed) ||
-        atomic_load_explicit(&st->in_background, memory_order_relaxed)) {
+        atomic_load_explicit(&st->in_background, memory_order_relaxed) ||
+        !atomic_load_explicit(&st->engine_running, memory_order_acquire)) {
         return false;
     }
     if (l > 0.02f) {
@@ -146,7 +159,8 @@ static inline bool mc_haptics_lf_submit_pcm_f32(MCHapticsLockFreeAudioState *st,
                                                 uint64_t nowMs) {
     if (!pcm || frames <= 0 || channels <= 0) return false;
     if (!atomic_load_explicit(&st->audio_enabled, memory_order_relaxed) ||
-        atomic_load_explicit(&st->in_background, memory_order_relaxed)) {
+        atomic_load_explicit(&st->in_background, memory_order_relaxed) ||
+        !atomic_load_explicit(&st->engine_running, memory_order_acquire)) {
         return false;
     }
     const float lpAlpha = 0.022f;
@@ -178,7 +192,8 @@ static inline bool mc_haptics_lf_submit_pcm_s16(MCHapticsLockFreeAudioState *st,
                                                 uint64_t nowMs) {
     if (!pcm || frames <= 0 || channels <= 0) return false;
     if (!atomic_load_explicit(&st->audio_enabled, memory_order_relaxed) ||
-        atomic_load_explicit(&st->in_background, memory_order_relaxed)) {
+        atomic_load_explicit(&st->in_background, memory_order_relaxed) ||
+        !atomic_load_explicit(&st->engine_running, memory_order_acquire)) {
         return false;
     }
     const float lpAlpha = 0.022f;

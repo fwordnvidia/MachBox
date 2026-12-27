@@ -2,6 +2,7 @@
 // External physical controllers and iPads without Taptic Engine pass through untouched.
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import <AVFoundation/AVFoundation.h>
 #import <CoreHaptics/CoreHaptics.h>
 #import <GameController/GameController.h>
 #import <dlfcn.h>
@@ -101,6 +102,30 @@ static NSString *ShimHapticsProfileDirPath(void) {
     return [[appSup stringByAppendingPathComponent:@"MacContainer"] stringByAppendingPathComponent:@"haptics_profiles"];
 }
 
+static _Atomic uint64_t g_shim_haptics_ex_count = 0;
+static _Atomic uint64_t g_shim_haptics_last_ex_log_ms = 0;
+static _Atomic bool g_shim_engine_running_atomic = false;
+static _Atomic bool g_shim_app_active_atomic = false;
+
+static void ShimHapticsHandleException(const char *site, NSException *ex) {
+    atomic_store_explicit(&g_shim_engine_running_atomic, false, memory_order_release);
+    uint64_t total = atomic_fetch_add_explicit(&g_shim_haptics_ex_count, 1, memory_order_relaxed) + 1;
+    uint64_t nowMs = ShimHapticsNowMs();
+    uint64_t lastMs = atomic_load_explicit(&g_shim_haptics_last_ex_log_ms, memory_order_relaxed);
+    if (total <= 8ULL || nowMs >= lastMs + 5000ULL) {
+        if (total <= 8ULL ||
+            atomic_compare_exchange_strong_explicit(&g_shim_haptics_last_ex_log_ms, &lastMs, nowMs,
+                                                    memory_order_acq_rel, memory_order_relaxed)) {
+            fprintf(stderr, "[ShimHaptics] caught NSException in %s: name=%s reason=%s (total=%llu)\n",
+                    site ?: "unknown",
+                    (ex.name ?: @"").UTF8String,
+                    (ex.reason ?: @"").UTF8String,
+                    (unsigned long long)total);
+            fflush(stderr);
+        }
+    }
+}
+
 @interface ShimHapticsManager : NSObject {
 @public
     pthread_mutex_t _lock;
@@ -170,13 +195,84 @@ static NSString *ShimHapticsProfileDirPath(void) {
         _queue = dispatch_queue_create("com.macosgametoios.haptics", DISPATCH_QUEUE_SERIAL);
         _lastTriggerSource = @"idle";
         _loadedProfileId = @"";
+        atomic_store_explicit(&g_shim_engine_running_atomic, false, memory_order_release);
+        atomic_store_explicit(&g_shim_app_active_atomic, false, memory_order_release);
+        NSNotificationCenter *nc = NSNotificationCenter.defaultCenter;
+        [nc addObserver:self selector:@selector(onAppWillResignActive:) name:UIApplicationWillResignActiveNotification object:nil];
+        [nc addObserver:self selector:@selector(onAppDidEnterBackground:) name:UIApplicationDidEnterBackgroundNotification object:nil];
+        [nc addObserver:self selector:@selector(onAppDidBecomeActive:) name:UIApplicationDidBecomeActiveNotification object:nil];
+        [nc addObserver:self selector:@selector(onAudioSessionInterruption:) name:AVAudioSessionInterruptionNotification object:nil];
+        __weak typeof(self) weakSelf = self;
+        void (^checkActive)(void) = ^{
+            __strong typeof(weakSelf) s = weakSelf;
+            if (!s) return;
+            if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive) {
+                atomic_store_explicit(&g_shim_app_active_atomic, true, memory_order_release);
+            }
+        };
+        if (NSThread.isMainThread) checkActive();
+        else dispatch_async(dispatch_get_main_queue(), checkActive);
         [self reloadSettingsAndProfiles];
     }
     return self;
 }
 
 - (void)dealloc {
+    [NSNotificationCenter.defaultCenter removeObserver:self];
     pthread_mutex_destroy(&_lock);
+}
+
+- (void)pauseForSuspend {
+    atomic_store_explicit(&g_shim_engine_running_atomic, false, memory_order_release);
+    atomic_store_explicit(&g_shim_app_active_atomic, false, memory_order_release);
+    dispatch_async(self.queue, ^{
+        pthread_mutex_lock(&self->_lock);
+        [self stopBedLocked];
+        self.engineRunning = NO;
+        if (self.engine) {
+            @try { [self.engine stopWithCompletionHandler:nil]; } @catch (NSException *ex) { ShimHapticsHandleException("pauseForSuspend.stop", ex); }
+        }
+        pthread_mutex_unlock(&self->_lock);
+    });
+}
+
+- (void)onAppWillResignActive:(NSNotification *)note {
+    (void)note;
+    [self pauseForSuspend];
+}
+
+- (void)onAppDidEnterBackground:(NSNotification *)note {
+    (void)note;
+    [self pauseForSuspend];
+}
+
+- (void)onAppDidBecomeActive:(NSNotification *)note {
+    (void)note;
+    if (UIApplication.sharedApplication.applicationState != UIApplicationStateActive) return;
+    atomic_store_explicit(&g_shim_app_active_atomic, true, memory_order_release);
+    dispatch_async(self.queue, ^{
+        pthread_mutex_lock(&self->_lock);
+        [self ensureEngineReadyLocked];
+        pthread_mutex_unlock(&self->_lock);
+    });
+}
+
+- (void)onAudioSessionInterruption:(NSNotification *)note {
+    NSNumber *typeVal = note.userInfo[AVAudioSessionInterruptionTypeKey];
+    if (!typeVal) return;
+    AVAudioSessionInterruptionType t = (AVAudioSessionInterruptionType)[typeVal unsignedIntegerValue];
+    if (t == AVAudioSessionInterruptionTypeBegan) {
+        [self pauseForSuspend];
+    } else if (t == AVAudioSessionInterruptionTypeEnded) {
+        __weak typeof(self) weakSelf = self;
+        dispatch_async(dispatch_get_main_queue(), ^{
+            __strong typeof(weakSelf) s = weakSelf;
+            if (!s) return;
+            if (UIApplication.sharedApplication.applicationState == UIApplicationStateActive) {
+                [s onAppDidBecomeActive:nil];
+            }
+        });
+    }
 }
 
 - (ShimAudioNotifyFn)resolveAudioNotify {
@@ -199,9 +295,20 @@ static NSString *ShimHapticsProfileDirPath(void) {
 
 - (void)ensureEngineReadyLocked {
     if (!self.supportsHardwareHaptics) return;
+    if (!atomic_load_explicit(&g_shim_app_active_atomic, memory_order_acquire)) {
+        self.engineRunning = NO;
+        atomic_store_explicit(&g_shim_engine_running_atomic, false, memory_order_release);
+        return;
+    }
     if (!self.engine) {
         NSError *err = nil;
-        CHHapticEngine *eng = [[CHHapticEngine alloc] initAndReturnError:&err];
+        CHHapticEngine *eng = nil;
+        @try {
+            eng = [[CHHapticEngine alloc] initAndReturnError:&err];
+        } @catch (NSException *ex) {
+            ShimHapticsHandleException("initAndReturnError", ex);
+            return;
+        }
         if (!eng || err) {
             NSLog(@"SHIM CoreHaptics init error: %@", err);
             return;
@@ -210,6 +317,7 @@ static NSString *ShimHapticsProfileDirPath(void) {
         eng.autoShutdownEnabled = NO;
         __weak typeof(self) weakSelf = self;
         eng.resetHandler = ^{
+            atomic_store_explicit(&g_shim_engine_running_atomic, false, memory_order_release);
             dispatch_async(weakSelf.queue, ^{
                 __strong typeof(weakSelf) s = weakSelf;
                 if (!s) return;
@@ -217,15 +325,23 @@ static NSString *ShimHapticsProfileDirPath(void) {
                 s.engineRunning = NO;
                 s.bedPlaying = NO;
                 s.bedPlayer = nil;
-                NSError *sErr = nil;
-                if ([s.engine startAndReturnError:&sErr]) {
-                    s.engineRunning = YES;
+                if (atomic_load_explicit(&g_shim_app_active_atomic, memory_order_acquire)) {
+                    NSError *sErr = nil;
+                    @try {
+                        if ([s.engine startAndReturnError:&sErr]) {
+                            s.engineRunning = YES;
+                            atomic_store_explicit(&g_shim_engine_running_atomic, true, memory_order_release);
+                        }
+                    } @catch (NSException *ex) {
+                        ShimHapticsHandleException("resetHandler.startAndReturnError", ex);
+                    }
                 }
                 pthread_mutex_unlock(&s->_lock);
             });
         };
         eng.stoppedHandler = ^(CHHapticEngineStoppedReason reason) {
             (void)reason;
+            atomic_store_explicit(&g_shim_engine_running_atomic, false, memory_order_release);
             __strong typeof(weakSelf) s = weakSelf;
             if (!s) return;
             pthread_mutex_lock(&s->_lock);
@@ -238,12 +354,19 @@ static NSString *ShimHapticsProfileDirPath(void) {
 
     if (!self.engineRunning) {
         NSError *err = nil;
-        if ([self.engine startAndReturnError:&err]) {
-            self.engineRunning = YES;
+        @try {
+            if ([self.engine startAndReturnError:&err]) {
+                self.engineRunning = YES;
+                atomic_store_explicit(&g_shim_engine_running_atomic, true, memory_order_release);
+            }
+        } @catch (NSException *ex) {
+            ShimHapticsHandleException("ensureEngineReadyLocked.startAndReturnError", ex);
+            self.engineRunning = NO;
+            return;
         }
     }
 
-    if (self.engine && !self.bedPlayer) {
+    if (self.engine && self.engineRunning && !self.bedPlayer) {
         CHHapticEventParameter *pInt = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticIntensity value:1.0f];
         CHHapticEventParameter *pShp = [[CHHapticEventParameter alloc] initWithParameterID:CHHapticEventParameterIDHapticSharpness value:0.22f];
         CHHapticEvent *ev = [[CHHapticEvent alloc] initWithEventType:CHHapticEventTypeHapticContinuous
@@ -253,10 +376,15 @@ static NSString *ShimHapticsProfileDirPath(void) {
         NSError *err = nil;
         CHHapticPattern *pat = [[CHHapticPattern alloc] initWithEvents:@[ev] parameters:@[] error:&err];
         if (pat && !err) {
-            id<CHHapticAdvancedPatternPlayer> player = [self.engine createAdvancedPlayerWithPattern:pat error:&err];
-            if (player && !err) {
-                player.loopEnabled = YES;
-                self.bedPlayer = player;
+            @try {
+                id<CHHapticAdvancedPatternPlayer> player = [self.engine createAdvancedPlayerWithPattern:pat error:&err];
+                if (player && !err) {
+                    player.loopEnabled = YES;
+                    self.bedPlayer = player;
+                }
+            } @catch (NSException *ex) {
+                ShimHapticsHandleException("createAdvancedPlayerWithPattern", ex);
+                self.engineRunning = NO;
             }
         }
     }
@@ -296,23 +424,30 @@ static void ShimFireUIKitImpactFallback(float intensity, float sharpness) {
     NSError *err = nil;
     CHHapticPattern *pat = [[CHHapticPattern alloc] initWithEvents:@[ev] parameters:@[] error:&err];
     if (pat && !err) {
-        id<CHHapticPatternPlayer> p = [self.engine createPlayerWithPattern:pat error:&err];
-        if (p && !err) {
-            NSError *pErr = nil;
-            if (![p startAtTime:CHHapticTimeImmediate error:&pErr]) {
-                NSLog(@"SHIM CoreHaptics transient start err (restarting): %@", pErr);
-                self.engineRunning = NO;
-                [self ensureEngineReadyLocked];
-                BOOL okRetry = NO;
-                if (self.engine && self.engineRunning) {
-                    id<CHHapticPatternPlayer> p2 = [self.engine createPlayerWithPattern:pat error:nil];
-                    okRetry = (p2 && [p2 startAtTime:CHHapticTimeImmediate error:nil]);
+        @try {
+            id<CHHapticPatternPlayer> p = [self.engine createPlayerWithPattern:pat error:&err];
+            if (p && !err) {
+                NSError *pErr = nil;
+                if (![p startAtTime:CHHapticTimeImmediate error:&pErr]) {
+                    NSLog(@"SHIM CoreHaptics transient start err (restarting): %@", pErr);
+                    self.engineRunning = NO;
+                    atomic_store_explicit(&g_shim_engine_running_atomic, false, memory_order_release);
+                    [self ensureEngineReadyLocked];
+                    BOOL okRetry = NO;
+                    if (self.engine && self.engineRunning) {
+                        id<CHHapticPatternPlayer> p2 = [self.engine createPlayerWithPattern:pat error:nil];
+                        okRetry = (p2 && [p2 startAtTime:CHHapticTimeImmediate error:nil]);
+                    }
+                    if (!okRetry) {
+                        ShimFireUIKitImpactFallback(amp, shp);
+                    }
                 }
-                if (!okRetry) {
-                    ShimFireUIKitImpactFallback(amp, shp);
-                }
+                return;
             }
-            return;
+        } @catch (NSException *ex) {
+            ShimHapticsHandleException("playOneShotTransientLocked", ex);
+            self.engineRunning = NO;
+            self.bedPlaying = NO;
         }
     }
     ShimFireUIKitImpactFallback(amp, shp);
@@ -326,30 +461,41 @@ static void ShimFireUIKitImpactFallback(float intensity, float sharpness) {
         return;
     }
     NSError *err = nil;
-    id<CHHapticPatternPlayer> p = [self.engine createPlayerWithPattern:pat error:&err];
-    if (p && !err) {
-        NSError *pErr = nil;
-        if (![p startAtTime:CHHapticTimeImmediate error:&pErr]) {
-            NSLog(@"SHIM CoreHaptics pattern start err (restarting): %@", pErr);
-            self.engineRunning = NO;
-            [self ensureEngineReadyLocked];
-            BOOL okRetry = NO;
-            if (self.engine && self.engineRunning) {
-                id<CHHapticPatternPlayer> p2 = [self.engine createPlayerWithPattern:pat error:nil];
-                okRetry = (p2 && [p2 startAtTime:CHHapticTimeImmediate error:nil]);
+    @try {
+        id<CHHapticPatternPlayer> p = [self.engine createPlayerWithPattern:pat error:&err];
+        if (p && !err) {
+            NSError *pErr = nil;
+            if (![p startAtTime:CHHapticTimeImmediate error:&pErr]) {
+                NSLog(@"SHIM CoreHaptics pattern start err (restarting): %@", pErr);
+                self.engineRunning = NO;
+                atomic_store_explicit(&g_shim_engine_running_atomic, false, memory_order_release);
+                [self ensureEngineReadyLocked];
+                BOOL okRetry = NO;
+                if (self.engine && self.engineRunning) {
+                    id<CHHapticPatternPlayer> p2 = [self.engine createPlayerWithPattern:pat error:nil];
+                    okRetry = (p2 && [p2 startAtTime:CHHapticTimeImmediate error:nil]);
+                }
+                if (!okRetry) {
+                    ShimFireUIKitImpactFallback(0.65f, 0.75f);
+                }
             }
-            if (!okRetry) {
-                ShimFireUIKitImpactFallback(0.65f, 0.75f);
-            }
+            return;
         }
-        return;
+    } @catch (NSException *ex) {
+        ShimHapticsHandleException("playPatternLocked", ex);
+        self.engineRunning = NO;
+        self.bedPlaying = NO;
     }
     ShimFireUIKitImpactFallback(0.65f, 0.75f);
 }
 
 - (void)stopBedLocked {
     if (self.bedPlayer && self.bedPlaying) {
-        [self.bedPlayer stopAtTime:CHHapticTimeImmediate error:nil];
+        @try {
+            [self.bedPlayer stopAtTime:CHHapticTimeImmediate error:nil];
+        } @catch (NSException *ex) {
+            ShimHapticsHandleException("stopBedLocked", ex);
+        }
     }
     self.bedPlaying = NO;
 }
@@ -471,25 +617,34 @@ static void ShimFireUIKitImpactFallback(float intensity, float sharpness) {
                                                                                               value:sharpDelta
                                                                                        relativeTime:0.0];
             NSError *bErr = nil;
-            BOOL okBed = YES;
-            if (!self.bedPlaying) {
-                okBed = [self.bedPlayer startAtTime:CHHapticTimeImmediate error:&bErr];
-                self.bedPlaying = okBed;
-            }
             NSError *sErr = nil;
-            BOOL okSend = okBed ? [self.bedPlayer sendParameters:@[dpInt, dpShp] atTime:CHHapticTimeImmediate error:&sErr] : NO;
-            if (!okBed || !okSend) {
-                NSLog(@"SHIM HAPTICS bedPlayer err (retrying): start=%@ send=%@", bErr, sErr);
+            BOOL okBed = YES;
+            BOOL okSend = NO;
+            @try {
+                if (!self.bedPlaying) {
+                    okBed = [self.bedPlayer startAtTime:CHHapticTimeImmediate error:&bErr];
+                    self.bedPlaying = okBed;
+                }
+                okSend = okBed ? [self.bedPlayer sendParameters:@[dpInt, dpShp] atTime:CHHapticTimeImmediate error:&sErr] : NO;
+                if (!okBed || !okSend) {
+                    NSLog(@"SHIM HAPTICS bedPlayer err (retrying): start=%@ send=%@", bErr, sErr);
+                    self.bedPlaying = NO;
+                    self.bedPlayer = nil;
+                    self.engineRunning = NO;
+                    atomic_store_explicit(&g_shim_engine_running_atomic, false, memory_order_release);
+                    [self ensureEngineReadyLocked];
+                    if (self.bedPlayer && self.engineRunning) {
+                        if ([self.bedPlayer startAtTime:CHHapticTimeImmediate error:nil]) {
+                            self.bedPlaying = YES;
+                            [self.bedPlayer sendParameters:@[dpInt, dpShp] atTime:CHHapticTimeImmediate error:nil];
+                        }
+                    }
+                }
+            } @catch (NSException *ex) {
+                ShimHapticsHandleException("bedPlayer.startOrSend", ex);
                 self.bedPlaying = NO;
                 self.bedPlayer = nil;
                 self.engineRunning = NO;
-                [self ensureEngineReadyLocked];
-                if (self.bedPlayer && self.engineRunning) {
-                    if ([self.bedPlayer startAtTime:CHHapticTimeImmediate error:nil]) {
-                        self.bedPlaying = YES;
-                        [self.bedPlayer sendParameters:@[dpInt, dpShp] atTime:CHHapticTimeImmediate error:nil];
-                    }
-                }
             }
         }
     } else {

@@ -2356,6 +2356,54 @@ pub fn build_cloud_inspect_report(
     }
 }
 
+pub fn build_offline_cloud_inspect_report(
+    ctx: &UfsPathContext,
+    ufs: &PicsUfsInfo,
+    ufs_source: &str,
+    state: &CloudSyncState,
+    source: &str,
+    error: String,
+) -> CloudInspectReport {
+    let local_files = enumerate_ufs_local_saves(ctx, ufs);
+    let mut entries = Vec::with_capacity(local_files.len());
+    let mut local_total_bytes = 0u64;
+    for l in &local_files {
+        local_total_bytes = local_total_bytes.saturating_add(l.size);
+        entries.push(CloudInspectEntry {
+            path: l.cloud_path.clone(),
+            cloud_exists: false,
+            cloud_size: 0,
+            cloud_timestamp: 0,
+            cloud_sha1: String::new(),
+            local_path: l.local_path.to_string_lossy().into_owned(),
+            local_exists: true,
+            local_size: l.size,
+            local_sha1: l.sha1_hex.clone(),
+            state: "local_only".to_string(),
+        });
+    }
+    CloudInspectReport {
+        ok: false,
+        status: "offline".to_string(),
+        app_id: ctx.app_id,
+        steam_id: ctx.steam_id,
+        change_number: 0,
+        ufs_source: ufs_source.to_string(),
+        ufs_rule_count: ufs.savefiles.len(),
+        cloud_file_count: 0,
+        cloud_total_bytes: 0,
+        local_file_count: local_files.len(),
+        local_total_bytes,
+        remote_storage_dir: ctx.remote_storage_dir().to_string_lossy().into_owned(),
+        wine_prefix_dir: ctx.wine_prefix_dir.as_ref().map(|p| p.to_string_lossy().into_owned()),
+        checked_at: now_unix_secs(),
+        last_synced_at: state.updated_at,
+        source: source.to_string(),
+        error: Some(error),
+        entries,
+    }
+}
+
 pub async fn inspect_cloud_status_with_cm(
     ctx_in: &UfsPathContext,
     ufs_override: Option<PicsUfsInfo>,
@@ -2400,46 +2448,31 @@ pub async fn inspect_cloud_status_with_cm(
     match resp {
         Ok(Ok(bytes)) => match decode_get_app_file_changelist_resp(&bytes) {
             Ok(list) => build_cloud_inspect_report(&ctx, &ufs, &ufs_source, &list, &state, "valve_cm"),
-            Err(e) => CloudInspectReport {
-                ok: false,
-                status: "offline".to_string(),
-                app_id: ctx.app_id,
-                steam_id: ctx.steam_id,
-                ufs_source,
-                ufs_rule_count: ufs.savefiles.len(),
-                checked_at: now_unix_secs(),
-                last_synced_at: state.updated_at,
-                source: "valve_cm".to_string(),
-                error: Some(format!("decode changelist: {e}")),
-                ..Default::default()
-            },
+            Err(e) => build_offline_cloud_inspect_report(
+                &ctx,
+                &ufs,
+                &ufs_source,
+                &state,
+                "valve_cm",
+                format!("decode changelist: {e}"),
+            ),
         },
-        Ok(Err(e)) => CloudInspectReport {
-            ok: false,
-            status: "offline".to_string(),
-            app_id: ctx.app_id,
-            steam_id: ctx.steam_id,
-            ufs_source,
-            ufs_rule_count: ufs.savefiles.len(),
-            checked_at: now_unix_secs(),
-            last_synced_at: state.updated_at,
-            source: "valve_cm".to_string(),
-            error: Some(e.to_string()),
-            ..Default::default()
-        },
-        Err(_) => CloudInspectReport {
-            ok: false,
-            status: "offline".to_string(),
-            app_id: ctx.app_id,
-            steam_id: ctx.steam_id,
-            ufs_source,
-            ufs_rule_count: ufs.savefiles.len(),
-            checked_at: now_unix_secs(),
-            last_synced_at: state.updated_at,
-            source: "valve_cm".to_string(),
-            error: Some(format!("timeout after {capped_ms}ms")),
-            ..Default::default()
-        },
+        Ok(Err(e)) => build_offline_cloud_inspect_report(
+            &ctx,
+            &ufs,
+            &ufs_source,
+            &state,
+            "valve_cm",
+            e.to_string(),
+        ),
+        Err(_) => build_offline_cloud_inspect_report(
+            &ctx,
+            &ufs,
+            &ufs_source,
+            &state,
+            "valve_cm",
+            format!("timeout after {capped_ms}ms"),
+        ),
     }
 }
 
@@ -3742,6 +3775,65 @@ mod tests {
         );
         let resolved = resolve_ufs_cloud_path(&ctx, &locals[0].cloud_path).unwrap();
         assert_eq!(resolved, sys_path);
+
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn offline_inspect_report_preserves_local_ufs_saves_on_timeout() {
+        let tmp = std::env::temp_dir().join(format!("mb_cloud_offline_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let game = tmp.join("steam_1687950");
+        let prefix = tmp.join("wineprefix_persona_5_royal");
+        let sid: u64 = 76561199786386235;
+        let sys_path = prefix
+            .join("drive_c/users/mythic/AppData/Roaming/SEGA/P5R/Steam")
+            .join(sid.to_string())
+            .join("savedata/SYSTEM/SYSTEM.DAT");
+        fs::create_dir_all(sys_path.parent().unwrap()).unwrap();
+        fs::write(&sys_path, vec![0x33u8; 560]).unwrap();
+        fs::create_dir_all(&game).unwrap();
+
+        let ufs = PicsUfsInfo {
+            quota: 100_000_000,
+            maxnumfiles: 32,
+            savefiles: vec![crate::steam::manifest::UfsSaveFileRule {
+                root: "WinAppDataRoaming".to_string(),
+                path: "SEGA/P5R/Steam/{64BitSteamID}/savedata".to_string(),
+                pattern: "*.DAT".to_string(),
+                recursive: true,
+                platforms: vec!["windows".to_string()],
+            }],
+            rootoverrides: vec![],
+        };
+        let ctx = UfsPathContext {
+            app_id: 1687950,
+            steam_id: sid,
+            mode: BootArchMode::X86Madeira,
+            game_dir: game,
+            wine_prefix_dir: Some(prefix),
+            sandbox_docs_dir: None,
+            sandbox_app_support_dir: None,
+            overrides: vec![],
+        };
+        let state = CloudSyncState::default();
+        let rep = build_offline_cloud_inspect_report(
+            &ctx,
+            &ufs,
+            "cache",
+            &state,
+            "valve_cm",
+            "timeout after 6500ms".to_string(),
+        );
+        assert!(!rep.ok);
+        assert_eq!(rep.status, "offline");
+        assert_eq!(rep.local_file_count, 1);
+        assert_eq!(rep.local_total_bytes, 560);
+        assert_eq!(rep.entries.len(), 1);
+        assert!(rep.entries[0].local_exists);
+        assert!(!rep.entries[0].cloud_exists);
+        assert_eq!(rep.entries[0].state, "local_only");
+        assert_eq!(rep.error.as_deref(), Some("timeout after 6500ms"));
 
         let _ = fs::remove_dir_all(&tmp);
     }

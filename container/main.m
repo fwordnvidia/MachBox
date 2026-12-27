@@ -2552,7 +2552,6 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
             self.selectedIndex = (NSInteger)i;
             [self.collectionView reloadData];
             [self refreshHeroSpotlight];
-            [self refreshSteamCloudStatusBarForSelectedGameForce:YES];
             if (getenv("MC_AUTO_OPEN_CLOUD_MANIFEST") && getenv("MC_AUTO_OPEN_CLOUD_MANIFEST")[0] == '1') {
                 dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(2.0 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
                     [self openCloudManifestForSelectedGame];
@@ -3055,7 +3054,7 @@ typedef NS_ENUM(NSInteger, MCFocusZone) {
     __weak typeof(self) weakSelf = self;
     [mgr inspectCloudStatusForGameDir:g.dirPath
                              manifest:g.manifest
-                            timeoutMs:3500
+                            timeoutMs:6500
                            completion:^(NSDictionary *report) {
         __strong typeof(weakSelf) ss = weakSelf;
         if (!ss || ss.cloudInspectGen != gen) return;
