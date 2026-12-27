@@ -183,9 +183,10 @@ def package_ipa(app_dir, ipa_path):
 
 def build_unsigned_entitlements(bundle_id: str, include_iml: bool = True) -> dict:
     """Build ad-hoc/unsigned entitlements preserving increased-memory-limit and excluding EVA."""
+    with open(os.path.join(SHIM_DIR, "entitlements.plist"), encoding="utf-8") as f:
+        ent_raw = f.read()
     ents = plistlib.loads(
-        open(os.path.join(SHIM_DIR, "entitlements.plist")).read()
-        .replace("TEAM", "UNSIGNED").replace("BID", bundle_id).encode()
+        ent_raw.replace("TEAM", "UNSIGNED").replace("BID", bundle_id).encode()
     )
     ents.pop("com.apple.developer.kernel.extended-virtual-addressing", None)
     if include_iml:
@@ -229,7 +230,11 @@ def main():
 
     if not a.version:
         ver_file = os.path.join(ROOT, "VERSION")
-        a.version = open(ver_file, encoding="utf-8").read().strip() if os.path.isfile(ver_file) else "0.2.2"
+        if os.path.isfile(ver_file):
+            with open(ver_file, encoding="utf-8") as f:
+                a.version = f.read().strip()
+        else:
+            a.version = "0.2.2"
     a.version = a.version.lstrip("vV")
     if not a.channel:
         a.channel = "beta" if "-" in a.version else "stable"
@@ -266,7 +271,8 @@ def main():
     os.makedirs(tmp, exist_ok=True)
 
     empty_c = os.path.join(tmp, "mc_empty.c")
-    open(empty_c, "w").write("\n")
+    with open(empty_c, "w", encoding="utf-8") as f:
+        f.write("\n")
 
     common_flags = [
         "xcrun", "-sdk", sdk_name, "clang", "-fobjc-arc", "-target", target_triple,
@@ -319,7 +325,8 @@ def main():
         exported[name] = syms
         print(f"base shim {name}: {len(syms)} exports")
 
-    json.dump({"shims": exported}, open(os.path.join(out, "base_shims.json"), "w"), indent=2)
+    with open(os.path.join(out, "base_shims.json"), "w", encoding="utf-8") as f:
+        json.dump({"shims": exported}, f, indent=2)
     sdk_idx_src = os.path.join(HERE, "ios_sdk_index.txt.xz")
     if os.path.isfile(sdk_idx_src):
         shutil.copy2(sdk_idx_src, os.path.join(out, "ios_sdk_index.txt.xz"))
@@ -458,7 +465,8 @@ def main():
             "MinimumOSVersion": "17.4",
             "CFBundleSupportedPlatforms": ["iPhoneOS"],
         }
-        plistlib.dump(stik_plist, open(os.path.join(stikjit_dst_fw, "Info.plist"), "wb"))
+        with open(os.path.join(stikjit_dst_fw, "Info.plist"), "wb") as f:
+            plistlib.dump(stik_plist, f)
         print(f"embedded framework StikJIT.framework -> {stikjit_dst_fw}")
 
     helper_src = os.path.join(CONTAINER_DIR, "jit_helper", "MachBoxJITHelper.swift")
@@ -520,7 +528,8 @@ def main():
                 "_MultipleInstances": True,
             },
         }
-        plistlib.dump(helper_plist, open(os.path.join(appex_dir, "Info.plist"), "wb"))
+        with open(os.path.join(appex_dir, "Info.plist"), "wb") as f:
+            plistlib.dump(helper_plist, f)
         print(f"built built-in JIT helper extension ({helper_bid}) -> {appex_dir}")
 
     cxx_alloc_o = os.path.join(tmp, "mc_cxx_alloc.o")
@@ -650,7 +659,8 @@ def main():
     ]
     run(*link_cmd)
 
-    plist = plistlib.load(open(os.path.join(SHIM_DIR, "Info-ios.plist"), "rb"))
+    with open(os.path.join(SHIM_DIR, "Info-ios.plist"), "rb") as f:
+        plist = plistlib.load(f)
     if a.iphone:
         plist["UIRequiresFullScreen"] = True
         plist["UISupportedInterfaceOrientations"] = [
@@ -720,7 +730,8 @@ def main():
         SHIMPSOCache=True,
         SHIMControllerReplay=True,
     )
-    plistlib.dump(plist, open(os.path.join(out, "Info.plist"), "wb"))
+    with open(os.path.join(out, "Info.plist"), "wb") as f:
+        plistlib.dump(plist, f)
 
     if a.simulator:
         for f in sorted(os.listdir(fw_dir)):
@@ -734,7 +745,8 @@ def main():
     elif a.unsigned:
         ent_path = os.path.join(tmp, "mc_entitlements.plist")
         ents = build_unsigned_entitlements(a.bundle_id, include_iml=not a.no_increased_memory_limit)
-        plistlib.dump(ents, open(ent_path, "wb"))
+        with open(ent_path, "wb") as f:
+            plistlib.dump(ents, f)
         for f in sorted(os.listdir(fw_dir)):
             run("codesign", "-f", "-s", "-", os.path.join(fw_dir, f))
         for d in _collect_nested_dylibs(out):
@@ -745,7 +757,8 @@ def main():
                 "application-identifier": f"UNSIGNED.{helper_bid}",
                 "get-task-allow": True,
             }
-            plistlib.dump(helper_ents, open(helper_ent_path, "wb"))
+            with open(helper_ent_path, "wb") as f:
+                plistlib.dump(helper_ents, f)
             run("codesign", "-f", "-s", "-", "--entitlements", helper_ent_path, appex_dir)
         run("codesign", "-f", "-s", "-", "--entitlements", ent_path, out)
         print(f"built unsigned (ad-hoc) {out}")
@@ -755,9 +768,10 @@ def main():
         prof_ents = plistlib.loads(prof_res.stdout).get("Entitlements", {}) if prof_res.returncode == 0 else {}
 
         ent_path = os.path.join(tmp, "mc_entitlements.plist")
+        with open(os.path.join(SHIM_DIR, "entitlements.plist"), encoding="utf-8") as f:
+            ent_raw = f.read()
         ents = plistlib.loads(
-            open(os.path.join(SHIM_DIR, "entitlements.plist")).read()
-            .replace("TEAM", a.team).replace("BID", a.bundle_id).encode()
+            ent_raw.replace("TEAM", a.team).replace("BID", a.bundle_id).encode()
         )
         iml_key = "com.apple.developer.kernel.increased-memory-limit"
         if not a.no_increased_memory_limit:
@@ -766,7 +780,8 @@ def main():
                 print(f"auto-enabled {iml_key}")
             else:
                 print(f"WARNING: profile lacks {iml_key}; signing without it")
-        plistlib.dump(ents, open(ent_path, "wb"))
+        with open(ent_path, "wb") as f:
+            plistlib.dump(ents, f)
 
         for f in sorted(os.listdir(fw_dir)):
             run("codesign", "-f", "-s", a.identity, os.path.join(fw_dir, f))
@@ -781,7 +796,8 @@ def main():
                 "get-task-allow": True,
                 "keychain-access-groups": [f"{a.team}.*"],
             }
-            plistlib.dump(helper_ents, open(helper_ent_path, "wb"))
+            with open(helper_ent_path, "wb") as f:
+                plistlib.dump(helper_ents, f)
             run("codesign", "-f", "-s", a.identity, "--entitlements", helper_ent_path, appex_dir)
         run("codesign", "-f", "-s", a.identity, "--entitlements", ent_path, out)
         print(f"built and signed {out}")

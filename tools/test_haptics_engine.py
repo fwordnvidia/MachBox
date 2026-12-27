@@ -269,7 +269,8 @@ class HapticsEngineTests(unittest.TestCase):
     def test_device_taptic_fallback_decision(self):
         rc = self.lib.test_device_taptic_fallback_decision()
         self.assertEqual(rc, 0, f"device Taptic fallback decision failed rc={rc}")
-        src = open(os.path.join(ROOT, "container", "controller_haptics.m"), encoding="utf-8").read()
+        with open(os.path.join(ROOT, "container", "controller_haptics.m"), encoding="utf-8") as f:
+            src = f.read()
         self.assertIn("mc_haptics_should_use_device_fallback", src)
         self.assertIn("回退机身 Taptic Engine", src)
         self.assertIn("externalEngineMissing", src)
@@ -281,7 +282,8 @@ class HapticsEngineTests(unittest.TestCase):
     def test_corehaptics_exception_guard_and_lifecycle_recovery(self):
         # Verify production sources carry synchronous lifecycle disarm & @catch guards.
         for rel in ("container/controller_haptics.m", "shim/overrides/AppKit_HapticsEngine.m"):
-            src = open(os.path.join(ROOT, rel), encoding="utf-8").read()
+            with open(os.path.join(ROOT, rel), encoding="utf-8") as f:
+                src = f.read()
             self.assertIn("UIApplicationWillResignActiveNotification", src, rel)
             self.assertIn("AVAudioSessionInterruptionNotification", src, rel)
             self.assertIn("engine_running", src, rel)

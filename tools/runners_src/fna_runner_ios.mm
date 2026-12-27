@@ -5,9 +5,11 @@
 // and preloaded .NET native shims.
 
 #import <Foundation/Foundation.h>
+#import <QuartzCore/QuartzCore.h>
 #import <UIKit/UIKit.h>
 
 #include <dlfcn.h>
+#include <math.h>
 #include <signal.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -51,6 +53,80 @@ typedef int (*fn_monovm_execute_assembly)(int argc, const char **argv, const cha
 typedef int (*fn_monovm_shutdown)(int *latchedExitCode);
 typedef void (*fn_sdl_set_main_ready)(void);
 typedef bool (*fn_sdl_set_hint)(const char *name, const char *value);
+typedef bool (*fn_sdl_set_hint_with_priority)(const char *name, const char *value, int priority);
+typedef void *(*fn_sdl_create_window)(const char *title, int w, int h, uint64_t flags);
+typedef bool (*fn_sdl_show_window)(void *window);
+typedef void **(*fn_sdl_get_windows)(int *count);
+typedef void (*fn_sdl_free)(void *mem);
+typedef uint32_t (*fn_sdl_get_window_id)(void *window);
+typedef bool (*fn_sdl_get_window_size)(void *window, int *w, int *h);
+typedef bool (*fn_sdl_get_window_size_in_pixels)(void *window, int *w, int *h);
+typedef bool (*fn_sdl_set_window_fullscreen)(void *window, bool fullscreen);
+typedef bool (*fn_sdl_set_window_size)(void *window, int w, int h);
+typedef bool (*fn_sdl_sync_window)(void *window);
+typedef bool (*fn_sdl_push_event)(void *event);
+
+static const int MC_SDL_HINT_OVERRIDE = 2;
+static const uint32_t MC_SDL_EVENT_WINDOW_RESIZED = 0x206;
+static const uint32_t MC_SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED = 0x207;
+static const uint32_t MC_SDL_EVENT_WINDOW_METAL_VIEW_RESIZED = 0x208;
+
+typedef struct {
+    uint32_t type;
+    uint32_t reserved;
+    uint64_t timestamp;
+    uint32_t windowID;
+    int32_t data1;
+    int32_t data2;
+} McSdlWindowEvent;
+
+typedef union {
+    uint32_t type;
+    McSdlWindowEvent window;
+    uint8_t padding[128];
+} McSdlEvent;
+
+static bool g_mc_fna_running = false;
+static __weak UIWindow *g_mc_fna_host_window = nil;
+static fn_sdl_create_window g_mc_real_sdl_create_window = NULL;
+static fn_sdl_show_window g_mc_real_sdl_show_window = NULL;
+
+static BOOL mc_fna_view_tree_has_sdl_or_metal(UIView *view, Class metalLayerCls) {
+    if (!view) return NO;
+    NSString *clsName = NSStringFromClass(view.class) ?: @"";
+    if ([clsName hasPrefix:@"SDL_"]) return YES;
+    if ((metalLayerCls && [view.layer isKindOfClass:metalLayerCls]) ||
+        [view.layer respondsToSelector:@selector(setDrawableSize:)]) {
+        return YES;
+    }
+    for (UIView *sub in view.subviews) {
+        if (mc_fna_view_tree_has_sdl_or_metal(sub, metalLayerCls)) return YES;
+    }
+    return NO;
+}
+
+static BOOL mc_fna_is_sdl_window(UIWindow *w) {
+    if (!w || w == g_mc_fna_host_window) return NO;
+    NSString *wCls = NSStringFromClass(w.class) ?: @"";
+    if ([wCls containsString:@"Keyboard"] ||
+        [wCls containsString:@"TextEffects"] ||
+        [wCls containsString:@"Remote"]) {
+        return NO;
+    }
+    if (w.rootViewController) {
+        NSString *vcCls = NSStringFromClass(w.rootViewController.class) ?: @"";
+        if ([vcCls hasPrefix:@"SDL_"]) return YES;
+    }
+    Class metalLayerCls = NSClassFromString(@"CAMetalLayer");
+    if (w.rootViewController && w.rootViewController.view &&
+        mc_fna_view_tree_has_sdl_or_metal(w.rootViewController.view, metalLayerCls)) {
+        return YES;
+    }
+    for (UIView *sub in w.subviews) {
+        if (mc_fna_view_tree_has_sdl_or_metal(sub, metalLayerCls)) return YES;
+    }
+    return NO;
+}
 
 typedef struct {
     const char *canonical_key;
@@ -164,6 +240,335 @@ static const char *mc_fna_canonical_key_for_stem(const char *stem) {
     return NULL;
 }
 
+static bool mc_fna_rect_approx_eq(CGRect a, CGRect b) {
+    return fabs(a.origin.x - b.origin.x) < 0.5 &&
+           fabs(a.origin.y - b.origin.y) < 0.5 &&
+           fabs(a.size.width - b.size.width) < 0.5 &&
+           fabs(a.size.height - b.size.height) < 0.5;
+}
+
+static CGRect mc_fna_landscape_scene_bounds(UIWindow *w, CGFloat *outScale) {
+    CGRect raw = CGRectMake(0.0, 0.0, 0.0, 0.0);
+    CGFloat scale = 0.0;
+
+    if (w && w.windowScene) {
+        raw = w.windowScene.coordinateSpace.bounds;
+        scale = w.windowScene.screen.scale;
+    }
+    if (raw.size.width <= 0.0 || raw.size.height <= 0.0) {
+        for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
+            if (![sc isKindOfClass:UIWindowScene.class]) continue;
+            UIWindowScene *ws = (UIWindowScene *)sc;
+            if (ws.activationState == UISceneActivationStateBackground) continue;
+            CGRect b = ws.coordinateSpace.bounds;
+            if (b.size.width > 0.0 && b.size.height > 0.0) {
+                raw = b;
+                scale = ws.screen.scale;
+                break;
+            }
+        }
+    }
+    if (raw.size.width <= 0.0 || raw.size.height <= 0.0) {
+        UIWindow *hw = g_mc_fna_host_window;
+        if (hw && hw.windowScene) {
+            raw = hw.windowScene.coordinateSpace.bounds;
+            scale = hw.windowScene.screen.scale;
+        }
+    }
+    if (raw.size.width <= 0.0 || raw.size.height <= 0.0) {
+        raw = UIScreen.mainScreen.bounds;
+    }
+    if (scale <= 0.0) {
+        scale = (w && w.screen) ? w.screen.scale : UIScreen.mainScreen.scale;
+    }
+    if (scale <= 0.0) scale = 2.0;
+
+    CGFloat lw = fmax(raw.size.width, raw.size.height);
+    CGFloat lh = fmin(raw.size.width, raw.size.height);
+    if (outScale) *outScale = scale;
+    return CGRectMake(0.0, 0.0, lw, lh);
+}
+
+static void mc_fna_sync_calayer_tree(CALayer *layer,
+                                     CGRect targetBounds,
+                                     CGFloat scale,
+                                     Class metalLayerCls,
+                                     int *outMetalCount,
+                                     CGSize *outLastDrawable) {
+    if (!layer) return;
+    BOOL isMetal = (metalLayerCls && [layer isKindOfClass:metalLayerCls]) ||
+                   [layer respondsToSelector:@selector(setDrawableSize:)];
+    if (isMetal) {
+        CGSize targetDrawable = CGSizeMake(round(targetBounds.size.width * scale),
+                                           round(targetBounds.size.height * scale));
+        CAMetalLayer *ml = (CAMetalLayer *)layer;
+        CGRect oldFrame = ml.frame;
+        CGSize oldDrawable = ml.drawableSize;
+        if (!mc_fna_rect_approx_eq(oldFrame, targetBounds) ||
+            fabs(oldDrawable.width - targetDrawable.width) > 0.5 ||
+            fabs(oldDrawable.height - targetDrawable.height) > 0.5 ||
+            fabs(ml.contentsScale - scale) > 0.01) {
+            fprintf(stderr,
+                    "[MachBoxFnaRunner] updating CAMetalLayer frame=%.0fx%.0f->%.0fx%.0f scale=%.1f->%.1f drawableSize=%.0fx%.0f->%.0fx%.0f\n",
+                    oldFrame.size.width, oldFrame.size.height,
+                    targetBounds.size.width, targetBounds.size.height,
+                    ml.contentsScale, scale,
+                    oldDrawable.width, oldDrawable.height,
+                    targetDrawable.width, targetDrawable.height);
+            fflush(stderr);
+        }
+        ml.frame = targetBounds;
+        ml.contentsScale = scale;
+        ml.drawableSize = targetDrawable;
+        if (outMetalCount) (*outMetalCount)++;
+        if (outLastDrawable) *outLastDrawable = targetDrawable;
+    }
+    NSArray<CALayer *> *sublayers = [layer.sublayers copy];
+    for (CALayer *sub in sublayers) {
+        mc_fna_sync_calayer_tree(sub, targetBounds, scale, metalLayerCls, outMetalCount, outLastDrawable);
+    }
+}
+
+static void mc_fna_sync_view_tree(UIView *view,
+                                  CGRect targetBounds,
+                                  CGFloat scale,
+                                  Class metalLayerCls,
+                                  int depth,
+                                  int *outMetalCount,
+                                  CGSize *outLastDrawable) {
+    if (!view) return;
+    if ([view isKindOfClass:UITextField.class] || [view isKindOfClass:UITextView.class]) {
+        return;
+    }
+
+    NSString *clsName = NSStringFromClass(view.class) ?: @"";
+    BOOL isMetalView = (metalLayerCls && [view.layer isKindOfClass:metalLayerCls]) ||
+                       [view.layer respondsToSelector:@selector(setDrawableSize:)];
+    BOOL isSdlContainer = [clsName hasPrefix:@"SDL_"];
+
+    if (isMetalView || isSdlContainer) {
+        CGRect oldFrame = view.frame;
+        if (!mc_fna_rect_approx_eq(oldFrame, targetBounds)) {
+            fprintf(stderr,
+                    "[MachBoxFnaRunner] resizing view %s (depth=%d metal=%d) frame=%.0fx%.0f->%.0fx%.0f\n",
+                    clsName.UTF8String, depth, isMetalView ? 1 : 0,
+                    oldFrame.size.width, oldFrame.size.height,
+                    targetBounds.size.width, targetBounds.size.height);
+            fflush(stderr);
+        }
+        view.frame = targetBounds;
+        view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        view.autoresizesSubviews = YES;
+        view.contentScaleFactor = scale;
+        if (isMetalView) {
+            [view setNeedsLayout];
+            [view layoutIfNeeded];
+        }
+    }
+
+    mc_fna_sync_calayer_tree(view.layer, targetBounds, scale, metalLayerCls, outMetalCount, outLastDrawable);
+
+    NSArray<UIView *> *subviews = [view.subviews copy];
+    for (UIView *sub in subviews) {
+        mc_fna_sync_view_tree(sub, targetBounds, scale, metalLayerCls, depth + 1, outMetalCount, outLastDrawable);
+    }
+}
+
+static void mc_fna_sync_sdl_windows(int targetW, int targetH, int pixelW, int pixelH, BOOL forcePushEvents) {
+    void *sdlHandle = mc_fna_find_preloaded("sdl3");
+    if (!sdlHandle || targetW <= 0 || targetH <= 0) return;
+
+    fn_sdl_get_windows getWindows = (fn_sdl_get_windows)dlsym(sdlHandle, "SDL_GetWindows");
+    fn_sdl_free sdlFree = (fn_sdl_free)dlsym(sdlHandle, "SDL_free");
+    fn_sdl_get_window_id getWinId = (fn_sdl_get_window_id)dlsym(sdlHandle, "SDL_GetWindowID");
+    fn_sdl_get_window_size getWinSize = (fn_sdl_get_window_size)dlsym(sdlHandle, "SDL_GetWindowSize");
+    fn_sdl_get_window_size_in_pixels getWinPixels = (fn_sdl_get_window_size_in_pixels)dlsym(sdlHandle, "SDL_GetWindowSizeInPixels");
+    fn_sdl_set_window_fullscreen setFullscreen = (fn_sdl_set_window_fullscreen)dlsym(sdlHandle, "SDL_SetWindowFullscreen");
+    fn_sdl_set_window_size setWinSize = (fn_sdl_set_window_size)dlsym(sdlHandle, "SDL_SetWindowSize");
+    fn_sdl_sync_window syncWin = (fn_sdl_sync_window)dlsym(sdlHandle, "SDL_SyncWindow");
+    fn_sdl_push_event pushEvent = (fn_sdl_push_event)dlsym(sdlHandle, "SDL_PushEvent");
+    if (!getWindows) return;
+
+    int count = 0;
+    void **wins = getWindows(&count);
+    if (!wins) return;
+
+    for (int i = 0; i < count; i++) {
+        void *sdlWin = wins[i];
+        if (!sdlWin) continue;
+        int curW = 0, curH = 0, curPW = 0, curPH = 0;
+        if (getWinSize) getWinSize(sdlWin, &curW, &curH);
+        if (getWinPixels) getWinPixels(sdlWin, &curPW, &curPH);
+        uint32_t winId = getWinId ? getWinId(sdlWin) : 0;
+        BOOL sizeChanged = (curW != targetW || curH != targetH);
+        BOOL pixelChanged = (curPW != pixelW || curPH != pixelH);
+
+        if (sizeChanged) {
+            if (setFullscreen) setFullscreen(sdlWin, true);
+            if (setWinSize) setWinSize(sdlWin, targetW, targetH);
+            if (syncWin) syncWin(sdlWin);
+            if (getWinSize) getWinSize(sdlWin, &curW, &curH);
+            if (getWinPixels) getWinPixels(sdlWin, &curPW, &curPH);
+        }
+
+        if (pushEvent && winId != 0 && (sizeChanged || pixelChanged || forcePushEvents)) {
+            McSdlEvent ev;
+            memset(&ev, 0, sizeof(ev));
+            ev.window.type = MC_SDL_EVENT_WINDOW_RESIZED;
+            ev.window.windowID = winId;
+            ev.window.data1 = targetW;
+            ev.window.data2 = targetH;
+            pushEvent(&ev);
+
+            memset(&ev, 0, sizeof(ev));
+            ev.window.type = MC_SDL_EVENT_WINDOW_PIXEL_SIZE_CHANGED;
+            ev.window.windowID = winId;
+            ev.window.data1 = pixelW;
+            ev.window.data2 = pixelH;
+            pushEvent(&ev);
+
+            memset(&ev, 0, sizeof(ev));
+            ev.window.type = MC_SDL_EVENT_WINDOW_METAL_VIEW_RESIZED;
+            ev.window.windowID = winId;
+            ev.window.data1 = pixelW;
+            ev.window.data2 = pixelH;
+            pushEvent(&ev);
+        }
+
+        fprintf(stderr,
+                "[MachBoxFnaRunner] SDL_Window id=%u size=%dx%d pixels=%dx%d target=%dx%d targetPixels=%dx%d\n",
+                winId, curW, curH, curPW, curPH, targetW, targetH, pixelW, pixelH);
+        fflush(stderr);
+    }
+
+    if (sdlFree) sdlFree(wins);
+}
+
+static void mc_fna_sync_single_window_viewport(UIWindow *w, const char *reason, BOOL pushEvents) {
+    if (!g_mc_fna_running || !mc_fna_is_sdl_window(w)) return;
+
+    CGFloat scale = 2.0;
+    CGRect full = mc_fna_landscape_scene_bounds(w, &scale);
+    if (full.size.width <= 0.0 || full.size.height <= 0.0) return;
+
+    w.frame = full;
+    w.backgroundColor = [UIColor blackColor];
+    w.autoresizesSubviews = YES;
+
+    UIView *rv = w.rootViewController ? w.rootViewController.view : nil;
+    if (rv) {
+        rv.frame = w.bounds;
+        rv.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
+        rv.autoresizesSubviews = YES;
+        rv.contentScaleFactor = scale;
+    }
+
+    Class metalLayerCls = NSClassFromString(@"CAMetalLayer");
+    int metalCount = 0;
+    CGSize lastDrawable = CGSizeMake(0.0, 0.0);
+    BOOL walkedRv = NO;
+    NSArray<UIView *> *topSubviews = [w.subviews copy];
+    for (UIView *sub in topSubviews) {
+        if (sub == rv) walkedRv = YES;
+        mc_fna_sync_view_tree(sub, w.bounds, scale, metalLayerCls, 0, &metalCount, &lastDrawable);
+    }
+    if (rv && !walkedRv) {
+        mc_fna_sync_view_tree(rv, w.bounds, scale, metalLayerCls, 0, &metalCount, &lastDrawable);
+    }
+
+    int targetW = (int)lround(full.size.width);
+    int targetH = (int)lround(full.size.height);
+    int pixelW = (int)lround(full.size.width * scale);
+    int pixelH = (int)lround(full.size.height * scale);
+    mc_fna_sync_sdl_windows(targetW, targetH, pixelW, pixelH, pushEvents);
+
+    fprintf(stderr,
+            "[MachBoxFnaRunner] fitted SDL3 UIWindow (%s, win=%s, vc=%s) to full scene bounds %.0fx%.0f scale=%.1f metalLayers=%d drawableSize=%.0fx%.0f\n",
+            reason ?: "sync",
+            NSStringFromClass(w.class).UTF8String ?: "UIWindow",
+            w.rootViewController ? (NSStringFromClass(w.rootViewController.class).UTF8String ?: "VC") : "nil",
+            full.size.width, full.size.height, scale,
+            metalCount, lastDrawable.width, lastDrawable.height);
+    fflush(stderr);
+}
+
+static void mc_fna_sync_window_viewport(UIWindow *targetWin, const char *reason, BOOL pushEvents) {
+    static BOOL g_inViewportSync = NO;
+    if (!g_mc_fna_running || g_inViewportSync) return;
+    if (![NSThread isMainThread]) {
+        dispatch_async(dispatch_get_main_queue(), ^{
+            mc_fna_sync_window_viewport(targetWin, reason, pushEvents);
+        });
+        return;
+    }
+    g_inViewportSync = YES;
+    if (targetWin) {
+        if (mc_fna_is_sdl_window(targetWin)) {
+            mc_fna_sync_single_window_viewport(targetWin, reason, pushEvents);
+        }
+    } else {
+        BOOL syncedAny = NO;
+        for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
+            if (![sc isKindOfClass:UIWindowScene.class]) continue;
+            UIWindowScene *ws = (UIWindowScene *)sc;
+            for (UIWindow *w in ws.windows) {
+                if (mc_fna_is_sdl_window(w)) {
+                    mc_fna_sync_single_window_viewport(w, reason, pushEvents);
+                    syncedAny = YES;
+                }
+            }
+        }
+        if (!syncedAny) {
+            CGFloat scale = 2.0;
+            CGRect full = mc_fna_landscape_scene_bounds(nil, &scale);
+            mc_fna_sync_sdl_windows((int)lround(full.size.width),
+                                    (int)lround(full.size.height),
+                                    (int)lround(full.size.width * scale),
+                                    (int)lround(full.size.height * scale),
+                                    pushEvents);
+        }
+    }
+    g_inViewportSync = NO;
+}
+
+static void *mc_fna_sdl_create_window_hook(const char *title, int w, int h, uint64_t flags) {
+    if (!g_mc_real_sdl_create_window) {
+        void *sdlHandle = mc_fna_find_preloaded("sdl3");
+        if (sdlHandle) {
+            g_mc_real_sdl_create_window = (fn_sdl_create_window)dlsym(sdlHandle, "SDL_CreateWindow");
+        }
+    }
+    if (!g_mc_real_sdl_create_window) return NULL;
+
+    CGFloat scale = 2.0;
+    CGRect full = mc_fna_landscape_scene_bounds(nil, &scale);
+    int effW = (full.size.width > 0.0) ? (int)lround(full.size.width) : w;
+    int effH = (full.size.height > 0.0) ? (int)lround(full.size.height) : h;
+    fprintf(stderr,
+            "[MachBoxFnaRunner] SDL_CreateWindow hook requested=%dx%d -> landscape=%dx%d flags=0x%llx\n",
+            w, h, effW, effH, (unsigned long long)flags);
+    fflush(stderr);
+
+    void *win = g_mc_real_sdl_create_window(title, effW, effH, flags);
+    if (win) {
+        mc_fna_sync_window_viewport(nil, "SDL_CreateWindow", NO);
+    }
+    return win;
+}
+
+static bool mc_fna_sdl_show_window_hook(void *window) {
+    if (!g_mc_real_sdl_show_window) {
+        void *sdlHandle = mc_fna_find_preloaded("sdl3");
+        if (sdlHandle) {
+            g_mc_real_sdl_show_window = (fn_sdl_show_window)dlsym(sdlHandle, "SDL_ShowWindow");
+        }
+    }
+    if (!g_mc_real_sdl_show_window) return false;
+    bool ok = g_mc_real_sdl_show_window(window);
+    mc_fna_sync_window_viewport(nil, "SDL_ShowWindow", YES);
+    return ok;
+}
+
 static void *mc_fna_pinvoke_override(const char *libraryName, const char *entrypointName) {
     if (!libraryName || !entrypointName) return NULL;
     char stem[256];
@@ -186,6 +591,24 @@ static void *mc_fna_pinvoke_override(const char *libraryName, const char *entryp
                 libraryName, key, entrypointName);
         fflush(stderr);
         return NULL;
+    }
+    if (strcmp(key, "sdl3") == 0) {
+        if (strcmp(entrypointName, "SDL_CreateWindow") == 0) {
+            if (!g_mc_real_sdl_create_window) {
+                g_mc_real_sdl_create_window = (fn_sdl_create_window)dlsym(h, "SDL_CreateWindow");
+            }
+            if (g_mc_real_sdl_create_window) {
+                return (void *)&mc_fna_sdl_create_window_hook;
+            }
+        }
+        if (strcmp(entrypointName, "SDL_ShowWindow") == 0) {
+            if (!g_mc_real_sdl_show_window) {
+                g_mc_real_sdl_show_window = (fn_sdl_show_window)dlsym(h, "SDL_ShowWindow");
+            }
+            if (g_mc_real_sdl_show_window) {
+                return (void *)&mc_fna_sdl_show_window_hook;
+            }
+        }
     }
     void *sym = dlsym(h, entrypointName);
     if (!sym && (strcmp(key, "sdl3") == 0 || strcmp(key, "fna3d") == 0 || strcmp(key, "faudio") == 0 || strcmp(key, "theorafile") == 0)) {
@@ -344,8 +767,6 @@ static NSString *mc_fna_collect_tpa(NSString *bclDir, NSString *gameDir, NSStrin
     return [items componentsJoinedByString:@":"];
 }
 
-static bool g_mc_fna_running = false;
-
 extern "C" __attribute__((visibility("default")))
 int32_t machbox_fna_runner_launch(const MachBoxL1RunnerConfig *cfg) {
     if (!cfg || cfg->struct_size < sizeof(uint32_t) * 2 || cfg->abi_version != MACHBOX_L1_RUNNER_ABI_VERSION) {
@@ -433,8 +854,15 @@ int32_t machbox_fna_runner_launch(const MachBoxL1RunnerConfig *cfg) {
         void *sdlHandle = mc_fna_find_preloaded("sdl3");
         if (sdlHandle) {
             fn_sdl_set_hint setHint = (fn_sdl_set_hint)dlsym(sdlHandle, "SDL_SetHint");
+            fn_sdl_set_hint_with_priority setHintPri =
+                (fn_sdl_set_hint_with_priority)dlsym(sdlHandle, "SDL_SetHintWithPriority");
             fn_sdl_set_main_ready setMainReady = (fn_sdl_set_main_ready)dlsym(sdlHandle, "SDL_SetMainReady");
-            if (setHint) {
+            g_mc_real_sdl_create_window = (fn_sdl_create_window)dlsym(sdlHandle, "SDL_CreateWindow");
+            g_mc_real_sdl_show_window = (fn_sdl_show_window)dlsym(sdlHandle, "SDL_ShowWindow");
+            if (setHintPri) {
+                setHintPri("SDL_IOS_HIDE_HOME_INDICATOR", "1", MC_SDL_HINT_OVERRIDE);
+                setHintPri("SDL_ORIENTATIONS", "LandscapeLeft LandscapeRight", MC_SDL_HINT_OVERRIDE);
+            } else if (setHint) {
                 setHint("SDL_IOS_HIDE_HOME_INDICATOR", "1");
                 setHint("SDL_ORIENTATIONS", "LandscapeLeft LandscapeRight");
             }
@@ -513,33 +941,51 @@ int32_t machbox_fna_runner_launch(const MachBoxL1RunnerConfig *cfg) {
         char pinvokePtrBuf[32];
         snprintf(pinvokePtrBuf, sizeof(pinvokePtrBuf), "%llu", (unsigned long long)(uintptr_t)&mc_fna_pinvoke_override);
 
-        // Keep host launcher hidden once SDL3 creates its window, and ensure SDL3's UIWindow
-        // fills the full landscape UIWindowScene coordinate space (avoids portrait-width clipping).
+        // Keep host launcher hidden once SDL3 creates its window, and ensure SDL3's UIWindow,
+        // CAMetalLayer-backed subviews, drawableSize, and SDL_Window/FNA3D swapchain match the
+        // full landscape UIWindowScene coordinate space (avoids portrait-width clipping/squish).
+        g_mc_fna_host_window = hostWin;
         if (hostWin) {
             hostWin.rootViewController.view.hidden = YES;
             hostWin.hidden = YES;
         }
-        [[NSNotificationCenter defaultCenter] addObserverForName:UIWindowDidBecomeVisibleNotification
-                                                          object:nil
-                                                           queue:[NSOperationQueue mainQueue]
-                                                      usingBlock:^(NSNotification * _Nonnull note) {
+        id<NSObject> obsVisible = [[NSNotificationCenter defaultCenter]
+            addObserverForName:UIWindowDidBecomeVisibleNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification * _Nonnull note) {
             UIWindow *w = [note.object isKindOfClass:UIWindow.class] ? (UIWindow *)note.object : nil;
-            if (!w || w == hostWin) return;
-            UIWindowScene *ws = w.windowScene;
-            if (ws) {
-                CGRect full = ws.coordinateSpace.bounds;
-                if (full.size.width > 0 && full.size.height > 0) {
-                    w.frame = full;
-                    w.backgroundColor = [UIColor blackColor];
-                    if (w.rootViewController && w.rootViewController.view) {
-                        w.rootViewController.view.frame = w.bounds;
-                        w.rootViewController.view.autoresizingMask = UIViewAutoresizingFlexibleWidth | UIViewAutoresizingFlexibleHeight;
-                    }
-                    fprintf(stderr, "[MachBoxFnaRunner] fitted SDL3 UIWindow to full scene bounds %.0fx%.0f\n",
-                            full.size.width, full.size.height);
-                    fflush(stderr);
-                }
-            }
+            if (!mc_fna_is_sdl_window(w)) return;
+            mc_fna_sync_window_viewport(w, "UIWindowDidBecomeVisible", YES);
+            __weak UIWindow *weakW = w;
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(100 * NSEC_PER_MSEC)),
+                           dispatch_get_main_queue(), ^{
+                UIWindow *sw = weakW;
+                if (sw && g_mc_fna_running) mc_fna_sync_window_viewport(sw, "post-visible-100ms", NO);
+            });
+            dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(350 * NSEC_PER_MSEC)),
+                           dispatch_get_main_queue(), ^{
+                UIWindow *sw = weakW;
+                if (sw && g_mc_fna_running) mc_fna_sync_window_viewport(sw, "post-visible-350ms", NO);
+            });
+        }];
+        id<NSObject> obsKey = [[NSNotificationCenter defaultCenter]
+            addObserverForName:UIWindowDidBecomeKeyNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification * _Nonnull note) {
+            UIWindow *w = [note.object isKindOfClass:UIWindow.class] ? (UIWindow *)note.object : nil;
+            if (!mc_fna_is_sdl_window(w)) return;
+            mc_fna_sync_window_viewport(w, "UIWindowDidBecomeKey", NO);
+        }];
+        id<NSObject> obsOrient = [[NSNotificationCenter defaultCenter]
+            addObserverForName:UIDeviceOrientationDidChangeNotification
+                        object:nil
+                         queue:[NSOperationQueue mainQueue]
+                    usingBlock:^(NSNotification * _Nonnull note) {
+            (void)note;
+            if (!g_mc_fna_running) return;
+            mc_fna_sync_window_viewport(nil, "orientation-change", YES);
         }];
 
         const char *keys[] = {
@@ -567,6 +1013,9 @@ int32_t machbox_fna_runner_launch(const MachBoxL1RunnerConfig *cfg) {
                 irc, aotMode, hasCorlibAot ? 1 : 0);
         fflush(stderr);
         if (irc != 0) {
+            [[NSNotificationCenter defaultCenter] removeObserver:obsVisible];
+            [[NSNotificationCenter defaultCenter] removeObserver:obsKey];
+            [[NSNotificationCenter defaultCenter] removeObserver:obsOrient];
             g_mc_fna_running = false;
             return;
         }
@@ -580,6 +1029,9 @@ int32_t machbox_fna_runner_launch(const MachBoxL1RunnerConfig *cfg) {
             int latched = 0;
             shutFn(&latched);
         }
+        [[NSNotificationCenter defaultCenter] removeObserver:obsVisible];
+        [[NSNotificationCenter defaultCenter] removeObserver:obsKey];
+        [[NSNotificationCenter defaultCenter] removeObserver:obsOrient];
         g_mc_fna_running = false;
         [[NSNotificationCenter defaultCenter] postNotificationName:@"MCL1RunnerDidFinishNotification" object:nil];
     });

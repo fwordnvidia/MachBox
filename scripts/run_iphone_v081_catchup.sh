@@ -26,7 +26,7 @@ BB_ENGINE_SRC="${BB_ENGINE_SRC:-/Volumes/2tb（游戏）/kurosaki/tmp_v080_rewor
 MADEIRA_ENGINE_SRC="${MADEIRA_ENGINE_SRC:-${REPO}/build/madeira-prebuilt/libMadeiraEngine.dylib}"
 STAGE_DIR="/tmp/machbox_iphone_hkb_presigned"
 
-WITH_GODOT=0
+WITH_GODOT=1
 SKIP_RESIGN=0
 RUN_P5R_BENCH=0
 RUN_BB_ISOTHERMAL=0
@@ -34,6 +34,7 @@ RUN_BB_ISOTHERMAL=0
 for arg in "$@"; do
     case "$arg" in
         --with-godot) WITH_GODOT=1 ;;
+        --without-godot) WITH_GODOT=0 ;;
         --skip-resign) SKIP_RESIGN=1 ;;
         --run-p5r-bench) RUN_P5R_BENCH=1 ;;
         --run-bb-isothermal) RUN_BB_ISOTHERMAL=1 ;;
@@ -125,15 +126,19 @@ presign_and_verify "${MADEIRA_ENGINE_SRC}" "${STAGE_DIR}/libMadeiraEngine.dylib"
 push_runner "${STAGE_DIR}/libMadeiraEngine.dylib" "Madeira"
 
 RUNNERS_DIR="${REPO}/build/runners_ios_iphone"
-if [[ ! -f "${RUNNERS_DIR}/libMachBoxLoveRunner.dylib" || ! -d "${RUNNERS_DIR}/mono_bcl" ]]; then
-    python3 tools/build_l1_l2_runners.py --engines love,fna
+if [[ ! -f "${RUNNERS_DIR}/libMachBoxLoveRunner.dylib" || ! -d "${RUNNERS_DIR}/mono_bcl" || ( "${WITH_GODOT}" -eq 1 && ! -f "${RUNNERS_DIR}/libMachBoxGodotRunner.dylib" ) ]]; then
+    if [[ "${WITH_GODOT}" -eq 1 ]]; then
+        python3 tools/build_l1_l2_runners.py --engines love,godot,fna
+    else
+        python3 tools/build_l1_l2_runners.py --engines love,fna
+    fi
 fi
 push_runner "${RUNNERS_DIR}/libSDL3.dylib" "Love"
 push_runner "${RUNNERS_DIR}/libMachBoxLoveRunner.dylib" "Love"
 if [[ "${WITH_GODOT}" -eq 1 && -f "${RUNNERS_DIR}/libMachBoxGodotRunner.dylib" ]]; then
     push_runner "${RUNNERS_DIR}/libMachBoxGodotRunner.dylib" "Godot"
 else
-    echo "[INFO] Skipping 91 MB libMachBoxGodotRunner.dylib by default (pass --with-godot to push)."
+    echo "[INFO] Skipping 79.65 MiB custom Godot libMachBoxGodotRunner.dylib (--without-godot or missing build artifact)."
 fi
 
 for fn in libSDL3.dylib libFAudio.dylib libFNA3D.dylib libMachBoxFnaRunner.dylib \

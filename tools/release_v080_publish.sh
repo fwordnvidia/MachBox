@@ -23,7 +23,6 @@ BB_CPU="${MACHBOX_BB_CPU:-/Volumes/2tb（游戏）/kurosaki/Developer/_research/
 BB_RECOMP="${MACHBOX_BB_RECOMP:-/Volumes/2tb（游戏）/kurosaki/Developer/_research/bloodborne-native/bloodborne-recomp}"
 EXPECTED_VERSION="0.8.0"
 TAG="v${EXPECTED_VERSION}"
-BRANCH="${MACHBOX_RELEASE_BRANCH:-feat/v080-bb-perf}"
 
 REPOS=("$HOST_REPO" "$BB_RUNTIME" "$BB_CPU" "$BB_RECOMP")
 
@@ -42,7 +41,8 @@ ver_file = os.path.join(repo_root, "VERSION")
 if not os.path.isfile(ver_file):
     errors.append("missing VERSION")
 else:
-    got = open(ver_file, encoding="utf-8").read().strip()
+    with open(ver_file, encoding="utf-8") as f:
+        got = f.read().strip()
     if got != expected:
         errors.append(f"VERSION={got!r} (expected {expected!r})")
 
@@ -51,7 +51,8 @@ for rel in ("desktop/package.json", "desktop/src-tauri/tauri.conf.json"):
     if not os.path.isfile(p):
         errors.append(f"missing {rel}")
         continue
-    data = json.load(open(p, encoding="utf-8"))
+    with open(p, encoding="utf-8") as f:
+        data = json.load(f)
     got = data.get("version")
     if got != expected:
         errors.append(f"{rel} version={got!r} (expected {expected!r})")
@@ -61,7 +62,8 @@ for rel in ("crates/machbox-core/Cargo.toml", "desktop/src-tauri/Cargo.toml"):
     if not os.path.isfile(p):
         errors.append(f"missing {rel}")
         continue
-    txt = open(p, encoding="utf-8").read()
+    with open(p, encoding="utf-8") as f:
+        txt = f.read()
     m = re.search(r'(?m)^version\s*=\s*"([^"]+)"', txt)
     got = m.group(1) if m else None
     if got != expected:
@@ -85,6 +87,10 @@ for r in "${REPOS[@]}"; do
     exit 1
   fi
   cur_branch="$(git -C "$r" branch --show-current)"
+  if [[ -z "$cur_branch" ]]; then
+    echo "ERROR: Detached HEAD in $r; checkout a named branch before releasing" >&2
+    exit 1
+  fi
   cur_head="$(git -C "$r" rev-parse --short HEAD)"
   dirty="$(git -C "$r" status --porcelain --untracked-files=no)"
   if [[ -n "$dirty" ]]; then
@@ -123,10 +129,13 @@ if [[ "$MODE" == "dry-run" ]]; then
   echo ""
   echo "=== DRY-RUN PREVIEW (no tags created, nothing pushed) ==="
   for r in "${REPOS[@]}"; do
-    echo "# Repo: $r"
-    echo "  git -C \"$r\" checkout main && git -C \"$r\" merge --no-ff ${BRANCH}"
-    echo "  git -C \"$r\" tag -a ${TAG} -m \"MachBox ${TAG}\""
-    echo "  git -C \"$r\" push origin main ${TAG}"
+    cur_branch="$(git -C "$r" branch --show-current)"
+    echo "# Repo: $r (branch=${cur_branch})"
+    if [[ "$cur_branch" != "main" ]]; then
+      echo "  git -C \"$r\" checkout main && git -C \"$r\" merge --no-ff \"${cur_branch}\""
+    fi
+    echo "  git -C \"$r\" tag -a \"${TAG}\" -m \"MachBox ${TAG}\""
+    echo "  git -C \"$r\" push origin main \"${TAG}\""
   done
   echo ""
   echo "[OK] Dry-run preflight passed. Re-run with --execute only when ready to publish."
@@ -135,8 +144,12 @@ fi
 
 echo "=== EXECUTING TAG & PUSH (${TAG}) ==="
 for r in "${REPOS[@]}"; do
-  echo "--- Publishing $r ---"
+  cur_branch="$(git -C "$r" branch --show-current)"
+  echo "--- Publishing $r (branch=${cur_branch}) ---"
+  if [[ "$cur_branch" != "main" ]]; then
+    git -C "$r" checkout main && git -C "$r" merge --no-ff "$cur_branch"
+  fi
   git -C "$r" tag -a "$TAG" -m "MachBox ${TAG}"
-  git -C "$r" push origin "$BRANCH" "$TAG"
+  git -C "$r" push origin main "$TAG"
 done
 echo "[OK] MachBox ${TAG} tagged and pushed."

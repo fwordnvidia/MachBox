@@ -31,13 +31,13 @@ def _read_cargo_package_version(path: Path) -> str | None:
     return None
 
 
-def _init_git_repo(repo_dir: Path, files: dict[str, str]) -> None:
+def _init_git_repo(repo_dir: Path, files: dict[str, str], branch: str = "feat/v080-bb-perf") -> None:
     repo_dir.mkdir(parents=True, exist_ok=True)
     for rel, content in files.items():
         fp = repo_dir / rel
         fp.parent.mkdir(parents=True, exist_ok=True)
         fp.write_text(content, encoding="utf-8")
-    subprocess.run(["git", "init", "-b", "feat/v080-bb-perf"], cwd=repo_dir, check=True, capture_output=True)
+    subprocess.run(["git", "init", "-b", branch], cwd=repo_dir, check=True, capture_output=True)
     subprocess.run(["git", "config", "user.name", "MachBox Test"], cwd=repo_dir, check=True, capture_output=True)
     subprocess.run(["git", "config", "user.email", "test@machbox.local"], cwd=repo_dir, check=True, capture_output=True)
     subprocess.run(["git", "add", "."], cwd=repo_dir, check=True, capture_output=True)
@@ -163,6 +163,85 @@ class TestV080ReleaseReadiness(unittest.TestCase):
             fail_proc = subprocess.run(["bash", str(script)], env=env, capture_output=True, text=True)
             self.assertNotEqual(fail_proc.returncode, 0)
             self.assertIn("crates/machbox-core/Cargo.toml", fail_proc.stderr)
+
+    def test_release_script_mixed_branch_topology_dry_run(self) -> None:
+        script = ROOT / "tools" / "release_v080_publish.sh"
+        with tempfile.TemporaryDirectory(prefix="mb_rel080_mixed_") as tmp:
+            troot = Path(tmp)
+            host = troot / "host"
+            rt = troot / "runtime"
+            cpu = troot / "bbcpu"
+            recomp = troot / "recomp"
+            stub_doctor = (
+                "import json\n"
+                "print(json.dumps({'summary': {'ok': 23, 'warn': 0, 'fail': 0}, 'checks': []}))\n"
+            )
+            _init_git_repo(
+                host,
+                {
+                    "VERSION": "0.8.0\n",
+                    "desktop/package.json": json.dumps({"version": "0.8.0"}),
+                    "desktop/src-tauri/tauri.conf.json": json.dumps({"version": "0.8.0"}),
+                    "crates/machbox-core/Cargo.toml": '[package]\nname = "machbox-core"\nversion = "0.8.0"\n',
+                    "desktop/src-tauri/Cargo.toml": '[package]\nname = "maccontainer_desktop"\nversion = "0.8.0"\n',
+                    "docs/RELEASE_NOTES_v0.8.0.md": "# MachBox v0.8.0\n",
+                    "tools/machbox_doctor.py": stub_doctor,
+                },
+                branch="feat/v080-bb-perf",
+            )
+            for sub in (rt, cpu, recomp):
+                _init_git_repo(sub, {"README.md": "ok\n"}, branch="main")
+
+            env = os.environ.copy()
+            env.update(
+                {
+                    "MACHBOX_HOST_REPO": str(host),
+                    "MACHBOX_BB_RUNTIME": str(rt),
+                    "MACHBOX_BB_CPU": str(cpu),
+                    "MACHBOX_BB_RECOMP": str(recomp),
+                }
+            )
+            proc = subprocess.run(["bash", str(script), "--dry-run"], env=env, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+
+            # Parse preview sections keyed by repo path
+            preview = proc.stdout.split("=== DRY-RUN PREVIEW", 1)[1]
+            sections: dict[str, str] = {}
+            cur_key: str | None = None
+            buf: list[str] = []
+            for line in preview.splitlines():
+                m = re.match(r"^# Repo: (.+?) \(branch=", line)
+                if m:
+                    if cur_key is not None:
+                        sections[cur_key] = "\n".join(buf)
+                    cur_key = m.group(1)
+                    buf = [line]
+                elif cur_key is not None:
+                    if not line.strip():
+                        sections[cur_key] = "\n".join(buf)
+                        cur_key = None
+                        buf = []
+                    else:
+                        buf.append(line)
+            if cur_key is not None:
+                sections[cur_key] = "\n".join(buf)
+
+            self.assertIn(str(host), sections)
+            self.assertIn('checkout main && git -C', sections[str(host)])
+            self.assertIn('merge --no-ff "feat/v080-bb-perf"', sections[str(host)])
+            self.assertIn('tag -a "v0.8.0" -m "MachBox v0.8.0"', sections[str(host)])
+            self.assertIn('push origin main "v0.8.0"', sections[str(host)])
+
+            for sub in (rt, cpu, recomp):
+                sec = sections[str(sub)]
+                self.assertNotIn("checkout main", sec, f"main repo {sub} must not preview checkout main")
+                self.assertNotIn("merge --no-ff", sec, f"main repo {sub} must not preview merge")
+                self.assertIn('tag -a "v0.8.0" -m "MachBox v0.8.0"', sec)
+                self.assertIn('push origin main "v0.8.0"', sec)
+
+            for sub in (host, rt, cpu, recomp):
+                tags = subprocess.run(["git", "-C", str(sub), "tag", "-l"], capture_output=True, text=True, check=True)
+                self.assertEqual(tags.stdout.strip(), "", f"dry-run unexpectedly created tag in {sub}")
 
 
 if __name__ == "__main__":

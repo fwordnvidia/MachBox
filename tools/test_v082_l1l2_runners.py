@@ -145,9 +145,25 @@ class TestV082L1L2Runners(unittest.TestCase):
             "mono_aot_register_module",
             "UIWindowDidBecomeVisibleNotification",
             "bclDir",
+            "CAMetalLayer",
+            "drawableSize",
+            "contentsScale",
+            "SDL_CreateWindow",
+            "SDL_GetWindows",
+            "SDL_SetWindowFullscreen",
+            "SDL_SetWindowSize",
+            "SDL_SyncWindow",
+            "SDL_PushEvent",
+            "MC_SDL_EVENT_WINDOW_RESIZED",
+            "SDL_SetHintWithPriority",
         ):
             self.assertIn(tok, fna, f"fna_runner_ios.mm missing token: {tok}")
         self.assertNotIn("dllIns(", fna, "fna_runner_ios.mm must not call stubbed mono_dllmap_insert()")
+
+        with open(os.path.join(ROOT, "scripts", "run_iphone_v081_catchup.sh"), encoding="utf-8") as f:
+            catchup = f.read()
+        for tok in ("WITH_GODOT=1", "--without-godot", "--engines love,godot,fna", "79.65 MiB custom Godot"):
+            self.assertIn(tok, catchup, f"run_iphone_v081_catchup.sh missing token: {tok}")
 
         with open(os.path.join(ROOT, "tools", "runners_src", "godot_runner_ios.mm"), encoding="utf-8") as f:
             gd = f.read()
