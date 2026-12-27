@@ -27,7 +27,7 @@ const OPEN_TM_DRAWERS = new Set();
 const I18N = {
   zh: {
     app_title: "MachBox Desktop",
-    app_sub: "v0.7.0 可选桌面伴侣 · 手机已支持独立下载换壳 · 7 天无线全 Frameworks 续签 · ARM/x86 双引擎存档冷备",
+    app_sub: "v0.8.0 可选桌面伴侣 · 手机已支持独立下载换壳 · L1/L2 离线预检 & .mbsc 着色器包核验 · 7 天无线续签",
     btn_auto_scan: "自动找设备",
     btn_connect: "连接设备",
     tab_onboard: "1. 新手安装与免费账号",
@@ -133,10 +133,20 @@ const I18N = {
     up_btn_dl_ipad: "下载 iPad IPA",
     up_btn_dl_iphone: "下载 iPhone IPA",
     up_btn_web: "打开 GitHub 发布页",
+    l1l2_title: "v0.8 离线 L1/L2 免 JIT 原地换壳预检",
+    l1l2_desc: "输入本地 Windows 游戏文件夹或 .exe / .pck / .love 文件路径，纯离线识别引擎层级（L1/L2/L3/L4）、可替换运行库与阻塞 DLL，判断是否支持手机端免 JIT 原生 ARM64 换壳。",
+    l1l2_ph: "粘贴本地游戏文件夹、Game.exe、game.pck 或 demo.love 路径",
+    l1l2_btn: "开始预检",
+    mbsc_title: ".mbsc 着色器预热包离线解析与核验",
+    mbsc_desc: "读取本地 shader_warmup.mbsc 文件头与 Manifest 清单并校验 SHA-256 完整性；可选填入目标引擎构建号与 GPU 架构（如 apple9 / apple8）做设备兼容性比对。",
+    mbsc_ph: "粘贴本地 shader_warmup.mbsc 文件路径",
+    mbsc_btn: "解析与校验",
+    mbsc_build_lbl: "期望引擎构建号（可选）",
+    mbsc_gpu_lbl: "期望 GPU 架构（可选）",
   },
   en: {
     app_title: "MachBox Desktop",
-    app_sub: "v0.7.0 Companion · Phone-First Direct Install · 7-Day Wireless Full-Frameworks Resign · Dual-Engine Save Vault",
+    app_sub: "v0.8.0 Companion · Phone-First Direct Install · Offline L1/L2 Inspector & .mbsc Shader Bundle Verifier",
     btn_auto_scan: "Find Devices",
     btn_connect: "Connect",
     tab_onboard: "1. Free Account Setup",
@@ -242,6 +252,16 @@ const I18N = {
     up_btn_dl_ipad: "Download iPad IPA",
     up_btn_dl_iphone: "Download iPhone IPA",
     up_btn_web: "Open Release Page",
+    l1l2_title: "v0.8 Offline L1/L2 Zero-JIT Repack Inspector",
+    l1l2_desc: "Inspect a local Windows game folder or .exe / .pck / .love file offline to classify its tier (L1/L2/L3/L4), replaceable runtimes, and blocking DLLs for zero-JIT ARM64 execution.",
+    l1l2_ph: "Paste local game folder, Game.exe, game.pck, or demo.love path",
+    l1l2_btn: "Inspect Engine",
+    mbsc_title: ".mbsc Shader Warmup Bundle Inspector & Verifier",
+    mbsc_desc: "Parse a local shader_warmup.mbsc header/manifest and verify SHA-256 integrity. Optionally check against expected engine build ID and GPU family (e.g. apple9 / apple8).",
+    mbsc_ph: "Paste local shader_warmup.mbsc file path",
+    mbsc_btn: "Verify Bundle",
+    mbsc_build_lbl: "Expected Engine Build ID (Optional)",
+    mbsc_gpu_lbl: "Expected GPU Family (Optional)",
   },
 };
 
@@ -1455,6 +1475,110 @@ async function downloadSelectedAsset(kind) {
 
 function openUpdateReleasePage() {
   openExternal((LAST_UPDATE_RES && LAST_UPDATE_RES.html_url) || "https://github.com/fwordnvidia/MachBox/releases");
+}
+
+function formatRunnerLabel(runner) {
+  const r = String(runner || "").trim();
+  if (!r) return "--";
+  if (r.startsWith("x86_")) return isZh() ? "x86 转译回退" : "x86 translation fallback";
+  return r;
+}
+
+async function runOnDeviceL1L2Inspect() {
+  const input = document.getElementById("l1l2InspectPath");
+  const box = document.getElementById("l1l2InspectResult");
+  const p = (input?.value || "").trim();
+  if (!p) {
+    return showToast(isZh() ? "请先输入游戏目录或 .exe/.pck/.love 路径" : "Enter a game folder or .exe/.pck/.love path first", true);
+  }
+  box.style.display = "block";
+  box.innerHTML = `<div class="muted">${isZh() ? "正在离线分析引擎结构..." : "Inspecting engine structure offline..."}</div>`;
+  try {
+    const r = await invoke("inspect_ondevice_l1l2_eligibility", { path: p });
+    const ready = !!r.on_device_arm_ready;
+    const readyCls = ready ? "ok" : "warn";
+    const readyTxt = ready
+      ? (isZh() ? "支持免 JIT 原生 ARM64 换壳" : "Zero-JIT ARM64 ready")
+      : (isZh() ? "需 x86 转译回退" : "Requires x86 fallback");
+    const tierTxt = escHtml(r.tier || "--");
+    const engineTxt = escHtml([r.engine || "unknown", r.engine_version || ""].filter(Boolean).join(" "));
+    const runnerTxt = escHtml(formatRunnerLabel(r.runner));
+    const payloadTxt = escHtml(r.entry_payload || "--");
+    const summaryTxt = escHtml(isZh() ? (r.summary_zh || r.summary_en || "") : (r.summary_en || r.summary_zh || ""));
+    const repDlls = Array.isArray(r.replaceable_dlls) ? r.replaceable_dlls : [];
+    const blkDlls = Array.isArray(r.blocking_dlls) ? r.blocking_dlls : [];
+    const repHtml = repDlls.length
+      ? repDlls.map((d) => `<code>${escHtml(d)}</code>`).join(", ")
+      : `<span class="muted">${isZh() ? "无" : "None"}</span>`;
+    const blkHtml = blkDlls.length
+      ? blkDlls.map((d) => `<code>${escHtml(d)}</code>`).join(", ")
+      : `<span class="muted">${isZh() ? "无" : "None"}</span>`;
+    box.innerHTML = `
+      <div class="inline-row" style="flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+        <span class="pill ${readyCls}">${tierTxt}</span>
+        <span class="pill ${readyCls}">${readyTxt}</span>
+        <span class="pill">${isZh() ? "引擎" : "Engine"}: ${engineTxt}</span>
+        <span class="pill">Runner: ${runnerTxt}</span>
+      </div>
+      ${summaryTxt ? `<div style="font-size:13px;margin-bottom:8px;">${summaryTxt}</div>` : ""}
+      <div class="muted" style="font-size:12px;line-height:1.7;">
+        <div><strong>${isZh() ? "入口载荷" : "Entry payload"}:</strong> ${payloadTxt}</div>
+        <div><strong>${isZh() ? "可替换 DLL" : "Replaceable DLLs"} (${repDlls.length}):</strong> ${repHtml}</div>
+        <div><strong>${isZh() ? "阻塞 DLL / 插件" : "Blocking DLLs"} (${blkDlls.length}):</strong> ${blkHtml}</div>
+      </div>
+    `;
+  } catch (e) {
+    box.innerHTML = `<div class="pill err">${isZh() ? "预检失败" : "Inspection failed"}</div><div class="muted" style="margin-top:6px;">${escHtml(String(e))}</div>`;
+    showToast(String(e), true);
+  }
+}
+
+async function runShaderBundleInspect() {
+  const input = document.getElementById("mbscBundlePath");
+  const buildInput = document.getElementById("mbscExpectedBuild");
+  const gpuInput = document.getElementById("mbscExpectedGpu");
+  const box = document.getElementById("mbscInspectResult");
+  const p = (input?.value || "").trim();
+  if (!p) {
+    return showToast(isZh() ? "请先输入 .mbsc 文件路径" : "Enter a .mbsc bundle file path first", true);
+  }
+  const expBuild = (buildInput?.value || "").trim() || null;
+  const expGpu = (gpuInput?.value || "").trim() || null;
+  box.style.display = "block";
+  box.innerHTML = `<div class="muted">${isZh() ? "正在校验 .mbsc 头与载荷 SHA-256..." : "Verifying .mbsc header and payload SHA-256..."}</div>`;
+  try {
+    const r = await invoke("inspect_shader_warmup_bundle", {
+      path: p,
+      expected_engine_build_id: expBuild,
+      expected_gpu_family: expGpu,
+    });
+    const entries = Array.isArray(r.entries) ? r.entries : [];
+    const targetBadge = r.target_checked
+      ? `<span class="pill ok">${isZh() ? "目标设备参数匹配" : "Target matched"}</span>`
+      : `<span class="pill">${isZh() ? "仅包内自校验" : "Self-verified"}</span>`;
+    const rowsHtml = entries.length
+      ? entries.map((en) => {
+          const shaShort = escHtml(String(en.sha256_hex || "").slice(0, 12));
+          return `<div>• <code>${escHtml(en.name || "")}</code> — ${formatBytes(en.len)} <span class="muted">(SHA-256: ${shaShort}…)</span></div>`;
+        }).join("")
+      : `<div class="muted">${isZh() ? "无条目" : "No entries"}</div>`;
+    box.innerHTML = `
+      <div class="inline-row" style="flex-wrap:wrap;gap:8px;margin-bottom:8px;">
+        <span class="pill ok">${isZh() ? "SHA-256 校验通过 ✓" : "SHA-256 Verified ✓"}</span>
+        ${targetBadge}
+        <span class="pill">GPU: ${escHtml(r.gpu_family || "--")}</span>
+        <span class="pill">OS: ${escHtml(r.os_version || "--")}</span>
+      </div>
+      <div class="muted" style="font-size:12px;line-height:1.7;">
+        <div><strong>${isZh() ? "引擎构建号" : "Engine Build ID"}:</strong> <code>${escHtml(r.engine_build_id || "--")}</code></div>
+        <div><strong>${isZh() ? "包体积 / 载荷体积" : "Bundle / Payload Size"}:</strong> ${formatBytes(r.file_size_bytes)} / ${formatBytes(r.payload_bytes)} (${Number(r.entry_count || 0)} ${isZh() ? "个条目" : "entries"}, fmt v${Number(r.format_version || 1)})</div>
+        <div style="margin-top:6px;"><strong>${isZh() ? "归档条目明细" : "Entries"}:</strong>${rowsHtml}</div>
+      </div>
+    `;
+  } catch (e) {
+    box.innerHTML = `<div class="pill err">${isZh() ? "校验未通过" : "Verification failed"}</div><div class="muted" style="margin-top:6px;">${escHtml(String(e))}</div>`;
+    showToast(String(e), true);
+  }
 }
 
 // ── Startup & Live Tauri Events ──
