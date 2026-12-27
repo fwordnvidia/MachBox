@@ -1142,7 +1142,7 @@ def check_v080_rework_contracts(repo_root: str) -> List[CheckResult]:
         detail="main, VkRecorder, GpuCommandProcessor bound + t0/all sleep lag split verified" if not qos_issues else "; ".join(qos_issues),
     ))
 
-    # Check 22: DXMT double-slot fixed shadow readback patch + x86 preset wiring
+    # Check 22: DXMT 3-slot rolling shadow readback + winemetal async single-drawable FI pacer
     dxmt_issues: List[str] = []
     patch_p = os.path.join(repo_root, "patches", "madeira_dxmt_async_readback.patch")
     if not os.path.isfile(patch_p):
@@ -1150,9 +1150,19 @@ def check_v080_rework_contracts(repo_root: str) -> List[CheckResult]:
     else:
         ptxt = read_text(patch_p)
         if "shadow_slots_" not in ptxt:
-            dxmt_issues.append("DXMT patch missing double-slot shadow_slots_")
+            dxmt_issues.append("DXMT patch missing shadow_slots_")
+        if "harvestCompletedReadbackSnapshots" not in ptxt or "DXMT_ASYNC_READBACK_ROLLING" not in ptxt:
+            dxmt_issues.append("DXMT patch missing v0.8.1 rolling harvest state machine")
         if "shadow_readback_.resize" in ptxt:
             dxmt_issues.append("DXMT patch still contains unsafe shadow_readback_.resize")
+    fi_patch_p = os.path.join(repo_root, "patches", "madeira_x86_fi_async_pacer.patch")
+    if not os.path.isfile(fi_patch_p):
+        dxmt_issues.append("missing patches/madeira_x86_fi_async_pacer.patch")
+    else:
+        ftxt = read_text(fi_patch_p)
+        for tok in ("MADEIRA_FI_ASYNC_PACER", "MCFiOffscreenDrawable", "CADisplayLink", "madeira_metal_gate_is_inactive"):
+            if tok not in ftxt:
+                dxmt_issues.append(f"FI pacer patch missing {tok}")
     prof_p = os.path.join(repo_root, "resources", "x86_compat_profiles.json")
     try:
         pj = json.loads(read_text(prof_p))
@@ -1169,9 +1179,9 @@ def check_v080_rework_contracts(repo_root: str) -> List[CheckResult]:
         dxmt_issues.append("madeira_full_plugin.mm missing DXMT_ASYNC_READBACK_OPT wiring")
     out.append(CheckResult(
         id="v080_dxmt_async_readback_safety_and_wiring",
-        title="v0.8.0 DXMT double-slot fixed shadow readback & x86 preset wiring",
+        title="v0.8.1 DXMT 3-slot rolling readback & winemetal async FI pacer wiring",
         status="OK" if not dxmt_issues else "FAIL",
-        detail="shadow_slots_[2] patch + no resize() + profiles/Rust/ObjC++ wired DXMT_ASYNC_READBACK_OPT=1" if not dxmt_issues else "; ".join(dxmt_issues),
+        detail="3-slot rolling harvest + no resize() + async CADisplayLink FI pacer + background gate verified" if not dxmt_issues else "; ".join(dxmt_issues),
     ))
     return out
 

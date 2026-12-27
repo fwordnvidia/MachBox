@@ -140,6 +140,39 @@ def ensure_dxmt_async_readback_patch(work: str) -> None:
     print(f"applied {os.path.relpath(patch_path, ROOT)} to {work}")
 
 
+def ensure_x86_fi_async_pacer_patch(work: str) -> None:
+    """Idempotently ensure patches/madeira_x86_fi_async_pacer.patch is applied in `work`."""
+    patch_path = os.path.join(ROOT, "patches", "madeira_x86_fi_async_pacer.patch")
+    if not os.path.isfile(patch_path):
+        sys.exit(f"ERROR: missing x86 FI async pacer patch: {patch_path}")
+    rev_check = subprocess.run(
+        ["patch", "--dry-run", "--batch", "-R", "-p1", "-d", work, "-i", patch_path],
+        capture_output=True,
+        text=True,
+    )
+    if rev_check.returncode == 0:
+        print("x86 FI async pacer patch already applied.")
+        return
+    fwd_check = subprocess.run(
+        ["patch", "--dry-run", "--batch", "-p1", "-d", work, "-i", patch_path],
+        capture_output=True,
+        text=True,
+    )
+    if fwd_check.returncode != 0:
+        sys.exit(
+            f"ERROR: {patch_path} neither cleanly applied nor applicable to {work}.\n"
+            f"--- rev stderr ---\n{rev_check.stderr}\n--- fwd stderr ---\n{fwd_check.stderr}"
+        )
+    apply_res = subprocess.run(
+        ["patch", "--batch", "-p1", "-d", work, "-i", patch_path],
+        capture_output=True,
+        text=True,
+    )
+    if apply_res.returncode != 0:
+        sys.exit(f"ERROR applying {patch_path}:\n{apply_res.stdout}\n{apply_res.stderr}")
+    print(f"applied {os.path.relpath(patch_path, ROOT)} to {work}")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Build prebuilt libMadeiraEngine.dylib from build/madeira-work")
     ap.add_argument(
@@ -162,6 +195,7 @@ def main():
     ensure_denuvo_antidebug_patch(work)
     ensure_x86_perf_tuning_patch(work)
     ensure_dxmt_async_readback_patch(work)
+    ensure_x86_fi_async_pacer_patch(work)
     obj_dir = os.path.join(work, "obj_madeira_engine")
     os.makedirs(obj_dir, exist_ok=True)
 
@@ -357,6 +391,14 @@ def main():
                 f"ERROR: Madeira prebuilt directory '{bundle_res}' missing required runtime payload '{item}'. "
                 f"Ensure upstream/madeira/app/Madeira runtime resources are staged."
             )
+    # Refresh freshly rebuilt DXMT ARM64EC PE DLLs even if bundle_resources already exists.
+    for dll in ("d3d11.dll", "dxgi.dll", "d3d10core.dll", "winemetal.dll"):
+        src_dll = os.path.join(app_madeira, "arm64ec-windows", dll)
+        dst_dll = os.path.join(bundle_res, "arm64ec-windows", dll)
+        if os.path.isfile(src_dll) and os.path.isdir(os.path.dirname(dst_dll)):
+            if not os.path.isfile(dst_dll) or os.path.getmtime(src_dll) > os.path.getmtime(dst_dll) or os.path.getsize(src_dll) != os.path.getsize(dst_dll):
+                shutil.copy2(src_dll, dst_dll)
+                print(f"synced updated {dll} -> {dst_dll}")
 
     print(f"built and verified prebuilt Madeira engine -> {out_dylib}")
 

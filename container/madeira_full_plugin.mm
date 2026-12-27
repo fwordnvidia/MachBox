@@ -1485,13 +1485,18 @@ static void MCRefreshX86Settings(void) {
     id hdrObj = [ud objectForKey:@"MCX86AutoHdr"];
     int hdr = hdrObj ? ([ud boolForKey:@"MCX86AutoHdr"] ? 1 : 0) : 0;
     int fg = 0;
-    NSDictionary *fgMap = [ud dictionaryForKey:@"MCX86FrameGenPerGame"];
-    id fgObj = g_mc_x86_active_game_id[0] ? fgMap[@(g_mc_x86_active_game_id)] : nil;
-    if ([fgObj isKindOfClass:NSNumber.class]) {
-        fg = [fgObj boolValue] ? 1 : 0;
+    const char *forceFgEnv = getenv("MACHBOX_TEST_FORCE_FRAMEGEN");
+    if (forceFgEnv && (forceFgEnv[0] == '0' || forceFgEnv[0] == '1')) {
+        fg = (forceFgEnv[0] == '1') ? 1 : 0;
     } else {
-        const char *envFg = getenv("MADEIRA_FRAMEGEN");
-        fg = (envFg && envFg[0] && strcmp(envFg, "0") != 0) ? 1 : 0;
+        NSDictionary *fgMap = [ud dictionaryForKey:@"MCX86FrameGenPerGame"];
+        id fgObj = g_mc_x86_active_game_id[0] ? fgMap[@(g_mc_x86_active_game_id)] : nil;
+        if ([fgObj isKindOfClass:NSNumber.class]) {
+            fg = [fgObj boolValue] ? 1 : 0;
+        } else {
+            const char *envFg = getenv("MADEIRA_FRAMEGEN");
+            fg = (envFg && envFg[0] && strcmp(envFg, "0") != 0) ? 1 : 0;
+        }
     }
     NSString *capStr = nil;
     if (g_mc_x86_active_game_id[0]) {
@@ -1516,6 +1521,12 @@ static void MCRefreshX86Settings(void) {
 extern "C" int machbox_madeira_framegen_enabled(void) {
     MCRefreshX86Settings();
     return atomic_load_explicit(&g_mc_x86_framegen, memory_order_relaxed);
+}
+
+extern "C" int machbox_madeira_frame_cap_hz(void) {
+    MCRefreshX86Settings();
+    const int cap = atomic_load_explicit(&g_mc_x86_cap, memory_order_relaxed);
+    return (cap > 0) ? cap : 30;
 }
 
 extern "C" void machbox_madeira_note_framegen_status(int active, uint64_t generated) {
@@ -2578,6 +2589,18 @@ int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
         }
 
         if (resolvedAppId.length) {
+            NSString *d3d11Path = [prefixDir stringByAppendingPathComponent:@"drive_c/windows/system32/d3d11.dll"];
+            NSString *d3d11Target = [fm destinationOfSymbolicLinkAtPath:d3d11Path error:nil];
+            NSString *resolvedD3d11 = d3d11Target.length ? d3d11Target : d3d11Path;
+            NSDictionary *d3d11Attrs = [fm attributesOfItemAtPath:resolvedD3d11 error:nil];
+            unsigned long long d3d11Size = d3d11Attrs ? [d3d11Attrs fileSize] : 0;
+            fprintf(stderr, "[dxmt-dll] system32/d3d11.dll -> %s (size=%llu B, symlink=%d, rolling=%s, fi_pacer=%s)\n",
+                    resolvedD3d11.UTF8String ?: "<missing>",
+                    d3d11Size,
+                    d3d11Target.length ? 1 : 0,
+                    getenv("DXMT_ASYNC_READBACK_ROLLING") ?: "default(1)",
+                    getenv("MADEIRA_FI_ASYNC_PACER") ?: "default(1)");
+            fflush(stderr);
             atomic_store(&g_active_steam_appid, (uint32_t)strtoul(resolvedAppId.UTF8String, NULL, 10));
             setenv("MADEIRA_STEAM_APPID", resolvedAppId.UTF8String, 1);
             setenv("MADEIRA_STEAM_APPPATH", winExeDir.UTF8String, 1);

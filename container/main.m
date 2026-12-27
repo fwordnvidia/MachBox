@@ -5365,7 +5365,33 @@ static void MCPopulateBootTicketInMemory(MCGameEntry *g,
             gMadeiraHandle = dlopen(madeiraPath, RTLD_NOW | RTLD_GLOBAL);
             if (!gMadeiraHandle) {
                 const char *dlerr = dlerror();
+                fprintf(stderr, "[DLOPEN-FULL] %s failed: %s\n", madeiraPath, dlerr ? dlerr : "unknown");
+                fflush(stderr);
                 machbox_diag_log(MB_DIAG_ERR, "DLOPEN", "dlopen %s failed: %s", madeiraPath, dlerr ? dlerr : "unknown");
+                // Fallback to app bundle Frameworks/libMadeiraEngine.dylib when sandbox copy fails AMFI/dyld.
+                char exePath[2048];
+                uint32_t sz = (uint32_t)sizeof(exePath);
+                if (_NSGetExecutablePath(exePath, &sz) == 0) {
+                    char *slash = strrchr(exePath, '/');
+                    if (slash) {
+                        *slash = '\0';
+                        char fwPath[2048];
+                        snprintf(fwPath, sizeof(fwPath), "%s/Frameworks/libMadeiraEngine.dylib", exePath);
+                        if (strcmp(fwPath, madeiraPath) != 0 && access(fwPath, R_OK) == 0) {
+                            gMadeiraHandle = dlopen(fwPath, RTLD_NOW | RTLD_GLOBAL);
+                            if (gMadeiraHandle) {
+                                fprintf(stderr, "[DLOPEN-FULL] fallback loaded %s\n", fwPath);
+                                fflush(stderr);
+                                machbox_diag_log(MB_DIAG_INFO, "DLOPEN", "fallback loaded %s", fwPath);
+                            } else {
+                                const char *dlerr2 = dlerror();
+                                fprintf(stderr, "[DLOPEN-FULL] fallback %s failed: %s\n", fwPath, dlerr2 ? dlerr2 : "unknown");
+                                fflush(stderr);
+                                machbox_diag_log(MB_DIAG_ERR, "DLOPEN", "fallback %s failed: %s", fwPath, dlerr2 ? dlerr2 : "unknown");
+                            }
+                        }
+                    }
+                }
             } else {
                 machbox_diag_log(MB_DIAG_INFO, "DLOPEN", "loaded Madeira runtime %s", madeiraPath);
             }

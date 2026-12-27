@@ -1,0 +1,848 @@
+--- a/app/Madeira/Winios/MetalBackgroundGate.m
++++ b/app/Madeira/Winios/MetalBackgroundGate.m
+@@ -48,6 +48,14 @@
+     pthread_mutex_unlock(&mbg_lock);
+ }
+ 
++int madeira_metal_gate_is_inactive(void) {
++    int v;
++    pthread_mutex_lock(&mbg_lock);
++    v = mbg_inactive;
++    pthread_mutex_unlock(&mbg_lock);
++    return v;
++}
++
+ static void mbg_wait(void) {
+     pthread_mutex_lock(&mbg_lock);
+     if (mbg_inactive) {
+--- a/dxmt/src/winemetal/unix/winemetal_unix.c
++++ b/dxmt/src/winemetal/unix/winemetal_unix.c
+@@ -3670,7 +3670,559 @@
+  * own path): the game's own rate is what gets doubled. */
+ extern int machbox_madeira_framegen_enabled(void) __attribute__((weak));
+ extern void machbox_madeira_note_framegen_status(int active, uint64_t generated) __attribute__((weak));
++extern int machbox_madeira_frame_cap_hz(void) __attribute__((weak));
++extern int madeira_metal_gate_is_inactive(void) __attribute__((weak));
++
++static int g_fi_async_pacer_env = -1;
++static int madeira_fi_async_pacer_enabled(void) {
++  if (g_fi_async_pacer_env < 0) {
++    const char *e = getenv("MADEIRA_FI_ASYNC_PACER");
++    g_fi_async_pacer_env = !(e && e[0] == '0');
++    dprintf(STDERR_FILENO, "[fi-pacer] MADEIRA_FI_ASYNC_PACER=%d (default=1)\n", g_fi_async_pacer_env);
++  }
++  return g_fi_async_pacer_env;
++}
++
++static inline double madeira_fi_now_sec(void) {
++  struct timespec ts;
++  clock_gettime(CLOCK_MONOTONIC, &ts);
++  return (double)ts.tv_sec + (double)ts.tv_nsec * 1e-9;
++}
++
++static inline int madeira_fi_bg_inactive(void) {
++  return madeira_metal_gate_is_inactive ? (madeira_metal_gate_is_inactive() != 0) : 0;
++}
++
++#define FI_REAL_SLOTS 4
++#define FI_INTERP_SLOTS 3
++#define FI_QUEUE_PAIRS 2
++#define FI_FT_RING 128
++
++enum {
++  FI_SLOT_FREE = 0,
++  FI_SLOT_ENCODING = 1,
++  FI_SLOT_QUEUED = 2,
++  FI_SLOT_PRESENTING = 3,
++};
++
++@interface MCFiOffscreenDrawable : NSObject
++@property (nonatomic, retain) id<MTLTexture> texture;
++@property (nonatomic, assign) CAMetalLayer *layer;
++@property (nonatomic, assign) int realSlot;
++@property (nonatomic, assign) uint64_t generation;
++@property (nonatomic, assign) uint64_t drawableID;
++@property (nonatomic, assign) CFTimeInterval presentedTime;
++- (void)present;
++- (void)presentAtTime:(CFTimeInterval)presentationTime;
++- (void)presentAfterMinimumDuration:(CFTimeInterval)duration;
++- (void)addPresentedHandler:(void (^)(id))block;
++@end
++
++@implementation MCFiOffscreenDrawable
++- (void)dealloc {
++  [_texture release];
++  [super dealloc];
++}
++- (void)present {}
++- (void)presentAtTime:(CFTimeInterval)presentationTime { (void)presentationTime; }
++- (void)presentAfterMinimumDuration:(CFTimeInterval)duration { (void)duration; }
++- (void)addPresentedHandler:(void (^)(id))block { (void)block; }
++@end
++
++typedef struct {
++  int real_slot;
++  int interp_slot;   /* -1 when bypassed (real frame only) */
++  uint64_t generation;
++  uint64_t frame_id;
++  double ready_time;
++  int showing_real;  /* 0 = interp pending, 1 = real pending */
++} FiPairEntry;
++
++static struct {
++  pthread_mutex_t mu;
++  id<MTLDevice> dev;
++  id<MTLCommandQueue> pacer_queue;
++  CAMetalLayer *layer;
++  NSUInteger w, h;
++  MTLPixelFormat fmt;
++  uint64_t pool_gen;
++
++  id<MTLTexture> real_tex[FI_REAL_SLOTS];
++  MCFiOffscreenDrawable *real_proxy[FI_REAL_SLOTS];
++  int real_state[FI_REAL_SLOTS];
++  uint64_t real_gen[FI_REAL_SLOTS];
++
++  id<MTLTexture> interp_tex[FI_INTERP_SLOTS];
++  int interp_state[FI_INTERP_SLOTS];
++  uint64_t interp_gen[FI_INTERP_SLOTS];
++
++  FiPairEntry queue[FI_QUEUE_PAIRS];
++  int q_head, q_count;
++
++  NSThread *pacer_thread;
++  CADisplayLink *display_link;
++  int pacer_running;
++  int pacer_stop;
++  int last_target_hz;
++
++  uint64_t guest_presents;
++  uint64_t display_presents;
++  uint64_t fi_encoded;
++  uint64_t fi_bypassed;
++  uint64_t fi_dropped;
++  uint64_t frame_seq;
++
++  /* Telemetry window */
++  double win_start;
++  uint64_t win_guest_start;
++  uint64_t win_disp_start;
++  uint64_t win_nd_count;
++  double win_nd_ms_sum;
++  double win_nd_ms_max;
++  double last_disp_sec;
++  double ft_ms[FI_FT_RING];
++  int ft_count;
++  int ft_idx;
++
++  /* Legacy telemetry */
++  double leg_win_start;
++  uint64_t leg_guest_start;
++  uint64_t leg_disp_start;
++  uint64_t leg_nd_count;
++  double leg_nd_ms_sum;
++  double leg_nd_ms_max;
++} g_fi = { .mu = PTHREAD_MUTEX_INITIALIZER };
++
++static int fi_cmp_double(const void *a, const void *b) {
++  double da = *(const double *)a, db = *(const double *)b;
++  return (da > db) - (da < db);
++}
++
++static void fi_record_disp_ft_locked(double now_sec) {
++  if (g_fi.last_disp_sec > 0.0) {
++    double dt_ms = (now_sec - g_fi.last_disp_sec) * 1000.0;
++    if (dt_ms > 0.5 && dt_ms < 250.0) {
++      g_fi.ft_ms[g_fi.ft_idx] = dt_ms;
++      g_fi.ft_idx = (g_fi.ft_idx + 1) % FI_FT_RING;
++      if (g_fi.ft_count < FI_FT_RING) g_fi.ft_count++;
++    }
++  }
++  g_fi.last_disp_sec = now_sec;
++}
++
++static void fi_log_telemetry_locked(const char *mode, double now_sec) {
++  if (g_fi.win_start <= 0.0) {
++    g_fi.win_start = now_sec;
++    g_fi.win_guest_start = g_fi.guest_presents;
++    g_fi.win_disp_start = g_fi.display_presents;
++    return;
++  }
++  double elapsed = now_sec - g_fi.win_start;
++  if (elapsed < 2.0) return;
++  double gfps = (double)(g_fi.guest_presents - g_fi.win_guest_start) / elapsed;
++  double dfps = (double)(g_fi.display_presents - g_fi.win_disp_start) / elapsed;
++  double nd_avg = g_fi.win_nd_count ? (g_fi.win_nd_ms_sum / (double)g_fi.win_nd_count) : 0.0;
++  double nd_max = g_fi.win_nd_ms_max;
++  double p50 = 0.0, p95 = 0.0;
++  if (g_fi.ft_count > 0) {
++    double tmp[FI_FT_RING];
++    int n = g_fi.ft_count;
++    memcpy(tmp, g_fi.ft_ms, (size_t)n * sizeof(double));
++    qsort(tmp, (size_t)n, sizeof(double), fi_cmp_double);
++    p50 = tmp[n / 2];
++    int idx95 = (int)((n - 1) * 0.95);
++    p95 = tmp[idx95];
++  }
++  dprintf(STDERR_FILENO,
++          "[fi-pacer] mode=%s guest_present_fps=%.1f display_present_fps=%.1f "
++          "fi_encoded=%llu fi_bypassed=%llu fi_dropped=%llu "
++          "drawable_wait_ms=%.2f (max %.2f) p50=%.2fms p95=%.2fms\n",
++          mode, gfps, dfps,
++          (unsigned long long)g_fi.fi_encoded,
++          (unsigned long long)g_fi.fi_bypassed,
++          (unsigned long long)g_fi.fi_dropped,
++          nd_avg, nd_max, p50, p95);
++  g_fi.win_start = now_sec;
++  g_fi.win_guest_start = g_fi.guest_presents;
++  g_fi.win_disp_start = g_fi.display_presents;
++  g_fi.win_nd_count = 0;
++  g_fi.win_nd_ms_sum = 0.0;
++  g_fi.win_nd_ms_max = 0.0;
++}
++
++static void fi_legacy_note_nd(double ms) {
++  pthread_mutex_lock(&g_fi.mu);
++  g_fi.leg_nd_count++;
++  g_fi.leg_nd_ms_sum += ms;
++  if (ms > g_fi.leg_nd_ms_max) g_fi.leg_nd_ms_max = ms;
++  pthread_mutex_unlock(&g_fi.mu);
++}
++
++static void fi_legacy_log_present(int num_display_frames) {
++  double now_sec = madeira_fi_now_sec();
++  pthread_mutex_lock(&g_fi.mu);
++  g_fi.guest_presents++;
++  g_fi.display_presents += (uint64_t)num_display_frames;
++  if (g_fi.leg_win_start <= 0.0) {
++    g_fi.leg_win_start = now_sec;
++    g_fi.leg_guest_start = g_fi.guest_presents;
++    g_fi.leg_disp_start = g_fi.display_presents;
++    pthread_mutex_unlock(&g_fi.mu);
++    return;
++  }
++  double elapsed = now_sec - g_fi.leg_win_start;
++  if (elapsed >= 2.0) {
++    double gfps = (double)(g_fi.guest_presents - g_fi.leg_guest_start) / elapsed;
++    double dfps = (double)(g_fi.display_presents - g_fi.leg_disp_start) / elapsed;
++    double nd_avg = g_fi.leg_nd_count ? (g_fi.leg_nd_ms_sum / (double)g_fi.leg_nd_count) : 0.0;
++    double nd_max = g_fi.leg_nd_ms_max;
++    dprintf(STDERR_FILENO,
++            "[fi-pacer] mode=legacy guest_present_fps=%.1f display_present_fps=%.1f "
++            "fi_encoded=%llu fi_bypassed=0 fi_dropped=0 drawable_wait_ms=%.2f (max %.2f)\n",
++            gfps, dfps, (unsigned long long)g_fi.fi_encoded, nd_avg, nd_max);
++    g_fi.leg_win_start = now_sec;
++    g_fi.leg_guest_start = g_fi.guest_presents;
++    g_fi.leg_disp_start = g_fi.display_presents;
++    g_fi.leg_nd_count = 0;
++    g_fi.leg_nd_ms_sum = 0.0;
++    g_fi.leg_nd_ms_max = 0.0;
++  }
++  pthread_mutex_unlock(&g_fi.mu);
++}
++
++static void fi_release_slot_locked(int is_interp, int slot, uint64_t gen) {
++  if (is_interp) {
++    if (slot >= 0 && slot < FI_INTERP_SLOTS && g_fi.interp_gen[slot] == gen)
++      g_fi.interp_state[slot] = FI_SLOT_FREE;
++  } else {
++    if (slot >= 0 && slot < FI_REAL_SLOTS && g_fi.real_gen[slot] == gen)
++      g_fi.real_state[slot] = FI_SLOT_FREE;
++  }
++}
++
++static void fi_drain_queue_locked(int count_dropped) {
++  while (g_fi.q_count > 0) {
++    FiPairEntry e = g_fi.queue[g_fi.q_head];
++    g_fi.q_head = (g_fi.q_head + 1) % FI_QUEUE_PAIRS;
++    g_fi.q_count--;
++    if (e.interp_slot >= 0 && !e.showing_real) {
++      fi_release_slot_locked(1, e.interp_slot, e.generation);
++      if (count_dropped) g_fi.fi_dropped++;
++    }
++    fi_release_slot_locked(0, e.real_slot, e.generation);
++    if (count_dropped) g_fi.fi_dropped++;
++  }
++}
++
++static void fi_release_pool_locked(void) {
++  fi_drain_queue_locked(0);
++  for (int i = 0; i < FI_REAL_SLOTS; i++) {
++    [g_fi.real_proxy[i] release]; g_fi.real_proxy[i] = nil;
++    [g_fi.real_tex[i] release]; g_fi.real_tex[i] = nil;
++    g_fi.real_state[i] = FI_SLOT_FREE;
++  }
++  for (int i = 0; i < FI_INTERP_SLOTS; i++) {
++    [g_fi.interp_tex[i] release]; g_fi.interp_tex[i] = nil;
++    g_fi.interp_state[i] = FI_SLOT_FREE;
++  }
++  g_fi.w = 0; g_fi.h = 0; g_fi.fmt = MTLPixelFormatInvalid;
++}
++
++static int fi_ensure_pool_locked(CAMetalLayer *layer) {
++  if (!layer || !layer.device) return 0;
++  CGSize ds = layer.drawableSize;
++  NSUInteger w = (NSUInteger)(ds.width + 0.5);
++  NSUInteger h = (NSUInteger)(ds.height + 0.5);
++  MTLPixelFormat fmt = layer.pixelFormat;
++  if (w == 0 || h == 0 || fmt == MTLPixelFormatInvalid) return 0;
++  if (g_fi.real_tex[0] && g_fi.w == w && g_fi.h == h && g_fi.fmt == fmt && g_fi.dev == layer.device) {
++    g_fi.layer = layer;
++    return 1;
++  }
++  fi_release_pool_locked();
++  g_fi.pool_gen++;
++  g_fi.dev = layer.device;
++  g_fi.layer = layer;
++  g_fi.w = w; g_fi.h = h; g_fi.fmt = fmt;
++  if (!g_fi.pacer_queue) {
++    g_fi.pacer_queue = [g_fi.dev newCommandQueue];
++  }
++  MTLTextureUsage ru = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
++  MTLTextureUsage iu = MTLTextureUsageRenderTarget | MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
++  for (int i = 0; i < FI_REAL_SLOTS; i++) {
++    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
++    d.storageMode = MTLStorageModePrivate;
++    d.usage = ru;
++    id<MTLTexture> t = [g_fi.dev newTextureWithDescriptor:d];
++    if (!t) { fi_release_pool_locked(); return 0; }
++    MCFiOffscreenDrawable *p = [[MCFiOffscreenDrawable alloc] init];
++    p.texture = t;
++    p.layer = layer;
++    p.realSlot = i;
++    p.generation = g_fi.pool_gen;
++    g_fi.real_tex[i] = t;
++    g_fi.real_proxy[i] = p;
++    g_fi.real_state[i] = FI_SLOT_FREE;
++    g_fi.real_gen[i] = g_fi.pool_gen;
++  }
++  for (int i = 0; i < FI_INTERP_SLOTS; i++) {
++    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:fmt width:w height:h mipmapped:NO];
++    d.storageMode = MTLStorageModePrivate;
++    d.usage = iu;
++    id<MTLTexture> t = [g_fi.dev newTextureWithDescriptor:d];
++    if (!t) { fi_release_pool_locked(); return 0; }
++    g_fi.interp_tex[i] = t;
++    g_fi.interp_state[i] = FI_SLOT_FREE;
++    g_fi.interp_gen[i] = g_fi.pool_gen;
++  }
++  layer.maximumDrawableCount = 3;
++  dprintf(STDERR_FILENO, "[fi-pacer] offscreen pool ready: %lux%lu fmt=%lu real=%d interp=%d gen=%llu\n",
++          (unsigned long)w, (unsigned long)h, (unsigned long)fmt, FI_REAL_SLOTS, FI_INTERP_SLOTS,
++          (unsigned long long)g_fi.pool_gen);
++  return 1;
++}
++
++static void fi_enqueue_ready_pair_locked(int real_slot, int interp_slot, uint64_t gen, uint64_t fid, double now_sec) {
++  if (gen != g_fi.pool_gen) {
++    fi_release_slot_locked(0, real_slot, gen);
++    if (interp_slot >= 0) fi_release_slot_locked(1, interp_slot, gen);
++    return;
++  }
++  /* Bounded 2-pair queue: if full, drop oldest unshown entry (prefer dropping stale interp first). */
++  while (g_fi.q_count >= FI_QUEUE_PAIRS) {
++    FiPairEntry *old = &g_fi.queue[g_fi.q_head];
++    if (old->interp_slot >= 0 && !old->showing_real) {
++      fi_release_slot_locked(1, old->interp_slot, old->generation);
++      old->interp_slot = -1;
++      old->showing_real = 1;
++      g_fi.fi_dropped++;
++    }
++    fi_release_slot_locked(0, old->real_slot, old->generation);
++    g_fi.fi_dropped++;
++    g_fi.q_head = (g_fi.q_head + 1) % FI_QUEUE_PAIRS;
++    g_fi.q_count--;
++  }
++  int tail = (g_fi.q_head + g_fi.q_count) % FI_QUEUE_PAIRS;
++  g_fi.queue[tail].real_slot = real_slot;
++  g_fi.queue[tail].interp_slot = interp_slot;
++  g_fi.queue[tail].generation = gen;
++  g_fi.queue[tail].frame_id = fid;
++  g_fi.queue[tail].ready_time = now_sec;
++  g_fi.queue[tail].showing_real = (interp_slot < 0) ? 1 : 0;
++  g_fi.q_count++;
++  g_fi.real_state[real_slot] = FI_SLOT_QUEUED;
++  if (interp_slot >= 0) g_fi.interp_state[interp_slot] = FI_SLOT_QUEUED;
++}
++
++static void fi_pacer_tick(void) {
++  double now_sec = madeira_fi_now_sec();
++  if (madeira_fi_bg_inactive()) {
++    pthread_mutex_lock(&g_fi.mu);
++    fi_drain_queue_locked(0);
++    pthread_mutex_unlock(&g_fi.mu);
++    return;
++  }
++
++  CAMetalLayer *layer = nil;
++  id<MTLCommandQueue> pqueue = nil;
++  id<MTLTexture> src_tex = nil;
++  int is_interp = 0;
++  int slot = -1;
++  uint64_t gen = 0;
++  int target_hz = 60;
++
++  pthread_mutex_lock(&g_fi.mu);
++  if (g_fi.pacer_stop) {
++    fi_drain_queue_locked(0);
++    pthread_mutex_unlock(&g_fi.mu);
++    return;
++  }
++  int cap = machbox_madeira_frame_cap_hz ? machbox_madeira_frame_cap_hz() : 30;
++  if (cap <= 0) cap = 30;
++  int panel_max = g_madeira_panel_hz > 0 ? g_madeira_panel_hz : 120;
++  target_hz = cap * 2;
++  if (target_hz > panel_max) target_hz = panel_max;
++  if (target_hz < 60) target_hz = 60;
++  if (g_fi.display_link && target_hz != g_fi.last_target_hz) {
++    g_fi.last_target_hz = target_hz;
++    if (@available(iOS 15.0, *)) {
++      g_fi.display_link.preferredFrameRateRange = CAFrameRateRangeMake((float)target_hz, (float)panel_max, (float)target_hz);
++    }
++  }
++
++  if (g_fi.q_count == 0) {
++    fi_log_telemetry_locked("async", now_sec);
++    pthread_mutex_unlock(&g_fi.mu);
++    return;
++  }
++  FiPairEntry *head = &g_fi.queue[g_fi.q_head];
++  layer = [g_fi.layer retain];
++  pqueue = [g_fi.pacer_queue retain];
++  gen = head->generation;
++  if (!head->showing_real && head->interp_slot >= 0) {
++    is_interp = 1;
++    slot = head->interp_slot;
++    src_tex = [g_fi.interp_tex[slot] retain];
++    g_fi.interp_state[slot] = FI_SLOT_PRESENTING;
++    head->showing_real = 1;
++  } else {
++    is_interp = 0;
++    slot = head->real_slot;
++    src_tex = [g_fi.real_tex[slot] retain];
++    g_fi.real_state[slot] = FI_SLOT_PRESENTING;
++    g_fi.q_head = (g_fi.q_head + 1) % FI_QUEUE_PAIRS;
++    g_fi.q_count--;
++  }
++  pthread_mutex_unlock(&g_fi.mu);
+ 
++  if (!layer || !pqueue || !src_tex) {
++    pthread_mutex_lock(&g_fi.mu);
++    fi_release_slot_locked(is_interp, slot, gen);
++    pthread_mutex_unlock(&g_fi.mu);
++    [src_tex release]; [pqueue release]; [layer release];
++    return;
++  }
++
++  double nd0 = madeira_fi_now_sec();
++  id<CAMetalDrawable> drawable = nil;
++  @autoreleasepool {
++    drawable = [[layer nextDrawable] retain];
++  }
++  double nd_ms = (madeira_fi_now_sec() - nd0) * 1000.0;
++
++  if (!drawable || !drawable.texture ||
++      drawable.texture.width != src_tex.width ||
++      drawable.texture.height != src_tex.height ||
++      drawable.texture.pixelFormat != src_tex.pixelFormat) {
++    pthread_mutex_lock(&g_fi.mu);
++    g_fi.win_nd_count++;
++    g_fi.win_nd_ms_sum += nd_ms;
++    if (nd_ms > g_fi.win_nd_ms_max) g_fi.win_nd_ms_max = nd_ms;
++    fi_release_slot_locked(is_interp, slot, gen);
++    fi_log_telemetry_locked("async", madeira_fi_now_sec());
++    pthread_mutex_unlock(&g_fi.mu);
++    [drawable release]; [src_tex release]; [pqueue release]; [layer release];
++    return;
++  }
++
++  @autoreleasepool {
++    id<MTLCommandBuffer> pcb = [pqueue commandBuffer];
++    id<MTLBlitCommandEncoder> blit = [pcb blitCommandEncoder];
++    [blit copyFromTexture:src_tex
++              sourceSlice:0 sourceLevel:0
++             sourceOrigin:MTLOriginMake(0, 0, 0)
++               sourceSize:MTLSizeMake(src_tex.width, src_tex.height, 1)
++                toTexture:drawable.texture
++         destinationSlice:0 destinationLevel:0
++        destinationOrigin:MTLOriginMake(0, 0, 0)];
++    [blit endEncoding];
++    int rel_interp = is_interp;
++    int rel_slot = slot;
++    uint64_t rel_gen = gen;
++    [pcb addCompletedHandler:^(id<MTLCommandBuffer> _cb) {
++      (void)_cb;
++      pthread_mutex_lock(&g_fi.mu);
++      fi_release_slot_locked(rel_interp, rel_slot, rel_gen);
++      pthread_mutex_unlock(&g_fi.mu);
++    }];
++    [pcb presentDrawable:drawable];
++    [pcb commit];
++  }
++
++  atomic_fetch_add_explicit(&g_madeira_present_count, 1, memory_order_relaxed);
++  if (madeira_frame_mark) madeira_frame_mark((const void *)layer);
++
++  double after_sec = madeira_fi_now_sec();
++  pthread_mutex_lock(&g_fi.mu);
++  g_fi.display_presents++;
++  g_fi.win_nd_count++;
++  g_fi.win_nd_ms_sum += nd_ms;
++  if (nd_ms > g_fi.win_nd_ms_max) g_fi.win_nd_ms_max = nd_ms;
++  fi_record_disp_ft_locked(after_sec);
++  fi_log_telemetry_locked("async", after_sec);
++  pthread_mutex_unlock(&g_fi.mu);
++
++  [drawable release]; [src_tex release]; [pqueue release]; [layer release];
++}
++
++@interface MCFiPacerTarget : NSObject
++- (void)onTick:(CADisplayLink *)link;
++- (void)runLoopEntry:(id)unused;
++@end
++
++@implementation MCFiPacerTarget
++- (void)onTick:(CADisplayLink *)link {
++  (void)link;
++  @autoreleasepool {
++    fi_pacer_tick();
++  }
++}
++- (void)runLoopEntry:(id)unused {
++  (void)unused;
++  pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0);
++  NSRunLoop *rl = [NSRunLoop currentRunLoop];
++  CADisplayLink *dl = [CADisplayLink displayLinkWithTarget:self selector:@selector(onTick:)];
++  int panel_max = g_madeira_panel_hz > 0 ? g_madeira_panel_hz : 120;
++  int cap = machbox_madeira_frame_cap_hz ? machbox_madeira_frame_cap_hz() : 30;
++  if (cap <= 0) cap = 30;
++  int out_hz = cap * 2;
++  if (out_hz > panel_max) out_hz = panel_max;
++  if (out_hz < 60) out_hz = 60;
++  if (@available(iOS 15.0, *)) {
++    dl.preferredFrameRateRange = CAFrameRateRangeMake((float)out_hz, (float)panel_max, (float)out_hz);
++  }
++  [dl addToRunLoop:rl forMode:NSRunLoopCommonModes];
++  pthread_mutex_lock(&g_fi.mu);
++  g_fi.display_link = [dl retain];
++  g_fi.last_target_hz = out_hz;
++  pthread_mutex_unlock(&g_fi.mu);
++  dprintf(STDERR_FILENO, "[fi-pacer] CADisplayLink pacer started (out_hz=%d panel_max=%d QoS=USER_INTERACTIVE)\n",
++          out_hz, panel_max);
++  while (1) {
++    pthread_mutex_lock(&g_fi.mu);
++    int stop = g_fi.pacer_stop;
++    pthread_mutex_unlock(&g_fi.mu);
++    if (stop) break;
++    @autoreleasepool {
++      [rl runMode:NSDefaultRunLoopMode beforeDate:[NSDate dateWithTimeIntervalSinceNow:0.25]];
++    }
++  }
++  [dl invalidate];
++  pthread_mutex_lock(&g_fi.mu);
++  [g_fi.display_link release]; g_fi.display_link = nil;
++  fi_release_pool_locked();
++  g_fi.pacer_running = 0;
++  pthread_mutex_unlock(&g_fi.mu);
++  dprintf(STDERR_FILENO, "[fi-pacer] CADisplayLink pacer stopped cleanly\n");
++}
++@end
++
++static void fi_ensure_pacer_started(void) {
++  pthread_mutex_lock(&g_fi.mu);
++  if (g_fi.pacer_running) {
++    pthread_mutex_unlock(&g_fi.mu);
++    return;
++  }
++  g_fi.pacer_stop = 0;
++  g_fi.pacer_running = 1;
++  MCFiPacerTarget *target = [[MCFiPacerTarget alloc] init];
++  NSThread *th = [[NSThread alloc] initWithTarget:target selector:@selector(runLoopEntry:) object:nil];
++  th.name = @"machbox-fi-pacer";
++  th.qualityOfService = NSQualityOfServiceUserInteractive;
++  g_fi.pacer_thread = th;
++  [target release];
++  [th start];
++  pthread_mutex_unlock(&g_fi.mu);
++}
++
++static void fi_stop_pacer_if_running(void) {
++  pthread_mutex_lock(&g_fi.mu);
++  if (g_fi.pacer_running) {
++    g_fi.pacer_stop = 1;
++  }
++  pthread_mutex_unlock(&g_fi.mu);
++}
++
+ static int g_fg_on = -1;
+ static int g_fg_last_live = -1;
+ static int g_fg_reset_pending = 0;
+@@ -3682,6 +4234,7 @@
+               g_fg_last_live, on);
+       if (!on) {
+         __atomic_store_n(&g_fg_reset_pending, 1, __ATOMIC_RELEASE);
++        fi_stop_pacer_if_running();
+       }
+       g_fg_last_live = on;
+     }
+@@ -4022,6 +4575,154 @@
+   return r;
+ }
+ 
++static int madeira_fg_present_async(id<MTLCommandBuffer> cb, id<CAMetalDrawable> drawable) {
++  if (!drawable || ![drawable isKindOfClass:[MCFiOffscreenDrawable class]]) return 0;
++  MCFiOffscreenDrawable *proxy = (MCFiOffscreenDrawable *)drawable;
++  id<MTLTexture> src = proxy.texture;
++  id<MTLDevice> dev = src ? src.device : nil;
++  int real_slot = proxy.realSlot;
++  uint64_t gen = proxy.generation;
++  int interp_slot = -1;
++  uint64_t fid = 0;
++
++  if (!src || !dev) {
++    pthread_mutex_lock(&g_fi.mu);
++    fi_release_slot_locked(0, real_slot, gen);
++    pthread_mutex_unlock(&g_fi.mu);
++    return 1;
++  }
++
++  /* Run optical flow + MetalFX FrameInterpolator strictly into offscreen private textures. */
++  int did_encode = 0;
++  if (madeira_fg_enabled() && !madeira_fi_bg_inactive()) {
++    pthread_mutex_lock(&g_fg_mu);
++    static mach_timebase_info_data_t tb;
++    uint64_t now = mach_absolute_time();
++    if (!tb.denom) mach_timebase_info(&tb);
++    if (g_fg.last_abs) {
++      double d = (double)(now - g_fg.last_abs) * tb.numer / tb.denom / 1e9;
++      if (d < 1.0 / 120.0) d = 1.0 / 120.0;
++      if (d > 1.0 / 15.0) { d = 1.0 / 15.0; g_fg.have_prev = 0; }
++      g_fg.dt = g_fg.dt > 0 ? g_fg.dt * 0.8 + d * 0.2 : d;
++    }
++    g_fg.last_abs = now;
++    if (__atomic_exchange_n(&g_fg_reset_pending, 0, __ATOMIC_ACQ_REL)) {
++      g_fg.have_prev = 0;
++    }
++    if (madeira_fg_setup(dev, src)) {
++      int ni = g_fg.cur ^ 1;
++      int have_prev = g_fg.have_prev;
++      @autoreleasepool {
++        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
++        [blit copyFromTexture:src toTexture:g_fg.hist[ni]];
++        [blit endEncoding];
++        id<MTLComputeCommandEncoder> enc = [cb computeCommandEncoder];
++        [enc setTexture:g_fg.hist[ni] atIndex:0];
++        [enc setTexture:g_fg.luma[ni] atIndex:1];
++        madeira_fg_dispatch(enc, g_fg.k_luma, g_fg.luma[ni].width, g_fg.luma[ni].height);
++        if (have_prev) {
++          int radius = (int)madeira_fg_envf("MADEIRA_FRAMEGEN_RADIUS", 6.0f);
++          float scale = 8.0f * madeira_fg_envf("MADEIRA_FRAMEGEN_MVSIGN", 1.0f);
++          if (radius < 1) radius = 1;
++          if (radius > 16) radius = 16;
++          [enc setTexture:g_fg.luma[ni] atIndex:0];
++          [enc setTexture:g_fg.luma[g_fg.cur] atIndex:1];
++          [enc setTexture:g_fg.flow atIndex:2];
++          [enc setBytes:&radius length:sizeof radius atIndex:0];
++          madeira_fg_dispatch(enc, g_fg.k_flow, g_fg.flow.width, g_fg.flow.height);
++          [enc setTexture:g_fg.flow atIndex:0];
++          [enc setTexture:g_fg.motion atIndex:1];
++          [enc setBytes:&scale length:sizeof scale atIndex:0];
++          madeira_fg_dispatch(enc, g_fg.k_motion, g_fg.w, g_fg.h);
++        }
++        [enc endEncoding];
++
++        if (!have_prev) {
++          MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor renderPassDescriptor];
++          rp.depthAttachment.texture = g_fg.depth;
++          rp.depthAttachment.loadAction = MTLLoadActionClear;
++          rp.depthAttachment.storeAction = MTLStoreActionStore;
++          rp.depthAttachment.clearDepth = 0.5;
++          [[cb renderCommandEncoderWithDescriptor:rp] endEncoding];
++          g_fg.cur = ni;
++          g_fg.have_prev = 1;
++        } else {
++          id<MTLTexture> dst_interp = nil;
++          pthread_mutex_lock(&g_fi.mu);
++          if (gen == g_fi.pool_gen) {
++            for (int i = 0; i < FI_INTERP_SLOTS; i++) {
++              if (g_fi.interp_state[i] == FI_SLOT_FREE) {
++                interp_slot = i;
++                g_fi.interp_state[i] = FI_SLOT_ENCODING;
++                dst_interp = [g_fi.interp_tex[i] retain];
++                break;
++              }
++            }
++          }
++          pthread_mutex_unlock(&g_fi.mu);
++          if (dst_interp) {
++            if (@available(iOS 26.0, macOS 26.0, *)) {
++              id<MTLFXFrameInterpolator> fi = (id<MTLFXFrameInterpolator>)g_fg.interp;
++              float mvs = madeira_fg_envf("MADEIRA_FRAMEGEN_MVSCALE", 1.0f);
++              fi.colorTexture = g_fg.hist[ni];
++              fi.prevColorTexture = g_fg.hist[g_fg.cur];
++              fi.depthTexture = g_fg.depth;
++              fi.motionTexture = g_fg.motion;
++              fi.outputTexture = dst_interp;
++              fi.motionVectorScaleX = mvs;
++              fi.motionVectorScaleY = mvs;
++              fi.deltaTime = (float)g_fg.dt;
++              fi.nearPlane = 0.1f;
++              fi.farPlane = 1000.0f;
++              fi.fieldOfView = 60.0f;
++              fi.aspectRatio = (float)g_fg.w / (float)g_fg.h;
++              fi.jitterOffsetX = 0; fi.jitterOffsetY = 0;
++              fi.shouldResetHistory = (g_fg.generated == 0);
++              [fi encodeToCommandBuffer:cb];
++              did_encode = 1;
++              g_fg.generated++;
++            }
++            [dst_interp release];
++          }
++          g_fg.cur = ni;
++          g_fg.frames++;
++        }
++      }
++    }
++    pthread_mutex_unlock(&g_fg_mu);
++  }
++
++  pthread_mutex_lock(&g_fi.mu);
++  g_fi.guest_presents++;
++  fid = ++g_fi.frame_seq;
++  if (did_encode) g_fi.fi_encoded++;
++  else {
++    if (interp_slot >= 0) {
++      fi_release_slot_locked(1, interp_slot, gen);
++      interp_slot = -1;
++    }
++    g_fi.fi_bypassed++;
++  }
++  pthread_mutex_unlock(&g_fi.mu);
++
++  if (machbox_madeira_note_framegen_status)
++    machbox_madeira_note_framegen_status(did_encode ? 1 : 0, g_fg.generated);
++
++  /* Hand the pair to FiPresentQueue strictly AFTER GPU completion so the pacer never stalls. */
++  int q_real = real_slot;
++  int q_interp = interp_slot;
++  uint64_t q_gen = gen;
++  uint64_t q_fid = fid;
++  [cb addCompletedHandler:^(id<MTLCommandBuffer> completedCb) {
++    (void)completedCb;
++    pthread_mutex_lock(&g_fi.mu);
++    fi_enqueue_ready_pair_locked(q_real, q_interp, q_gen, q_fid, madeira_fi_now_sec());
++    pthread_mutex_unlock(&g_fi.mu);
++  }];
++  fi_ensure_pacer_started();
++  return 1;
++}
++
+ extern int machbox_madeira_present_pace(void) __attribute__((weak));
+ 
+ static NTSTATUS
+@@ -4044,19 +4745,29 @@
+   /* ml1050: this call IS the frame boundary on the encode thread. */
+   if (madeira_frame_hooks_on())
+     ios_frame_encode_present(0);
+-  madeira_frame_mark_drawable((id)params->arg);
++  if (![(id)params->arg isKindOfClass:[MCFiOffscreenDrawable class]]) {
++    madeira_frame_mark_drawable((id)params->arg);
++  }
+   /* MachBox HUD global FPS cap (auto / 30 / 60 / 80 / 120 / unlimited). Pace the
+    * base game frame BEFORE frame generation so e.g. 30 FPS cap + 2x FG outputs
+    * a smooth 60 FPS without fighting the interpolator. */
+   int host_paced = (mode != 2 && machbox_madeira_present_pace && machbox_madeira_present_pace());
++  if ([(id)params->arg isKindOfClass:[MCFiOffscreenDrawable class]]) {
++    madeira_fg_present_async((id<MTLCommandBuffer>)params->handle, (id<CAMetalDrawable>)params->arg);
++    return STATUS_SUCCESS;
++  }
+   /* Frame generation presents both frames itself (madeira_fg_present). */
+   if (mode != 2 && madeira_fg_enabled() &&
+       madeira_fg_present((id<MTLCommandBuffer>)params->handle, (id<CAMetalDrawable>)params->arg)) {
+     if (machbox_madeira_note_framegen_status)
+       machbox_madeira_note_framegen_status(1, g_fg.generated);
++    fi_legacy_log_present(2);
+     madeira_log_present_cadence("presentFramegen", 0.0);
+     return STATUS_SUCCESS;
+   }
++  if (mode != 2 && madeira_fg_enabled() && !madeira_fi_async_pacer_enabled()) {
++    fi_legacy_log_present(1);
++  }
+   if (machbox_madeira_note_framegen_status)
+     machbox_madeira_note_framegen_status(0, g_fg.generated);
+   if (host_paced) {
+@@ -4104,9 +4815,14 @@
+ static NTSTATUS
+ _MTLCommandBuffer_presentDrawableAfterMinimumDuration(void *obj) {
+   struct unixcall_generic_obj_obj_double_noret *params = obj;
++  id drawable_id = (id)params->arg0;
+   madeira_log_present_cadence("presentDrawableAfterMinDuration", params->arg1);
+-  madeira_frame_mark_drawable((id)params->arg0);
+-  [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)params->arg0
++  if ([drawable_id isKindOfClass:[MCFiOffscreenDrawable class]]) {
++    madeira_fg_present_async((id<MTLCommandBuffer>)params->handle, (id<CAMetalDrawable>)drawable_id);
++    return STATUS_SUCCESS;
++  }
++  madeira_frame_mark_drawable(drawable_id);
++  [(id<MTLCommandBuffer>)params->handle presentDrawable:(id<MTLDrawable>)drawable_id
+                                    afterMinimumDuration:params->arg1];
+   return STATUS_SUCCESS;
+ }
+@@ -4446,11 +5162,57 @@
+    * complete (render server not compositing the layer), all 3 pool
+    * drawables stay owned by the presentation queue and this call blocks
+    * its full 1s timeout — the observed ~1 present/s black-screen pacing. */
++  /* MachBox v0.8.1: When MADEIRA_FRAMEGEN=1 & MADEIRA_FI_ASYNC_PACER=1, hand back an
++   * offscreen private drawable proxy so the guest encode thread NEVER blocks on nextDrawable. */
++  if (g_madeira_vsync_mode != 2 && madeira_fg_enabled() && madeira_fi_async_pacer_enabled() &&
++      !madeira_fi_bg_inactive()) {
++    CAMetalLayer *ml = (CAMetalLayer *)params->handle;
++    if (ml && [ml isKindOfClass:[CAMetalLayer class]] && ml.device &&
++        ml.drawableSize.width >= 320 && ml.drawableSize.height >= 200) {
++      MCFiOffscreenDrawable *proxy = nil;
++      pthread_mutex_lock(&g_fi.mu);
++      if (fi_ensure_pool_locked(ml)) {
++        int chosen = -1;
++        for (int i = 0; i < FI_REAL_SLOTS; i++) {
++          if (g_fi.real_state[i] == FI_SLOT_FREE) {
++            chosen = i;
++            break;
++          }
++        }
++        /* All 4 slots busy: drop oldest queued entry so encode thread never stalls on the panel. */
++        if (chosen < 0 && g_fi.q_count > 0) {
++          FiPairEntry *old = &g_fi.queue[g_fi.q_head];
++          if (old->interp_slot >= 0 && !old->showing_real) {
++            fi_release_slot_locked(1, old->interp_slot, old->generation);
++            g_fi.fi_dropped++;
++          }
++          chosen = old->real_slot;
++          fi_release_slot_locked(0, old->real_slot, old->generation);
++          g_fi.fi_dropped++;
++          g_fi.q_head = (g_fi.q_head + 1) % FI_QUEUE_PAIRS;
++          g_fi.q_count--;
++        }
++        if (chosen >= 0) {
++          g_fi.real_state[chosen] = FI_SLOT_ENCODING;
++          proxy = [[g_fi.real_proxy[chosen] retain] autorelease];
++        }
++      }
++      pthread_mutex_unlock(&g_fi.mu);
++      if (proxy) {
++        fi_ensure_pacer_started();
++        params->ret = (obj_handle_t)proxy;
++        return STATUS_SUCCESS;
++      }
++    }
++  }
+   struct timespec t0, t1;
+   clock_gettime(CLOCK_MONOTONIC, &t0);
+   params->ret = (obj_handle_t)[(CAMetalLayer *)params->handle nextDrawable];
+   clock_gettime(CLOCK_MONOTONIC, &t1);
+   double ms = (t1.tv_sec - t0.tv_sec) * 1000.0 + (t1.tv_nsec - t0.tv_nsec) / 1e6;
++  if (g_madeira_vsync_mode != 2 && madeira_fg_enabled() && !madeira_fi_async_pacer_enabled()) {
++    fi_legacy_note_nd(ms);
++  }
+   /* ml1050: THE number that separates "the pipeline is slow" from "the display
+    * is holding the producer". A drawable pool that is never exhausted reports
+    * near zero here; a producer parked waiting for the compositor to hand a
