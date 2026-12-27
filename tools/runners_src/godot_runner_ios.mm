@@ -3,6 +3,7 @@
 
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
+#import <objc/runtime.h>
 
 #include <stdint.h>
 #include <stdio.h>
@@ -137,9 +138,38 @@ static std::string mc_godot_prepare_pck_path(const std::string &payloadPath, con
 
 static GDTAppDelegateService *g_mc_godot_service = nil;
 static GDTViewController *g_mc_godot_vc = nil;
+static UIWindow *g_mc_godot_window = nil;
 static bool g_mc_godot_started = false;
 static std::vector<std::string> g_mc_godot_arg_storage;
 static std::vector<char *> g_mc_godot_argv;
+
+static UIWindow *mc_godot_app_delegate_window(id self, SEL _cmd) {
+    (void)self;
+    (void)_cmd;
+    if (g_mc_godot_window) return g_mc_godot_window;
+    for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
+        if ([sc isKindOfClass:UIWindowScene.class]) {
+            UIWindowScene *ws = (UIWindowScene *)sc;
+            for (UIWindow *w in ws.windows) {
+                if (w.isKeyWindow || !w.hidden) return w;
+            }
+        }
+    }
+    return nil;
+}
+
+static void mc_godot_ensure_delegate_window_selector(UIWindow *win) {
+    g_mc_godot_window = win;
+    id<UIApplicationDelegate> delegate = UIApplication.sharedApplication.delegate;
+    if (!delegate) return;
+    Class cls = [delegate class];
+    if (!class_respondsToSelector(cls, @selector(window))) {
+        class_addMethod(cls, @selector(window), (IMP)mc_godot_app_delegate_window, "@@:");
+        fprintf(stderr, "[MachBoxGodotRunner] added -window selector to %s for GDTViewController\n",
+                class_getName(cls));
+        fflush(stderr);
+    }
+}
 
 static void mc_godot_register_lifecycle_observers(void) {
     NSNotificationCenter *nc = [NSNotificationCenter defaultCenter];
@@ -234,6 +264,11 @@ int32_t machbox_godot_runner_launch(const MachBoxL1RunnerConfig *cfg) {
     g_mc_godot_arg_storage.push_back("--rendering-driver");
     g_mc_godot_arg_storage.push_back(renderer);
     g_mc_godot_arg_storage.push_back("--verbose");
+    if (!saveDir.empty()) {
+        std::string logFile = saveDir + "/godot_engine.log";
+        g_mc_godot_arg_storage.push_back("--log-file");
+        g_mc_godot_arg_storage.push_back(logFile);
+    }
     if (cfg->target_fps > 0) {
         g_mc_godot_arg_storage.push_back("--max-fps");
         g_mc_godot_arg_storage.push_back(std::to_string(cfg->target_fps));
@@ -276,8 +311,11 @@ int32_t machbox_godot_runner_launch(const MachBoxL1RunnerConfig *cfg) {
             }
         }
         if (win) {
+            mc_godot_ensure_delegate_window_selector(win);
             win.rootViewController = g_mc_godot_vc;
             [win makeKeyAndVisible];
+        } else {
+            mc_godot_ensure_delegate_window_selector(nil);
         }
         mc_godot_register_lifecycle_observers();
         fprintf(stderr, "[MachBoxGodotRunner] GDTViewController attached to UIWindow (%s)\n", win ? "ok" : "nil");

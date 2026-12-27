@@ -25,6 +25,9 @@ DEFAULT_LOVE_SRC = "/tmp/ref_love2d/src"
 DEFAULT_GODOT_DIR = os.path.expanduser(
     "~/.maccontainer/runners/godot_ios_prebuilt/4.6.3-stable"
 )
+DEFAULT_GODOT_CUSTOM_DIR = os.path.expanduser(
+    "~/.maccontainer/runners/godot_ios_prebuilt/4.6.3-custom-pck"
+)
 
 IPAD_IDENTITY = "49A7D5F547D113152D5C446A8E921B79EFC66B75"
 IPHONE_IDENTITY = "A44C1AD69700F29D211DAD4831C5D2F4410575CA"
@@ -190,21 +193,52 @@ def build_love_runner(raw_out_dir, love_build, love_src, sdk):
     return [sdl_out, love_out]
 
 
+def _static_lib_allows_path_overrides(lib_a):
+    needle = b"without support for path overrides"
+    chunk_size = 8 * 1024 * 1024
+    overlap = len(needle)
+    prev = b""
+    with open(lib_a, "rb") as f:
+        while True:
+            buf = f.read(chunk_size)
+            if not buf:
+                break
+            if needle in (prev + buf):
+                return False
+            prev = buf[-overlap:]
+    return True
+
+
 def build_godot_runner(raw_out_dir, godot_dir, sdk):
     os.makedirs(raw_out_dir, exist_ok=True)
-    # Prefer template_debug (compiled with disable_path_overrides=no) so --main-pack works for sandbox PCKs.
-    lib_dbg = os.path.join(
-        godot_dir, "device_debug", "godot-4.6.3-stable", "bin",
-        "libgodot.ios.template_debug.arm64.a",
-    )
-    lib_rel = os.path.join(
-        godot_dir, "device", "godot-4.6.3-stable", "bin",
-        "libgodot.ios.template_release.arm64.a",
-    )
-    lib_a = lib_dbg if os.path.isfile(lib_dbg) else lib_rel
-    if not os.path.isfile(lib_a):
-        raise FileNotFoundError(f"Missing Godot iOS static lib: {lib_dbg} or {lib_rel}")
-    print(f"  Using Godot static lib: {lib_a}", flush=True)
+    # Prefer custom-built Godot static lib compiled with disable_path_overrides=no so --main-pack works.
+    candidates = [
+        os.path.join(DEFAULT_GODOT_CUSTOM_DIR, "libgodot.ios.template_release.arm64.a"),
+        os.path.join(DEFAULT_GODOT_CUSTOM_DIR, "libgodot.ios.template_debug.arm64.a"),
+        os.path.join(
+            godot_dir, "libgodot.ios.template_release.arm64.a",
+        ),
+        os.path.join(
+            godot_dir, "libgodot.ios.template_debug.arm64.a",
+        ),
+        os.path.join(
+            godot_dir, "device_debug", "godot-4.6.3-stable", "bin",
+            "libgodot.ios.template_debug.arm64.a",
+        ),
+        os.path.join(
+            godot_dir, "device", "godot-4.6.3-stable", "bin",
+            "libgodot.ios.template_release.arm64.a",
+        ),
+    ]
+    lib_a = next((p for p in candidates if os.path.isfile(p)), None)
+    if not lib_a:
+        raise FileNotFoundError(f"Missing Godot iOS static lib; checked: {candidates}")
+    if not _static_lib_allows_path_overrides(lib_a):
+        raise RuntimeError(
+            f"Godot static lib {lib_a} was compiled with disable_path_overrides=yes "
+            f"(contains 'without support for path overrides'); refusing to link."
+        )
+    print(f"  Using Godot static lib (path overrides ENABLED): {lib_a}", flush=True)
 
     godot_out = os.path.join(raw_out_dir, "libMachBoxGodotRunner.dylib")
     src = os.path.join(SRC_DIR, "godot_runner_ios.mm")
@@ -306,10 +340,14 @@ def sync_mono_bcl(src_bcl, dst_runner_dir):
     return count
 
 
-def build_fna_runner(raw_out_dir, sdk):
+def build_fna_runner(raw_out_dir, sdk, love_build=DEFAULT_LOVE_BUILD):
     os.makedirs(raw_out_dir, exist_ok=True)
+    sdl_out = os.path.join(raw_out_dir, "libSDL3.dylib")
     faudio_out = os.path.join(raw_out_dir, "libFAudio.dylib")
     fna3d_out = os.path.join(raw_out_dir, "libFNA3D.dylib")
+    sdl_src = os.path.join(love_build, "SDL3.framework", "SDL3")
+    if not os.path.isfile(sdl_src) and os.path.isfile(sdl_out):
+        sdl_src = sdl_out
     faudio_src = "/tmp/fna_ios_faudio_r1/libFAudio.0.26.12.dylib"
     fna3d_src = "/tmp/fna_ios_fna3d_r1/libFNA3D.0.26.12.dylib"
     mono_dev = os.path.expanduser(
@@ -319,17 +357,21 @@ def build_fna_runner(raw_out_dir, sdk):
         faudio_src = faudio_out
     if not os.path.isfile(fna3d_src) and os.path.isfile(fna3d_out):
         fna3d_src = fna3d_out
-    if not (os.path.isfile(faudio_src) and os.path.isfile(fna3d_src) and os.path.isdir(mono_dev)):
+    if not (os.path.isfile(sdl_src) and os.path.isfile(faudio_src) and os.path.isfile(fna3d_src) and os.path.isdir(mono_dev)):
         raise FileNotFoundError(
-            "Missing iOS arm64 FAudio/FNA3D/Mono artifacts; run cmake iOS builds for FAudio/FNA3D first."
+            "Missing iOS arm64 SDL3/FAudio/FNA3D/Mono artifacts; run cmake iOS builds for FAudio/FNA3D first."
         )
     fna_runner_out = os.path.join(raw_out_dir, "libMachBoxFnaRunner.dylib")
+    if os.path.abspath(sdl_src) != os.path.abspath(sdl_out):
+        shutil.copy2(sdl_src, sdl_out)
     if os.path.abspath(faudio_src) != os.path.abspath(faudio_out):
         shutil.copy2(faudio_src, faudio_out)
     if os.path.abspath(fna3d_src) != os.path.abspath(fna3d_out):
         shutil.copy2(fna3d_src, fna3d_out)
+    os.chmod(sdl_out, 0o755)
     os.chmod(faudio_out, 0o755)
     os.chmod(fna3d_out, 0o755)
+    run(["install_name_tool", "-id", "@loader_path/libSDL3.dylib", sdl_out])
     run(["install_name_tool", "-id", "@loader_path/libFAudio.dylib", faudio_out])
     run(["install_name_tool", "-id", "@loader_path/libFNA3D.dylib", fna3d_out])
 
@@ -354,7 +396,7 @@ def build_fna_runner(raw_out_dir, sdk):
         "-o", fna_runner_out,
     ])
     run(["install_name_tool", "-id", "@rpath/libMachBoxFnaRunner.dylib", fna_runner_out])
-    outs = [faudio_out, fna3d_out, fna_runner_out]
+    outs = [sdl_out, faudio_out, fna3d_out, fna_runner_out]
     for fn in sorted(os.listdir(mono_dev)):
         if fn.endswith(".dylib"):
             src_m = os.path.join(mono_dev, fn)
@@ -397,7 +439,7 @@ def main():
         built.extend(build_godot_runner(raw_dir, args.godot_dir, sdk))
     if "fna" in engines:
         print("=== Building FNA 26.12 + MonoVM 8.0.34 INTERP_ONLY iOS ARM64 Runner ===")
-        built.extend(build_fna_runner(raw_dir, sdk))
+        built.extend(build_fna_runner(raw_dir, sdk, args.love_build))
 
     print("=== Signing for iPad Pro M2 (KJQFM9Q4R2) ===")
     for src in built:

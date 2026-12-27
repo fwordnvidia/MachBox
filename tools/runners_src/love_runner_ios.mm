@@ -119,6 +119,113 @@ static int mc_love_lua_symlink_save(lua_State *L) {
     return 0;
 }
 
+static __weak UIWindow *g_mc_love_host_window = nil;
+
+static void mc_love_query_uikit_safe_insets(UIEdgeInsets *outInsets, CGSize *outBounds) {
+    __block UIEdgeInsets best = UIEdgeInsetsZero;
+    __block CGSize bounds = CGSizeZero;
+
+    auto mergeWindow = ^(UIWindow *w) {
+        if (!w) return;
+        UIEdgeInsets wi = UIEdgeInsetsZero;
+        UIEdgeInsets vi = UIEdgeInsetsZero;
+        if (@available(iOS 11.0, *)) {
+            wi = w.safeAreaInsets;
+            if (w.rootViewController && w.rootViewController.view) {
+                vi = w.rootViewController.view.safeAreaInsets;
+            }
+        }
+        best.top = fmax(best.top, fmax(wi.top, vi.top));
+        best.left = fmax(best.left, fmax(wi.left, vi.left));
+        best.bottom = fmax(best.bottom, fmax(wi.bottom, vi.bottom));
+        best.right = fmax(best.right, fmax(wi.right, vi.right));
+        if (w.bounds.size.width > bounds.width) bounds.width = w.bounds.size.width;
+        if (w.bounds.size.height > bounds.height) bounds.height = w.bounds.size.height;
+    };
+
+    if (@available(iOS 13.0, *)) {
+        for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
+            if (![sc isKindOfClass:UIWindowScene.class]) continue;
+            UIWindowScene *ws = (UIWindowScene *)sc;
+            if (ws.activationState == UISceneActivationStateBackground) continue;
+            for (UIWindow *w in ws.windows) {
+                if (!w.hidden || w.isKeyWindow) {
+                    mergeWindow(w);
+                }
+            }
+        }
+    }
+    UIWindow *hw = g_mc_love_host_window;
+    if (hw) {
+        mergeWindow(hw);
+    }
+    if (bounds.width <= 0.0 || bounds.height <= 0.0) {
+        CGRect sb = UIScreen.mainScreen.bounds;
+        bounds = sb.size;
+    }
+    if (outInsets) *outInsets = best;
+    if (outBounds) *outBounds = bounds;
+}
+
+static void mc_love_export_safe_area_env(void) {
+    UIEdgeInsets insets = UIEdgeInsetsZero;
+    CGSize bounds = CGSizeZero;
+    mc_love_query_uikit_safe_insets(&insets, &bounds);
+    char buf[128];
+    snprintf(buf, sizeof(buf), "%.2f,%.2f,%.2f,%.2f", insets.top, insets.left, insets.bottom, insets.right);
+    setenv("MACHBOX_SAFE_AREA_INSETS", buf, 1);
+    snprintf(buf, sizeof(buf), "%.2f", insets.top);
+    setenv("MACHBOX_SAFE_AREA_TOP", buf, 1);
+    snprintf(buf, sizeof(buf), "%.2f", insets.left);
+    setenv("MACHBOX_SAFE_AREA_LEFT", buf, 1);
+    snprintf(buf, sizeof(buf), "%.2f", insets.bottom);
+    setenv("MACHBOX_SAFE_AREA_BOTTOM", buf, 1);
+    snprintf(buf, sizeof(buf), "%.2f", insets.right);
+    setenv("MACHBOX_SAFE_AREA_RIGHT", buf, 1);
+    fprintf(stderr, "[MachBoxLoveRunner] exported safeAreaInsets=(top=%.1f left=%.1f bottom=%.1f right=%.1f) bounds=(%.0fx%.0f)\n",
+            insets.top, insets.left, insets.bottom, insets.right, bounds.width, bounds.height);
+    fflush(stderr);
+}
+
+static int mc_love_lua_uikit_safe_area(lua_State *L) {
+    double winW = luaL_optnumber(L, 1, 0.0);
+    double winH = luaL_optnumber(L, 2, 0.0);
+    UIEdgeInsets insets = UIEdgeInsetsZero;
+    CGSize bounds = CGSizeZero;
+    mc_love_query_uikit_safe_insets(&insets, &bounds);
+
+    double scaleX = (bounds.width > 0.0 && winW > 0.0) ? (winW / bounds.width) : 1.0;
+    double scaleY = (bounds.height > 0.0 && winH > 0.0) ? (winH / bounds.height) : 1.0;
+    double left = insets.left * scaleX;
+    double right = insets.right * scaleX;
+    double top = insets.top * scaleY;
+    double bottom = insets.bottom * scaleY;
+
+    double sx = left;
+    double sy = top;
+    double sw = (winW > 0.0 ? winW : bounds.width) - left - right;
+    double sh = (winH > 0.0 ? winH : bounds.height) - top - bottom;
+    if (sw < 0.0) sw = 0.0;
+    if (sh < 0.0) sh = 0.0;
+
+    lua_pushnumber(L, sx);
+    lua_pushnumber(L, sy);
+    lua_pushnumber(L, sw);
+    lua_pushnumber(L, sh);
+    lua_pushnumber(L, insets.top);
+    lua_pushnumber(L, insets.left);
+    lua_pushnumber(L, insets.bottom);
+    lua_pushnumber(L, insets.right);
+    return 8;
+}
+
+static int mc_love_lua_log(lua_State *L) {
+    const char *msg = luaL_optstring(L, 1, "");
+    fprintf(stderr, "%s\n", msg);
+    fflush(stderr);
+    return 0;
+}
+
 static bool g_mc_love_running = false;
 
 static void mc_love_run_session(const std::string &payloadPath,
@@ -152,6 +259,7 @@ static void mc_love_run_session(const std::string &payloadPath,
     SDL_SetHint(SDL_HINT_IOS_HIDE_HOME_INDICATOR, "1");
     SDL_SetHint("SDL_ORIENTATIONS", "LandscapeLeft LandscapeRight");
     SDL_SetMainReady();
+    mc_love_export_safe_area_env();
 
     lua_State *L = luaL_newstate();
     if (!L) {
@@ -207,16 +315,74 @@ static void mc_love_run_session(const std::string &payloadPath,
     /* Hook love.filesystem.setIdentity so ANY unmodified game's save identity symlinks to cfg->save_dir. */
     lua_pushcfunction(L, mc_love_lua_symlink_save);
     lua_setglobal(L, "__machbox_link_save");
+    lua_pushcfunction(L, mc_love_lua_uikit_safe_area);
+    lua_setglobal(L, "__machbox_uikit_safe_area");
+    lua_pushcfunction(L, mc_love_lua_log);
+    lua_setglobal(L, "__machbox_log");
     lua_pop(L, 1);
 
     const char *patchLua =
-        "local ok, fs = pcall(require, 'love.filesystem')\n"
-        "if ok and fs and fs.setIdentity then\n"
+        "local function installFsHook(fs)\n"
+        "  if not fs or fs.__mb_save_hooked or not fs.setIdentity then return end\n"
+        "  fs.__mb_save_hooked = true\n"
         "  local orig = fs.setIdentity\n"
         "  fs.setIdentity = function(id, append)\n"
         "    if type(id) == 'string' and #id > 0 then pcall(__machbox_link_save, id) end\n"
         "    return orig(id, append)\n"
         "  end\n"
+        "end\n"
+        "local safeLogged = false\n"
+        "local function installSafeAreaHook(win)\n"
+        "  if not win or win.__mb_safe_hooked or not win.getSafeArea then return end\n"
+        "  win.__mb_safe_hooked = true\n"
+        "  local orig = win.getSafeArea\n"
+        "  win.getSafeArea = function()\n"
+        "    local sx, sy, sw, sh = orig()\n"
+        "    local dw, dh = 0, 0\n"
+        "    if win.getMode then\n"
+        "      local mw, mh = win.getMode()\n"
+        "      dw, dh = mw or 0, mh or 0\n"
+        "    end\n"
+        "    if (dw <= 0 or dh <= 0) and love and love.graphics and love.graphics.getDimensions then\n"
+        "      dw, dh = love.graphics.getDimensions()\n"
+        "    end\n"
+        "    local ux, uy, uw, uh, it, il, ib, ir = __machbox_uikit_safe_area(dw, dh)\n"
+        "    local x1 = math.max(sx or 0, ux or 0)\n"
+        "    local y1 = math.max(sy or 0, uy or 0)\n"
+        "    local rx2 = (sx or 0) + (sw or dw)\n"
+        "    local ux2 = (ux or 0) + (uw or dw)\n"
+        "    local ry2 = (sy or 0) + (sh or dh)\n"
+        "    local uy2 = (uy or 0) + (uh or dh)\n"
+        "    local x2 = math.min(rx2, ux2)\n"
+        "    local y2 = math.min(ry2, uy2)\n"
+        "    local ew = math.max(0, math.floor(x2 - x1 + 0.5))\n"
+        "    local eh = math.max(0, math.floor(y2 - y1 + 0.5))\n"
+        "    local ex = math.floor(x1 + 0.5)\n"
+        "    local ey = math.floor(y1 + 0.5)\n"
+        "    if not safeLogged then\n"
+        "      safeLogged = true\n"
+        "      pcall(__machbox_log, string.format(\n"
+        "        '[MachBoxLoveRunner] safeArea calibrated: sdl=(%d,%d,%d,%d) uikit=(%d,%d,%d,%d) insets=(t=%.1f,l=%.1f,b=%.1f,r=%.1f) effective=(%d,%d,%d,%d)',\n"
+        "        math.floor(sx or 0), math.floor(sy or 0), math.floor(sw or 0), math.floor(sh or 0),\n"
+        "        math.floor(ux or 0), math.floor(uy or 0), math.floor(uw or 0), math.floor(uh or 0),\n"
+        "        it or 0, il or 0, ib or 0, ir or 0, ex, ey, ew, eh))\n"
+        "    end\n"
+        "    return ex, ey, ew, eh\n"
+        "  end\n"
+        "end\n"
+        "local okFs, fs = pcall(require, 'love.filesystem')\n"
+        "if okFs then installFsHook(fs) end\n"
+        "local okWin, win = pcall(require, 'love.window')\n"
+        "if okWin then installSafeAreaHook(win) end\n"
+        "local origRequire = require\n"
+        "require = function(modname, ...)\n"
+        "  local res = origRequire(modname, ...)\n"
+        "  if modname == 'love.window' then\n"
+        "    installSafeAreaHook(res)\n"
+        "  elseif modname == 'love.filesystem' then\n"
+        "    installFsHook(res)\n"
+        "  end\n"
+        "  return res\n"
         "end\n"
         "if jit and jit.off then jit.off() end\n";
     if (luaL_dostring(L, patchLua) != 0) {
@@ -281,6 +447,7 @@ int32_t machbox_love_runner_launch(const MachBoxL1RunnerConfig *cfg) {
     std::string appId(cfg->steam_app_id ? cfg->steam_app_id : "");
     uint32_t targetFps = cfg->target_fps ? cfg->target_fps : 60u;
     bool forceZeroJit = (cfg->flags & MACHBOX_L1_FLAG_FORCE_ZERO_JIT) != 0;
+    g_mc_love_host_window = (__bridge UIWindow *)cfg->host_ui_window;
 
     fprintf(stderr, "[MachBoxLoveRunner] scheduled async launch CS_DEBUGGED=%d jit_enabled=0 payload=%s\n",
             mc_love_is_cs_debugged(), payload.c_str());
