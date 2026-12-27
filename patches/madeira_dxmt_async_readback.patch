@@ -1,5 +1,5 @@
 diff --git a/dxmt/src/d3d11/d3d11_context_imm.cpp b/dxmt/src/d3d11/d3d11_context_imm.cpp
-index 0635a0d..b8662c3 100644
+index 0635a0d..3063862 100644
 --- a/dxmt/src/d3d11/d3d11_context_imm.cpp
 +++ b/dxmt/src/d3d11/d3d11_context_imm.cpp
 @@ -270,6 +270,14 @@ public:
@@ -11,7 +11,7 @@ index 0635a0d..b8662c3 100644
 +            return e && e[0] == '1';
 +          }();
 +          if (async_rb_on && (MapType & D3D11_MAP_READ) &&
-+              staging->length <= StagingResource::kMaxAsyncReadbackBytes) {
++              staging->length <= StagingResource::asyncReadbackMaxBytes()) {
 +            staging->saveCompletedReadbackSnapshot(coherent_seq_id);
 +          }
            pMappedResource->pData = staging->mappedImmediateMemory();
@@ -21,15 +21,15 @@ index 0635a0d..b8662c3 100644
          // only the first flush will have effect
          // and the following calls are essentially no-op
          Flush();
-+        /* MachBox v0.8.0 Bone 4: DXMT_ASYNC_READBACK_OPT=1 returns the last GPU-completed
-+         * shadow snapshot for recurring small (<=64 KiB) read-only staging maps instead of
-+         * stalling the CPU 12-56 ms on WaitCPUFence. Cold start / >4 seq stall falls back to sync. */
++        /* MachBox v0.8.2: DXMT_ASYNC_READBACK_OPT=1 returns the last GPU-completed
++         * shadow snapshot for recurring read-only staging maps (<=4 MiB default, configurable
++         * via DXMT_ASYNC_READBACK_MAX_BYTES) instead of stalling on WaitCPUFence. */
 +        static const bool async_rb_opt = [] {
 +          const char *e = std::getenv("DXMT_ASYNC_READBACK_OPT");
 +          return e && e[0] == '1';
 +        }();
 +        if (async_rb_opt && MapType == D3D11_MAP_READ &&
-+            staging->length <= StagingResource::kMaxAsyncReadbackBytes) {
++            staging->length <= StagingResource::asyncReadbackMaxBytes()) {
 +          void *shadow_ptr = nullptr;
 +          if (staging->tryGetShadowReadback(current_seq_id, coherent_seq_id, &shadow_ptr)) {
 +            g_perf.map_waits_avoided.fetch_add(1, std::memory_order_relaxed);
@@ -189,32 +189,69 @@ index 2ab0f09..d25e96f 100644
    WMT::InitializeRenderPassInfo(info);
    info.colors[0].load_action = WMTLoadActionDontCare;
 diff --git a/dxmt/src/dxmt/dxmt_staging.cpp b/dxmt/src/dxmt/dxmt_staging.cpp
-index 4bddb96..08f199f 100644
+index 4bddb96..f2c9c5b 100644
 --- a/dxmt/src/dxmt/dxmt_staging.cpp
 +++ b/dxmt/src/dxmt/dxmt_staging.cpp
-@@ -1,5 +1,6 @@
+@@ -1,5 +1,8 @@
  #include "dxmt_staging.hpp"
++#include <algorithm>
  #include <cassert>
++#include <cstdlib>
 +#include <cstring>
  
  namespace dxmt {
  
-@@ -110,4 +111,43 @@ StagingResource::updateImmediateName(uint64_t current_seq_id, uint64_t allocatio
+@@ -110,4 +113,78 @@ StagingResource::updateImmediateName(uint64_t current_seq_id, uint64_t allocatio
    gpu_occupied_until_finished_seq_id = 0;
  }
  
++uint64_t
++StagingResource::asyncReadbackMaxBytes() {
++  static const uint64_t cached = []() -> uint64_t {
++    const char *e = std::getenv("DXMT_ASYNC_READBACK_MAX_BYTES");
++    if (!e || !e[0])
++      return kMaxAsyncReadbackBytes;
++    const unsigned long long parsed = std::strtoull(e, nullptr, 10);
++    if (parsed == 0)
++      return kMaxAsyncReadbackBytes;
++    return std::clamp<uint64_t>(parsed, 65536u, 16777216u);
++  }();
++  return cached;
++}
++
++uint64_t
++StagingResource::asyncReadbackMaxSeqLag() {
++  static const uint64_t cached = []() -> uint64_t {
++    const char *e = std::getenv("DXMT_ASYNC_READBACK_MAX_SEQ_LAG");
++    if (!e || !e[0])
++      return kMaxAsyncReadbackSeqLag;
++    const unsigned long long parsed = std::strtoull(e, nullptr, 10);
++    if (parsed == 0)
++      return kMaxAsyncReadbackSeqLag;
++    return std::clamp<uint64_t>(parsed, 1u, 64u);
++  }();
++  return cached;
++}
++
 +void
 +StagingResource::saveCompletedReadbackSnapshot(uint64_t completed_seq) {
-+  if (length == 0 || length > kMaxAsyncReadbackBytes)
++  const uint64_t max_bytes = asyncReadbackMaxBytes();
++  if (length == 0 || length > max_bytes)
 +    return;
 +  std::lock_guard<dxmt::mutex> lock(mutex_);
-+  if (!shadow_slots_[0])
-+    shadow_slots_[0] = std::make_unique<uint8_t[]>(kMaxAsyncReadbackBytes);
-+  if (!shadow_slots_[1])
-+    shadow_slots_[1] = std::make_unique<uint8_t[]>(kMaxAsyncReadbackBytes);
++  if (!shadow_slots_[0]) {
++    shadow_slots_[0] = std::make_unique<uint8_t[]>(max_bytes);
++    shadow_slot_cap_[0] = max_bytes;
++  }
++  if (!shadow_slots_[1]) {
++    shadow_slots_[1] = std::make_unique<uint8_t[]>(max_bytes);
++    shadow_slot_cap_[1] = max_bytes;
++  }
 +  const uint32_t next_slot = shadow_valid_.load(std::memory_order_relaxed)
 +                                 ? (1u - shadow_active_slot_.load(std::memory_order_relaxed))
 +                                 : 0u;
++  if (!shadow_slots_[next_slot] || shadow_slot_cap_[next_slot] < length)
++    return;
 +  std::memcpy(shadow_slots_[next_slot].get(), buffer_pool[immediate_name_]->mappedMemory(0), length);
 +  shadow_slot_len_[next_slot] = length;
 +  shadow_slot_seq_[next_slot] = completed_seq;
@@ -224,7 +261,7 @@ index 4bddb96..08f199f 100644
 +
 +bool
 +StagingResource::tryGetShadowReadback(uint64_t current_seq_id, uint64_t coherent_seq_id, void **out_ptr) {
-+  if (!out_ptr || length == 0 || length > kMaxAsyncReadbackBytes)
++  if (!out_ptr || length == 0 || length > asyncReadbackMaxBytes())
 +    return false;
 +  std::lock_guard<dxmt::mutex> lock(mutex_);
 +  if (!shadow_valid_.load(std::memory_order_acquire))
@@ -236,7 +273,7 @@ index 4bddb96..08f199f 100644
 +  if (completed_seq > coherent_seq_id)
 +    return false;
 +  if (current_seq_id > completed_seq &&
-+      (current_seq_id - completed_seq) > kMaxAsyncReadbackSeqLag)
++      (current_seq_id - completed_seq) > asyncReadbackMaxSeqLag())
 +    return false;
 +  *out_ptr = shadow_slots_[slot].get();
 +  return true;
@@ -244,7 +281,7 @@ index 4bddb96..08f199f 100644
 +
  } // namespace dxmt
 diff --git a/dxmt/src/dxmt/dxmt_staging.hpp b/dxmt/src/dxmt/dxmt_staging.hpp
-index fc78022..e9feebc 100644
+index fc78022..0ce4333 100644
 --- a/dxmt/src/dxmt/dxmt_staging.hpp
 +++ b/dxmt/src/dxmt/dxmt_staging.hpp
 @@ -4,6 +4,7 @@
@@ -255,24 +292,29 @@ index fc78022..e9feebc 100644
  #include <queue>
  
  namespace dxmt {
-@@ -44,6 +45,12 @@ public:
+@@ -44,6 +45,16 @@ public:
    }
    /* ml1254: the seq whose completion makes a GPU write visible to a read map */
    uint64_t readableAfterSeq() const { return cpu_coherent_after_finished_seq_id; }
-+  /* MachBox v0.8.0 Bone 4: shadow readback cache for recurring small (<=64 KiB) MAP_READ
-+   * staging resources under DXMT_ASYNC_READBACK_OPT=1 (strict sync fallback on cold start or >4 seq stall). */
-+  static constexpr uint64_t kMaxAsyncReadbackBytes = 65536u;
-+  static constexpr uint64_t kMaxAsyncReadbackSeqLag = 4u;
++  /* MachBox v0.8.2: fixed double-slot shadow readback cache for recurring MAP_READ
++   * staging resources up to 4 MiB (covers P5R 960x540x4 = 2,073,600 B frame readbacks).
++   * Env overrides: DXMT_ASYNC_READBACK_MAX_BYTES [64 KiB..16 MiB], DXMT_ASYNC_READBACK_MAX_SEQ_LAG [1..64].
++   * Strictly sync fallback on cold start or stale seq lag; zero vector::resize(). */
++  static constexpr uint64_t kMaxAsyncReadbackBytes = 4194304u;
++  static constexpr uint64_t kMaxAsyncReadbackSeqLag = 16u;
++  static uint64_t asyncReadbackMaxBytes();
++  static uint64_t asyncReadbackMaxSeqLag();
 +  void saveCompletedReadbackSnapshot(uint64_t completed_seq);
 +  bool tryGetShadowReadback(uint64_t current_seq_id, uint64_t coherent_seq_id, void **out_ptr);
    /* bytes held by buffers beyond each live resource's first one */
    static std::atomic<uint64_t> spare_bytes;
  
-@@ -101,6 +108,11 @@ private:
+@@ -101,6 +112,12 @@ private:
    uint64_t cpu_coherent_after_finished_seq_id = 0;
    // prevent write to staging before
    uint64_t gpu_occupied_until_finished_seq_id = 0;
 +  std::unique_ptr<uint8_t[]> shadow_slots_[2];
++  uint64_t shadow_slot_cap_[2] = {0, 0};
 +  uint64_t shadow_slot_len_[2] = {0, 0};
 +  uint64_t shadow_slot_seq_[2] = {0, 0};
 +  std::atomic<uint32_t> shadow_active_slot_{0};

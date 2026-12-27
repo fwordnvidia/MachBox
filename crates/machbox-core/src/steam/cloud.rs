@@ -610,11 +610,60 @@ impl UfsPathContext {
     }
 }
 
+/// Returns true when a Wine user profile directory contains real game/save content
+/// (ignoring default empty Wine skeleton directories like `Microsoft`, `Windows`, `Start Menu`).
+fn user_dir_has_real_game_data(user_dir: &Path) -> bool {
+    let is_real_entry = |name: &str| -> bool {
+        if name.starts_with('.') {
+            return false;
+        }
+        !matches!(
+            name.to_ascii_lowercase().as_str(),
+            "microsoft"
+                | "windows"
+                | "start menu"
+                | "programs"
+                | "temp"
+                | "application data"
+                | "local settings"
+                | "desktop"
+                | "downloads"
+                | "music"
+                | "pictures"
+                | "videos"
+                | "documents"
+                | "saved games"
+                | "appdata"
+        )
+    };
+    let check_dir = |dir: &Path| -> bool {
+        let Ok(rd) = fs::read_dir(dir) else {
+            return false;
+        };
+        rd.flatten().any(|e| {
+            let n = e.file_name().to_string_lossy().into_owned();
+            is_real_entry(&n)
+        })
+    };
+    check_dir(&user_dir.join("AppData").join("Roaming"))
+        || check_dir(&user_dir.join("AppData").join("Local"))
+        || check_dir(&user_dir.join("AppData").join("LocalLow"))
+        || check_dir(&user_dir.join("Documents"))
+        || check_dir(&user_dir.join("Saved Games"))
+}
+
 /// Detects the Windows profile folder name from Wine `system.reg` / prefix layout.
-/// Prefers `mobile` (iOS Madeira's active runtime profile) over placeholder `madeira`/`mythic`
-/// entries when `drive_c/users/mobile` has live user folders.
+/// Prioritizes candidates (`mythic`, `mobile`, `steamuser`) that actually contain game/save data
+/// so both `enumerate_ufs_local_saves` and `resolve_ufs_cloud_path` agree on the same user dir.
 pub fn detect_wine_profile_user(prefix: &Path) -> String {
     let users_dir = prefix.join("drive_c").join("users");
+    for cand in ["mythic", "mobile", "steamuser"] {
+        let cand_dir = users_dir.join(cand);
+        if cand_dir.is_dir() && user_dir_has_real_game_data(&cand_dir) {
+            return cand.to_string();
+        }
+    }
+
     let mobile_dir = users_dir.join("mobile");
     let mobile_has_saves = mobile_dir.join("Documents").is_dir()
         || mobile_dir.join("AppData").join("LocalLow").is_dir();
@@ -664,6 +713,9 @@ pub fn detect_wine_profile_user(prefix: &Path) -> String {
     }
     if mobile_dir.is_dir() {
         return "mobile".to_string();
+    }
+    if users_dir.join("mythic").is_dir() {
+        return "mythic".to_string();
     }
     if users_dir.join("steamuser").is_dir() {
         return "steamuser".to_string();
@@ -3626,6 +3678,71 @@ mod tests {
         assert_eq!(ins2.change_number, 2);
 
         srv.abort();
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn p5r_mythic_user_profile_unified_scan_and_resolve() {
+        let tmp = std::env::temp_dir().join(format!("mb_p5r_mythic_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        let game = tmp.join("steam_1687950");
+        let prefix = tmp.join("wineprefix_persona_5_royal");
+        let sid: u64 = 76561199786386235;
+        // Wine skeleton under madeira + system.reg pointing to madeira,
+        // while real P5R SYSTEM.DAT (560 B) lives under drive_c/users/mythic.
+        fs::create_dir_all(prefix.join("drive_c/users/madeira/AppData/Roaming/Microsoft/Windows")).unwrap();
+        fs::write(
+            prefix.join("system.reg"),
+            "[Software\\\\Microsoft\\\\Windows NT\\\\CurrentVersion\\\\ProfileList\\\\S-1-5-21-1]\n\"ProfileImagePath\"=\"C:\\\\users\\\\madeira\"\n",
+        )
+        .unwrap();
+        let sys_path = prefix
+            .join("drive_c/users/mythic/AppData/Roaming/SEGA/P5R/Steam")
+            .join(sid.to_string())
+            .join("savedata/SYSTEM/SYSTEM.DAT");
+        fs::create_dir_all(sys_path.parent().unwrap()).unwrap();
+        let payload = vec![0x5Au8; 560];
+        fs::write(&sys_path, &payload).unwrap();
+        fs::create_dir_all(&game).unwrap();
+
+        assert_eq!(detect_wine_profile_user(&prefix), "mythic");
+
+        let ufs = PicsUfsInfo {
+            quota: 100_000_000,
+            maxnumfiles: 32,
+            savefiles: vec![crate::steam::manifest::UfsSaveFileRule {
+                root: "WinAppDataRoaming".to_string(),
+                path: "SEGA/P5R/Steam/{64BitSteamID}/savedata".to_string(),
+                pattern: "*.DAT".to_string(),
+                recursive: true,
+                platforms: vec!["windows".to_string()],
+            }],
+            rootoverrides: vec![],
+        };
+        let ctx = UfsPathContext {
+            app_id: 1687950,
+            steam_id: sid,
+            mode: BootArchMode::X86Madeira,
+            game_dir: game,
+            wine_prefix_dir: Some(prefix),
+            sandbox_docs_dir: None,
+            sandbox_app_support_dir: None,
+            overrides: vec![],
+        };
+
+        let locals = enumerate_ufs_local_saves(&ctx, &ufs);
+        assert_eq!(locals.len(), 1);
+        assert_eq!(locals[0].size, 560);
+        let expected_key = format!(
+            "%WinAppDataRoaming%SEGA/P5R/Steam/{sid}/savedata/SYSTEM/SYSTEM.DAT"
+        );
+        assert_eq!(
+            locals[0].cloud_path.to_ascii_lowercase(),
+            expected_key.to_ascii_lowercase()
+        );
+        let resolved = resolve_ufs_cloud_path(&ctx, &locals[0].cloud_path).unwrap();
+        assert_eq!(resolved, sys_path);
+
         let _ = fs::remove_dir_all(&tmp);
     }
 }
