@@ -192,6 +192,17 @@ class TestV080ReleaseReadiness(unittest.TestCase):
             for sub in (rt, cpu, recomp):
                 _init_git_repo(sub, {"README.md": "ok\n"}, branch="main")
 
+            subprocess.run(
+                ["git", "-C", str(host), "remote", "add", "origin", "https://github.com/fwordnvidia/MachBox.git"],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(rt), "remote", "add", "origin", "https://github.com/bloodborne-native/bloodborne-runtime.git"],
+                check=True,
+                capture_output=True,
+            )
+
             env = os.environ.copy()
             env.update(
                 {
@@ -231,17 +242,119 @@ class TestV080ReleaseReadiness(unittest.TestCase):
             self.assertIn('merge --no-ff "feat/v080-bb-perf"', sections[str(host)])
             self.assertIn('tag -a "v0.8.0" -m "MachBox v0.8.0"', sections[str(host)])
             self.assertIn('push origin main "v0.8.0"', sections[str(host)])
+            self.assertNotIn("[SKIP-PUSH]", sections[str(host)])
 
             for sub in (rt, cpu, recomp):
                 sec = sections[str(sub)]
                 self.assertNotIn("checkout main", sec, f"main repo {sub} must not preview checkout main")
                 self.assertNotIn("merge --no-ff", sec, f"main repo {sub} must not preview merge")
                 self.assertIn('tag -a "v0.8.0" -m "MachBox v0.8.0"', sec)
-                self.assertIn('push origin main "v0.8.0"', sec)
+                self.assertNotIn('push origin main "v0.8.0"', sec)
+                self.assertIn("[SKIP-PUSH]", sec)
 
             for sub in (host, rt, cpu, recomp):
                 tags = subprocess.run(["git", "-C", str(sub), "tag", "-l"], capture_output=True, text=True, check=True)
                 self.assertEqual(tags.stdout.strip(), "", f"dry-run unexpectedly created tag in {sub}")
+
+    def test_release_script_execute_remote_ownership_guard(self) -> None:
+        script = ROOT / "tools" / "release_v080_publish.sh"
+        with tempfile.TemporaryDirectory(prefix="mb_rel080_exec_") as tmp:
+            troot = Path(tmp)
+            host_bare = troot / "host_origin.git"
+            host = troot / "host"
+            rt = troot / "runtime"
+            cpu = troot / "bbcpu"
+            recomp = troot / "recomp"
+            stub_doctor = (
+                "import json\n"
+                "print(json.dumps({'summary': {'ok': 23, 'warn': 0, 'fail': 0}, 'checks': []}))\n"
+            )
+
+            subprocess.run(["git", "init", "--bare", "-b", "main", str(host_bare)], check=True, capture_output=True)
+
+            _init_git_repo(
+                host,
+                {
+                    "VERSION": "0.8.0\n",
+                    "desktop/package.json": json.dumps({"version": "0.8.0"}),
+                    "desktop/src-tauri/tauri.conf.json": json.dumps({"version": "0.8.0"}),
+                    "crates/machbox-core/Cargo.toml": '[package]\nname = "machbox-core"\nversion = "0.8.0"\n',
+                    "desktop/src-tauri/Cargo.toml": '[package]\nname = "maccontainer_desktop"\nversion = "0.8.0"\n',
+                    "docs/RELEASE_NOTES_v0.8.0.md": "# MachBox v0.8.0\n",
+                    "tools/machbox_doctor.py": stub_doctor,
+                },
+                branch="main",
+            )
+            subprocess.run(
+                ["git", "-C", str(host), "remote", "add", "origin", "https://github.com/fwordnvidia/MachBox.git"],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(
+                ["git", "-C", str(host), "config", "--local", f"url.{host_bare}.insteadOf", "https://github.com/fwordnvidia/MachBox.git"],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(["git", "-C", str(host), "push", "-u", "origin", "main"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(host), "checkout", "-b", "feat/v080-bb-perf"], check=True, capture_output=True)
+            (host / "CHANGELOG.md").write_text("## [0.8.0]\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(host), "add", "CHANGELOG.md"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(host), "commit", "-m", "v0.8.0 work"], check=True, capture_output=True)
+
+            _init_git_repo(rt, {"README.md": "rt\n"}, branch="main")
+            subprocess.run(
+                ["git", "-C", str(rt), "remote", "add", "origin", "https://github.com/bloodborne-native/bloodborne-runtime.git"],
+                check=True,
+                capture_output=True,
+            )
+            subprocess.run(["git", "-C", str(rt), "checkout", "-b", "feat/v080-bb-perf"], check=True, capture_output=True)
+            (rt / "perf.txt").write_text("tuned\n", encoding="utf-8")
+            subprocess.run(["git", "-C", str(rt), "add", "perf.txt"], check=True, capture_output=True)
+            subprocess.run(["git", "-C", str(rt), "commit", "-m", "bb perf"], check=True, capture_output=True)
+
+            _init_git_repo(cpu, {"README.md": "cpu\n"}, branch="main")
+
+            _init_git_repo(recomp, {"README.md": "recomp\n"}, branch="main")
+            subprocess.run(
+                ["git", "-C", str(recomp), "remote", "add", "origin", "https://github.com/bloodborne-native/bloodborne-recomp.git"],
+                check=True,
+                capture_output=True,
+            )
+
+            env = os.environ.copy()
+            env.update(
+                {
+                    "MACHBOX_HOST_REPO": str(host),
+                    "MACHBOX_BB_RUNTIME": str(rt),
+                    "MACHBOX_BB_CPU": str(cpu),
+                    "MACHBOX_BB_RECOMP": str(recomp),
+                }
+            )
+            proc = subprocess.run(["bash", str(script), "--execute"], env=env, capture_output=True, text=True)
+            self.assertEqual(proc.returncode, 0, proc.stderr + proc.stdout)
+
+            for repo in (host, rt, cpu, recomp):
+                br = subprocess.run(["git", "-C", str(repo), "branch", "--show-current"], capture_output=True, text=True, check=True)
+                self.assertEqual(br.stdout.strip(), "main", f"{repo} should be on main")
+                tag = subprocess.run(["git", "-C", str(repo), "tag", "-l", "v0.8.0"], capture_output=True, text=True, check=True)
+                self.assertEqual(tag.stdout.strip(), "v0.8.0", f"{repo} missing local tag v0.8.0")
+
+            remote_head = subprocess.run(
+                ["git", "-C", str(host_bare), "rev-parse", "refs/heads/main"], capture_output=True, text=True, check=True
+            ).stdout.strip()
+            local_head = subprocess.run(
+                ["git", "-C", str(host), "rev-parse", "HEAD"], capture_output=True, text=True, check=True
+            ).stdout.strip()
+            self.assertEqual(remote_head, local_head)
+            remote_tag = subprocess.run(
+                ["git", "-C", str(host_bare), "rev-parse", "refs/tags/v0.8.0^{}"], capture_output=True, text=True, check=True
+            ).stdout.strip()
+            self.assertEqual(remote_tag, local_head)
+
+            self.assertEqual(proc.stdout.count("[SKIP-PUSH]"), 3, proc.stdout)
+            self.assertIn("https://github.com/bloodborne-native/bloodborne-runtime.git", proc.stdout)
+            self.assertIn("<none>", proc.stdout)
+            self.assertIn("https://github.com/bloodborne-native/bloodborne-recomp.git", proc.stdout)
 
 
 if __name__ == "__main__":

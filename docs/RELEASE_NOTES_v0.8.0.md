@@ -2,7 +2,7 @@
 
 - **Release Version**: `v0.8.0`
 - **Release Date**: 2026-12-27
-- **Branch**: `feat/v080-bb-perf` (all 4 tracks merged cleanly)
+- **Branch**: `main` (merged from `feat/v080-bb-perf`, all 4 tracks merged cleanly)
 
 > MachBox `v0.8.0` advances the pure-static *Bloodborne* AOT pipeline, hardens PC x86 / Denuvo / DXMT async readback performance, brings persistent native Steam Cloud sync to the launcher and HUD, introduces the on-device L1/L2 zero-JIT runner pipeline, and aligns the full stack—including `Cargo.toml` package versions and MachBox Desktop offline inspection tools—to `0.8.0`.
 
@@ -49,7 +49,7 @@
 - **Dynamic AMFI pre-signed runners (`0` hard links in `MacContainer`, loaded via `dlopen`)**:
   - **Love2D 12.0 (`libMachBoxLoveRunner.dylib`, 13 MB)**: verified **`118 FPS`** zero-JIT (`CS_DEBUGGED=0`, `jit_enabled=0`) on iPad Pro M2 with Dynamic Island `SafeArea` dynamic calibration and automatic exit cloud PUSH (`mock_gateway_e2e_on_ipad_m2`).
   - **Godot 4.6.3 (`libMachBoxGodotRunner.dylib`, `4.6.3-custom-pck`, `79.65 MiB`)**: custom SCons build supporting arbitrary external sandbox `.pck` loading (`--main-pack`) over Metal 4.0 at steady **`60 FPS`** zero-JIT (`CS_DEBUGGED=0`), dual-team AMFI pre-signed and `dlopen`-verified.
-  - **FNA 26.12 + `.NET 8` MonoVM (`libMachBoxFnaRunner.dylib`, 76 KB + deps)**: zero-JIT interpreter (`MONO_AOT_MODE_INTERP_ONLY=8`) with `PINVOKE_OVERRIDE` native dispatch and `CoreLib.aot`, dual-team AMFI pre-signed and verified at **`60 FPS`** full-screen landscape (`CS_DEBUGGED=0`).
+  - **FNA 26.12 + `.NET 8` MonoVM (`libMachBoxFnaRunner.dylib`, ~`80 KB` + 11 dependency dylibs + 168 `mono_bcl` DLLs)**: zero-JIT interpreter (`MC_MONO_AOT_MODE_INTERP=5`) with precompiled `libSystem.Private.CoreLib.aot.dylib` trampoline and `PINVOKE_OVERRIDE` fullscreen landscape sync (zero right-side black margin), dual-team AMFI pre-signed and verified at steady **`60 FPS`** (`CS_DEBUGGED=0`).
 
 ### 5. Desktop Companion `v0.8.0` & 23 Automated Health Gates
 - **Full-stack `0.8.0` version alignment**: `VERSION`, `desktop/package.json`, `desktop/src-tauri/tauri.conf.json`, `crates/machbox-core/Cargo.toml`, and `desktop/src-tauri/Cargo.toml` are unified at `0.8.0`.
@@ -65,7 +65,7 @@
 - `cargo test --workspace`: **`0 failed`**
 - `(cd desktop/src-tauri && cargo test)`: **`0 failed`** (including new L1/L2 and `.mbsc` unit tests)
 - `python3 tools/test_v080_release_readiness.py`: **`OK`**
-- `bloodborne-runtime` C++/ObjC++/TSan suite: **`12/12 PASS`** + **`149,152 / 149,152 PASS`** real `dlopen(librecomp.dylib)` parity
+- `bloodborne-runtime` C/C++/ObjC++/TSan suite: **`15/15 PASS`** (`0 failures`, `0 TSan races`; 14 unique suites including 2 TSan suites, with `test_stream_upload_dedup` executed in both `-O2` and TSan) + **`149,152 / 149,152 PASS`** real `dlopen(librecomp.dylib)` parity
 - `bash tools/release_v080_publish.sh` (default `--dry-run`): **`RC=0`** (read-only 4-repo preflight; zero tags or pushes executed)
 
 ## Compliance

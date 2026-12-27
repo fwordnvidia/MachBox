@@ -125,17 +125,29 @@ if warn != 0 or fail != 0:
     sys.exit(1)
 PY
 
+is_fwordnvidia_origin() {
+  local repo="$1"
+  local url
+  url="$(git -C "$repo" config --get remote.origin.url 2>/dev/null || true)"
+  [[ "$url" =~ github\.com[:/]fwordnvidia/ ]]
+}
+
 if [[ "$MODE" == "dry-run" ]]; then
   echo ""
   echo "=== DRY-RUN PREVIEW (no tags created, nothing pushed) ==="
   for r in "${REPOS[@]}"; do
     cur_branch="$(git -C "$r" branch --show-current)"
+    origin_url="$(git -C "$r" config --get remote.origin.url 2>/dev/null || true)"
     echo "# Repo: $r (branch=${cur_branch})"
     if [[ "$cur_branch" != "main" ]]; then
       echo "  git -C \"$r\" checkout main && git -C \"$r\" merge --no-ff \"${cur_branch}\""
     fi
     echo "  git -C \"$r\" tag -a \"${TAG}\" -m \"MachBox ${TAG}\""
-    echo "  git -C \"$r\" push origin main \"${TAG}\""
+    if is_fwordnvidia_origin "$r"; then
+      echo "  git -C \"$r\" push origin main \"${TAG}\""
+    else
+      echo "  [SKIP-PUSH] non-fwordnvidia or missing origin (${origin_url:-<none>}), tagged ${TAG} locally only"
+    fi
   done
   echo ""
   echo "[OK] Dry-run preflight passed. Re-run with --execute only when ready to publish."
@@ -145,11 +157,16 @@ fi
 echo "=== EXECUTING TAG & PUSH (${TAG}) ==="
 for r in "${REPOS[@]}"; do
   cur_branch="$(git -C "$r" branch --show-current)"
+  origin_url="$(git -C "$r" config --get remote.origin.url 2>/dev/null || true)"
   echo "--- Publishing $r (branch=${cur_branch}) ---"
   if [[ "$cur_branch" != "main" ]]; then
     git -C "$r" checkout main && git -C "$r" merge --no-ff "$cur_branch"
   fi
   git -C "$r" tag -a "$TAG" -m "MachBox ${TAG}"
-  git -C "$r" push origin main "$TAG"
+  if is_fwordnvidia_origin "$r"; then
+    git -C "$r" push origin main "$TAG"
+  else
+    echo "[SKIP-PUSH] non-fwordnvidia or missing origin (${origin_url:-<none>}), tagged ${TAG} locally only"
+  fi
 done
 echo "[OK] MachBox ${TAG} tagged and pushed."
