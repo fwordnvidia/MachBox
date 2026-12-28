@@ -368,8 +368,8 @@ static NSString *mc_web_escape_json_for_js(NSString *raw) {
         @"    }"
         @"  } catch(_){}"
         @"  var syncTimer = null;"
-        @"  function flushStorage(){"
-        @"    syncTimer = null;"
+        @"  window.__mbFlushStorage = function(){"
+        @"    if (syncTimer) { clearTimeout(syncTimer); syncTimer = null; }"
         @"    try {"
         @"      var snap = {};"
         @"      for (var i = 0; i < window.localStorage.length; i++) {"
@@ -379,8 +379,10 @@ static NSString *mc_web_escape_json_for_js(NSString *raw) {
         @"      if (window.webkit && window.webkit.messageHandlers && window.webkit.messageHandlers.machboxStorage) {"
         @"        window.webkit.messageHandlers.machboxStorage.postMessage(snap);"
         @"      }"
-        @"    } catch(_){}"
-        @"  }"
+        @"      return JSON.stringify(snap);"
+        @"    } catch(_){ return null; }"
+        @"  };"
+        @"  function flushStorage(){ return window.__mbFlushStorage(); }"
         @"  function scheduleFlush(){ if (!syncTimer) syncTimer = setTimeout(flushStorage, 150); }"
         @"  try {"
         @"    var sp = Storage.prototype;"
@@ -449,6 +451,7 @@ static NSString *mc_web_escape_json_for_js(NSString *raw) {
     self.view.backgroundColor = [UIColor blackColor];
 
     WKWebViewConfiguration *conf = [[WKWebViewConfiguration alloc] init];
+    conf.websiteDataStore = [WKWebsiteDataStore nonPersistentDataStore];
     conf.allowsInlineMediaPlayback = YES;
     if (@available(iOS 10.0, *)) {
         conf.mediaTypesRequiringUserActionForPlayback = WKAudiovisualMediaTypeNone;
@@ -490,7 +493,7 @@ static NSString *mc_web_escape_json_for_js(NSString *raw) {
 - (void)setupOverlayControls {
     UILayoutGuide *safe = self.view.safeAreaLayoutGuide;
 
-    // Compact Exit button (top-right safe area)
+    // Compact Exit button (top-left safe area; keeps top-right clear for FPS HUD)
     UIButton *exitBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     exitBtn.translatesAutoresizingMaskIntoConstraints = NO;
     [exitBtn setTitle:@"Exit" forState:UIControlStateNormal];
@@ -504,28 +507,28 @@ static NSString *mc_web_escape_json_for_js(NSString *raw) {
     [self.view addSubview:exitBtn];
     self.exitButton = exitBtn;
 
-    // Optional virtual gamepad toggle (top-left safe area)
+    // Optional virtual gamepad toggle (to the right of Exit in top-left safe area)
     UIButton *padBtn = [UIButton buttonWithType:UIButtonTypeSystem];
     padBtn.translatesAutoresizingMaskIntoConstraints = NO;
     [padBtn setTitle:@"Pad" forState:UIControlStateNormal];
     padBtn.titleLabel.font = [UIFont systemFontOfSize:13 weight:UIFontWeightMedium];
     [padBtn setTitleColor:[UIColor whiteColor] forState:UIControlStateNormal];
-    padBtn.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.45];
+    padBtn.backgroundColor = [[UIColor blackColor] colorWithAlphaComponent:0.55];
     padBtn.layer.cornerRadius = 14.0;
     padBtn.layer.borderWidth = 0.75;
-    padBtn.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.22].CGColor;
+    padBtn.layer.borderColor = [[UIColor whiteColor] colorWithAlphaComponent:0.28].CGColor;
     [padBtn addTarget:self action:@selector(onToggleVirtualPad) forControlEvents:UIControlEventTouchUpInside];
     [self.view addSubview:padBtn];
     self.padToggleButton = padBtn;
 
     [NSLayoutConstraint activateConstraints:@[
-        [exitBtn.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8],
-        [exitBtn.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor constant:-10],
+        [exitBtn.topAnchor constraintEqualToAnchor:safe.topAnchor constant:10],
+        [exitBtn.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:10],
         [exitBtn.widthAnchor constraintEqualToConstant:56],
         [exitBtn.heightAnchor constraintEqualToConstant:28],
 
-        [padBtn.topAnchor constraintEqualToAnchor:safe.topAnchor constant:8],
-        [padBtn.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:10],
+        [padBtn.leadingAnchor constraintEqualToAnchor:exitBtn.trailingAnchor constant:8],
+        [padBtn.centerYAnchor constraintEqualToAnchor:exitBtn.centerYAnchor],
         [padBtn.widthAnchor constraintEqualToConstant:52],
         [padBtn.heightAnchor constraintEqualToConstant:28],
     ]];
@@ -692,17 +695,22 @@ static NSString *mc_web_escape_json_for_js(NSString *raw) {
     [self.webView evaluateJavaScript:js completionHandler:nil];
 }
 
+- (void)persistStorageDictionary:(NSDictionary *)dict {
+    if (![dict isKindOfClass:NSDictionary.class] || !self.saveFilePath.length) return;
+    NSString *dir = [self.saveFilePath stringByDeletingLastPathComponent];
+    [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
+    NSData *data = [NSJSONSerialization dataWithJSONObject:dict options:0 error:nil];
+    if (data) {
+        [data writeToFile:self.saveFilePath atomically:YES];
+    }
+}
+
 - (void)userContentController:(WKUserContentController *)userContentController
       didReceiveScriptMessage:(WKScriptMessage *)message {
     (void)userContentController;
     if (![message.name isEqualToString:@"machboxStorage"]) return;
-    if (![message.body isKindOfClass:NSDictionary.class] || !self.saveFilePath.length) return;
-    NSString *dir = [self.saveFilePath stringByDeletingLastPathComponent];
-    [NSFileManager.defaultManager createDirectoryAtPath:dir withIntermediateDirectories:YES attributes:nil error:nil];
-    NSData *data = [NSJSONSerialization dataWithJSONObject:message.body options:0 error:nil];
-    if (data) {
-        [data writeToFile:self.saveFilePath atomically:YES];
-    }
+    if (![message.body isKindOfClass:NSDictionary.class]) return;
+    [self persistStorageDictionary:(NSDictionary *)message.body];
 }
 
 - (void)webView:(WKWebView *)webView didFinishNavigation:(WKNavigation *)navigation {
@@ -716,20 +724,65 @@ static NSString *mc_web_escape_json_for_js(NSString *raw) {
 
     [self.gamepadLink invalidate];
     self.gamepadLink = nil;
-    [self.webView.configuration.userContentController removeScriptMessageHandlerForName:@"machboxStorage"];
-    [self.webView stopLoading];
 
+    WKWebView *wv = self.webView;
     UIWindow *hw = self.hostWindow;
-    [self dismissViewControllerAnimated:YES completion:^{
-        if (hw) {
-            hw.hidden = NO;
-            if (hw.rootViewController && hw.rootViewController.view) {
-                hw.rootViewController.view.hidden = NO;
+    __block BOOL finished = NO;
+
+    void (^finishCleanup)(void) = ^{
+        if (finished) return;
+        finished = YES;
+        [wv.configuration.userContentController removeScriptMessageHandlerForName:@"machboxStorage"];
+        [wv stopLoading];
+        [self dismissViewControllerAnimated:YES completion:^{
+            if (hw) {
+                hw.hidden = NO;
+                if (hw.rootViewController && hw.rootViewController.view) {
+                    hw.rootViewController.view.hidden = NO;
+                }
+                [hw makeKeyAndVisible];
             }
-            [hw makeKeyAndVisible];
+            g_mc_web_running = NO;
+            [[NSNotificationCenter defaultCenter] postNotificationName:@"MCL1RunnerDidFinishNotification" object:nil];
+        }];
+    };
+
+    if (!wv) {
+        finishCleanup();
+        return;
+    }
+
+    dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(250 * NSEC_PER_MSEC)),
+                   dispatch_get_main_queue(),
+                   finishCleanup);
+
+    NSString *flushJS =
+        @"(function(){"
+        @"  try {"
+        @"    if (window.__mbFlushStorage) return window.__mbFlushStorage();"
+        @"    var s = {};"
+        @"    for (var i = 0; i < window.localStorage.length; i++) {"
+        @"      var k = window.localStorage.key(i);"
+        @"      if (k !== null) s[k] = window.localStorage.getItem(k);"
+        @"    }"
+        @"    return JSON.stringify(s);"
+        @"  } catch(_) { return null; }"
+        @"})();";
+    [wv evaluateJavaScript:flushJS completionHandler:^(id result, NSError *error) {
+        if (!error) {
+            if ([result isKindOfClass:NSString.class]) {
+                NSData *jd = [(NSString *)result dataUsingEncoding:NSUTF8StringEncoding];
+                if (jd.length) {
+                    id obj = [NSJSONSerialization JSONObjectWithData:jd options:0 error:nil];
+                    if ([obj isKindOfClass:NSDictionary.class]) {
+                        [self persistStorageDictionary:(NSDictionary *)obj];
+                    }
+                }
+            } else if ([result isKindOfClass:NSDictionary.class]) {
+                [self persistStorageDictionary:(NSDictionary *)result];
+            }
         }
-        g_mc_web_running = NO;
-        [[NSNotificationCenter defaultCenter] postNotificationName:@"MCL1RunnerDidFinishNotification" object:nil];
+        finishCleanup();
     }];
 }
 
