@@ -8521,9 +8521,18 @@ static void MCMainAtomicInstallRunners(const char *home) {
     if (!home || !home[0]) return;
     char logPath[PATH_MAX];
     snprintf(logPath, sizeof(logPath), "%s/Documents/runner_install.log", home);
-    static const char *const kSubdirs[] = {"Bloodborne", "Madeira", "Love", "Godot", "FNA"};
+    static const char *const kSubdirs[] = {"Bloodborne", "Madeira", "Love", "Godot", "FNA", "Web", "SteamShim"};
     for (size_t i = 0; i < sizeof(kSubdirs) / sizeof(kSubdirs[0]); i++) {
         MCMainAtomicInstallRunnersInSubdir(home, kSubdirs[i], logPath);
+    }
+    const char *traceEnv = getenv("MACHBOX_STEAM_BRIDGE_TRACE");
+    if (!(traceEnv && strcmp(traceEnv, "1") == 0)) {
+        char staleTrace[PATH_MAX];
+        snprintf(staleTrace, sizeof(staleTrace), "%s/Documents/machbox_steam_trace.flag", home);
+        if (unlink(staleTrace) == 0) {
+            fprintf(stderr, "[MC_CLEANUP] removed stale machbox_steam_trace.flag\n");
+            fflush(stderr);
+        }
     }
     const char *cleanupId = getenv("MC_CLEANUP_TEST_GAME_ID");
     if (cleanupId &&
@@ -8531,7 +8540,11 @@ static void MCMainAtomicInstallRunners(const char *home) {
         strstr(cleanupId, "..") == NULL &&
         (strcmp(cleanupId, "l1_love2d_demo") == 0 ||
          strcmp(cleanupId, "l1_godot4_demo") == 0 ||
-         strcmp(cleanupId, "DenuvoProbe") == 0)) {
+         strcmp(cleanupId, "DenuvoProbe") == 0 ||
+         strcmp(cleanupId, "CJKProbe") == 0 ||
+         strcmp(cleanupId, "_l1_love_steam_demo") == 0 ||
+         strcmp(cleanupId, "_l2_fna_steam_demo") == 0 ||
+         strcmp(cleanupId, "_l1_web_rpgm_demo") == 0)) {
         @autoreleasepool {
             NSFileManager *fm = NSFileManager.defaultManager;
             NSString *targetDir = [NSString stringWithFormat:@"%s/Documents/Games/%s", home, cleanupId];
@@ -8548,6 +8561,15 @@ static void MCMainAtomicInstallRunners(const char *home) {
                     NSError *pfxErr = nil;
                     BOOL pfxOk = [fm removeItemAtPath:prefixDir error:&pfxErr];
                     fprintf(stderr, "[MC_CLEANUP] removed wineprefix_DenuvoProbe ok=%d err=%s\n",
+                            pfxOk ? 1 : 0, pfxErr.localizedDescription.UTF8String ?: "none");
+                    fflush(stderr);
+                }
+            } else if (strcmp(cleanupId, "CJKProbe") == 0) {
+                NSString *prefixDir = [NSString stringWithFormat:@"%s/Library/Application Support/MacContainer/wineprefix_CJKProbe", home];
+                if ([fm fileExistsAtPath:prefixDir]) {
+                    NSError *pfxErr = nil;
+                    BOOL pfxOk = [fm removeItemAtPath:prefixDir error:&pfxErr];
+                    fprintf(stderr, "[MC_CLEANUP] removed wineprefix_CJKProbe ok=%d err=%s\n",
                             pfxOk ? 1 : 0, pfxErr.localizedDescription.UTF8String ?: "none");
                     fflush(stderr);
                 }

@@ -1480,6 +1480,7 @@ function openUpdateReleasePage() {
 function formatRunnerLabel(runner) {
   const r = String(runner || "").trim();
   if (!r) return "--";
+  if (r === "web_rpgm") return isZh() ? "Web / RPG Maker 原生容器" : "Web / RPG Maker Native Runner";
   if (r.startsWith("x86_")) return isZh() ? "x86 转译回退" : "x86 translation fallback";
   return r;
 }

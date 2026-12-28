@@ -28,6 +28,8 @@ pub struct X86ProfileInput {
     pub phys_mem_mb: u64,
     #[serde(default)]
     pub user_tier: String,
+    #[serde(default)]
+    pub marker_files: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -55,6 +57,12 @@ struct FamilyMatch {
     engine_hint: Option<String>,
     #[serde(default)]
     has_criware_cpk: Option<bool>,
+    #[serde(default)]
+    any_gfx: Vec<String>,
+    #[serde(default)]
+    engine_hints: Vec<String>,
+    #[serde(default)]
+    any_markers: Vec<String>,
 }
 
 #[derive(Debug, Clone, Default, Deserialize)]
@@ -127,6 +135,30 @@ fn family_matches(m: &FamilyMatch, input: &X86ProfileInput) -> bool {
     }
     if let Some(want_cri) = m.has_criware_cpk {
         if input.has_criware_cpk != want_cri {
+            return false;
+        }
+    }
+    let has_any_clause =
+        !m.any_gfx.is_empty() || !m.engine_hints.is_empty() || !m.any_markers.is_empty();
+    if has_any_clause {
+        let gfx_low = input.gfx_api.to_ascii_lowercase();
+        let gfx_ok = m
+            .any_gfx
+            .iter()
+            .any(|g| !g.is_empty() && gfx_low.contains(&g.to_ascii_lowercase()));
+        let hint_ok = m
+            .engine_hints
+            .iter()
+            .any(|h| !h.is_empty() && input.engine_hint.eq_ignore_ascii_case(h));
+        let marker_ok = m.any_markers.iter().any(|needle| {
+            let n = needle.to_ascii_lowercase();
+            !n.is_empty()
+                && input
+                    .marker_files
+                    .iter()
+                    .any(|f| f.to_ascii_lowercase().contains(&n))
+        });
+        if !(gfx_ok || hint_ok || marker_ok) {
             return false;
         }
     }
@@ -310,6 +342,7 @@ mod tests {
             has_criware_cpk: true,
             phys_mem_mb: 12288,
             user_tier: "auto".to_string(),
+            ..Default::default()
         };
         let res = resolve_x86_compat_profile(&inp, None);
         assert_eq!(res.profile_id, "app_1687950");
@@ -424,5 +457,137 @@ mod tests {
         assert_eq!(res.env.get("FEX_TSOENABLED").map(|s| s.as_str()), Some("1"));
         assert_eq!(res.env.get("FEX_MULTIBLOCK").map(|s| s.as_str()), Some("0"));
         assert_eq!(res.env.get("FEX_SMCCHECKS").map(|s| s.as_str()), Some("mtrack"));
+    }
+
+    #[test]
+    fn matches_re_engine_d3d12_preset() {
+        let inp = X86ProfileInput {
+            gfx_api: "d3d12".to_string(),
+            marker_files: vec!["re_chunk_000.pak".to_string(), "AkSoundEngineDLL.dll".to_string()],
+            phys_mem_mb: 12288,
+            ..Default::default()
+        };
+        let res = resolve_x86_compat_profile(&inp, None);
+        assert_eq!(res.profile_id, "re_engine_d3d12");
+        assert_eq!(res.jit_pool_mb, 512);
+        assert_eq!(res.env.get("FEX_SMCCHECKS").map(|s| s.as_str()), Some("mtrack"));
+        assert_eq!(res.env.get("MADEIRA_FRAMEGEN").map(|s| s.as_str()), Some("0"));
+
+        let by_hint = resolve_x86_compat_profile(
+            &X86ProfileInput {
+                engine_hint: "re_engine".to_string(),
+                phys_mem_mb: 8192,
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(by_hint.profile_id, "re_engine_d3d12");
+        assert_eq!(by_hint.jit_pool_mb, 256);
+        assert_eq!(by_hint.env.get("MADEIRA_FRAMEGEN").map(|s| s.as_str()), Some("0"));
+    }
+
+    #[test]
+    fn matches_source_engine_d3d9_preset() {
+        let inp = X86ProfileInput {
+            gfx_api: "d3d9".to_string(),
+            marker_files: vec!["bin/shaderapidx9.dll".to_string(), "hl2.exe".to_string()],
+            phys_mem_mb: 12288,
+            ..Default::default()
+        };
+        let res = resolve_x86_compat_profile(&inp, None);
+        assert_eq!(res.profile_id, "source_engine_d3d9");
+        assert_eq!(res.recommended_fps_cap, 60);
+        assert_eq!(res.env.get("MADEIRA_CPU_COUNT").map(|s| s.as_str()), Some("4"));
+        assert_eq!(res.env.get("MADEIRA_FRAMEGEN").map(|s| s.as_str()), Some("0"));
+    }
+
+    #[test]
+    fn matches_vulkan_x64_general_preset() {
+        let by_gfx = resolve_x86_compat_profile(
+            &X86ProfileInput {
+                gfx_api: "vulkan".to_string(),
+                phys_mem_mb: 12288,
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(by_gfx.profile_id, "vulkan_x64_general");
+        assert_eq!(by_gfx.env.get("MADEIRA_FRAMEGEN").map(|s| s.as_str()), Some("0"));
+
+        let by_marker = resolve_x86_compat_profile(
+            &X86ProfileInput {
+                marker_files: vec!["vulkan-1.dll".to_string()],
+                phys_mem_mb: 12288,
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(by_marker.profile_id, "vulkan_x64_general");
+        assert_eq!(by_marker.env.get("MADEIRA_FRAMEGEN").map(|s| s.as_str()), Some("0"));
+    }
+
+    #[test]
+    fn matches_falcom_jrpg_d3d11_preset() {
+        let inp = X86ProfileInput {
+            gfx_api: "d3d11".to_string(),
+            marker_files: vec!["ed8.exe".to_string(), "libxess.dll".to_string()],
+            phys_mem_mb: 12288,
+            ..Default::default()
+        };
+        let res = resolve_x86_compat_profile(&inp, None);
+        assert_eq!(res.profile_id, "falcom_jrpg_d3d11");
+        assert_eq!(res.env.get("MADEIRA_CPU_COUNT").map(|s| s.as_str()), Some("4"));
+        assert_eq!(res.env.get("DXMT_ASYNC_READBACK_OPT").map(|s| s.as_str()), Some("1"));
+        assert_eq!(res.env.get("MADEIRA_FRAMEGEN").map(|s| s.as_str()), Some("0"));
+
+        // Existing CriWare & Denuvo precedence must remain intact.
+        let with_cri = resolve_x86_compat_profile(
+            &X86ProfileInput {
+                gfx_api: "d3d11".to_string(),
+                has_criware_cpk: true,
+                marker_files: vec!["ed9.exe".to_string()],
+                phys_mem_mb: 12288,
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(with_cri.profile_id, "criware_jrpg_d3d11");
+    }
+
+    #[test]
+    fn matches_monogame_xna_x64_preset() {
+        let inp = X86ProfileInput {
+            marker_files: vec!["MonoGame.Framework.dll".to_string()],
+            phys_mem_mb: 12288,
+            ..Default::default()
+        };
+        let res = resolve_x86_compat_profile(&inp, None);
+        assert_eq!(res.profile_id, "monogame_xna_x64");
+        assert_eq!(res.recommended_fps_cap, 60);
+        assert_eq!(res.env.get("MADEIRA_FRAMEGEN").map(|s| s.as_str()), Some("0"));
+
+        let fna = resolve_x86_compat_profile(
+            &X86ProfileInput {
+                marker_files: vec!["FNA.dll".to_string()],
+                phys_mem_mb: 12288,
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(fna.profile_id, "monogame_xna_x64");
+        assert_eq!(fna.env.get("MADEIRA_FRAMEGEN").map(|s| s.as_str()), Some("0"));
+
+        // Unity still outranks MonoGame/Vulkan if explicitly hinted as Unity.
+        let unity = resolve_x86_compat_profile(
+            &X86ProfileInput {
+                engine_hint: "unity".to_string(),
+                gfx_api: "vulkan".to_string(),
+                phys_mem_mb: 12288,
+                ..Default::default()
+            },
+            None,
+        );
+        assert_eq!(unity.profile_id, "unity_x64_fallback");
+        assert_eq!(unity.env.get("MADEIRA_FRAMEGEN").map(|s| s.as_str()), Some("0"));
     }
 }
