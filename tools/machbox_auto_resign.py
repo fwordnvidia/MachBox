@@ -72,6 +72,8 @@ def is_xcode_reauth_error(text: str) -> bool:
         "failed to log in",
         "no signing certificate",
         "account credentials",
+        "no accounts",
+        "add a new account",
     )
     return any(m in low for m in markers)
 
@@ -433,8 +435,32 @@ def list_online_devices(timeout: int = 15) -> dict[str, dict[str, Any]]:
     return out
 
 
+def is_device_locked(udid: str, timeout: int = 10) -> bool:
+    """Return True when devicectl reports passcodeRequired=True for the device."""
+    try:
+        proc = subprocess.run(
+            ["xcrun", "devicectl", "device", "info", "lockState", "--device", udid, "--json-output", "-"],
+            capture_output=True,
+            text=True,
+            timeout=timeout + 5,
+        )
+        if proc.returncode != 0:
+            return False
+        raw = proc.stdout
+        idx = raw.find("{")
+        if idx < 0:
+            return False
+        data = json.loads(raw[idx:])
+        result = data.get("result") or {}
+        return bool(result.get("passcodeRequired", False))
+    except Exception:
+        return False
+
+
 def is_target_process_running(udid: str, process_match: str, timeout: int = 15) -> bool:
     if not process_match:
+        return False
+    if is_device_locked(udid, timeout=min(timeout, 10)):
         return False
     try:
         proc = subprocess.run(
@@ -613,6 +639,96 @@ def _refresh_profile(team: str, udid: str, bid: str, platform: str, entitlements
     if not out.is_file():
         raise RuntimeError(f"expected profile not produced: {out}")
     return out
+
+
+def _refresh_profile_or_cached(
+    *,
+    tid: str,
+    target: dict[str, Any],
+    team: str,
+    udid: str,
+    bid: str,
+    platform: str,
+    entitlements: list[str],
+    no_iml: bool,
+    cert_sha1: str,
+    allow_cached_profile_on_reauth: bool,
+) -> tuple[Path, bool]:
+    """Refresh provisioning profile; optionally fall back to a cached profile (>1.0h left) on reauth error."""
+    try:
+        prof = _refresh_profile(
+            team=team,
+            udid=udid,
+            bid=bid,
+            platform=platform,
+            entitlements=entitlements,
+            no_iml=no_iml,
+        )
+        return prof, False
+    except XcodeReauthRequiredError as exc:
+        if not allow_cached_profile_on_reauth:
+            raise
+        lookup_target = {**target, "team_id": team, "udid": udid, "bundle_id": bid}
+        fallback_prof = find_cached_profile(lookup_target, cert_sha1=cert_sha1)
+        fallback_info = inspect_profile(fallback_prof) if fallback_prof is not None else None
+        hrs_rem = (
+            float(fallback_info.get("hours_remaining", -1.0))
+            if (fallback_info and fallback_info.get("ok"))
+            else -1.0
+        )
+        team_ok = True
+        cert_ok = True
+        if fallback_info and fallback_info.get("ok"):
+            if fallback_info.get("team_id") and fallback_info.get("team_id") != team:
+                team_ok = False
+            info_certs = fallback_info.get("cert_sha1s") or []
+            if cert_sha1 and info_certs and cert_sha1.upper() not in [c.upper() for c in info_certs]:
+                cert_ok = False
+        if (
+            fallback_prof is None
+            or not fallback_info
+            or not fallback_info.get("ok")
+            or not team_ok
+            or not cert_ok
+            or hrs_rem <= 1.0
+        ):
+            log(
+                f"[{tid}] XCODE_ACCOUNT_REAUTH_NEEDED ({exc.team_id}): no usable cached profile for {bid} "
+                f"(hours_remaining={hrs_rem:.1f}h <= 1.0h, team_ok={team_ok}, cert_ok={cert_ok}); failing"
+            )
+            raise
+        log(
+            f"[{tid}] XCODE_ACCOUNT_REAUTH_NEEDED ({exc.team_id}): falling back to cached profile "
+            f"{fallback_prof} ({hrs_rem:.1f}h remaining)"
+        )
+        return fallback_prof, True
+
+
+def parse_target_args(raw_targets: Any, known_targets: list[str]) -> Optional[list[str]]:
+    """Flatten, strip, drop empties, deduplicate (order-preserving), and validate --target values."""
+    if not raw_targets:
+        return None
+    if isinstance(raw_targets, str):
+        groups = [[raw_targets]]
+    else:
+        groups = [[item] if isinstance(item, str) else list(item) for item in raw_targets]
+    tokens: list[str] = []
+    for grp in groups:
+        for entry in grp:
+            for part in str(entry).split(","):
+                cleaned = part.strip()
+                if cleaned:
+                    tokens.append(cleaned)
+    if not tokens:
+        return None
+    deduped = list(dict.fromkeys(tokens))
+    known_set = set(known_targets)
+    unknown = [t for t in deduped if t not in known_set]
+    if unknown:
+        raise ValueError(
+            f"unknown target(s): {', '.join(unknown)} (known: {', '.join(known_targets)})"
+        )
+    return deduped
 
 
 def list_nested_signables(app_path: Path) -> list[Path]:
@@ -1093,12 +1209,17 @@ def resolve_installed_machbox_target(
     return out
 
 
+def _is_valid_app_bundle(path: Path, exec_name: str) -> bool:
+    return path.is_dir() and (path / "Info.plist").is_file() and (path / exec_name).is_file()
+
+
 def renew_target(
     target: dict[str, Any],
     cert_rec: dict[str, str],
     need_dylib_resign: bool,
     dry_run: bool = False,
     config: Optional[dict[str, Any]] = None,
+    allow_cached_profile_on_reauth: bool = False,
 ) -> dict[str, Any]:
     tid = target["id"]
     team = target["team_id"]
@@ -1131,26 +1252,41 @@ def renew_target(
                 f"refusing to build/install {bid} or remove any unrelated app"
             )
 
-    prof = _refresh_profile(
+    prof, main_reauth_fallback = _refresh_profile_or_cached(
+        tid=tid,
+        target=target,
         team=team,
         udid=udid,
         bid=bid,
         platform=target.get("platform", "ios"),
         entitlements=list(target.get("entitlements") or []),
         no_iml=(target.get("platform") == "tvos") or not bool(target.get("entitlements")),
+        cert_sha1=sha1,
+        allow_cached_profile_on_reauth=allow_cached_profile_on_reauth,
     )
+    reauth_fallback_used = main_reauth_fallback
     prof_info = inspect_profile(prof)
+    if prof_info.get("ok") and float(prof_info.get("hours_remaining", 0.0)) < 120.0:
+        log(
+            f"[{tid}] WARN: refreshed profile has only {prof_info.get('hours_remaining', 0.0):.1f}h "
+            f"remaining (exp={prof_info.get('expiration', '')})"
+        )
 
     if app_type == "machbox":
         helper_bid = target["helper_bundle_id"]
-        helper_prof = _refresh_profile(
+        helper_prof, helper_reauth_fallback = _refresh_profile_or_cached(
+            tid=tid,
+            target=target,
             team=team,
             udid=udid,
             bid=helper_bid,
             platform="ios",
             entitlements=[],
             no_iml=bool(target.get("helper_no_iml", True)),
+            cert_sha1=sha1,
+            allow_cached_profile_on_reauth=allow_cached_profile_on_reauth,
         )
+        reauth_fallback_used = reauth_fallback_used or helper_reauth_fallback
         out_app = Path(f"/tmp/MacContainer_autoresign_{tid}.app")
         if out_app.exists():
             shutil.rmtree(out_app)
@@ -1200,8 +1336,14 @@ def renew_target(
 
     elif app_type == "freedom_player":
         fp_root = Path(target["repo_path"])
-        cached_app = Path("/tmp/FreedomPlayer-release/Build/Products/Release-appletvos/TVPlayer.app")
-        if cached_app.is_dir():
+        persistent_cache = Path.home() / ".local" / "share" / "machbox" / "cache" / "TVPlayer.app"
+        tmp_app = Path("/tmp/FreedomPlayer-release/Build/Products/Release-appletvos/TVPlayer.app")
+        cached_app: Optional[Path] = None
+        if _is_valid_app_bundle(persistent_cache, "TVPlayer"):
+            cached_app = persistent_cache
+        elif _is_valid_app_bundle(tmp_app, "TVPlayer"):
+            cached_app = tmp_app
+        if cached_app is not None:
             log(f"[{tid}] fast re-sign cached {cached_app} with fresh tvOS profile")
             _resign_app_bundle_in_place(cached_app, prof, sha1)
             subprocess.run(
@@ -1217,6 +1359,24 @@ def renew_target(
             env["FP_DEVICE_UDID"] = udid
             env["FP_DERIVED_DATA"] = "/tmp/FreedomPlayer-release"
             subprocess.run(["bash", str(fp_root / "scripts" / "install-tvos.sh")], check=True, env=env, timeout=600)
+            if _is_valid_app_bundle(tmp_app, "TVPlayer"):
+                persistent_cache.parent.mkdir(parents=True, exist_ok=True)
+                stage_cache = Path(tempfile.mkdtemp(prefix=".TVPlayer.stage.", dir=str(persistent_cache.parent)))
+                stage_app = stage_cache / persistent_cache.name
+                old_cache = persistent_cache.with_name(f".TVPlayer.old.{os.getpid()}")
+                try:
+                    shutil.copytree(tmp_app, stage_app, symlinks=True)
+                    if persistent_cache.exists():
+                        if old_cache.exists():
+                            shutil.rmtree(old_cache)
+                        persistent_cache.replace(old_cache)
+                    stage_app.replace(persistent_cache)
+                    if old_cache.exists():
+                        shutil.rmtree(old_cache, ignore_errors=True)
+                finally:
+                    if stage_cache.exists():
+                        shutil.rmtree(stage_cache, ignore_errors=True)
+                log(f"[{tid}] cached freshly built TVPlayer.app -> {persistent_cache}")
 
     elif app_type == "s2arm":
         ipa_cfg = Path(target.get("ipa_path", ""))
@@ -1289,6 +1449,7 @@ def renew_target(
         "expiration": prof_info.get("expiration", ""),
         "hours_remaining": prof_info.get("hours_remaining", 0.0),
         "need_dylib_resign": need_dylib_resign,
+        "reauth_fallback_used": reauth_fallback_used,
         "renewed_at": datetime.datetime.now(datetime.timezone.utc).astimezone().isoformat(timespec="seconds"),
     }
 
@@ -1390,10 +1551,16 @@ def show_status(config: dict[str, Any], state: dict[str, Any]) -> None:
 def run_now(
     config: dict[str, Any],
     state: dict[str, Any],
-    only_target: Optional[str] = None,
+    only_target: Optional[str | list[str]] = None,
     force: bool = False,
     dry_run: bool = False,
+    allow_cached_profile_on_reauth: bool = False,
+    state_path: Path = DEFAULT_STATE,
 ) -> int:
+    known_targets = [t["id"] for t in (config.get("targets") or []) if t.get("id")]
+    selected_targets = parse_target_args(only_target, known_targets)
+    selected_set = set(selected_targets) if selected_targets is not None else None
+
     lan_cfg = config.get("home_lan") or {}
     lan = detect_home_lan(lan_cfg.get("gateway_ip", ""), lan_cfg.get("gateway_mac", ""))
     if not lan["ok"] and not force:
@@ -1410,7 +1577,7 @@ def run_now(
 
     for tgt in config.get("targets") or []:
         tid = tgt["id"]
-        if only_target and tid != only_target:
+        if selected_set is not None and tid not in selected_set:
             continue
         udid = tgt["udid"]
         dev = devs.get(udid)
@@ -1430,7 +1597,14 @@ def run_now(
         if ev["action"] != "renew":
             continue
         try:
-            res = renew_target(tgt, cert, ev["need_dylib_resign"], dry_run=dry_run, config=config)
+            res = renew_target(
+                tgt,
+                cert,
+                ev["need_dylib_resign"],
+                dry_run=dry_run,
+                config=config,
+                allow_cached_profile_on_reauth=allow_cached_profile_on_reauth,
+            )
             log(f"[{tid}] RENEW_OK {json.dumps(res, ensure_ascii=False)}")
             if not dry_run:
                 state["targets"][tid] = {
@@ -1439,9 +1613,18 @@ def run_now(
                     "expiration": res["expiration"],
                     "renewed_at": res["renewed_at"],
                 }
-                if isinstance(state.get("reauth_needed"), dict):
+                if res.get("reauth_fallback_used"):
+                    reauth_map = state.setdefault("reauth_needed", {})
+                    prev_r = reauth_map.get(tgt["team_id"]) or {}
+                    reauth_map[tgt["team_id"]] = {
+                        "detected_at": datetime.datetime.now(datetime.timezone.utc).astimezone().isoformat(timespec="seconds"),
+                        "last_notified_ts": prev_r.get("last_notified_ts", 0.0),
+                        "reason": f"fallback to cached profile for {tid}",
+                    }
+                    maybe_notify_reauth_needed(tgt["team_id"], state)
+                elif isinstance(state.get("reauth_needed"), dict):
                     state["reauth_needed"].pop(tgt["team_id"], None)
-                save_json(DEFAULT_STATE, state)
+                save_json(state_path, state)
         except XcodeReauthRequiredError as exc:
             log(f"[{tid}] XCODE_ACCOUNT_REAUTH_NEEDED ({exc.team_id}): {exc}")
             if not dry_run:
@@ -1453,7 +1636,7 @@ def run_now(
                     "reason": str(exc)[:300],
                 }
                 maybe_notify_reauth_needed(exc.team_id, state)
-                save_json(DEFAULT_STATE, state)
+                save_json(state_path, state)
             rc = 1
         except Exception as exc:
             log(f"[{tid}] RENEW_ERROR: {exc}")
@@ -1469,7 +1652,19 @@ def main(argv: Optional[list[str]] = None) -> int:
     ap.add_argument("--uninstall-agent", action="store_true")
     ap.add_argument("--status", action="store_true")
     ap.add_argument("--run-now", action="store_true")
-    ap.add_argument("--target", type=str, default=None)
+    ap.add_argument(
+        "--target",
+        action="append",
+        nargs="+",
+        default=None,
+        help="Target id(s); supports repeated flags, space-separated, and comma-separated forms",
+    )
+    ap.add_argument(
+        "--allow-cached-profile-on-reauth",
+        action="store_true",
+        default=False,
+        help="On Xcode reauth failure, fall back to a cached profile only if >1.0h remaining",
+    )
     ap.add_argument("--force", action="store_true")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args(argv)
@@ -1477,6 +1672,12 @@ def main(argv: Optional[list[str]] = None) -> int:
     config = load_json(args.config)
     if not isinstance(config, dict):
         print(f"ERROR: invalid config {args.config}", file=sys.stderr)
+        return 2
+    known_targets = [t["id"] for t in (config.get("targets") or []) if t.get("id")]
+    try:
+        parsed_targets = parse_target_args(args.target, known_targets)
+    except ValueError as exc:
+        print(f"ERROR: {exc}", file=sys.stderr)
         return 2
     state = load_json(args.state, default={"targets": {}})
 
@@ -1491,7 +1692,15 @@ def main(argv: Optional[list[str]] = None) -> int:
         show_status(config, state)
         return 0
     if args.run_now or args.dry_run:
-        return run_now(config, state, only_target=args.target, force=args.force, dry_run=args.dry_run)
+        return run_now(
+            config,
+            state,
+            only_target=parsed_targets,
+            force=args.force,
+            dry_run=args.dry_run,
+            allow_cached_profile_on_reauth=args.allow_cached_profile_on_reauth,
+            state_path=args.state,
+        )
 
     show_status(config, state)
     return 0

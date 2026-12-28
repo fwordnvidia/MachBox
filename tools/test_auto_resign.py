@@ -337,6 +337,8 @@ class MachBoxDualAccountAutoResignTests(unittest.TestCase):
         self.assertIn('TARGETED_DEVICE_FAMILY: "3"', txt)
         self.assertIn("${TEAM}_${UDID}_${BID}.mobileprovision", txt)
         self.assertIn("EFF_NO_IML=1", txt)
+        self.assertIn('print("ok")', txt)
+        self.assertIn("rm -rf dd", txt)
 
     def test_build_launchd_plist_contains_required_env_vars(self):
         pl = self.mbar.build_launchd_plist()
@@ -534,6 +536,7 @@ class MachBoxDualAccountAutoResignTests(unittest.TestCase):
 
     def test_xcode_reauth_error_detection_cooldown_and_status_banner(self):
         self.assertTrue(self.mbar.is_xcode_reauth_error("DVTDeveloperAccountCredentialsError Code=0 missing Xcode-Username"))
+        self.assertTrue(self.mbar.is_xcode_reauth_error("error: No Accounts: Add a new account in Accounts settings."))
         self.assertFalse(self.mbar.is_xcode_reauth_error("network timeout"))
         state = {}
         with mock.patch("machbox_auto_resign.subprocess.run") as mock_run:
@@ -755,6 +758,376 @@ class MachBoxDualAccountAutoResignTests(unittest.TestCase):
         self.assertEqual(adapted_rev["bundle_id"], "com.kurosaki.macprobe.hkb7798c37")
         self.assertEqual(adapted_rev["helper_bundle_id"], "com.kurosaki.macprobe.hkb7798c37.jithelper")
         self.assertEqual(adapted_rev["team_id"], "HKB7798C37")
+
+    def test_is_valid_app_bundle_and_locked_device_skips_defer(self):
+        tmp = tempfile.mkdtemp(prefix="mc_app_valid_")
+        try:
+            app = self.mbar.Path(tmp) / "TVPlayer.app"
+            app.mkdir()
+            self.assertFalse(self.mbar._is_valid_app_bundle(app, "TVPlayer"))
+            (app / "Info.plist").write_bytes(b"plist")
+            self.assertFalse(self.mbar._is_valid_app_bundle(app, "TVPlayer"))
+            (app / "TVPlayer").write_bytes(b"bin")
+            self.assertTrue(self.mbar._is_valid_app_bundle(app, "TVPlayer"))
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+        locked_out = "Current device lock state:\n• passcodeRequired: true\n" + json.dumps(
+            {"result": {"passcodeRequired": True, "unlockedSinceBoot": True}}
+        )
+        unlocked_out = "Current device lock state:\n• passcodeRequired: false\n" + json.dumps(
+            {"result": {"passcodeRequired": False, "unlockedSinceBoot": True}}
+        )
+        with mock.patch("machbox_auto_resign.subprocess.run", return_value=SimpleNamespace(returncode=0, stdout=locked_out, stderr="")):
+            self.assertTrue(self.mbar.is_device_locked("UDID"))
+        with mock.patch("machbox_auto_resign.subprocess.run", return_value=SimpleNamespace(returncode=0, stdout=unlocked_out, stderr="")):
+            self.assertFalse(self.mbar.is_device_locked("UDID"))
+        with mock.patch("machbox_auto_resign.is_device_locked", return_value=True), \
+             mock.patch("machbox_auto_resign.subprocess.run") as mock_procs:
+            self.assertFalse(self.mbar.is_target_process_running("UDID", "MacContainer"))
+            mock_procs.assert_not_called()
+
+    def test_multi_target_parsing_and_run_now_filtering(self):
+        import io
+        from contextlib import redirect_stderr
+
+        known = [t["id"] for t in self.config["targets"]]
+        self.assertIsNone(self.mbar.parse_target_args(None, known))
+        self.assertIsNone(self.mbar.parse_target_args([["", " , "]], known))
+        self.assertEqual(
+            self.mbar.parse_target_args([["ipad_machbox"], ["iphone_machbox"]], known),
+            ["ipad_machbox", "iphone_machbox"],
+        )
+        self.assertEqual(
+            self.mbar.parse_target_args([["ipad_machbox", "iphone_machbox"]], known),
+            ["ipad_machbox", "iphone_machbox"],
+        )
+        self.assertEqual(
+            self.mbar.parse_target_args([["ipad_machbox,iphone_machbox"]], known),
+            ["ipad_machbox", "iphone_machbox"],
+        )
+        self.assertEqual(
+            self.mbar.parse_target_args(
+                [[" iphone_machbox, , ipad_machbox "], ["iphone_machbox", "appletv_tvplayer"]],
+                known,
+            ),
+            ["iphone_machbox", "ipad_machbox", "appletv_tvplayer"],
+        )
+        with self.assertRaisesRegex(ValueError, "unknown target"):
+            self.mbar.parse_target_args([["ipad_machbox", "no_such_target"]], known)
+
+        # CLI forms through main()
+        tmp = tempfile.mkdtemp(prefix="mc_multi_tgt_")
+        try:
+            state_path = self.mbar.Path(tmp) / "state.json"
+            for argv, expected in (
+                (["--state", str(state_path), "--dry-run", "--target", "ipad_machbox", "--target", "iphone_machbox"],
+                 ["ipad_machbox", "iphone_machbox"]),
+                (["--state", str(state_path), "--dry-run", "--target", "ipad_machbox", "iphone_machbox"],
+                 ["ipad_machbox", "iphone_machbox"]),
+                (["--state", str(state_path), "--dry-run", "--target", "ipad_machbox,iphone_machbox"],
+                 ["ipad_machbox", "iphone_machbox"]),
+                (["--state", str(state_path), "--dry-run", "--target", "ipad_machbox, iphone_machbox", "--target", "ipad_machbox"],
+                 ["ipad_machbox", "iphone_machbox"]),
+            ):
+                with mock.patch("machbox_auto_resign.run_now", return_value=0) as mock_run_now:
+                    rc = self.mbar.main(argv)
+                self.assertEqual(rc, 0)
+                self.assertEqual(mock_run_now.call_args.kwargs["only_target"], expected)
+                self.assertFalse(mock_run_now.call_args.kwargs["allow_cached_profile_on_reauth"])
+
+            # Default omitted -> None (all targets)
+            with mock.patch("machbox_auto_resign.run_now", return_value=0) as mock_run_now:
+                self.assertEqual(self.mbar.main(["--state", str(state_path), "--dry-run"]), 0)
+                self.assertIsNone(mock_run_now.call_args.kwargs["only_target"])
+
+            # Invalid target -> exit code 2 and clear stderr message
+            err_buf = io.StringIO()
+            with redirect_stderr(err_buf):
+                rc_bad = self.mbar.main(["--state", str(state_path), "--dry-run", "--target", "bad_target"])
+            self.assertEqual(rc_bad, 2)
+            self.assertIn("unknown target", err_buf.getvalue())
+            self.assertIn("bad_target", err_buf.getvalue())
+
+            # run_now() filters execution to selected targets only
+            seen_targets = []
+            all_devs = {
+                t["udid"]: {"reachable": True, "transport_type": "localNetwork"}
+                for t in self.config["targets"]
+            }
+
+            def fake_renew(tgt, cert_rec, need_dylib_resign, dry_run=False, config=None, allow_cached_profile_on_reauth=False):
+                seen_targets.append(tgt["id"])
+                return {
+                    "ok": True,
+                    "dry_run": dry_run,
+                    "target": tgt["id"],
+                    "team": tgt["team_id"],
+                    "cert_sha1": cert_rec["sha1"],
+                }
+
+            ids = {
+                "by_team": {
+                    "KJQFM9Q4R2": [{"sha1": "A" * 40, "presign_cn": "K"}],
+                    "HKB7798C37": [{"sha1": "B" * 40, "presign_cn": "H"}],
+                },
+                "valid_identities": [],
+                "xcode_teams": {},
+            }
+            with mock.patch("machbox_auto_resign.detect_home_lan", return_value={"ok": True, "reason": "matched", "gateways": []}), \
+                 mock.patch("machbox_auto_resign.discover_signing_identities", return_value=ids), \
+                 mock.patch("machbox_auto_resign.list_online_devices", return_value=all_devs), \
+                 mock.patch("machbox_auto_resign.find_cached_profile", return_value=None), \
+                 mock.patch("machbox_auto_resign.is_target_process_running", return_value=False), \
+                 mock.patch("machbox_auto_resign.renew_target", side_effect=fake_renew):
+                rc = self.mbar.run_now(
+                    self.config,
+                    {"targets": {}},
+                    only_target=["iphone_machbox", "ipad_machbox"],
+                    dry_run=True,
+                    state_path=state_path,
+                )
+            self.assertEqual(rc, 0)
+            self.assertEqual(set(seen_targets), {"ipad_machbox", "iphone_machbox"})
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
+
+    def test_make_profile_restore_traps_on_signals_and_failure(self):
+        import subprocess as sp
+
+        script_path = os.path.join(HERE, "make_profile.sh")
+        with open(script_path, encoding="utf-8") as f:
+            txt = f.read()
+        self.assertIn("RESTORED=0", txt)
+        self.assertIn("trap 'on_signal 130' INT", txt)
+        self.assertIn("trap 'on_signal 143' TERM", txt)
+        self.assertIn("trap 'on_signal 129' HUP", txt)
+        self.assertIn("trap 'cleanup_on_exit' EXIT", txt)
+
+        def run_case(mode):
+            tmp = tempfile.mkdtemp(prefix=f"mc_mp_trap_{mode}_")
+            try:
+                fake_home = os.path.join(tmp, "home")
+                fake_bin = os.path.join(tmp, "bin")
+                fake_tmp = os.path.join(tmp, "tmp")
+                fake_out = os.path.join(tmp, "out")
+                prof_dir = os.path.join(fake_home, "Library", "Developer", "Xcode", "UserData", "Provisioning Profiles")
+                os.makedirs(prof_dir)
+                os.makedirs(fake_bin)
+                os.makedirs(fake_tmp)
+
+                orig_prof = os.path.join(prof_dir, "existing.mobileprovision")
+                orig_pl = {
+                    "TeamIdentifier": ["TESTTEAM01"],
+                    "Entitlements": {"application-identifier": "TESTTEAM01.com.example.app"},
+                }
+                orig_bytes = plistlib.dumps(orig_pl)
+                with open(orig_prof, "wb") as f:
+                    f.write(orig_bytes)
+
+                # Stub xcodegen, plutil, security, and xcodebuild so real Apple tools/profiles are never touched.
+                def write_stub(name, body):
+                    p = os.path.join(fake_bin, name)
+                    with open(p, "w", encoding="utf-8") as f:
+                        f.write("#!/bin/bash\n" + body + "\n")
+                    os.chmod(p, 0o755)
+
+                write_stub("xcodegen", "exit 0")
+                write_stub("plutil", "cat")
+                write_stub("security", 'cat "$4"')
+                if mode == "fail":
+                    write_stub("xcodebuild", "echo 'error: No Accounts: Add a new account in Accounts settings.'; exit 65")
+                elif mode == "INT":
+                    write_stub("xcodebuild", "kill -INT $PPID; exit 0")
+                elif mode == "TERM":
+                    write_stub("xcodebuild", "kill -TERM $PPID; exit 0")
+                elif mode == "HUP":
+                    write_stub("xcodebuild", "kill -HUP $PPID; exit 0")
+                elif mode == "success":
+                    new_bytes = plistlib.dumps({
+                        "TeamIdentifier": ["TESTTEAM01"],
+                        "CreationDate": datetime(2026, 12, 28, 0, 0, 0, tzinfo=timezone.utc),
+                        "ExpirationDate": datetime(2027, 1, 4, 0, 0, 0, tzinfo=timezone.utc),
+                        "Entitlements": {
+                            "application-identifier": "TESTTEAM01.com.example.app",
+                            "com.apple.developer.kernel.increased-memory-limit": True,
+                        },
+                    })
+                    new_src = os.path.join(tmp, "fresh.mobileprovision")
+                    with open(new_src, "wb") as f:
+                        f.write(new_bytes)
+                    write_stub(
+                        "xcodebuild",
+                        f'mkdir -p dd/Build/Products/Debug-iphoneos/App.app && cp "{new_src}" dd/Build/Products/Debug-iphoneos/App.app/embedded.mobileprovision',
+                    )
+
+                env = os.environ.copy()
+                env["HOME"] = fake_home
+                env["TMPDIR"] = fake_tmp
+                env["T"] = fake_out
+                env["UDID"] = "FAKE-UDID-1234"
+                env["TEAM"] = "TESTTEAM01"
+                env["PLATFORM"] = "ios"
+                env["PATH"] = f"{fake_bin}:{env.get('PATH', '')}"
+
+                # Reset SIGHUP to SIG_DFL via exec wrapper so POSIX non-interactive bash honors trap on HUP
+                # even when the parent runner inherits SIGHUP as SIG_IGN.
+                proc = sp.run(
+                    [
+                        sys.executable,
+                        "-c",
+                        (
+                            "import os, signal, sys; "
+                            "signal.signal(signal.SIGHUP, signal.SIG_DFL); "
+                            "os.execvp('bash', ['bash', *sys.argv[1:]])"
+                        ),
+                        script_path,
+                        "com.example.app",
+                    ],
+                    env=env,
+                    capture_output=True,
+                    text=True,
+                    timeout=30,
+                )
+                bak_leftovers = [n for n in os.listdir(fake_tmp) if n.startswith("profile_bak_")]
+                self.assertEqual(bak_leftovers, [], f"mode={mode} left BAK_DIR behind: {bak_leftovers}")
+
+                if mode == "success":
+                    self.assertEqual(proc.returncode, 0, proc.stdout + proc.stderr)
+                    self.assertFalse(os.path.exists(orig_prof), "success should not overwrite/restore moved-aside old profile")
+                    cached = os.path.join(fake_out, "profiles", "TESTTEAM01_FAKE-UDID-1234_com.example.app.mobileprovision")
+                    compat = os.path.join(fake_out, "profiles", "com.example.app.mobileprovision")
+                    self.assertTrue(os.path.isfile(cached))
+                    self.assertTrue(os.path.isfile(compat))
+                else:
+                    expected_rc = {"fail": 1, "INT": 130, "TERM": 143, "HUP": 129}[mode]
+                    self.assertEqual(proc.returncode, expected_rc, f"mode={mode} rc={proc.returncode} out={proc.stdout} err={proc.stderr}")
+                    self.assertTrue(os.path.isfile(orig_prof), f"mode={mode} did not restore original profile")
+                    with open(orig_prof, "rb") as f:
+                        self.assertEqual(f.read(), orig_bytes)
+            finally:
+                shutil.rmtree(tmp, ignore_errors=True)
+
+        for m in ("fail", "INT", "TERM", "HUP", "success"):
+            run_case(m)
+
+    def test_allow_cached_profile_on_reauth_flag_behavior(self):
+        import io
+        from contextlib import redirect_stdout
+
+        # LaunchAgent plist must leave the flag off by default
+        self.assertNotIn("--allow-cached-profile-on-reauth", self.mbar.build_launchd_plist()["ProgramArguments"])
+
+        tmp = tempfile.mkdtemp(prefix="mc_reauth_fb_")
+        try:
+            cached_prof = self.mbar.Path(tmp) / "cached.mobileprovision"
+            cached_prof.write_bytes(b"dummy")
+            tgt = {
+                "id": "appletv_tvplayer",
+                "team_id": "KJQFM9Q4R2",
+                "udid": "00008110-0011223344556677",
+                "bundle_id": "com.yourname.tvplayer.KJQFM9Q4R2",
+                "app_type": "freedom_player",
+                "platform": "tvos",
+                "repo_path": tmp,
+                "entitlements": [],
+            }
+            cert = {"sha1": "A" * 40, "presign_cn": "K"}
+            reauth_err = self.mbar.XcodeReauthRequiredError("KJQFM9Q4R2", "No Accounts: Add a new account")
+
+            # 1. Default (False) fails loudly with XcodeReauthRequiredError
+            with mock.patch("machbox_auto_resign._refresh_profile", side_effect=reauth_err), \
+                 mock.patch("machbox_auto_resign._is_valid_app_bundle", return_value=True), \
+                 mock.patch("machbox_auto_resign._resign_app_bundle_in_place") as mock_resign, \
+                 mock.patch("machbox_auto_resign.subprocess.run"):
+                with self.assertRaises(self.mbar.XcodeReauthRequiredError):
+                    self.mbar.renew_target(tgt, cert, need_dylib_resign=False)
+                mock_resign.assert_not_called()
+
+            # 2. Enabled (True) + hours_remaining > 1.0 falls back and logs XCODE_ACCOUNT_REAUTH_NEEDED
+            out_buf = io.StringIO()
+            with mock.patch("machbox_auto_resign._refresh_profile", side_effect=reauth_err), \
+                 mock.patch("machbox_auto_resign.find_cached_profile", return_value=cached_prof), \
+                 mock.patch("machbox_auto_resign.inspect_profile", return_value={
+                     "ok": True, "team_id": "KJQFM9Q4R2", "cert_sha1s": ["A" * 40],
+                     "hours_remaining": 12.5, "expiration": "2026-12-30T00:00:00+00:00",
+                 }), \
+                 mock.patch("machbox_auto_resign._is_valid_app_bundle", return_value=True), \
+                 mock.patch("machbox_auto_resign._resign_app_bundle_in_place") as mock_resign, \
+                 mock.patch("machbox_auto_resign.subprocess.run", return_value=SimpleNamespace(returncode=0)), \
+                 redirect_stdout(out_buf):
+                res = self.mbar.renew_target(
+                    tgt, cert, need_dylib_resign=False, allow_cached_profile_on_reauth=True
+                )
+            self.assertTrue(res["ok"])
+            self.assertTrue(res["reauth_fallback_used"])
+            self.assertEqual(res["profile_path"], str(cached_prof))
+            self.assertIn("XCODE_ACCOUNT_REAUTH_NEEDED", out_buf.getvalue())
+            mock_resign.assert_called_once()
+
+            # 3. Enabled (True) + hours_remaining <= 1.0 still fails with XcodeReauthRequiredError
+            for rem in (1.0, 0.5, -2.0):
+                out_buf_exp = io.StringIO()
+                with mock.patch("machbox_auto_resign._refresh_profile", side_effect=reauth_err), \
+                     mock.patch("machbox_auto_resign.find_cached_profile", return_value=cached_prof), \
+                     mock.patch("machbox_auto_resign.inspect_profile", return_value={
+                         "ok": True, "team_id": "KJQFM9Q4R2", "cert_sha1s": ["A" * 40],
+                         "hours_remaining": rem, "expiration": "",
+                     }), \
+                     mock.patch("machbox_auto_resign._resign_app_bundle_in_place") as mock_resign, \
+                     redirect_stdout(out_buf_exp):
+                    with self.assertRaises(self.mbar.XcodeReauthRequiredError):
+                        self.mbar.renew_target(
+                            tgt, cert, need_dylib_resign=False, allow_cached_profile_on_reauth=True
+                        )
+                self.assertIn("XCODE_ACCOUNT_REAUTH_NEEDED", out_buf_exp.getvalue())
+                mock_resign.assert_not_called()
+
+            # 4. Enabled (True) + no cached profile still fails with XcodeReauthRequiredError
+            with mock.patch("machbox_auto_resign._refresh_profile", side_effect=reauth_err), \
+                 mock.patch("machbox_auto_resign.find_cached_profile", return_value=None):
+                with self.assertRaises(self.mbar.XcodeReauthRequiredError):
+                    self.mbar.renew_target(
+                        tgt, cert, need_dylib_resign=False, allow_cached_profile_on_reauth=True
+                    )
+
+            # 5. run_now keeps reauth_needed set (does not clear it) when fallback was used
+            state_path = self.mbar.Path(tmp) / "state.json"
+            state = {"targets": {}}
+            devs = {tgt["udid"]: {"reachable": True, "transport_type": "localNetwork"}}
+            ids = {"by_team": {"KJQFM9Q4R2": [cert]}, "valid_identities": [], "xcode_teams": {}}
+            cfg = {**self.config, "targets": [tgt]}
+            with mock.patch("machbox_auto_resign.detect_home_lan", return_value={"ok": True, "reason": "matched", "gateways": []}), \
+                 mock.patch("machbox_auto_resign.discover_signing_identities", return_value=ids), \
+                 mock.patch("machbox_auto_resign.list_online_devices", return_value=devs), \
+                 mock.patch("machbox_auto_resign.find_cached_profile", return_value=cached_prof), \
+                 mock.patch("machbox_auto_resign.inspect_profile", return_value={
+                     "ok": True, "team_id": "KJQFM9Q4R2", "cert_sha1s": ["A" * 40],
+                     "hours_remaining": 20.0, "expiration": "2026-12-30T00:00:00+00:00",
+                 }), \
+                 mock.patch("machbox_auto_resign.is_target_process_running", return_value=False), \
+                 mock.patch("machbox_auto_resign._refresh_profile", side_effect=reauth_err), \
+                 mock.patch("machbox_auto_resign._is_valid_app_bundle", return_value=True), \
+                 mock.patch("machbox_auto_resign._resign_app_bundle_in_place"), \
+                 mock.patch("machbox_auto_resign.subprocess.run", return_value=SimpleNamespace(returncode=0)):
+                rc = self.mbar.run_now(
+                    cfg,
+                    state,
+                    allow_cached_profile_on_reauth=True,
+                    state_path=state_path,
+                )
+            self.assertEqual(rc, 0)
+            self.assertIn("KJQFM9Q4R2", state.get("reauth_needed") or {})
+
+            # 6. CLI flag plumbing
+            with mock.patch("machbox_auto_resign.run_now", return_value=0) as mock_run_now:
+                self.assertEqual(
+                    self.mbar.main(["--state", str(state_path), "--run-now", "--allow-cached-profile-on-reauth"]),
+                    0,
+                )
+                self.assertTrue(mock_run_now.call_args.kwargs["allow_cached_profile_on_reauth"])
+        finally:
+            shutil.rmtree(tmp, ignore_errors=True)
 
 
 if __name__ == "__main__":
