@@ -57,6 +57,12 @@ fn fna_replaceable_dll_stems() -> HashSet<&'static str> {
         "steam_api",
         "steam_api64",
         "libsteam_api",
+        "csteamworks",
+        "steamworks.net",
+        "luasteam",
+        "galaxy",
+        "galaxy64",
+        "galaxycsharpglue",
         "soft_oal",
         "openal32",
         "msvcp120",
@@ -83,7 +89,12 @@ fn love_replaceable_dll_stems() -> HashSet<&'static str> {
         "steam_api",
         "steam_api64",
         "libsteam_api",
+        "csteamworks",
+        "steamworks.net",
         "luasteam",
+        "galaxy",
+        "galaxy64",
+        "galaxycsharpglue",
         "https",
         "msvcp120",
         "msvcr120",
@@ -104,6 +115,12 @@ fn godot_replaceable_dll_stems() -> HashSet<&'static str> {
         "steam_api",
         "steam_api64",
         "libsteam_api",
+        "csteamworks",
+        "steamworks.net",
+        "luasteam",
+        "galaxy",
+        "galaxy64",
+        "galaxycsharpglue",
         "msvcp140",
         "vcruntime140",
         "vcruntime140_1",
@@ -271,9 +288,19 @@ pub fn inspect_game_engine(game_dir: &Path) -> EngineInspectReport {
     let mut dll_files = Vec::new();
     let mut has_gdext = false;
     let mut has_godot_sharp = false;
+    let mut has_runtimeconfig = false;
     let mut has_fna_marker = false;
     let mut has_unity_marker = false;
     let mut has_love_dll = false;
+    let mut node_addons: Vec<String> = Vec::new();
+    let mut www_index_html: Option<String> = None;
+    let mut root_index_html: Option<String> = None;
+    let mut has_root_package_json = false;
+    let mut has_nw_dll = false;
+    let mut has_root_game_exe = false;
+    let mut has_rpgm_marker = false;
+    let mut has_rpgm_mv_marker = false;
+    let mut has_rpgm_mz_marker = false;
 
     for rel in &rel_files {
         let low = rel.to_ascii_lowercase();
@@ -287,14 +314,22 @@ pub fn inspect_game_engine(game_dir: &Path) -> EngineInspectReport {
             love_files.push(rel.clone());
         } else if low.ends_with(".exe") {
             exe_files.push(rel.clone());
+            if low == "game.exe" {
+                has_root_game_exe = true;
+            }
         } else if low.ends_with(".dll") {
             dll_files.push(rel.clone());
+        } else if low.ends_with(".node") {
+            node_addons.push(rel.clone());
         }
         if low.ends_with(".gdextension") || low.ends_with(".gdnlib") {
             has_gdext = true;
         }
         if bn == "godotsharp.dll" || (low.contains("data_") && low.ends_with(".dll")) {
             has_godot_sharp = true;
+        }
+        if low.ends_with(".runtimeconfig.json") {
+            has_runtimeconfig = true;
         }
         if matches!(bn, "fna.dll" | "monogame.framework.dll" | "fna3d.dll")
             || bn.starts_with("microsoft.xna.framework")
@@ -306,6 +341,26 @@ pub fn inspect_game_engine(game_dir: &Path) -> EngineInspectReport {
         }
         if matches!(bn, "love.dll" | "lua51.dll") {
             has_love_dll = true;
+        }
+        if low == "www/index.html" && www_index_html.is_none() {
+            www_index_html = Some(rel.clone());
+        }
+        if low == "index.html" && root_index_html.is_none() {
+            root_index_html = Some(rel.clone());
+        }
+        if low == "package.json" {
+            has_root_package_json = true;
+        }
+        if bn == "nw.dll" {
+            has_nw_dll = true;
+        }
+        if bn == "rpg_core.js" || low == "www/data/system.json" {
+            has_rpgm_marker = true;
+            has_rpgm_mv_marker = true;
+        }
+        if bn == "rmmz_core.js" || low == "data/system.json" {
+            has_rpgm_marker = true;
+            has_rpgm_mz_marker = true;
         }
     }
 
@@ -338,6 +393,13 @@ pub fn inspect_game_engine(game_dir: &Path) -> EngineInspectReport {
     }
     if let Some((payload, info)) = godot_hit {
         let ver = format!("{}.{}.{}", info.major, info.minor, info.patch);
+        let is_godot3_v1 = info.pack_format_version == 1 || info.major < 4;
+        let gdpc_tag = if is_godot3_v1 {
+            "GDPC v1".to_string()
+        } else {
+            format!("GDPC v{}", info.pack_format_version)
+        };
+        let is_godot_dotnet = has_godot_sharp || has_runtimeconfig;
         let runner = if info.major >= 4 { "godot4" } else { "godot3" };
         let (mut blocking, replaceable) =
             classify_unmanaged_dlls(base_root, &dll_files, &godot_replaceable_dll_stems());
@@ -347,7 +409,38 @@ pub fn inspect_game_engine(game_dir: &Path) -> EngineInspectReport {
         if has_godot_sharp {
             blocking.push("GodotSharp.dll (C#/.NET)".to_string());
         }
+        if has_runtimeconfig && !has_godot_sharp {
+            blocking.push(".runtimeconfig.json (.NET/C#)".to_string());
+        }
         let clean = blocking.is_empty();
+        let (summary_zh, summary_en) = if clean {
+            (
+                format!("Godot {ver} ({gdpc_tag}) 纯 GDScript 资源包，可免 JIT 原生 ARM64 换壳"),
+                format!("Godot {ver} ({gdpc_tag}) pure GDScript payload; zero-JIT ARM64 runner ready"),
+            )
+        } else if is_godot_dotnet {
+            (
+                format!(
+                    "Godot {ver} ({gdpc_tag}) 为 .NET/C# 工程（{}），需回退 x86 兼容模式",
+                    blocking.join(", ")
+                ),
+                format!(
+                    "Godot {ver} ({gdpc_tag}) uses .NET/C# ({}); falling back to x86",
+                    blocking.join(", ")
+                ),
+            )
+        } else {
+            (
+                format!(
+                    "Godot {ver} ({gdpc_tag}) 含原生扩展/托管依赖（{}），需回退 x86 兼容模式",
+                    blocking.join(", ")
+                ),
+                format!(
+                    "Godot {ver} ({gdpc_tag}) has native/managed blockers ({}); falling back to x86",
+                    blocking.join(", ")
+                ),
+            )
+        };
         return EngineInspectReport {
             ok: true,
             tier: if clean { "L1" } else { "L3" }.to_string(),
@@ -356,7 +449,7 @@ pub fn inspect_game_engine(game_dir: &Path) -> EngineInspectReport {
             } else {
                 format!("{runner}_hybrid")
             },
-            engine_version: ver.clone(),
+            engine_version: ver,
             runner: if clean { runner } else { "x86_madeira" }.to_string(),
             on_device_arm_ready: clean,
             requires_x86_fallback: !clean,
@@ -364,24 +457,10 @@ pub fn inspect_game_engine(game_dir: &Path) -> EngineInspectReport {
             embedded_pck: info.embedded,
             pck_offset: info.offset,
             pack_format_version: info.pack_format_version,
-            blocking_dlls: blocking.clone(),
+            blocking_dlls: blocking,
             replaceable_dlls: replaceable,
-            summary_zh: if clean {
-                format!("Godot {ver} 纯 GDScript 资源包，可免 JIT 原生 ARM64 换壳")
-            } else {
-                format!(
-                    "Godot {ver} 含原生扩展/托管依赖（{}），需回退 x86 兼容模式",
-                    blocking.join(", ")
-                )
-            },
-            summary_en: if clean {
-                format!("Godot {ver} pure GDScript payload; zero-JIT ARM64 runner ready")
-            } else {
-                format!(
-                    "Godot {ver} has native/managed blockers ({}); falling back to x86",
-                    blocking.join(", ")
-                )
-            },
+            summary_zh,
+            summary_en,
             ..Default::default()
         };
     }
@@ -514,7 +593,72 @@ pub fn inspect_game_engine(game_dir: &Path) -> EngineInspectReport {
         };
     }
 
-    // 4. Unity or generic Windows x86/x86_64 fallback
+    // 4. L1-RPG Maker MV/MZ / NW.js WebGL (WKWebView zero-JIT runner)
+    let web_entry = www_index_html.clone().or_else(|| {
+        if let Some(ref root_idx) = root_index_html {
+            if has_root_package_json && (has_nw_dll || has_root_game_exe || has_rpgm_marker) {
+                return Some(root_idx.clone());
+            }
+        }
+        None
+    });
+    if let Some(entry_html) = web_entry {
+        if !has_unity_marker {
+            let is_rpgm = has_rpgm_marker;
+            let eng = if is_rpgm {
+                "rpgmaker_mv_mz"
+            } else {
+                "nwjs_webgl"
+            };
+            let ver = if has_rpgm_mz_marker {
+                "MZ"
+            } else if has_rpgm_mv_marker {
+                "MV"
+            } else {
+                "nwjs"
+            };
+            node_addons.sort();
+            let clean = node_addons.is_empty();
+            return EngineInspectReport {
+                ok: true,
+                tier: if clean { "L1" } else { "L3" }.to_string(),
+                engine: eng.to_string(),
+                engine_version: ver.to_string(),
+                runner: if clean { "web_rpgm" } else { "x86_madeira" }.to_string(),
+                on_device_arm_ready: clean,
+                requires_x86_fallback: !clean,
+                entry_payload: entry_html,
+                blocking_dlls: node_addons.clone(),
+                summary_zh: if clean {
+                    if is_rpgm {
+                        format!("RPG Maker {ver} 纯 Web 资源包，可免 JIT WKWebView 换壳")
+                    } else {
+                        "NW.js/WebGL 纯前端游戏包，可免 JIT WKWebView 换壳".to_string()
+                    }
+                } else {
+                    format!(
+                        "{eng} 含自定义原生 .node 扩展（{}），需回退 x86 兼容模式",
+                        node_addons.join(", ")
+                    )
+                },
+                summary_en: if clean {
+                    if is_rpgm {
+                        format!("RPG Maker {ver} web payload; zero-JIT WKWebView runner ready")
+                    } else {
+                        "NW.js/WebGL web payload; zero-JIT WKWebView runner ready".to_string()
+                    }
+                } else {
+                    format!(
+                        "{eng} blocked by native .node addon(s) ({}); falling back to x86",
+                        node_addons.join(", ")
+                    )
+                },
+                ..Default::default()
+            };
+        }
+    }
+
+    // 5. Unity or generic Windows x86/x86_64 fallback
     let engine = if has_unity_marker {
         if rel_files.iter().any(|p| p.to_ascii_lowercase().contains("gameassembly.dll")) {
             "unity_il2cpp"
@@ -687,6 +831,144 @@ mod tests {
         let r2 = inspect_game_engine(&tmp);
         assert!(!r2.on_device_arm_ready && r2.requires_x86_fallback);
         assert_eq!(r2.runner, "x86_madeira");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_commercial_love2d_with_luasteam_and_steam_api64() {
+        let tmp = std::env::temp_dir().join(format!("mb_eng_love_steam_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        let mut exe = minimal_pe_bytes(false);
+        exe.extend_from_slice(&make_love_zip_bytes());
+        fs::write(tmp.join("Balatro.exe"), &exe).unwrap();
+        fs::write(tmp.join("love.dll"), minimal_pe_bytes(false)).unwrap();
+        fs::write(tmp.join("lua51.dll"), minimal_pe_bytes(false)).unwrap();
+        fs::write(tmp.join("luasteam.dll"), minimal_pe_bytes(false)).unwrap();
+        fs::write(tmp.join("steam_api64.dll"), minimal_pe_bytes(false)).unwrap();
+
+        let r = inspect_game_engine(&tmp);
+        assert!(r.ok && r.on_device_arm_ready && !r.requires_x86_fallback);
+        assert_eq!(r.tier, "L1");
+        assert_eq!(r.runner, "love2d");
+        assert!(r.blocking_dlls.is_empty());
+        assert!(r.replaceable_dlls.iter().any(|d| d == "luasteam.dll"));
+        assert!(r.replaceable_dlls.iter().any(|d| d == "steam_api64.dll"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_fna_with_csteamworks_steamworks_net_and_galaxy() {
+        let tmp = std::env::temp_dir().join(format!("mb_eng_fna_steam_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("Celeste.exe"), minimal_pe_bytes(true)).unwrap();
+        fs::write(tmp.join("FNA.dll"), minimal_pe_bytes(true)).unwrap();
+        fs::write(tmp.join("CSteamworks.dll"), minimal_pe_bytes(false)).unwrap();
+        fs::write(tmp.join("Steamworks.NET.dll"), minimal_pe_bytes(false)).unwrap();
+        fs::write(tmp.join("Galaxy64.dll"), minimal_pe_bytes(false)).unwrap();
+        fs::write(tmp.join("GalaxyCSharpGlue.dll"), minimal_pe_bytes(false)).unwrap();
+
+        let r = inspect_game_engine(&tmp);
+        assert!(r.ok && r.on_device_arm_ready && r.is_il_only);
+        assert_eq!(r.tier, "L2");
+        assert_eq!(r.runner, "fna_interp");
+        assert!(r.blocking_dlls.is_empty());
+        assert!(r.replaceable_dlls.iter().any(|d| d == "CSteamworks.dll"));
+        assert!(r.replaceable_dlls.iter().any(|d| d == "Steamworks.NET.dll"));
+        assert!(r.replaceable_dlls.iter().any(|d| d == "Galaxy64.dll"));
+        assert!(r.replaceable_dlls.iter().any(|d| d == "GalaxyCSharpGlue.dll"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_godot3_gdpc_v1_diagnostic() {
+        let tmp = std::env::temp_dir().join(format!("mb_eng_godot3_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("game.pck"), make_godot_pck_bytes(1, 3, 5, 2)).unwrap();
+
+        let r = inspect_game_engine(&tmp);
+        assert!(r.ok && r.on_device_arm_ready);
+        assert_eq!(r.tier, "L1");
+        assert_eq!(r.runner, "godot3");
+        assert_eq!(r.pack_format_version, 1);
+        assert!(r.summary_en.contains("GDPC v1"));
+        assert!(r.summary_zh.contains("GDPC v1"));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_godot4_dotnet_runtimeconfig_diagnostic() {
+        let tmp = std::env::temp_dir().join(format!("mb_eng_godot4_cs_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(&tmp).unwrap();
+        fs::write(tmp.join("game.pck"), make_godot_pck_bytes(2, 4, 2, 1)).unwrap();
+        fs::write(tmp.join("MyGame.runtimeconfig.json"), "{}").unwrap();
+
+        let r = inspect_game_engine(&tmp);
+        assert!(r.ok && !r.on_device_arm_ready && r.requires_x86_fallback);
+        assert_eq!(r.tier, "L3");
+        assert_eq!(r.runner, "x86_madeira");
+        assert!(r.summary_en.contains(".NET/C#"));
+        assert!(r.summary_zh.contains(".NET/C#"));
+        assert!(r.blocking_dlls.iter().any(|b| b.contains("runtimeconfig")));
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_rpgmaker_mv_detection() {
+        let tmp = std::env::temp_dir().join(format!("mb_eng_rpgm_mv_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("www/js")).unwrap();
+        fs::write(tmp.join("www/index.html"), "<html></html>").unwrap();
+        fs::write(tmp.join("www/js/rpg_core.js"), "// mv").unwrap();
+
+        let r = inspect_game_engine(&tmp);
+        assert!(r.ok && r.on_device_arm_ready && !r.requires_x86_fallback);
+        assert_eq!(r.tier, "L1");
+        assert_eq!(r.engine, "rpgmaker_mv_mz");
+        assert_eq!(r.engine_version, "MV");
+        assert_eq!(r.runner, "web_rpgm");
+        assert_eq!(r.entry_payload, "www/index.html");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_rpgmaker_mz_detection() {
+        let tmp = std::env::temp_dir().join(format!("mb_eng_rpgm_mz_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("js")).unwrap();
+        fs::write(tmp.join("index.html"), "<html></html>").unwrap();
+        fs::write(tmp.join("package.json"), "{}").unwrap();
+        fs::write(tmp.join("js/rmmz_core.js"), "// mz").unwrap();
+
+        let r = inspect_game_engine(&tmp);
+        assert!(r.ok && r.on_device_arm_ready && !r.requires_x86_fallback);
+        assert_eq!(r.tier, "L1");
+        assert_eq!(r.engine, "rpgmaker_mv_mz");
+        assert_eq!(r.engine_version, "MZ");
+        assert_eq!(r.runner, "web_rpgm");
+        assert_eq!(r.entry_payload, "index.html");
+        let _ = fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn test_nwjs_with_blocking_node_addon() {
+        let tmp = std::env::temp_dir().join(format!("mb_eng_nwjs_node_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tmp);
+        fs::create_dir_all(tmp.join("lib")).unwrap();
+        fs::write(tmp.join("index.html"), "<html></html>").unwrap();
+        fs::write(tmp.join("package.json"), "{}").unwrap();
+        fs::write(tmp.join("nw.dll"), minimal_pe_bytes(false)).unwrap();
+        fs::write(tmp.join("lib/greenworks-win64.node"), b"stub").unwrap();
+
+        let r = inspect_game_engine(&tmp);
+        assert!(r.ok && !r.on_device_arm_ready && r.requires_x86_fallback);
+        assert_eq!(r.tier, "L3");
+        assert_eq!(r.engine, "nwjs_webgl");
+        assert_eq!(r.runner, "x86_madeira");
+        assert!(r.blocking_dlls.iter().any(|b| b.ends_with(".node")));
         let _ = fs::remove_dir_all(&tmp);
     }
 }

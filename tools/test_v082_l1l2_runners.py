@@ -177,5 +177,60 @@ class TestV082L1L2Runners(unittest.TestCase):
         self.assertIn("libSDL3.dylib", bld)
 
 
+    def test_07_steam_shim_and_web_runner_signed_and_exports(self):
+        expected = (
+            (
+                os.path.join("SteamShim", "libMachBoxSteamShim.dylib"),
+                ("_luaopen_luasteam", "_SteamAPI_Init", "_SteamAPI_InitFlat"),
+            ),
+            (
+                os.path.join("Web", "libMachBoxWebRunner.dylib"),
+                ("_machbox_web_runner_launch",),
+            ),
+        )
+        for team, directory in (("KJQFM9Q4R2", IPAD_DIR), ("HKB7798C37", IPHONE_DIR)):
+            for rel, required_syms in expected:
+                path = os.path.join(directory, rel)
+                with self.subTest(team=team, dylib=rel):
+                    self.assertTrue(os.path.isfile(path), f"Missing {path}")
+                    lipo = _run(["lipo", "-info", path]).stdout
+                    self.assertIn("arm64", lipo)
+                    otool_l = _run(["otool", "-L", path]).stdout
+                    deps = "\n".join(otool_l.splitlines()[1:])
+                    for bad in FORBIDDEN_DEPS:
+                        self.assertNotIn(bad, deps, f"{path} leaks forbidden dep {bad}:\n{deps}")
+                    _run(["codesign", "--verify", "--strict", "--verbose=2", path])
+                    dv = _run(["codesign", "-dv", path]).stderr
+                    self.assertIn(f"TeamIdentifier={team}", dv, f"{path}: wrong team\n{dv}")
+                    nm_out = _run(["nm", "-gU", path]).stdout
+                    for sym in required_syms:
+                        self.assertIn(sym, nm_out, f"{path} missing exported symbol {sym}")
+
+    def test_08_owned_steam_library_scanner(self):
+        lib_json = "/tmp/steam_owned_library_76561199786386235.json"
+        if not os.path.isfile(lib_json):
+            self.skipTest(f"Staged Steam library JSON not present: {lib_json}")
+        import json
+        import tempfile
+        scanner = os.path.join(ROOT, "tools", "scan_owned_steam_library_compat.py")
+        self.assertTrue(os.path.isfile(scanner))
+        with tempfile.TemporaryDirectory() as td:
+            out_json = os.path.join(td, "scan.json")
+            out_md = os.path.join(td, "scan.md")
+            _run(["python3", scanner, "--library-json", lib_json, "--out-json", out_json, "--out-md", out_md])
+            with open(out_json, encoding="utf-8") as f:
+                data = json.load(f)
+            self.assertEqual(data["inspection_mode"], "offline_metadata_only")
+            self.assertGreaterEqual(data["total"], 90)
+            self.assertGreaterEqual(data["tier_counts"].get("L1", 0), 3)
+            self.assertGreaterEqual(data["tier_counts"].get("L2", 0), 2)
+            with open(out_md, encoding="utf-8") as f:
+                md = f.read()
+            self.assertIn("Balatro", md)
+            self.assertIn("Dome Keeper", md)
+            self.assertIn("Stardew Valley", md)
+            self.assertIn("Terraria", md)
+
+
 if __name__ == "__main__":
     unittest.main()

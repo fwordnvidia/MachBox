@@ -31,10 +31,12 @@ typedef int32_t (*machbox_l1_runner_launch_fn)(const MachBoxL1RunnerConfig *cfg)
  *   libMachBoxLoveRunner.dylib  -> machbox_love_runner_launch
  *   libMachBoxGodotRunner.dylib -> machbox_godot_runner_launch
  *   libMachBoxFnaRunner.dylib   -> machbox_fna_runner_launch
+ *   libMachBoxWebRunner.dylib   -> machbox_web_runner_launch
  */
 int32_t machbox_love_runner_launch(const MachBoxL1RunnerConfig *cfg);
 int32_t machbox_godot_runner_launch(const MachBoxL1RunnerConfig *cfg);
 int32_t machbox_fna_runner_launch(const MachBoxL1RunnerConfig *cfg);
+int32_t machbox_web_runner_launch(const MachBoxL1RunnerConfig *cfg);
 
 #ifdef __cplusplus
 }
