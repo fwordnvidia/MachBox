@@ -8956,11 +8956,45 @@ static void MCBBPopulateLaunchConfig(const char *home) {
 #else
     size_t availBytes = 0;
 #endif
-    gBBHighMemAvailable = (availBytes >= (4608ULL << 20));
+    gBBHighMemAvailable = (availBytes >= BB_MACHBOX_HIGH_MEM_AVAIL_BYTES);
     if (gBBHighMemAvailable) {
         gBBLaunchConfig.flags |= BB_MACHBOX_FLAG_HIGH_MEM_PROFILE;
     }
     BBMachBoxLoadProfile(@(gBBDataDirBuf), gBBHighMemAvailable, &gBBActiveProfile);
+    if (!gBBHighMemAvailable) {
+        uint64_t bbPhysBytes = 0;
+        int bbPerfCores = 0;
+        BOOL bbExplicit720pGranted = NO;
+        BOOL bbMemGuardClamped = NO;
+        BBMachBoxQueryHardwareMemoryContext(&bbPhysBytes, &bbPerfCores, NULL);
+        const BOOL bbIsPad = (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad);
+        const BOOL bbPolicyApplied = BBMachBoxApplyExplicit720pPolicy(@(gBBDataDirBuf),
+                                                                     bbPhysBytes,
+                                                                     bbPerfCores,
+                                                                     (uint64_t)availBytes,
+                                                                     bbIsPad,
+                                                                     &gBBActiveProfile,
+                                                                     &bbExplicit720pGranted,
+                                                                     &bbMemGuardClamped);
+        if (bbPolicyApplied && !bbMemGuardClamped &&
+            (bbExplicit720pGranted || gBBActiveProfile.output_height > 540u)) {
+            gBBLaunchConfig.flags |= BB_MACHBOX_FLAG_HIGH_MEM_PROFILE;
+        }
+        fprintf(stderr,
+                "[BOOT_MODE_BB] mem_policy phys_mb=%llu perf_cores=%d avail_mb=%llu is_pad=%d granted_720p=%d mem_guard_clamped=%d res=%ux%u->%ux%u flags=0x%x\n",
+                (unsigned long long)(bbPhysBytes >> 20),
+                bbPerfCores,
+                (unsigned long long)((uint64_t)availBytes >> 20),
+                bbIsPad ? 1 : 0,
+                bbExplicit720pGranted ? 1 : 0,
+                bbMemGuardClamped ? 1 : 0,
+                gBBActiveProfile.render_width,
+                gBBActiveProfile.render_height,
+                gBBActiveProfile.output_width,
+                gBBActiveProfile.output_height,
+                gBBLaunchConfig.flags);
+        fflush(stderr);
+    }
     {
         const char *envHdr = getenv("BB_HDR_MODE");
         if (envHdr && envHdr[0]) {
