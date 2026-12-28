@@ -1431,6 +1431,67 @@ MB_EXPORT int mb_input_GetConnectedControllers(void *self, void *handles) {
     return 0;
 }
 
+/* ISteamScreenshots safe offline stubs. */
+static uint32_t mb_screenshots_WriteScreenshot(void *self, void *pubRGB, uint32_t cubRGB, int w, int h) {
+    (void)self; (void)pubRGB; (void)cubRGB; (void)w; (void)h;
+    return 0u; /* INVALID_SCREENSHOT_HANDLE */
+}
+static uint32_t mb_screenshots_AddScreenshotToLibrary(void *self, const char *filename, const char *thumb, int w, int h) {
+    (void)self; (void)filename; (void)thumb; (void)w; (void)h;
+    return 0u;
+}
+static void mb_screenshots_TriggerScreenshot(void *self) { (void)self; }
+static void mb_screenshots_HookScreenshots(void *self, uint8_t bHook) { (void)self; (void)bHook; }
+static int mb_screenshots_SetLocation(void *self, uint32_t hScreenshot, const char *location) {
+    (void)self; (void)hScreenshot; (void)location;
+    return 0;
+}
+static int mb_screenshots_TagUser(void *self, uint32_t hScreenshot, uint64_t steamID) {
+    (void)self; (void)hScreenshot; (void)steamID;
+    return 0;
+}
+static int mb_screenshots_TagPublishedFile(void *self, uint32_t hScreenshot, uint64_t unPublishedFileID) {
+    (void)self; (void)hScreenshot; (void)unPublishedFileID;
+    return 0;
+}
+static int mb_screenshots_IsScreenshotsHooked(void *self) { (void)self; return 0; }
+static uint32_t mb_screenshots_AddVRScreenshotToLibrary(void *self, int eType, const char *filename, const char *vrFilename) {
+    (void)self; (void)eType; (void)filename; (void)vrFilename;
+    return 0u;
+}
+
+/* ISteamNetworkingSockets safe offline stubs. */
+static int mb_netsock_AcceptConnection(void *self, uint32_t hConn) {
+    (void)self; (void)hConn;
+    return 2; /* k_EResultFail */
+}
+static int mb_netsock_CloseConnection(void *self, uint32_t hPeer, int nReason, const char *pszDebug, uint8_t bEnableLinger) {
+    (void)self; (void)hPeer; (void)nReason; (void)pszDebug; (void)bEnableLinger;
+    return 0;
+}
+static int mb_netsock_CloseListenSocket(void *self, uint32_t hSocket) {
+    (void)self; (void)hSocket;
+    return 0;
+}
+static int mb_netsock_SendMessageToConnection(void *self, uint32_t hConn, const void *pData, uint32_t cbData, int nSendFlags, int64_t *pOutMessageNumber) {
+    (void)self; (void)hConn; (void)pData; (void)cbData; (void)nSendFlags;
+    if (pOutMessageNumber) *pOutMessageNumber = 0;
+    return 2; /* k_EResultFail */
+}
+static int mb_netsock_ReceiveMessagesOnConnection(void *self, uint32_t hConn, void **ppOutMessages, int nMaxMessages) {
+    (void)self; (void)hConn; (void)ppOutMessages; (void)nMaxMessages;
+    return 0;
+}
+static int mb_netsock_ReceiveMessagesOnPollGroup(void *self, uint32_t hPollGroup, void **ppOutMessages, int nMaxMessages) {
+    (void)self; (void)hPollGroup; (void)ppOutMessages; (void)nMaxMessages;
+    return 0;
+}
+static int64_t mb_netsock_GetConnectionUserData(void *self, uint32_t hPeer) {
+    (void)self; (void)hPeer;
+    return -1;
+}
+static void mb_netsock_RunCallbacks(void *self) { (void)self; }
+
 /* ---------------- interface objects + vtables ---------------- */
 #define MB_IFACE(name) static MBInterface g_iface_##name = { Vtbl_##name }
 
@@ -1500,10 +1561,14 @@ static void *dispatch_name(const char *name) {
         return &g_iface_ISteamController;
     if (str_starts(name, "STEAMSCREENSHOTS_INTERFACE_VERSION") || str_starts(name, "SteamScreenshots"))
         return &g_iface_ISteamScreenshots;
-    if (str_starts(name, "SteamNetworkingMessages")) return &g_iface_ISteamNetworkingMessages;
-    if (str_starts(name, "SteamNetworkingSockets")) return &g_iface_ISteamNetworkingSockets;
-    if (str_starts(name, "SteamNetworkingUtils")) return &g_iface_ISteamNetworkingUtils;
-    if (str_starts(name, "SteamNetworking")) return &g_iface_ISteamNetworking;
+    if (str_starts(name, "SteamNetworkingMessages") || str_starts(name, "STEAMNETWORKINGMESSAGES_INTERFACE_VERSION"))
+        return &g_iface_ISteamNetworkingMessages;
+    if (str_starts(name, "SteamNetworkingSockets") || str_starts(name, "STEAMNETWORKINGSOCKETS_INTERFACE_VERSION"))
+        return &g_iface_ISteamNetworkingSockets;
+    if (str_starts(name, "SteamNetworkingUtils") || str_starts(name, "STEAMNETWORKINGUTILS_INTERFACE_VERSION"))
+        return &g_iface_ISteamNetworkingUtils;
+    if (str_starts(name, "SteamNetworking") || str_starts(name, "STEAMNETWORKING_INTERFACE_VERSION"))
+        return &g_iface_ISteamNetworking;
     if (str_starts(name, "STEAMHTTP_INTERFACE_VERSION") || str_starts(name, "SteamHTTP"))
         return &g_iface_ISteamHTTP;
     if (str_starts(name, "STEAMUGC_INTERFACE_VERSION") || str_starts(name, "SteamUGC"))
@@ -1722,10 +1787,31 @@ static void init_vtables_once(void) {
     Vtbl_ISteamFriends[IDX_ISteamFriends_IsUserInSource] = (void *)mb_friends_IsUserInSource;
     Vtbl_ISteamFriends[IDX_ISteamFriends_SetRichPresence] = (void *)mb_friends_SetRichPresence;
     Vtbl_ISteamFriends[IDX_ISteamFriends_RequestUserInformation] = (void *)mb_friends_RequestUserInformation;
+    /* ISteamScreenshots */
+    Vtbl_ISteamScreenshots[IDX_ISteamScreenshots_WriteScreenshot] = (void *)mb_screenshots_WriteScreenshot;
+    Vtbl_ISteamScreenshots[IDX_ISteamScreenshots_AddScreenshotToLibrary] = (void *)mb_screenshots_AddScreenshotToLibrary;
+    Vtbl_ISteamScreenshots[IDX_ISteamScreenshots_TriggerScreenshot] = (void *)mb_screenshots_TriggerScreenshot;
+    Vtbl_ISteamScreenshots[IDX_ISteamScreenshots_HookScreenshots] = (void *)mb_screenshots_HookScreenshots;
+    Vtbl_ISteamScreenshots[IDX_ISteamScreenshots_SetLocation] = (void *)mb_screenshots_SetLocation;
+    Vtbl_ISteamScreenshots[IDX_ISteamScreenshots_TagUser] = (void *)mb_screenshots_TagUser;
+    Vtbl_ISteamScreenshots[IDX_ISteamScreenshots_TagPublishedFile] = (void *)mb_screenshots_TagPublishedFile;
+    Vtbl_ISteamScreenshots[IDX_ISteamScreenshots_IsScreenshotsHooked] = (void *)mb_screenshots_IsScreenshotsHooked;
+    Vtbl_ISteamScreenshots[IDX_ISteamScreenshots_AddVRScreenshotToLibrary] = (void *)mb_screenshots_AddVRScreenshotToLibrary;
+    /* ISteamNetworkingSockets */
+    Vtbl_ISteamNetworkingSockets[IDX_ISteamNetworkingSockets_AcceptConnection] = (void *)mb_netsock_AcceptConnection;
+    Vtbl_ISteamNetworkingSockets[IDX_ISteamNetworkingSockets_CloseConnection] = (void *)mb_netsock_CloseConnection;
+    Vtbl_ISteamNetworkingSockets[IDX_ISteamNetworkingSockets_CloseListenSocket] = (void *)mb_netsock_CloseListenSocket;
+    Vtbl_ISteamNetworkingSockets[IDX_ISteamNetworkingSockets_SendMessageToConnection] = (void *)mb_netsock_SendMessageToConnection;
+    Vtbl_ISteamNetworkingSockets[IDX_ISteamNetworkingSockets_ReceiveMessagesOnConnection] = (void *)mb_netsock_ReceiveMessagesOnConnection;
+    Vtbl_ISteamNetworkingSockets[IDX_ISteamNetworkingSockets_ReceiveMessagesOnPollGroup] = (void *)mb_netsock_ReceiveMessagesOnPollGroup;
+    Vtbl_ISteamNetworkingSockets[IDX_ISteamNetworkingSockets_GetConnectionUserData] = (void *)mb_netsock_GetConnectionUserData;
+    Vtbl_ISteamNetworkingSockets[IDX_ISteamNetworkingSockets_RunCallbacks] = (void *)mb_netsock_RunCallbacks;
     /* ISteamInput / ISteamController */
     Vtbl_ISteamInput[IDX_ISteamInput_Init] = (void *)mb_input_Init;
     Vtbl_ISteamInput[IDX_ISteamInput_Shutdown] = (void *)mb_input_Shutdown;
     Vtbl_ISteamInput[IDX_ISteamInput_RunFrame] = (void *)mb_input_RunFrame;
+    Vtbl_ISteamInput[IDX_ISteamInput_BWaitForData] = (void *)mb_zero_bool;
+    Vtbl_ISteamInput[IDX_ISteamInput_BNewDataAvailable] = (void *)mb_zero_bool;
     Vtbl_ISteamInput[IDX_ISteamInput_GetConnectedControllers] = (void *)mb_input_GetConnectedControllers;
     Vtbl_ISteamInput[IDX_ISteamInput_GetAnalogActionData] = (void *)mb_zero_ret_16;
     Vtbl_ISteamInput[IDX_ISteamInput_GetMotionData] = (void *)mb_zero_ret_64;
@@ -1943,6 +2029,28 @@ MB_EXPORT int Steam_GetAPICallResult(uint32_t pipe, uint64_t call, void *cb, int
     return 0;
 }
 MB_EXPORT void Steam_ReleaseThreadLocalMemory(int all) { (void)all; }
+
+/* Modern Steamworks SDK v1.53+ ManualDispatch flat API. */
+MB_EXPORT void SteamAPI_ManualDispatch_Init(void) {
+    steam_init_once();
+    apply_overrides();
+    mb_ensure_cb_cs();
+    MB_TRACE("SteamAPI_ManualDispatch_Init()");
+}
+MB_EXPORT void SteamAPI_ManualDispatch_RunFrame(uint32_t pipe) {
+    (void)pipe;
+    steam_init_once();
+    mb_poll_gamepad_text_response();
+}
+MB_EXPORT int SteamAPI_ManualDispatch_GetNextCallback(uint32_t pipe, void *callback_msg) {
+    return Steam_BGetCallback(pipe, callback_msg);
+}
+MB_EXPORT void SteamAPI_ManualDispatch_FreeLastCallback(uint32_t pipe) {
+    Steam_FreeLastCallback(pipe);
+}
+MB_EXPORT int SteamAPI_ManualDispatch_GetAPICallResult(uint32_t pipe, uint64_t call, void *cb, int cap, int expected, uint8_t *failed) {
+    return Steam_GetAPICallResult(pipe, call, cb, cap, expected, failed);
+}
 
 DWORD WINAPI DllMain(HINSTANCE inst, DWORD reason, LPVOID reserved) {
     (void)inst; (void)reserved;

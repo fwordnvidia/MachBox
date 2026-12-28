@@ -1453,6 +1453,225 @@ static bool is_pe64_executable(const char *path) {
     return machine == 0x8664;
 }
 
+static inline uint16_t mb_pe_rd_u16(const uint8_t *p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static inline uint32_t mb_pe_rd_u32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+struct MBPeSection {
+    uint32_t virtual_address;
+    uint32_t virtual_size;
+    uint32_t raw_offset;
+    uint32_t raw_size;
+};
+
+static bool mb_pe_rva_to_off(uint32_t rva, const struct MBPeSection *secs, uint16_t nsec, uint64_t fsize, uint64_t *out_off) {
+    for (uint16_t i = 0; i < nsec; i++) {
+        uint64_t va = secs[i].virtual_address;
+        uint64_t span = secs[i].virtual_size > secs[i].raw_size ? secs[i].virtual_size : secs[i].raw_size;
+        if (span == 0) continue;
+        if ((uint64_t)rva >= va && (uint64_t)rva < va + span) {
+            uint64_t delta = (uint64_t)rva - va;
+            if (delta >= secs[i].raw_size) return false;
+            uint64_t off = (uint64_t)secs[i].raw_offset + delta;
+            if (off >= fsize) return false;
+            *out_off = off;
+            return true;
+        }
+    }
+    return false;
+}
+
+static NSSet<NSString *> *MCMadeiraCollectPeImports(const char *path) {
+    NSMutableSet<NSString *> *imports = [NSMutableSet set];
+    if (!path || !path[0]) return imports;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return imports;
+    if (fseeko(fp, 0, SEEK_END) != 0) { fclose(fp); return imports; }
+    off_t endPos = ftello(fp);
+    if (endPos <= 0) { fclose(fp); return imports; }
+    uint64_t fsize = (uint64_t)endPos;
+    if (fsize < 0x40 || fseeko(fp, 0, SEEK_SET) != 0) { fclose(fp); return imports; }
+
+    uint8_t dos[0x40];
+    if (fread(dos, 1, sizeof(dos), fp) != sizeof(dos) || dos[0] != 'M' || dos[1] != 'Z') {
+        fclose(fp);
+        return imports;
+    }
+    uint64_t peOff = mb_pe_rd_u32(dos + 0x3c);
+    if (peOff < 0x40 || peOff + 24 > fsize || fseeko(fp, (off_t)peOff, SEEK_SET) != 0) {
+        fclose(fp);
+        return imports;
+    }
+    uint8_t peHdr[24];
+    if (fread(peHdr, 1, sizeof(peHdr), fp) != sizeof(peHdr) ||
+        peHdr[0] != 'P' || peHdr[1] != 'E' || peHdr[2] != 0 || peHdr[3] != 0) {
+        fclose(fp);
+        return imports;
+    }
+    uint16_t numSections = mb_pe_rd_u16(peHdr + 6);
+    uint16_t optSize = mb_pe_rd_u16(peHdr + 20);
+    if (numSections == 0 || numSections > 96 || optSize < 112 || peOff + 24 + optSize > fsize) {
+        fclose(fp);
+        return imports;
+    }
+    uint8_t optBuf[240];
+    size_t optRead = optSize < sizeof(optBuf) ? optSize : sizeof(optBuf);
+    if (fread(optBuf, 1, optRead, fp) != optRead) {
+        fclose(fp);
+        return imports;
+    }
+    uint16_t magic = mb_pe_rd_u16(optBuf);
+    size_t dirBase = 0;
+    size_t numRvaOff = 0;
+    if (magic == 0x20B) { numRvaOff = 108; dirBase = 112; }
+    else if (magic == 0x10B) { numRvaOff = 92; dirBase = 96; }
+    else { fclose(fp); return imports; }
+    if (optRead < dirBase + 16) { fclose(fp); return imports; }
+    uint32_t numRvas = mb_pe_rd_u32(optBuf + numRvaOff);
+    if (numRvas < 2) { fclose(fp); return imports; }
+    uint32_t importRva = mb_pe_rd_u32(optBuf + dirBase + 8);
+    uint32_t importSize = mb_pe_rd_u32(optBuf + dirBase + 12);
+    if (importRva == 0 || importSize == 0) { fclose(fp); return imports; }
+
+    uint64_t secOff = peOff + 24 + optSize;
+    uint64_t secBytes = (uint64_t)numSections * 40ULL;
+    if (secOff + secBytes > fsize || fseeko(fp, (off_t)secOff, SEEK_SET) != 0) {
+        fclose(fp);
+        return imports;
+    }
+    struct MBPeSection secs[96];
+    memset(secs, 0, sizeof(secs));
+    for (uint16_t i = 0; i < numSections; i++) {
+        uint8_t sbuf[40];
+        if (fread(sbuf, 1, sizeof(sbuf), fp) != sizeof(sbuf)) { fclose(fp); return imports; }
+        secs[i].virtual_size = mb_pe_rd_u32(sbuf + 8);
+        secs[i].virtual_address = mb_pe_rd_u32(sbuf + 12);
+        secs[i].raw_size = mb_pe_rd_u32(sbuf + 16);
+        secs[i].raw_offset = mb_pe_rd_u32(sbuf + 20);
+    }
+
+    uint64_t descOff = 0;
+    if (!mb_pe_rva_to_off(importRva, secs, numSections, fsize, &descOff)) {
+        fclose(fp);
+        return imports;
+    }
+    for (uint32_t i = 0; i < 256; i++) {
+        uint64_t cur = descOff + (uint64_t)i * 20ULL;
+        if (cur + 20 > fsize || fseeko(fp, (off_t)cur, SEEK_SET) != 0) break;
+        uint8_t desc[20];
+        if (fread(desc, 1, sizeof(desc), fp) != sizeof(desc)) break;
+        uint32_t origThunk = mb_pe_rd_u32(desc);
+        uint32_t nameRva = mb_pe_rd_u32(desc + 12);
+        uint32_t firstThunk = mb_pe_rd_u32(desc + 16);
+        if (origThunk == 0 && nameRva == 0 && firstThunk == 0) break;
+        if (nameRva == 0) continue;
+        uint64_t nameOff = 0;
+        if (!mb_pe_rva_to_off(nameRva, secs, numSections, fsize, &nameOff)) continue;
+        if (fseeko(fp, (off_t)nameOff, SEEK_SET) != 0) continue;
+        char nameBuf[64];
+        size_t maxRead = (fsize - nameOff < 63) ? (size_t)(fsize - nameOff) : 63;
+        size_t got = fread(nameBuf, 1, maxRead, fp);
+        nameBuf[got] = '\0';
+        for (size_t k = 0; k < got && nameBuf[k] != '\0'; k++) {
+            if (nameBuf[k] >= 'A' && nameBuf[k] <= 'Z') nameBuf[k] = (char)(nameBuf[k] + ('a' - 'A'));
+            else if ((unsigned char)nameBuf[k] < 0x20 || (unsigned char)nameBuf[k] > 0x7e) { nameBuf[k] = '\0'; break; }
+        }
+        if (nameBuf[0] != '\0') {
+            [imports addObject:@(nameBuf)];
+        }
+    }
+    fclose(fp);
+    return imports;
+}
+
+static void MCMadeiraRunX86Preflight(NSFileManager *fm, NSString *prefixDir, NSString *exePath) {
+    if (!fm || !prefixDir.length) return;
+    // Remove stale trace flag on x86 launch unless explicitly kept by env.
+    const char *traceEnv = getenv("MACHBOX_STEAM_BRIDGE_TRACE");
+    if (!(traceEnv && strcmp(traceEnv, "1") == 0)) {
+        const char *homeDir = getenv("HOME");
+        if (homeDir && homeDir[0]) {
+            NSString *staleFlag = [NSString stringWithFormat:@"%s/Documents/machbox_steam_trace.flag", homeDir];
+            if (unlink(staleFlag.fileSystemRepresentation) == 0) {
+                fprintf(stderr, "[x86-preflight] removed stale machbox_steam_trace.flag\n");
+                fflush(stderr);
+            }
+        }
+    }
+
+    static NSArray<NSString *> *kWatchedDlls = nil;
+    static NSDictionary<NSString *, NSString *> *kSiblingAliases = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        kWatchedDlls = @[
+            @"vcruntime140.dll",
+            @"vcruntime140_1.dll",
+            @"msvcp140.dll",
+            @"d3dcompiler_47.dll",
+            @"xinput1_3.dll",
+            @"xinput1_4.dll",
+            @"xaudio2_7.dll",
+            @"xaudio2_9.dll",
+            @"mfplat.dll",
+        ];
+        kSiblingAliases = @{
+            @"xinput1_4.dll": @"xinput1_3.dll",
+            @"xinput1_3.dll": @"xinput1_4.dll",
+            @"xaudio2_9.dll": @"xaudio2_7.dll",
+            @"xaudio2_7.dll": @"xaudio2_9.dll",
+        };
+    });
+
+    NSSet<NSString *> *peImports = MCMadeiraCollectPeImports(exePath.fileSystemRepresentation);
+    NSString *sys32Dir = [prefixDir stringByAppendingPathComponent:@"drive_c/windows/system32"];
+    NSMutableDictionary<NSString *, NSString *> *sys32LowerMap = [NSMutableDictionary dictionary];
+    NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:sys32Dir error:nil];
+    for (NSString *entry in entries) {
+        sys32LowerMap[entry.lowercaseString] = entry;
+    }
+
+    NSUInteger presentCount = 0;
+    NSUInteger linkedCount = 0;
+    NSMutableArray<NSString *> *missing = [NSMutableArray array];
+
+    for (NSString *dll in kWatchedDlls) {
+        if (sys32LowerMap[dll]) {
+            presentCount++;
+            continue;
+        }
+        NSString *siblingKey = kSiblingAliases[dll];
+        NSString *siblingActual = siblingKey ? sys32LowerMap[siblingKey] : nil;
+        if (siblingActual.length) {
+            NSString *dstPath = [sys32Dir stringByAppendingPathComponent:dll];
+            struct stat st;
+            if (lstat(dstPath.fileSystemRepresentation, &st) != 0 &&
+                symlink(siblingActual.UTF8String, dstPath.fileSystemRepresentation) == 0) {
+                sys32LowerMap[dll] = dll;
+                linkedCount++;
+                presentCount++;
+                fprintf(stderr, "[x86-preflight] linked %s -> %s\n",
+                        dll.UTF8String, siblingActual.UTF8String);
+                fflush(stderr);
+                continue;
+            }
+        }
+        [missing addObject:dll];
+    }
+
+    NSString *missingStr = [missing componentsJoinedByString:@","];
+    fprintf(stderr, "[x86-preflight] checked=%lu present=%lu linked=%lu missing=[%s] pe_imports=%lu\n",
+            (unsigned long)kWatchedDlls.count,
+            (unsigned long)presentCount,
+            (unsigned long)linkedCount,
+            missingStr.UTF8String ?: "",
+            (unsigned long)peImports.count);
+    fflush(stderr);
+}
+
 
 /* CP3 follow-up: same-process Steam identity deployment.
  * iOS Madeira is single-process; the game executable keeps the reserved low
@@ -3088,6 +3307,7 @@ int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
         setenv("MADEIRA_FRAMEGEN",
                atomic_load_explicit(&g_mc_x86_framegen, memory_order_relaxed) != 0 ? "1" : "0",
                1);
+        MCMadeiraRunX86Preflight(fm, prefixDir, exePath);
 
         NSString *resolvedAppId = nil;
         if (is_all_digits(cfg->game_id)) {

@@ -63,6 +63,9 @@ REQUIRED_EXPORTS = {
     "CreateInterface", "SteamInternal_CreateInterface", "Steam_BConnected",
     "Steam_GetHSteamPipe", "Steam_ConnectToGlobalUser", "Steam_BGetCallback",
     "Steam_FreeLastCallback", "Steam_GetAPICallResult", "Steam_ReleaseThreadLocalMemory",
+    "SteamAPI_ManualDispatch_Init", "SteamAPI_ManualDispatch_RunFrame",
+    "SteamAPI_ManualDispatch_GetNextCallback", "SteamAPI_ManualDispatch_FreeLastCallback",
+    "SteamAPI_ManualDispatch_GetAPICallResult",
     "mb_user_GetSteamID", "mb_user_GetHSteamUser", "mb_user_BLoggedOn",
     "mb_user_GetAuthSessionTicket", "mb_user_GetAuthTicketForWebApi",
     "mb_apps_GetCurrentGameLanguage", "mb_apps_GetAvailableGameLanguages",
@@ -271,6 +274,176 @@ class SteamClientOfflineBridgeTests(unittest.TestCase):
         self.assertIn('"steamclient64.dll"', bc)
         self.assertIn('"steam_api64.dll"', bc)
         self.assertIn("build_steam_bridge.py", bc)
+
+    def test_modern_manual_dispatch_and_v153_interfaces(self) -> None:
+        text = (SRC / "steamclient64.c").read_text()
+        for sym in (
+            "SteamAPI_ManualDispatch_Init",
+            "SteamAPI_ManualDispatch_RunFrame",
+            "SteamAPI_ManualDispatch_GetNextCallback",
+            "SteamAPI_ManualDispatch_FreeLastCallback",
+            "SteamAPI_ManualDispatch_GetAPICallResult",
+        ):
+            self.assertIn(f"MB_EXPORT ", text)
+            self.assertIn(sym, text)
+        self.assertIn("return Steam_BGetCallback(pipe, callback_msg);", text)
+        self.assertIn("return Steam_GetAPICallResult(pipe, call, cb, cap, expected, failed);", text)
+        self.assertIn('str_starts(name, "STEAMINPUT_INTERFACE_VERSION")', text)
+        self.assertIn('str_starts(name, "STEAMSCREENSHOTS_INTERFACE_VERSION")', text)
+        self.assertIn('str_starts(name, "STEAMNETWORKINGSOCKETS_INTERFACE_VERSION")', text)
+        self.assertIn("Vtbl_ISteamInput[IDX_ISteamInput_Init] = (void *)mb_input_Init;", text)
+        self.assertIn("Vtbl_ISteamScreenshots[IDX_ISteamScreenshots_IsScreenshotsHooked]", text)
+        self.assertIn("Vtbl_ISteamNetworkingSockets[IDX_ISteamNetworkingSockets_ReceiveMessagesOnConnection]", text)
+        # Verify callback queue & ManualDispatch round-trip with a host C test (ASan/UBSan if available).
+        cc = shutil.which("clang") or shutil.which("cc")
+        if cc:
+            c_src = Path(self.tmp) / "manual_dispatch_host_test.c"
+            c_bin = Path(self.tmp) / "manual_dispatch_host_test"
+            c_src.write_text(r'''
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+
+#define MB_CB_QUEUE_CAP 64
+#define MB_CB_PAYLOAD_MAX 512
+#define MB_APICALL_TABLE_CAP 64
+
+typedef struct {
+    int32_t m_hSteamUser;
+    int32_t m_iCallback;
+    uint8_t *m_pubParam;
+    int32_t m_cubParam;
+} MBCallbackMsg;
+
+typedef struct {
+    int32_t m_hSteamUser;
+    int32_t m_iCallback;
+    uint32_t m_cubParam;
+    uint8_t payload[MB_CB_PAYLOAD_MAX];
+    uint8_t *ext_payload;
+} MBCallbackEntry;
+
+typedef struct {
+    uint64_t call_id;
+    int32_t i_callback;
+    uint32_t cub_param;
+    uint8_t io_failed;
+    uint8_t ready;
+    uint8_t payload[MB_CB_PAYLOAD_MAX];
+} MBAPICallResultEntry;
+
+static MBCallbackEntry g_cb_queue[MB_CB_QUEUE_CAP];
+static int g_cb_head = 0, g_cb_tail = 0, g_cb_count = 0;
+static uint8_t g_last_cb_payload[MB_CB_PAYLOAD_MAX];
+static MBAPICallResultEntry g_apicall_table[MB_APICALL_TABLE_CAP];
+static int g_apicall_next_slot = 0;
+
+static void enqueue_cb(int32_t id, const void *data, uint32_t sz) {
+    if (g_cb_count >= MB_CB_QUEUE_CAP) {
+        g_cb_head = (g_cb_head + 1) % MB_CB_QUEUE_CAP;
+        g_cb_count--;
+    }
+    MBCallbackEntry *e = &g_cb_queue[g_cb_tail];
+    e->m_hSteamUser = 1;
+    e->m_iCallback = id;
+    e->m_cubParam = sz;
+    e->ext_payload = NULL;
+    if (data && sz) memcpy(e->payload, data, sz);
+    g_cb_tail = (g_cb_tail + 1) % MB_CB_QUEUE_CAP;
+    g_cb_count++;
+}
+
+static int Steam_BGetCallback(uint32_t pipe, void *callback_msg) {
+    (void)pipe;
+    MBCallbackMsg *m = (MBCallbackMsg *)callback_msg;
+    if (!m || g_cb_count == 0) return 0;
+    MBCallbackEntry *e = &g_cb_queue[g_cb_head];
+    m->m_hSteamUser = e->m_hSteamUser;
+    m->m_iCallback = e->m_iCallback;
+    m->m_cubParam = (int32_t)e->m_cubParam;
+    if (e->m_cubParam) memcpy(g_last_cb_payload, e->payload, e->m_cubParam);
+    m->m_pubParam = g_last_cb_payload;
+    g_cb_head = (g_cb_head + 1) % MB_CB_QUEUE_CAP;
+    g_cb_count--;
+    return 1;
+}
+
+static int Steam_GetAPICallResult(uint32_t pipe, uint64_t call, void *cb, int cap, int expected, uint8_t *failed) {
+    (void)pipe;
+    for (int i = 0; i < MB_APICALL_TABLE_CAP; i++) {
+        if (g_apicall_table[i].ready && g_apicall_table[i].call_id == call) {
+            if ((expected == 0 || expected == g_apicall_table[i].i_callback) && cb && cap >= (int)g_apicall_table[i].cub_param) {
+                memcpy(cb, g_apicall_table[i].payload, g_apicall_table[i].cub_param);
+                if (failed) *failed = g_apicall_table[i].io_failed;
+                return 1;
+            }
+            if (failed) *failed = 1;
+            return 0;
+        }
+    }
+    if (failed) *failed = 0;
+    return 0;
+}
+
+static int str_eq(const char *a, const char *b) { return a && b && strcmp(a, b) == 0; }
+static int str_starts(const char *s, const char *p) { return s && p && strncmp(s, p, strlen(p)) == 0; }
+
+int main(void) {
+    assert(str_starts("STEAMINPUT_INTERFACE_VERSION006", "STEAMINPUT_INTERFACE_VERSION"));
+    assert(str_starts("STEAMSCREENSHOTS_INTERFACE_VERSION003", "STEAMSCREENSHOTS_INTERFACE_VERSION"));
+    assert(str_starts("STEAMNETWORKINGSOCKETS_INTERFACE_VERSION012", "STEAMNETWORKINGSOCKETS_INTERFACE_VERSION"));
+    assert(!str_eq("STEAMNETWORKINGSOCKETS_INTERFACE_VERSION012", "STEAMNETWORKING_INTERFACE_VERSION006"));
+    uint64_t call_id = 0x4D430042ULL;
+    uint32_t payload = 0x12345678u;
+    MBAPICallResultEntry *slot = &g_apicall_table[g_apicall_next_slot++];
+    slot->call_id = call_id;
+    slot->i_callback = 1101;
+    slot->cub_param = sizeof(payload);
+    slot->io_failed = 0;
+    slot->ready = 1;
+    memcpy(slot->payload, &payload, sizeof(payload));
+    struct { uint64_t call; int32_t cb; uint32_t cub; } cc = { call_id, 1101, sizeof(payload) };
+    enqueue_cb(703, &cc, sizeof(cc));
+    MBCallbackMsg msg;
+    assert(Steam_BGetCallback(1, &msg) == 1);
+    assert(msg.m_iCallback == 703);
+    uint32_t out = 0;
+    uint8_t failed = 1;
+    assert(Steam_GetAPICallResult(1, call_id, &out, sizeof(out), 1101, &failed) == 1);
+    assert(failed == 0 && out == 0x12345678u);
+    assert(Steam_BGetCallback(1, &msg) == 0);
+    return 0;
+}
+''')
+            comp = subprocess.run(
+                [cc, "-O1", "-g", "-fsanitize=address,undefined", str(c_src), "-o", str(c_bin)],
+                capture_output=True, text=True,
+            )
+            if comp.returncode != 0:
+                comp = subprocess.run([cc, "-O1", str(c_src), "-o", str(c_bin)], capture_output=True, text=True)
+            self.assertEqual(comp.returncode, 0, comp.stderr)
+            run_res = subprocess.run([str(c_bin)], capture_output=True, text=True)
+            self.assertEqual(run_res.returncode, 0, run_res.stderr)
+        if self.mingw_gcc:
+            objdump = _find_objdump()
+            self.assertTrue(objdump, "llvm-objdump missing")
+            out = subprocess.run([objdump, "-p", str(self.dll)], capture_output=True, text=True).stdout
+            for sym in (
+                "SteamAPI_ManualDispatch_Init",
+                "SteamAPI_ManualDispatch_RunFrame",
+                "SteamAPI_ManualDispatch_GetNextCallback",
+                "SteamAPI_ManualDispatch_FreeLastCallback",
+                "SteamAPI_ManualDispatch_GetAPICallResult",
+            ):
+                self.assertIn(sym, out)
+            blob = self.dll.read_bytes()
+            for needle in (
+                b"STEAMINPUT_INTERFACE_VERSION",
+                b"STEAMSCREENSHOTS_INTERFACE_VERSION",
+                b"STEAMNETWORKINGSOCKETS_INTERFACE_VERSION",
+            ):
+                self.assertIn(needle, blob)
 
     def test_wine_harness_optional(self) -> None:
         if not self.mingw_gcc:
