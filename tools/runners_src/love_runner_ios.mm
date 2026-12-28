@@ -288,6 +288,61 @@ static int mc_love_lua_log(lua_State *L) {
 
 static bool g_mc_love_running = false;
 
+static void mc_love_restore_host_window(void) {
+    UIWindow *hw = g_mc_love_host_window;
+    if (hw) {
+        hw.hidden = NO;
+        if (hw.rootViewController && hw.rootViewController.view) {
+            hw.rootViewController.view.hidden = NO;
+        }
+        [hw makeKeyAndVisible];
+    }
+}
+
+static void mc_love_finish_session(lua_State *L) {
+    if (L) {
+        const char *shutdownLua =
+            "if love then\n"
+            "  if love.audio and love.audio.stop then pcall(love.audio.stop) end\n"
+            "  if love.event and love.event._setDefaultModalDrawCallback then\n"
+            "    pcall(love.event._setDefaultModalDrawCallback, nil)\n"
+            "  end\n"
+            "  if love.graphics then\n"
+            "    if love.graphics.flushBatch then pcall(love.graphics.flushBatch) end\n"
+            "    if love.graphics.setCanvas then pcall(love.graphics.setCanvas) end\n"
+            "  end\n"
+            "  if love.window and love.window.close then pcall(love.window.close) end\n"
+            "  if love.event and love.event.clear then pcall(love.event.clear) end\n"
+            "end\n"
+            "if debug and debug.getregistry then\n"
+            "  local reg = debug.getregistry()\n"
+            "  local objs = reg and reg._loveobjects\n"
+            "  if type(objs) == 'table' then\n"
+            "    local srcs = {}\n"
+            "    for _, obj in pairs(objs) do\n"
+            "      if obj and obj.typeOf then\n"
+            "        local ok, isSrc = pcall(obj.typeOf, obj, 'Source')\n"
+            "        if ok and isSrc and obj.release then srcs[#srcs + 1] = obj end\n"
+            "      end\n"
+            "    end\n"
+            "    for i = 1, #srcs do pcall(srcs[i].release, srcs[i]) end\n"
+            "  end\n"
+            "end\n"
+            "collectgarbage('collect')\n"
+            "collectgarbage('collect')\n";
+        if (luaL_dostring(L, shutdownLua) != 0) {
+            fprintf(stderr, "[MachBoxLoveRunner] warning shutdownLua: %s\n",
+                    lua_tostring(L, -1) ?: "(none)");
+            lua_pop(L, 1);
+        }
+        SDL_PumpEvents();
+        lua_close(L);
+    }
+    mc_love_restore_host_window();
+    g_mc_love_running = false;
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"MCL1RunnerDidFinishNotification" object:nil];
+}
+
 static void mc_love_run_session(const std::string &payloadPath,
                                 const std::string &gameDir,
                                 const std::string &saveDir,
@@ -325,6 +380,7 @@ static void mc_love_run_session(const std::string &payloadPath,
     if (!L) {
         fprintf(stderr, "[MachBoxLoveRunner] ERROR: luaL_newstate() returned NULL\n");
         fflush(stderr);
+        mc_love_finish_session(NULL);
         return;
     }
     luaL_openlibs(L);
@@ -363,7 +419,7 @@ static void mc_love_run_session(const std::string &payloadPath,
     if (lua_pcall(L, 1, 1, 0) != 0) {
         fprintf(stderr, "[MachBoxLoveRunner] ERROR require love: %s\n", lua_tostring(L, -1));
         fflush(stderr);
-        lua_close(L);
+        mc_love_finish_session(L);
         return;
     }
 
@@ -456,31 +512,33 @@ static void mc_love_run_session(const std::string &payloadPath,
     if (lua_pcall(L, 1, 1, 0) != 0) {
         fprintf(stderr, "[MachBoxLoveRunner] ERROR require love.boot: %s\n", lua_tostring(L, -1));
         fflush(stderr);
-        lua_close(L);
+        mc_love_finish_session(L);
         return;
     }
 
     fprintf(stderr, "[MachBoxLoveRunner] entering love.boot coroutine loop (pure interpreter)\n");
     fflush(stderr);
 
-    lua_newthread(L);
+    /* Run love.boot on the newly created coroutine (keeping it anchored on L's stack)
+     * so L stays clean for deterministic shutdown and we never pass a negative lua_pop. */
+    lua_State *bootCo = lua_newthread(L);
     lua_pushvalue(L, -2);
-    int stackpos = lua_gettop(L);
+    lua_xmove(L, bootCo, 1);
     int nres = 0;
     int status = LUA_OK;
-    while ((status = love::luax_resume(L, 0, &nres)) == LUA_YIELD) {
-        lua_pop(L, lua_gettop(L) - stackpos);
+    while ((status = love::luax_resume(bootCo, 0, &nres)) == LUA_YIELD) {
+        lua_settop(bootCo, 0);
     }
     if (status != LUA_OK) {
         fprintf(stderr, "[MachBoxLoveRunner] Lua runtime exited with status=%d err=%s\n",
-                status, lua_tostring(L, -1) ?: "(none)");
+                status, lua_tostring(bootCo, -1) ?: "(none)");
     } else {
         fprintf(stderr, "[MachBoxLoveRunner] Lua runtime exited cleanly\n");
     }
     fflush(stderr);
-    lua_close(L);
-    g_mc_love_running = false;
-    [[NSNotificationCenter defaultCenter] postNotificationName:@"MCL1RunnerDidFinishNotification" object:nil];
+    lua_settop(bootCo, 0);
+    lua_pop(L, 2); /* pop bootCo and boot_fn */
+    mc_love_finish_session(L);
 }
 
 extern "C" __attribute__((visibility("default")))

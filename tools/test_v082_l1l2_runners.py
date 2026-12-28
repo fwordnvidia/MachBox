@@ -231,6 +231,72 @@ class TestV082L1L2Runners(unittest.TestCase):
             self.assertIn("Stardew Valley", md)
             self.assertIn("Terraria", md)
 
+    def test_09_web_and_love_polish_contracts(self):
+        with open(os.path.join(ROOT, "tools", "runners_src", "web_runner_ios.mm"), encoding="utf-8") as f:
+            web = f.read()
+        for tok in (
+            "[WKWebsiteDataStore nonPersistentDataStore]",
+            "WKUserScriptInjectionTimeAtDocumentStart",
+            "window.localStorage.setItem",
+            "sp.setItem",
+            "sp.removeItem",
+            "sp.clear",
+            "machboxStorage",
+            "exitBtn.topAnchor constraintEqualToAnchor:safe.topAnchor constant:10",
+            "exitBtn.leadingAnchor constraintEqualToAnchor:safe.leadingAnchor constant:10",
+            "padBtn.leadingAnchor constraintEqualToAnchor:exitBtn.trailingAnchor constant:8",
+            "padBtn.centerYAnchor constraintEqualToAnchor:exitBtn.centerYAnchor",
+            "window.__mbFlushStorage",
+            "evaluateJavaScript:flushJS",
+            "250 * NSEC_PER_MSEC",
+            "dispatch_after",
+            "__block BOOL finished = NO;",
+            "persistStorageDictionary:",
+            "MCL1RunnerDidFinishNotification",
+        ):
+            self.assertIn(tok, web, f"web_runner_ios.mm missing polish contract token: {tok}")
+        self.assertNotIn(
+            "[exitBtn.trailingAnchor",
+            web,
+            "web_runner_ios.mm must not pin exitBtn to trailingAnchor (top-right reserved for HUD)",
+        )
+        self.assertNotIn(
+            "exitBtn.trailingAnchor constraintEqualToAnchor:safe.trailingAnchor",
+            web,
+        )
+
+        # Ensure synchronous flush happens before removing script message handler and stopLoading
+        flush_idx = web.index("evaluateJavaScript:flushJS")
+        rm_idx = web.index('removeScriptMessageHandlerForName:@"machboxStorage"')
+        stop_idx = web.index("[wv stopLoading]")
+        cleanup_idx = web.index("void (^finishCleanup)(void)")
+        self.assertLess(cleanup_idx, rm_idx)
+        self.assertLess(rm_idx, stop_idx)
+        self.assertLess(stop_idx, flush_idx)  # handler/stop live inside finishCleanup, invoked after flush or timeout
+
+        with open(os.path.join(ROOT, "tools", "runners_src", "love_runner_ios.mm"), encoding="utf-8") as f:
+            love = f.read()
+        for tok in (
+            "mc_love_finish_session",
+            "mc_love_restore_host_window",
+            "love.audio.stop",
+            "love.graphics.setCanvas",
+            "love.window.close",
+            "love.event.clear",
+            "SDL_PumpEvents()",
+            "lua_close(L);",
+            "hw.hidden = NO;",
+            "[hw makeKeyAndVisible];",
+            "lua_xmove(L, bootCo, 1);",
+            "love::luax_resume(bootCo, 0, &nres)",
+            "MCL1RunnerDidFinishNotification",
+        ):
+            self.assertIn(tok, love, f"love_runner_ios.mm missing teardown contract token: {tok}")
+        self.assertLess(love.index("love.audio.stop"), love.index("lua_close(L);"))
+        self.assertLess(love.index("love.window.close"), love.index("lua_close(L);"))
+        self.assertLess(love.index("SDL_PumpEvents()"), love.index("lua_close(L);"))
+        self.assertLess(love.index("lua_close(L);"), love.index("mc_love_restore_host_window();"))
+
 
 if __name__ == "__main__":
     unittest.main()
