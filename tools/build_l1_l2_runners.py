@@ -4,7 +4,9 @@
 Builds & signs:
   - libMachBoxLoveRunner.dylib + libSDL3.dylib  (Love2D 12, pure-interpreter LuaJIT)
   - libMachBoxGodotRunner.dylib                 (Godot 4.6.3-stable, Metal renderer)
-  - (Optional --engine fna)                     (P1 FNA/Mono interp builder)
+  - libMachBoxFnaRunner.dylib                   (FNA/MonoGame INTERP_ONLY)
+  - libMachBoxSteamShim.dylib                   (Zero-JIT Steamworks C ABI + luasteam shim)
+  - libMachBoxWebRunner.dylib                   (Zero-JIT WKWebView RPG Maker MV/MZ + NW.js runner)
 
 Outputs signed runner bundles into:
   build/runners_ios_ipad/   (Team KJQFM9Q4R2 / 49A7D5F5...)
@@ -413,9 +415,68 @@ def build_fna_runner(raw_out_dir, sdk, love_build=DEFAULT_LOVE_BUILD):
     return outs
 
 
+def build_steam_shim(raw_out_dir, sdk):
+    os.makedirs(raw_out_dir, exist_ok=True)
+    src = os.path.join(SRC_DIR, "steam_api_ios_shim.c")
+    out = os.path.join(raw_out_dir, "libMachBoxSteamShim.dylib")
+    run([
+        "xcrun", "--sdk", "iphoneos", "clang",
+        "-arch", "arm64",
+        f"-mios-version-min={IOS_MIN_VER}",
+        "-isysroot", sdk,
+        "-dynamiclib",
+        "-std=c11",
+        "-O2",
+        "-Wall",
+        "-Wextra",
+        "-install_name", "@rpath/libMachBoxSteamShim.dylib",
+        "-Wl,-headerpad_max_install_names",
+        "-Wl,-u,_SteamAPI_Init",
+        "-Wl,-u,_SteamAPI_InitFlat",
+        "-Wl,-u,_luaopen_luasteam",
+        src,
+        "-o", out,
+    ])
+    run(["install_name_tool", "-id", "@rpath/libMachBoxSteamShim.dylib", out])
+    return [out]
+
+
+def build_web_runner(raw_out_dir, sdk):
+    os.makedirs(raw_out_dir, exist_ok=True)
+    src = os.path.join(SRC_DIR, "web_runner_ios.mm")
+    out = os.path.join(raw_out_dir, "libMachBoxWebRunner.dylib")
+    run([
+        "xcrun", "--sdk", "iphoneos", "clang++",
+        "-arch", "arm64",
+        f"-mios-version-min={IOS_MIN_VER}",
+        "-isysroot", sdk,
+        "-dynamiclib",
+        "-std=c++17",
+        "-O2",
+        "-fobjc-arc",
+        "-I", INC_DIR,
+        "-install_name", "@rpath/libMachBoxWebRunner.dylib",
+        "-Wl,-headerpad_max_install_names",
+        "-Wl,-u,_machbox_web_runner_launch",
+        src,
+        "-framework", "WebKit",
+        "-framework", "UIKit",
+        "-framework", "Foundation",
+        "-framework", "GameController",
+        "-framework", "CoreGraphics",
+        "-framework", "QuartzCore",
+        "-o", out,
+    ])
+    run(["install_name_tool", "-id", "@rpath/libMachBoxWebRunner.dylib", out])
+    return [out]
+
+
 def main():
     ap = argparse.ArgumentParser()
-    ap.add_argument("--engines", default="love,godot,fna", help="Comma-separated: love,godot,fna")
+    ap.add_argument("--engines", default="love,godot,fna,steam_shim,web",
+                    help="Comma-separated: love,godot,fna,steam_shim,web")
+    ap.add_argument("--only", default="",
+                    help="Alias for --engines (comma-separated subset)")
     ap.add_argument("--love-build", default=DEFAULT_LOVE_BUILD)
     ap.add_argument("--love-src", default=DEFAULT_LOVE_SRC)
     ap.add_argument("--godot-dir", default=DEFAULT_GODOT_DIR)
@@ -424,13 +485,16 @@ def main():
     ap.add_argument("--skip-iphone-sign", action="store_true")
     args = ap.parse_args()
 
-    engines = [e.strip().lower() for e in args.engines.split(",") if e.strip()]
+    eng_spec = args.only if args.only else args.engines
+    engines = [e.strip().lower() for e in eng_spec.split(",") if e.strip()]
     sdk = sdk_path("iphoneos")
     raw_dir = os.path.join(ROOT, "build", "runners_ios_raw")
     ipad_dir = os.path.join(ROOT, "build", "runners_ios_ipad")
     iphone_dir = os.path.join(ROOT, "build", "runners_ios_iphone")
 
     built = []
+    steam_shim_outs = []
+    web_outs = []
     if "love" in engines:
         print("=== Building Love2D 12 iOS ARM64 Runner ===")
         built.extend(build_love_runner(raw_dir, args.love_build, args.love_src, sdk))
@@ -440,25 +504,36 @@ def main():
     if "fna" in engines:
         print("=== Building FNA 26.12 + MonoVM 8.0.34 INTERP_ONLY iOS ARM64 Runner ===")
         built.extend(build_fna_runner(raw_dir, sdk, args.love_build))
+    if "steam_shim" in engines:
+        print("=== Building Steamworks C ABI + luasteam Shim (iOS ARM64) ===")
+        steam_shim_outs = build_steam_shim(raw_dir, sdk)
+        built.extend(steam_shim_outs)
+    if "web" in engines:
+        print("=== Building WKWebView Web / RPG Maker Runner (iOS ARM64) ===")
+        web_outs = build_web_runner(raw_dir, sdk)
+        built.extend(web_outs)
 
-    print("=== Signing for iPad Pro M2 (KJQFM9Q4R2) ===")
-    for src in built:
-        dst = os.path.join(ipad_dir, os.path.basename(src))
-        codesign_copy(src, dst, args.ipad_identity, expected_team="KJQFM9Q4R2")
-    if "fna" in engines:
-        mono_bcl = find_mono_bcl_dir()
-        if mono_bcl:
-            sync_mono_bcl(mono_bcl, ipad_dir)
-
-    if not args.skip_iphone_sign:
-        print("=== Signing for iPhone Air (HKB7798C37) ===")
+    def sign_team(team_dir, identity, expected_team):
         for src in built:
-            dst = os.path.join(iphone_dir, os.path.basename(src))
-            codesign_copy(src, dst, args.iphone_identity, expected_team="HKB7798C37")
+            dst = os.path.join(team_dir, os.path.basename(src))
+            codesign_copy(src, dst, identity, expected_team=expected_team)
+        for src in steam_shim_outs:
+            dst_sub = os.path.join(team_dir, "SteamShim", os.path.basename(src))
+            codesign_copy(src, dst_sub, identity, expected_team=expected_team)
+        for src in web_outs:
+            dst_sub = os.path.join(team_dir, "Web", os.path.basename(src))
+            codesign_copy(src, dst_sub, identity, expected_team=expected_team)
         if "fna" in engines:
             mono_bcl = find_mono_bcl_dir()
             if mono_bcl:
-                sync_mono_bcl(mono_bcl, iphone_dir)
+                sync_mono_bcl(mono_bcl, team_dir)
+
+    print("=== Signing for iPad Pro M2 (KJQFM9Q4R2) ===")
+    sign_team(ipad_dir, args.ipad_identity, "KJQFM9Q4R2")
+
+    if not args.skip_iphone_sign:
+        print("=== Signing for iPhone Air (HKB7798C37) ===")
+        sign_team(iphone_dir, args.iphone_identity, "HKB7798C37")
 
     print("=== Done ===")
 

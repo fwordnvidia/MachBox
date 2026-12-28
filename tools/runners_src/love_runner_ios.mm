@@ -4,6 +4,7 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 
+#include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -56,6 +57,65 @@ static int mc_love_preload(lua_State *L, lua_CFunction f, const char *name) {
     lua_setfield(L, -2, name);
     lua_pop(L, 2);
     return 0;
+}
+
+static void *mc_love_resolve_lua_sym(const char *name) {
+    if (!name) return NULL;
+    if (strcmp(name, "lua_createtable") == 0) return (void *)&lua_createtable;
+    if (strcmp(name, "lua_pushcclosure") == 0) return (void *)&lua_pushcclosure;
+    if (strcmp(name, "lua_pushboolean") == 0) return (void *)&lua_pushboolean;
+    if (strcmp(name, "lua_pushinteger") == 0) return (void *)&lua_pushinteger;
+    if (strcmp(name, "lua_pushnumber") == 0) return (void *)&lua_pushnumber;
+    if (strcmp(name, "lua_pushstring") == 0) return (void *)&lua_pushstring;
+    if (strcmp(name, "lua_pushlstring") == 0) return (void *)&lua_pushlstring;
+    if (strcmp(name, "lua_pushnil") == 0) return (void *)&lua_pushnil;
+    if (strcmp(name, "lua_setfield") == 0) return (void *)&lua_setfield;
+    if (strcmp(name, "lua_tolstring") == 0) return (void *)&lua_tolstring;
+    if (strcmp(name, "lua_toboolean") == 0) return (void *)&lua_toboolean;
+    if (strcmp(name, "lua_tointeger") == 0) return (void *)&lua_tointeger;
+    if (strcmp(name, "lua_tonumber") == 0) return (void *)&lua_tonumber;
+    if (strcmp(name, "lua_gettop") == 0) return (void *)&lua_gettop;
+    return NULL;
+}
+
+static void mc_love_register_steam_shim(lua_State *L) {
+    NSMutableArray<NSString *> *cands = [NSMutableArray array];
+    Dl_info info;
+    if (dladdr((const void *)&machbox_love_runner_launch, &info) && info.dli_fname) {
+        NSString *selfDir = [@(info.dli_fname) stringByDeletingLastPathComponent];
+        [cands addObject:[selfDir stringByAppendingPathComponent:@"libMachBoxSteamShim.dylib"]];
+        [cands addObject:[[selfDir stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"SteamShim/libMachBoxSteamShim.dylib"]];
+    }
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    if (docs.length) {
+        [cands addObject:[docs stringByAppendingPathComponent:@"Runners/SteamShim/libMachBoxSteamShim.dylib"]];
+    }
+    NSString *fw = NSBundle.mainBundle.privateFrameworksPath;
+    if (fw.length) {
+        [cands addObject:[fw stringByAppendingPathComponent:@"libMachBoxSteamShim.dylib"]];
+    }
+
+    NSFileManager *fm = NSFileManager.defaultManager;
+    for (NSString *path in cands) {
+        if (![fm fileExistsAtPath:path]) continue;
+        void *h = dlopen(path.UTF8String, RTLD_NOW | RTLD_LOCAL);
+        if (!h) {
+            fprintf(stderr, "[MachBoxLoveRunner] warning dlopen(%s): %s\n", path.UTF8String, dlerror() ?: "unknown");
+            continue;
+        }
+        typedef void (*fn_set_resolver)(void *(*)(const char *));
+        fn_set_resolver setRes = (fn_set_resolver)dlsym(h, "machbox_steam_shim_set_lua_resolver");
+        if (setRes) {
+            setRes(&mc_love_resolve_lua_sym);
+        }
+        lua_CFunction openFn = (lua_CFunction)dlsym(h, "luaopen_luasteam");
+        if (openFn) {
+            mc_love_preload(L, openFn, "luasteam");
+            fprintf(stderr, "[MachBoxLoveRunner] preloaded package.preload['luasteam'] from %s\n", path.UTF8String);
+            fflush(stderr);
+            return;
+        }
+    }
 }
 
 static void mc_love_ensure_dir(const std::string &path) {
@@ -281,6 +341,7 @@ static void mc_love_run_session(const std::string &payloadPath,
     }
 
     mc_love_preload(L, luaopen_love, "love");
+    mc_love_register_steam_shim(L);
 
     /* Build standard argv table matching love.cpp so boot.lua mounts the payload in fused mode. */
     std::string argv0 = "machbox-love";

@@ -232,6 +232,7 @@ static const char *mc_fna_canonical_key_for_stem(const char *stem) {
     if (strncmp(stem, "fna3d", 5) == 0 || strncmp(stem, "mojoshader", 10) == 0) return "fna3d";
     if (strncmp(stem, "faudio", 6) == 0) return "faudio";
     if (strncmp(stem, "theorafile", 10) == 0) return "theorafile";
+    if (strcmp(stem, "steam_api") == 0 || strcmp(stem, "steam_api64") == 0 || strcmp(stem, "csteamworks") == 0) return "steam_api";
     if (strcmp(stem, "system.native") == 0) return "system.native";
     if (strcmp(stem, "system.globalization.native") == 0) return "system.globalization.native";
     if (strcmp(stem, "system.io.compression.native") == 0) return "system.io.compression.native";
@@ -848,6 +849,33 @@ int32_t machbox_fna_runner_launch(const MachBoxL1RunnerConfig *cfg) {
                 mc_fna_record_preloaded(specs[i].key, lh);
                 fprintf(stderr, "[MachBoxFnaRunner] preloaded %s ok=%p\n", specs[i].filename, lh);
                 fflush(stderr);
+            }
+        }
+
+        // Preload libMachBoxSteamShim.dylib for P/Invoke routing (steam_api / steam_api64 / libsteam_api / CSteamworks)
+        {
+            NSMutableArray<NSString *> *steamCands = [NSMutableArray array];
+            [steamCands addObject:[runnerDir stringByAppendingPathComponent:@"libMachBoxSteamShim.dylib"]];
+            [steamCands addObject:[[runnerDir stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"SteamShim/libMachBoxSteamShim.dylib"]];
+            NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+            if (docs.length) {
+                [steamCands addObject:[docs stringByAppendingPathComponent:@"Runners/SteamShim/libMachBoxSteamShim.dylib"]];
+            }
+            NSString *fw = NSBundle.mainBundle.privateFrameworksPath;
+            if (fw.length) {
+                [steamCands addObject:[fw stringByAppendingPathComponent:@"libMachBoxSteamShim.dylib"]];
+            }
+            for (NSString *sp in steamCands) {
+                if (![fm fileExistsAtPath:sp]) continue;
+                void *sh = dlopen(sp.UTF8String, RTLD_NOW | RTLD_GLOBAL);
+                if (sh) {
+                    mc_fna_record_preloaded("steam_api", sh);
+                    fprintf(stderr, "[MachBoxFnaRunner] preloaded steam_api shim from %s ok=%p\n", sp.UTF8String, sh);
+                    fflush(stderr);
+                    break;
+                } else {
+                    fprintf(stderr, "[MachBoxFnaRunner] warning dlopen(%s): %s\n", sp.UTF8String, dlerror() ?: "unknown");
+                }
             }
         }
 
