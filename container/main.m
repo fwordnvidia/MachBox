@@ -901,6 +901,7 @@ static BOOL MCIsL1L2ModeString(NSString * _Nullable modeStr) {
     return ([low isEqualToString:@"l1_love2d"] ||
             [low isEqualToString:@"l1_godot4"] ||
             [low isEqualToString:@"l1_godot3"] ||
+            [low isEqualToString:@"l1_web_rpgm"] ||
             [low isEqualToString:@"l2_fna"]);
 }
 
@@ -916,6 +917,9 @@ static NSString * _Nullable MCResolveRunnerDylibForL1L2Kind(NSString * _Nullable
     if ([low isEqualToString:@"fna_interp"] || [low isEqualToString:@"l2_fna"]) {
         return [MCRunnerRegistry resolvedFnaRunnerDylibPath];
     }
+    if ([low isEqualToString:@"web_rpgm"] || [low isEqualToString:@"l1_web_rpgm"]) {
+        return [MCRunnerRegistry resolvedWebRunnerDylibPath];
+    }
     return nil;
 }
 
@@ -925,6 +929,7 @@ static NSString *MCL1L2ModeForRunnerKind(NSString * _Nullable kind) {
     if ([low isEqualToString:@"godot4"]) return @"l1_godot4";
     if ([low isEqualToString:@"godot3"]) return @"l1_godot3";
     if ([low isEqualToString:@"fna_interp"]) return @"l2_fna";
+    if ([low isEqualToString:@"web_rpgm"]) return @"l1_web_rpgm";
     return @"";
 }
 
@@ -991,6 +996,8 @@ static BOOL MCLaunchL1L2RunnerDylib(NSString *gameDir,
         sym = "machbox_godot_runner_launch";
     } else if ([modeStr isEqualToString:@"l2_fna"]) {
         sym = "machbox_fna_runner_launch";
+    } else if ([modeStr isEqualToString:@"l1_web_rpgm"]) {
+        sym = "machbox_web_runner_launch";
     }
     machbox_l1_runner_launch_fn fn = (machbox_l1_runner_launch_fn)dlsym(h, sym);
     if (!fn) {
@@ -1078,6 +1085,8 @@ static void MCPopulateL1L2InspectOnEntry(MCGameEntry *e) {
             e.l1l2EngineLabel = ver.length ? [NSString stringWithFormat:@"Godot %@ Metal", ver] : @"Godot 4.x Metal";
         } else if ([runner isEqualToString:@"fna_interp"]) {
             e.l1l2EngineLabel = @"FNA Mono INTERP";
+        } else if ([runner isEqualToString:@"web_rpgm"]) {
+            e.l1l2EngineLabel = [eng isEqualToString:@"nwjs_webgl"] ? @"NW.js WKWebView" : @"RPG Maker WKWebView";
         } else {
             e.l1l2EngineLabel = eng.length ? eng : runner;
         }
