@@ -275,6 +275,53 @@ def ensure_cjk_diag_and_unicode_input_patch(work: str) -> None:
             sys.exit(f"ERROR: libwin32u_unix.a stale and {build_sh} missing")
 
 
+def ensure_mmdevapi_idempotent_name_patch(work: str) -> None:
+    """Idempotently ensure patches/madeira_mmdevapi_idempotent_name.patch is applied in `work`."""
+    patch_path = os.path.join(ROOT, "patches", "madeira_mmdevapi_idempotent_name.patch")
+    if not os.path.isfile(patch_path):
+        sys.exit(f"ERROR: missing mmdevapi idempotent name patch: {patch_path}")
+    rev_check = subprocess.run(
+        ["patch", "--dry-run", "--batch", "-R", "-p1", "-d", work, "-i", patch_path],
+        capture_output=True,
+        text=True,
+    )
+    if rev_check.returncode == 0:
+        print("mmdevapi idempotent name patch already applied.")
+    else:
+        fwd_check = subprocess.run(
+            ["patch", "--dry-run", "--batch", "-p1", "-d", work, "-i", patch_path],
+            capture_output=True,
+            text=True,
+        )
+        if fwd_check.returncode != 0:
+            sys.exit(
+                f"ERROR: {patch_path} neither cleanly applied nor applicable to {work}.\n"
+                f"--- rev stderr ---\n{rev_check.stderr}\n--- fwd stderr ---\n{fwd_check.stderr}"
+            )
+        apply_res = subprocess.run(
+            ["patch", "--batch", "-p1", "-d", work, "-i", patch_path],
+            capture_output=True,
+            text=True,
+        )
+        if apply_res.returncode != 0:
+            sys.exit(f"ERROR applying {patch_path}:\n{apply_res.stdout}\n{apply_res.stderr}")
+        print(f"applied {os.path.relpath(patch_path, ROOT)} to {work}")
+
+    mmdevapi_src = os.path.join(work, "wine", "dlls", "mmdevapi", "devenum.c")
+    mmdevapi_dll = os.path.join(work, "app", "Madeira", "arm64ec-windows", "mmdevapi.dll")
+    if (
+        os.path.isfile(mmdevapi_src)
+        and os.path.isfile(mmdevapi_dll)
+        and os.path.getmtime(mmdevapi_src) > os.path.getmtime(mmdevapi_dll)
+    ):
+        build_sh = os.path.join(work, "build", "wine-pe", "build-modules.sh")
+        if os.path.isfile(build_sh):
+            print("rebuilding mmdevapi.dll (devenum.c newer than DLL)...")
+            run(["bash", build_sh, "mmdevapi"])
+        else:
+            sys.exit(f"ERROR: mmdevapi.dll stale and {build_sh} missing")
+
+
 def main():
     ap = argparse.ArgumentParser(description="Build prebuilt libMadeiraEngine.dylib from build/madeira-work")
     ap.add_argument(
@@ -300,6 +347,7 @@ def main():
     ensure_x86_fi_async_pacer_patch(work)
     ensure_dxmt_pso_archive_patch(work)
     ensure_cjk_diag_and_unicode_input_patch(work)
+    ensure_mmdevapi_idempotent_name_patch(work)
     obj_dir = os.path.join(work, "obj_madeira_engine")
     os.makedirs(obj_dir, exist_ok=True)
 
@@ -497,8 +545,8 @@ def main():
                 f"ERROR: Madeira prebuilt directory '{bundle_res}' missing required runtime payload '{item}'. "
                 f"Ensure upstream/madeira/app/Madeira runtime resources are staged."
             )
-    # Refresh freshly rebuilt DXMT ARM64EC PE DLLs even if bundle_resources already exists.
-    for dll in ("d3d11.dll", "dxgi.dll", "d3d10core.dll", "winemetal.dll"):
+    # Refresh freshly rebuilt DXMT & Wine ARM64EC PE DLLs even if bundle_resources already exists.
+    for dll in ("d3d11.dll", "dxgi.dll", "d3d10core.dll", "winemetal.dll", "mmdevapi.dll"):
         src_dll = os.path.join(app_madeira, "arm64ec-windows", dll)
         dst_dll = os.path.join(bundle_res, "arm64ec-windows", dll)
         if os.path.isfile(src_dll) and os.path.isdir(os.path.dirname(dst_dll)):

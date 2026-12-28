@@ -1588,8 +1588,235 @@ static NSSet<NSString *> *MCMadeiraCollectPeImports(const char *path) {
     return imports;
 }
 
+/* BEGIN_MC_REG_CLEAN_AUDIO_NAMES */
+static bool mc_ascii_ieq_n(const char *a, const char *b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        unsigned char ca = (unsigned char)a[i];
+        unsigned char cb = (unsigned char)b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + ('a' - 'A'));
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+static bool mc_ascii_icontains_n(const char *hay, size_t hay_len, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0) return true;
+    if (hay_len < nlen) return false;
+    for (size_t i = 0; i + nlen <= hay_len; i++) {
+        if (mc_ascii_ieq_n(hay + i, needle, nlen)) return true;
+    }
+    return false;
+}
+
+static bool mc_unwrap_audio_prefix_once(const char *s, size_t len, const char *prefix,
+                                        const char **out_s, size_t *out_len) {
+    size_t plen = strlen(prefix);
+    if (len <= plen + 3) return false;
+    if (memcmp(s, prefix, plen) != 0 || s[plen] != ' ' || s[plen + 1] != '(' || s[len - 1] != ')') {
+        return false;
+    }
+    int depth = 1;
+    for (size_t i = plen + 2; i < len - 1; i++) {
+        if (s[i] == '(') depth++;
+        else if (s[i] == ')' && --depth == 0) return false;
+    }
+    *out_s = s + plen + 2;
+    *out_len = len - (plen + 3);
+    return true;
+}
+
+static char *mc_reg_clean_audio_names(const char *input, size_t input_len,
+                                      size_t *out_len, bool *out_changed,
+                                      unsigned *out_fixed) {
+    static const char kAudioRoot[] =
+        "[Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\MMDevices\\\\Audio\\\\";
+    static const char kIfaceFriendlyKey[] =
+        "\"{026E516E-B814-414B-83CD-856D6FEF4822},2\"=\"";
+    static const char kDeviceFriendlyKey[] =
+        "\"{A45C254E-DF1C-4EFD-8020-67D146A850E0},14\"=\"";
+    static const char kTargetBase[] = "iOS Null";
+
+    const size_t kAudioRootLen = sizeof(kAudioRoot) - 1;
+    const size_t kIfaceKeyLen = sizeof(kIfaceFriendlyKey) - 1;
+    const size_t kDeviceKeyLen = sizeof(kDeviceFriendlyKey) - 1;
+    const size_t kTargetBaseLen = sizeof(kTargetBase) - 1;
+
+    if (out_len) *out_len = 0;
+    if (out_changed) *out_changed = false;
+    if (out_fixed) *out_fixed = 0;
+    if (!input || input_len == 0) return NULL;
+
+    bool in_audio_section = false;
+    bool is_capture_section = false;
+    bool changed = false;
+    unsigned fixed = 0;
+
+    char *out = NULL;
+    size_t out_used = 0;
+    size_t out_cap = 0;
+
+    size_t pos = 0;
+    while (pos < input_len) {
+        const char *line = input + pos;
+        const char *nl = (const char *)memchr(line, '\n', input_len - pos);
+        size_t full_len = nl ? (size_t)((nl - line) + 1) : (input_len - pos);
+        size_t content_len = nl ? (size_t)(nl - line) : (input_len - pos);
+        bool has_cr = (content_len > 0 && line[content_len - 1] == '\r');
+        size_t text_len = has_cr ? (content_len - 1) : content_len;
+
+        const char *repl_val = NULL;
+        size_t repl_val_len = 0;
+        size_t key_prefix_len = 0;
+
+        if (text_len > 0 && line[0] == '[') {
+            in_audio_section = (text_len >= kAudioRootLen &&
+                                mc_ascii_ieq_n(line, kAudioRoot, kAudioRootLen));
+            is_capture_section = (in_audio_section &&
+                                  mc_ascii_icontains_n(line + kAudioRootLen,
+                                                       text_len - kAudioRootLen,
+                                                       "Capture\\\\"));
+        } else if (in_audio_section) {
+            bool is_iface = false;
+            if (text_len > kIfaceKeyLen && mc_ascii_ieq_n(line, kIfaceFriendlyKey, kIfaceKeyLen)) {
+                key_prefix_len = kIfaceKeyLen;
+                is_iface = true;
+            } else if (text_len > kDeviceKeyLen && mc_ascii_ieq_n(line, kDeviceFriendlyKey, kDeviceKeyLen)) {
+                key_prefix_len = kDeviceKeyLen;
+            }
+            if (key_prefix_len > 0 && line[text_len - 1] == '"') {
+                const char *val = line + key_prefix_len;
+                size_t val_len = text_len - key_prefix_len - 1;
+                const char *cur = val;
+                size_t cur_len = val_len;
+                unsigned layers = 0;
+                const char *inner_kind = NULL;
+                for (;;) {
+                    const char *next = NULL;
+                    size_t next_len = 0;
+                    if (mc_unwrap_audio_prefix_once(cur, cur_len, "Speakers", &next, &next_len)) {
+                        cur = next;
+                        cur_len = next_len;
+                        inner_kind = "Speakers";
+                        layers++;
+                        continue;
+                    }
+                    if (mc_unwrap_audio_prefix_once(cur, cur_len, "Microphone", &next, &next_len)) {
+                        cur = next;
+                        cur_len = next_len;
+                        inner_kind = "Microphone";
+                        layers++;
+                        continue;
+                    }
+                    break;
+                }
+                if (layers > 0 && cur_len == kTargetBaseLen && memcmp(cur, kTargetBase, kTargetBaseLen) == 0) {
+                    if (is_iface) {
+                        repl_val = "iOS Null";
+                        repl_val_len = sizeof("iOS Null") - 1;
+                    } else if (layers >= 2) {
+                        if (is_capture_section || (inner_kind && strcmp(inner_kind, "Microphone") == 0)) {
+                            repl_val = "Microphone (iOS Null)";
+                            repl_val_len = sizeof("Microphone (iOS Null)") - 1;
+                        } else {
+                            repl_val = "Speakers (iOS Null)";
+                            repl_val_len = sizeof("Speakers (iOS Null)") - 1;
+                        }
+                    }
+                    if (repl_val && (repl_val_len != val_len || memcmp(val, repl_val, val_len) != 0)) {
+                        changed = true;
+                        fixed++;
+                    } else {
+                        repl_val = NULL;
+                    }
+                }
+            }
+        }
+
+        if (repl_val) {
+            size_t tail_len = full_len - (text_len - 1); /* closing quote + optional \r + optional \n */
+            size_t new_line_len = key_prefix_len + repl_val_len + tail_len;
+            if (!out) {
+                out_cap = input_len + 64;
+                out = (char *)malloc(out_cap);
+                if (!out) return NULL;
+                if (pos > 0) {
+                    memcpy(out, input, pos);
+                    out_used = pos;
+                }
+            }
+            if (out_used + new_line_len + 1 > out_cap) {
+                size_t new_cap = (out_cap * 2 > out_used + new_line_len + 1)
+                    ? out_cap * 2 : (out_used + new_line_len + 65);
+                char *tmp = (char *)realloc(out, new_cap);
+                if (!tmp) {
+                    free(out);
+                    return NULL;
+                }
+                out = tmp;
+                out_cap = new_cap;
+            }
+            memcpy(out + out_used, line, key_prefix_len);
+            out_used += key_prefix_len;
+            memcpy(out + out_used, repl_val, repl_val_len);
+            out_used += repl_val_len;
+            memcpy(out + out_used, line + (text_len - 1), tail_len);
+            out_used += tail_len;
+        } else if (out) {
+            if (out_used + full_len + 1 > out_cap) {
+                size_t new_cap = (out_cap * 2 > out_used + full_len + 1)
+                    ? out_cap * 2 : (out_used + full_len + 65);
+                char *tmp = (char *)realloc(out, new_cap);
+                if (!tmp) {
+                    free(out);
+                    return NULL;
+                }
+                out = tmp;
+                out_cap = new_cap;
+            }
+            memcpy(out + out_used, line, full_len);
+            out_used += full_len;
+        }
+
+        pos += full_len;
+    }
+
+    if (!changed) {
+        free(out);
+        return NULL;
+    }
+    out[out_used] = '\0';
+    if (out_len) *out_len = out_used;
+    if (out_changed) *out_changed = true;
+    if (out_fixed) *out_fixed = fixed;
+    return out;
+}
+/* END_MC_REG_CLEAN_AUDIO_NAMES */
+
+static void MCMadeiraCleanAudioRegNames(NSString *prefixDir) {
+    if (!prefixDir.length) return;
+    NSString *sysRegPath = [prefixDir stringByAppendingPathComponent:@"system.reg"];
+    NSData *raw = [NSData dataWithContentsOfFile:sysRegPath options:NSDataReadingMappedIfSafe error:nil];
+    if (!raw || raw.length == 0) return;
+    size_t cleanedLen = 0;
+    bool changed = false;
+    unsigned fixed = 0;
+    char *cleaned = mc_reg_clean_audio_names((const char *)raw.bytes, (size_t)raw.length,
+                                             &cleanedLen, &changed, &fixed);
+    if (cleaned && changed && cleanedLen > 0) {
+        NSData *outData = [NSData dataWithBytes:cleaned length:cleanedLen];
+        mc_madeira_write_atomic_file(sysRegPath, outData);
+        fprintf(stderr, "[x86-preflight] cleaned %u nested MMDevices audio name(s) in system.reg (%lu -> %lu B)\n",
+                fixed, (unsigned long)raw.length, (unsigned long)cleanedLen);
+        fflush(stderr);
+    }
+    if (cleaned) free(cleaned);
+}
+
 static void MCMadeiraRunX86Preflight(NSFileManager *fm, NSString *prefixDir, NSString *exePath) {
     if (!fm || !prefixDir.length) return;
+    MCMadeiraCleanAudioRegNames(prefixDir);
     // Remove stale trace flag on x86 launch unless explicitly kept by env.
     const char *traceEnv = getenv("MACHBOX_STEAM_BRIDGE_TRACE");
     if (!(traceEnv && strcmp(traceEnv, "1") == 0)) {

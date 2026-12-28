@@ -8,6 +8,7 @@
 #include <atomic>
 #include <cassert>
 #include <chrono>
+#include <condition_variable>
 #include <cstdint>
 #include <cstdio>
 #include <cstring>
@@ -378,35 +379,41 @@ int main() {
         std::atomic<uint64_t> coh2{0};
         struct WorkItem { int idx; uint64_t seq; uint64_t buf; uint8_t tag; };
         std::mutex q_mu;
+        std::condition_variable q_cv;
         std::queue<WorkItem> gpu_q;
-        std::atomic<bool> stop_gpu{false};
+        uint64_t retired_seq = 0;
+        bool stop_gpu = false;
         std::atomic<uint64_t> bg_harvest{0};
 
         std::thread gpu_thread([&] {
-            while (!stop_gpu.load(std::memory_order_acquire)) {
+            while (true) {
                 WorkItem w{};
-                bool have = false;
                 {
-                    std::lock_guard<std::mutex> lk(q_mu);
-                    if (!gpu_q.empty()) {
-                        w = gpu_q.front();
-                        gpu_q.pop();
-                        have = true;
-                    }
-                }
-                if (!have) {
-                    std::this_thread::yield();
-                    continue;
+                    std::unique_lock<std::mutex> lk(q_mu);
+                    q_cv.wait(lk, [&] { return !gpu_q.empty() || stop_gpu; });
+                    if (gpu_q.empty() && stop_gpu) break;
+                    w = gpu_q.front();
+                    gpu_q.pop();
                 }
                 auto b = s2[w.idx].buf(w.buf);
                 auto* bytes = static_cast<uint8_t*>(b->mappedMemory());
                 bytes[0] = w.tag;
                 bytes[kFrameBytes - 1] = w.tag;
-                uint64_t prev = coh2.load(std::memory_order_relaxed);
-                while (w.seq > prev && !coh2.compare_exchange_weak(prev, w.seq, std::memory_order_release)) {}
+                // GPU completion fence (coh2) advances after copy bytes are visible so
+                // harvestCompleted() always satisfies the DXMT invariant slot_seq <= coh2;
+                // retired_seq advances strictly AFTER harvestCompleted() finishes.
+                {
+                    uint64_t prev = coh2.load(std::memory_order_relaxed);
+                    while (w.seq > prev && !coh2.compare_exchange_weak(prev, w.seq, std::memory_order_release)) {}
+                }
                 if (s2[w.idx].harvestCompleted(w.seq)) {
                     bg_harvest.fetch_add(1, std::memory_order_relaxed);
                 }
+                {
+                    std::lock_guard<std::mutex> lk(q_mu);
+                    if (w.seq > retired_seq) retired_seq = w.seq;
+                }
+                q_cv.notify_all();
             }
         });
 
@@ -420,6 +427,14 @@ int main() {
             int idx = f & 1; // Alternating 2 staging resources
             uint64_t copy_seq = static_cast<uint64_t>(f) * kCmdsPerFrame;
             uint64_t rec_seq = copy_seq + 6; // Mirrors P5R: recording - ready == 6
+
+            // Wait until frame f-1's GPU harvest batch has retired before submitting frame f
+            // (exact 1-frame-behind deterministic model; frame f itself still runs concurrently
+            // on gpu_thread against tryGetShadow below).
+            if (f >= 2) {
+                std::unique_lock<std::mutex> lk(q_mu);
+                q_cv.wait(lk, [&] { return retired_seq >= copy_seq - kCmdsPerFrame; });
+            }
             uint64_t c = coh2.load(std::memory_order_acquire);
 
             // ExecuteCommandList TrackCopyDestinationStaging
@@ -439,13 +454,8 @@ int main() {
                 std::lock_guard<std::mutex> lk(q_mu);
                 gpu_q.push({idx, copy_seq, dst_buf, static_cast<uint8_t>(f & 0xFF)});
             }
+            q_cv.notify_one();
 
-            // Wait until the previous submission (copy_seq - 3) retires so GPU lag matches P5R (~1 frame)
-            if (f >= 2) {
-                while (coh2.load(std::memory_order_acquire) < copy_seq - kCmdsPerFrame) {
-                    std::this_thread::yield();
-                }
-            }
             c = coh2.load(std::memory_order_acquire);
 
             // 3-4 Map(READ) calls per frame matching P5R's `3.00 avoided` cadence
@@ -453,6 +463,7 @@ int main() {
             for (int m = 0; m < maps; m++) {
                 uint8_t* ptr = nullptr;
                 uint64_t seen = 0;
+                c = coh2.load(std::memory_order_acquire);
                 if (c >= s2[idx].readableAfter()) {
                     s2[idx].saveSnapshot(c);
                     last_seen2[idx] = std::max(last_seen2[idx], c);
@@ -461,10 +472,15 @@ int main() {
                     assert(ptr != nullptr);
                     assert(seen >= last_seen2[idx]);
                     last_seen2[idx] = seen;
+                } else if ((c = coh2.load(std::memory_order_acquire)) >= s2[idx].readableAfter()) {
+                    // gpu_thread completed copy_seq & published active_slot_ between the two loads above
+                    s2[idx].saveSnapshot(c);
+                    last_seen2[idx] = std::max(last_seen2[idx], c);
                 } else {
                     sync_waits2++;
-                    while (coh2.load(std::memory_order_acquire) < copy_seq) {
-                        std::this_thread::yield();
+                    {
+                        std::unique_lock<std::mutex> lk(q_mu);
+                        q_cv.wait(lk, [&] { return retired_seq >= copy_seq; });
                     }
                     c = coh2.load(std::memory_order_acquire);
                     s2[idx].saveSnapshot(copy_seq);
@@ -475,16 +491,12 @@ int main() {
         }
 
         // Drain GPU queue
-        while (true) {
-            bool empty = false;
-            {
-                std::lock_guard<std::mutex> lk(q_mu);
-                empty = gpu_q.empty();
-            }
-            if (empty) break;
-            std::this_thread::yield();
+        {
+            std::unique_lock<std::mutex> lk(q_mu);
+            q_cv.wait(lk, [&] { return gpu_q.empty() && retired_seq >= static_cast<uint64_t>(kP5RFrames) * kCmdsPerFrame; });
+            stop_gpu = true;
         }
-        stop_gpu.store(true, std::memory_order_release);
+        q_cv.notify_all();
         gpu_thread.join();
 
         uint64_t total_harvested2 = s2[0].harvestedCount() + s2[1].harvestedCount();
