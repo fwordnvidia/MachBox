@@ -173,6 +173,53 @@ def ensure_x86_fi_async_pacer_patch(work: str) -> None:
     print(f"applied {os.path.relpath(patch_path, ROOT)} to {work}")
 
 
+def ensure_dxmt_pso_archive_patch(work: str) -> None:
+    """Idempotently ensure patches/madeira_dxmt_pso_archive.patch is applied in `work`."""
+    patch_path = os.path.join(ROOT, "patches", "madeira_dxmt_pso_archive.patch")
+    if not os.path.isfile(patch_path):
+        sys.exit(f"ERROR: missing DXMT PSO archive patch: {patch_path}")
+    rev_check = subprocess.run(
+        ["patch", "--dry-run", "--batch", "-R", "-p1", "-d", work, "-i", patch_path],
+        capture_output=True,
+        text=True,
+    )
+    if rev_check.returncode == 0:
+        print("dxmt pso archive patch already applied.")
+    else:
+        fwd_check = subprocess.run(
+            ["patch", "--dry-run", "--batch", "-p1", "-d", work, "-i", patch_path],
+            capture_output=True,
+            text=True,
+        )
+        if fwd_check.returncode != 0:
+            sys.exit(
+                f"ERROR: {patch_path} neither cleanly applied nor applicable to {work}.\n"
+                f"--- rev stderr ---\n{rev_check.stderr}\n--- fwd stderr ---\n{fwd_check.stderr}"
+            )
+        apply_res = subprocess.run(
+            ["patch", "--batch", "-p1", "-d", work, "-i", patch_path],
+            capture_output=True,
+            text=True,
+        )
+        if apply_res.returncode != 0:
+            sys.exit(f"ERROR applying {patch_path}:\n{apply_res.stdout}\n{apply_res.stderr}")
+        print(f"applied {os.path.relpath(patch_path, ROOT)} to {work}")
+
+    dxmt_lib = os.path.join(work, "app", "Madeira", "libdxmt_combined.a")
+    winemetal_src = os.path.join(work, "dxmt", "src", "winemetal", "unix", "winemetal_unix.c")
+    if (
+        os.path.isfile(dxmt_lib)
+        and os.path.isfile(winemetal_src)
+        and os.path.getmtime(winemetal_src) > os.path.getmtime(dxmt_lib)
+    ):
+        build_sh = os.path.join(work, "build", "dxmt-ios", "build.sh")
+        if os.path.isfile(build_sh):
+            print("rebuilding libdxmt_combined.a (winemetal_unix.c newer than archive)...")
+            run(["bash", build_sh])
+        else:
+            sys.exit(f"ERROR: libdxmt_combined.a stale and {build_sh} missing")
+
+
 def ensure_cjk_diag_and_unicode_input_patch(work: str) -> None:
     """Idempotently ensure patches/madeira_cjk_diag_and_unicode_input.patch is applied in `work`."""
     patch_path = os.path.join(ROOT, "patches", "madeira_cjk_diag_and_unicode_input.patch")
@@ -251,6 +298,7 @@ def main():
     ensure_x86_perf_tuning_patch(work)
     ensure_dxmt_async_readback_patch(work)
     ensure_x86_fi_async_pacer_patch(work)
+    ensure_dxmt_pso_archive_patch(work)
     ensure_cjk_diag_and_unicode_input_patch(work)
     obj_dir = os.path.join(work, "obj_madeira_engine")
     os.makedirs(obj_dir, exist_ok=True)

@@ -20,8 +20,28 @@ class TestV081X86FiPacer(unittest.TestCase):
         self.assertNotIn("shadow_readback_.resize", rb)
 
         fi = (ROOT / "patches" / "madeira_x86_fi_async_pacer.patch").read_text(encoding="utf-8")
-        for tok in ("MADEIRA_FI_ASYNC_PACER", "MCFiOffscreenDrawable", "CADisplayLink", "madeira_metal_gate_is_inactive", "[fi-pacer]"):
+        for tok in (
+            "MADEIRA_FI_ASYNC_PACER",
+            "MCFiOffscreenDrawable",
+            "CADisplayLink",
+            "madeira_metal_gate_is_inactive",
+            "[fi-pacer]",
+            "MADEIRA_FRAMEGEN_FASTFLOW",
+            "fg_flow_fast",
+            "fg_luma_fast",
+            "fg_motion_fast",
+        ):
             self.assertIn(tok, fi)
+
+        pso = (ROOT / "patches" / "madeira_dxmt_pso_archive.patch").read_text(encoding="utf-8")
+        for tok in (
+            "DXMT_METAL_BINARY_ARCHIVE",
+            "dxmt_pso_cache",
+            "[dxmt-pso]",
+            "dxmt_pso_archive_auto_name",
+            "madeira_arch_flush_atexit",
+        ):
+            self.assertIn(tok, pso)
 
         prof = json.loads((ROOT / "resources" / "x86_compat_profiles.json").read_text(encoding="utf-8"))
         self.assertEqual(prof["app_overrides"]["1687950"]["env"]["MADEIRA_FRAMEGEN"], "0")
@@ -44,6 +64,24 @@ class TestV081X86FiPacer(unittest.TestCase):
                     run = subprocess.run([str(bin_path)], capture_output=True, text=True, timeout=60)
                     self.assertEqual(run.returncode, 0, f"{src.name} ({label}) failed:\n{run.stdout}\n{run.stderr}")
                     self.assertIn(marker, run.stdout)
+
+    def test_host_apple_gpu_fastflow_and_pso_archive(self) -> None:
+        src = ROOT / "tools" / "tests_cpp" / "test_fi_fastflow_and_pso_archive.cpp"
+        self.assertTrue(src.is_file(), f"missing {src}")
+        with tempfile.TemporaryDirectory(prefix="v081_gpu_") as td:
+            bin_path = Path(td) / "test_fi_fastflow_and_pso_archive"
+            comp = subprocess.run(
+                [
+                    "clang++", "-ObjC++", "-O2",
+                    "-framework", "Metal", "-framework", "Foundation",
+                    str(src), "-o", str(bin_path),
+                ],
+                capture_output=True, text=True, timeout=60,
+            )
+            self.assertEqual(comp.returncode, 0, f"GPU test compile failed:\n{comp.stderr}")
+            run = subprocess.run([str(bin_path)], capture_output=True, text=True, timeout=60)
+            self.assertEqual(run.returncode, 0, f"GPU test failed:\n{run.stdout}\n{run.stderr}")
+            self.assertIn("FI_FASTFLOW_AND_PSO_ARCHIVE_PASSED", run.stdout)
 
 
 if __name__ == "__main__":

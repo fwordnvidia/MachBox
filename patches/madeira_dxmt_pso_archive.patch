@@ -1,0 +1,213 @@
+--- a/dxmt/src/winemetal/unix/winemetal_unix.c
++++ b/dxmt/src/winemetal/unix/winemetal_unix.c
+@@ -1429,7 +1429,7 @@
+  * busy, or the add refused, it is created and queued as before. A full slot is
+  * saved as a chunk on the queue. MADEIRA_PSO_ARCHIVE_INLINE=0 = the queue only. */
+ #include <dirent.h>
+-#define MADEIRA_ARCH_CHUNK 128
++#define MADEIRA_ARCH_CHUNK 64
+ static char madeira_arch_dir[1024];
+ static _Atomic int madeira_arch_named;           /* 0 none, 1 being written, 2 ready */
+ static os_unfair_lock madeira_arch_lock = OS_UNFAIR_LOCK_INIT;
+@@ -1442,6 +1442,7 @@
+ static _Atomic unsigned long long madeira_arch_bytes, madeira_arch_cap;   /* all chunks; the cap */
+ static _Atomic long madeira_arch_hits, madeira_arch_misses, madeira_arch_added, madeira_arch_add_failed;
+ static _Atomic uint64_t madeira_arch_add_ns;
++static _Atomic unsigned long madeira_arch_flushes, madeira_arch_loaded_count;
+ #define MADEIRA_ARCH_SLOTS 4
+ static struct madeira_arch_slot {
+   os_unfair_lock lock;
+@@ -1452,6 +1453,26 @@
+ static _Atomic long madeira_arch_inline, madeira_arch_inline_slow;
+ static _Atomic uint64_t madeira_arch_inline_add_ns, madeira_arch_inline_create_ns;
+ 
++static int dxmt_pso_archive_enabled(void) {
++  static int on = -1;
++  if (on < 0) {
++    const char *e = getenv("DXMT_METAL_BINARY_ARCHIVE");
++    on = !(e && !strcmp(e, "0"));
++  }
++  return on;
++}
++
++static void dxmt_pso_log(const char *event) {
++  fprintf(stderr,
++          "[dxmt-pso] event=%s archive_loaded=%lu pso_hits=%ld pso_compiled=%ld archive_flushes=%lu dir=%s\n",
++          event,
++          atomic_load_explicit(&madeira_arch_loaded_count, memory_order_relaxed),
++          atomic_load_explicit(&madeira_arch_hits, memory_order_relaxed),
++          atomic_load_explicit(&madeira_arch_misses, memory_order_relaxed),
++          atomic_load_explicit(&madeira_arch_flushes, memory_order_relaxed),
++          madeira_arch_dir);
++}
++
+ static int madeira_arch_inline_on(void) {
+   static int on = -1;
+   if (on < 0) {
+@@ -1470,6 +1491,72 @@
+   mkdir(madeira_arch_dir, 0755);
+   atomic_store_explicit(&madeira_arch_named, 2, memory_order_release);
+   return 1;
++}
++
++static void madeira_arch_save(void);
++static void madeira_arch_save_archive(id<MTLBinaryArchive> open, unsigned n);
++
++static void madeira_arch_flush_atexit(void) {
++  if (atomic_load_explicit(&madeira_arch_named, memory_order_acquire) != 2 || !madeira_arch_q)
++    return;
++  dispatch_sync(madeira_arch_q, ^{
++    @autoreleasepool {
++      if (madeira_arch_open_n) madeira_arch_save();
++      for (unsigned i = 0; i < MADEIRA_ARCH_SLOTS; i++) {
++        struct madeira_arch_slot *s = &madeira_arch_slots[i];
++        if (!os_unfair_lock_trylock(&s->lock)) continue;
++        if (s->n && s->open) {
++          madeira_arch_save_archive(s->open, s->n);
++          [s->open release];
++          s->open = nil;
++          s->n = 0;
++        }
++        os_unfair_lock_unlock(&s->lock);
++      }
++    }
++  });
++}
++
++static void dxmt_pso_archive_auto_name(id<MTLDevice> device) {
++  static _Atomic int atexit_reg = 0;
++  const char *base = getenv("WINEPREFIX");
++  char home_docs[768];
++  if (!base || !*base) {
++    const char *home = getenv("HOME");
++    if (home && *home) {
++      snprintf(home_docs, sizeof home_docs, "%s/Documents", home);
++      base = home_docs;
++    } else {
++      const char *tmp = getenv("TMPDIR");
++      base = (tmp && *tmp) ? tmp : "/tmp";
++    }
++  }
++  char gpu_raw[128] = "apple_gpu";
++  if (device) {
++    NSString *nm = [device name];
++    const char *u = nm ? [nm UTF8String] : NULL;
++    if (u && *u) {
++      size_t j = 0;
++      for (size_t i = 0; u[i] && j + 1 < sizeof gpu_raw; i++) {
++        unsigned char c = (unsigned char)u[i];
++        int ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_';
++        gpu_raw[j++] = ok ? (char)c : '_';
++      }
++      gpu_raw[j] = '\0';
++    }
++  }
++  char cache_root[900];
++  char target[1024];
++  int rn = snprintf(cache_root, sizeof cache_root, "%s/dxmt_pso_cache", base);
++  if (rn <= 0 || (size_t)rn >= sizeof cache_root) return;
++  mkdir(cache_root, 0755);
++  int tn = snprintf(target, sizeof target, "%s/dxmt_pso_%s.binaryarchive", cache_root, gpu_raw);
++  if (tn <= 0 || (size_t)tn >= sizeof target) return;
++  if (madeira_arch_name(target)) {
++    int expect = 0;
++    if (atomic_compare_exchange_strong(&atexit_reg, &expect, 1))
++      atexit(madeira_arch_flush_atexit);
++  }
+ }
+ 
+ static id<MTLBinaryArchive> madeira_arch_open_file(const char *path, NSError **err) {
+@@ -1512,6 +1599,7 @@
+       if (strcmp(e->d_name + used, ".metalar")) { unlink(path); continue; }   /* a save that did not finish */
+       if (k >= next) next = k + 1;
+       if (stat(path, &st)) continue;
++      if (st.st_size == 0) { unlink(path); bad++; continue; }
+       if (nfiles == room) {
+         struct madeira_arch_file *grown = realloc(files, (room = room ? room * 2 : 64) * sizeof *files);
+         if (!grown) break;
+@@ -1549,6 +1637,7 @@
+   }
+   free(files);
+   atomic_store_explicit(&madeira_arch_bytes, bytes, memory_order_relaxed);
++  atomic_store_explicit(&madeira_arch_loaded_count, (unsigned long)list.count, memory_order_relaxed);
+   madeira_arch_next = next;
+   os_unfair_lock_lock(&madeira_arch_lock);
+   madeira_arch_list = list;
+@@ -1556,6 +1645,7 @@
+   fprintf(stderr, "[pso-archive] %lu saved chunk(s), %llu MB of %llu, in %s; %u unreadable and %u old chunk(s) "
+                   "deleted (madeira.cfg pso-archive, MADEIRA_PSO_ARCHIVE_MB)\n", (unsigned long)list.count, bytes >> 20,
+           cap >> 20, madeira_arch_dir, bad, old);
++  dxmt_pso_log("load");
+ }
+ 
+ static int madeira_arch_full(void) {
+@@ -1568,7 +1658,10 @@
+ static NSArray *madeira_arch_lookup(id<MTLDevice> device) {
+   static dispatch_once_t once;
+   NSArray *list;
+-  if (atomic_load_explicit(&madeira_arch_named, memory_order_acquire) != 2 || !device) return nil;
++  if (!device) return nil;
++  if (atomic_load_explicit(&madeira_arch_named, memory_order_acquire) == 0 && dxmt_pso_archive_enabled())
++    dxmt_pso_archive_auto_name(device);
++  if (atomic_load_explicit(&madeira_arch_named, memory_order_acquire) != 2) return nil;
+   dispatch_once(&once, ^{ madeira_arch_load(device); });
+   os_unfair_lock_lock(&madeira_arch_lock);
+   list = [madeira_arch_list retain];
+@@ -1593,7 +1686,10 @@
+ 
+ static void madeira_arch_note_hit(void) {
+   long n = atomic_fetch_add_explicit(&madeira_arch_hits, 1, memory_order_relaxed) + 1;
+-  if (n == 1 || (n % 2000) == 0) madeira_arch_say(n == 1 ? "first pipeline from the saved chunks" : "so far");
++  if (n == 1 || (n % 500) == 0) {
++    dxmt_pso_log("hit");
++    madeira_arch_say(n == 1 ? "first pipeline from the saved chunks" : "so far");
++  }
+ }
+ 
+ /* madeira_arch_q: an archive of n pipelines becomes the next chunk file and joins
+@@ -1621,13 +1717,18 @@
+   a = madeira_arch_open_file(path, &err);
+   if (a && !err) {
+     NSArray *old;
++    unsigned long cnt;
+     os_unfair_lock_lock(&madeira_arch_lock);
+     old = madeira_arch_list;
+     madeira_arch_list = [[old arrayByAddingObject:a] retain];
++    cnt = (unsigned long)madeira_arch_list.count;
+     os_unfair_lock_unlock(&madeira_arch_lock);
++    atomic_store_explicit(&madeira_arch_loaded_count, cnt, memory_order_relaxed);
+     [old release];
+   }
+   [a release];
++  atomic_fetch_add_explicit(&madeira_arch_flushes, 1, memory_order_relaxed);
++  dxmt_pso_log("flush");
+   {
+     char what[160];
+     snprintf(what, sizeof what, "chunk %u saved, %u pipelines, %lld KB", k, n,
+@@ -1653,22 +1754,22 @@
+   });
+ }
+ 
+-/* madeira_arch_q: save the open archive once 10 s have passed without an add. */
++/* madeira_arch_q: save the open archive once 3 s have passed without an add. */
+ static void madeira_arch_arm(void) {
+   if (madeira_arch_timer) return;
+   madeira_arch_timer = 1;
+-  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 10 * NSEC_PER_SEC), madeira_arch_q, ^{
++  dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 3 * NSEC_PER_SEC), madeira_arch_q, ^{
+     uint64_t now = clock_gettime_nsec_np(CLOCK_UPTIME_RAW);
+     int again = 0;
+     madeira_arch_timer = 0;
+     if (madeira_arch_open_n) {
+-      if (now - madeira_arch_last_add >= 9500000000ull) madeira_arch_save();
++      if (now - madeira_arch_last_add >= 2800000000ull) madeira_arch_save();
+       else again = 1;
+     }
+     for (unsigned i = 0; i < MADEIRA_ARCH_SLOTS; i++) {   /* a slot in use is busy, not idle */
+       struct madeira_arch_slot *s = &madeira_arch_slots[i];
+       if (!os_unfair_lock_trylock(&s->lock)) { again = 1; continue; }
+-      if (s->n && now - s->last >= 9500000000ull) {
++      if (s->n && now - s->last >= 2800000000ull) {
+         @autoreleasepool { madeira_arch_save_archive(s->open, s->n); }
+         [s->open release];
+         s->open = nil;
