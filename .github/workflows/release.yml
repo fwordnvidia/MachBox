@@ -22,7 +22,7 @@ permissions:
 
 jobs:
   release-artifacts:
-    runs-on: macos-15
+    runs-on: macos-15-intel
     outputs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
@@ -182,7 +182,7 @@ jobs:
     needs: release-artifacts
     strategy:
       matrix:
-        os: [macos-15, windows-latest]
+        os: [macos-15-intel, windows-latest]
     runs-on: ${{ matrix.os }}
     steps:
       - name: Checkout repository
@@ -219,13 +219,22 @@ jobs:
               f.write(cargo)
           PY
 
+      - name: Install Apple Silicon Rust target (macOS cross-build)
+        if: runner.os == 'macOS'
+        run: rustup target add aarch64-apple-darwin
+
       - name: Install Tauri CLI
         run: cargo install tauri-cli --version "^2" --locked
 
       - name: Build MachBox Desktop bundle
+        shell: bash
         run: |
           cd desktop
-          cargo tauri build
+          if [ "${RUNNER_OS:-}" = "macOS" ]; then
+            cargo tauri build --target aarch64-apple-darwin
+          else
+            cargo tauri build
+          fi
 
       - name: Upload macOS Desktop installers
         if: (startsWith(github.ref, 'refs/tags/v') || inputs.target_tag != '') && runner.os == 'macOS'
@@ -233,7 +242,7 @@ jobs:
         with:
           tag_name: ${{ needs.release-artifacts.outputs.tag }}
           files: |
-            target/release/bundle/dmg/*.dmg
+            target/aarch64-apple-darwin/release/bundle/dmg/*.dmg
 
       - name: Upload Windows Desktop installers
         if: (startsWith(github.ref, 'refs/tags/v') || inputs.target_tag != '') && runner.os == 'Windows'
