@@ -369,7 +369,7 @@ static int test_pso_archive(id<MTLDevice> dev, id<MTLLibrary> lib) {
 int main() {
   @autoreleasepool {
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-    if (!dev) {
+    if (!dev || [dev.name localizedCaseInsensitiveContainsString:@"Paravirt"]) {
       std::printf("SKIP_NO_METAL_DEVICE\n");
       return 77;
     }

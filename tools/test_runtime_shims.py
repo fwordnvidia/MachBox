@@ -9,6 +9,7 @@ _sanitize_host_clang_env()
 import ctypes
 import json
 import os
+import platform
 import plistlib
 import shutil
 import subprocess
@@ -195,7 +196,7 @@ class TestRuntimeShimsAndPacking(unittest.TestCase):
             packed_plug = os.path.join(out_dir, "Mac", "Contents", "PlugIns", "libPlugin.dylib")
             self.assertIn("@loader_path", macho.get_rpaths(packed_plug))
 
-    @unittest.skipUnless(sys.platform == "darwin" and shutil.which("xcrun") and shutil.which("clang"), "Xcode iOS Simulator required")
+    @unittest.skipUnless(sys.platform == "darwin" and platform.machine() == "arm64" and shutil.which("xcrun") and shutil.which("clang"), "Apple Silicon Xcode iOS Simulator required")
     def test_simulator_dlopen_rpath_and_opengl_gles3_fbo(self):
         udid = _find_or_boot_ios_simulator()
         if not udid:
@@ -674,7 +675,7 @@ class TestRuntimeShimsAndPacking(unittest.TestCase):
             self.assertEqual(gestalt(0x73797376), (0, 0x1090))  # 'sysv'
             self.assertEqual(gestalt(0x31323334), (-5551, 0))
 
-    @unittest.skipUnless(sys.platform == "darwin" and shutil.which("xcrun") and shutil.which("clang"), "Xcode iOS Simulator required")
+    @unittest.skipUnless(sys.platform == "darwin" and platform.machine() == "arm64" and shutil.which("xcrun") and shutil.which("clang"), "Apple Silicon Xcode iOS Simulator required")
     def test_simulator_coreaudio_legacy_hal_and_sysconfig(self):
         udid = _find_or_boot_ios_simulator()
         if not udid:
