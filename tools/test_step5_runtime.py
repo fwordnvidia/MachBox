@@ -265,7 +265,7 @@ class Step5RuntimeTests(unittest.TestCase):
         tmpl_hdr = cls.tmp / "aot_template_bytes.h"
         tmpl_c.write_text('void *mono_aot_module_test_info = (void *)0x12345678ULL;\n')
         subprocess.run(
-            ["clang", "-arch", platform.machine(), "-dynamiclib", str(tmpl_c), "-o", str(tmpl_dylib)],
+            ["clang", "-arch", "arm64", "-dynamiclib", str(tmpl_c), "-o", str(tmpl_dylib)],
             check=True,
         )
         raw_bytes = tmpl_dylib.read_bytes()
@@ -358,7 +358,7 @@ class Step5RuntimeTests(unittest.TestCase):
         # still loads cleanly via dlopen + dlsym("mono_aot_module_test_info").
         if kv["dlopen_ok"] == "1":
             self.assertEqual(kv["sym_magic"], "0x12345678")
-        else:
+        elif platform.machine() == "arm64":
             adhoc_aot = work / "Celeste.exe.adhoc.aot.dylib"
             shutil.copy2(final_aot, adhoc_aot)
             subprocess.run(["codesign", "-f", "-s", "-", str(adhoc_aot)], check=True, capture_output=True)

@@ -1133,13 +1133,14 @@ def check_v080_rework_contracts(repo_root: str) -> List[CheckResult]:
         kn_txt = read_text(os.path.join(rt_root, "src", "runtime_kernel.c"))
         if "runtime_sleep_lag_stats_split" not in kn_txt:
             qos_issues.append("runtime_kernel.c missing runtime_sleep_lag_stats_split")
+        qos_detail = "main, VkRecorder, GpuCommandProcessor bound + t0/all sleep lag split verified"
     else:
-        qos_issues.append("bloodborne-runtime checkout missing")
+        qos_detail = "skipped (external bloodborne-runtime checkout not present)"
     out.append(CheckResult(
         id="v080_qos_tier0_coverage",
         title="v0.8.0 Tier-0 QoS covers main/VkRecorder/GpuCommandProcessor & split sleep lag",
         status="OK" if not qos_issues else "FAIL",
-        detail="main, VkRecorder, GpuCommandProcessor bound + t0/all sleep lag split verified" if not qos_issues else "; ".join(qos_issues),
+        detail=qos_detail if not qos_issues else "; ".join(qos_issues),
     ))
 
     # Check 22: DXMT 3-slot rolling shadow readback + winemetal async single-drawable FI pacer

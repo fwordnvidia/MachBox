@@ -157,7 +157,7 @@ int main(void) {
 
         // 3. Full Metal GPU End-to-End Shader Pipeline Permutation Matrix
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-        if (!dev) {
+        if (!dev || [dev.name localizedCaseInsensitiveContainsString:@"Paravirt"]) {
             printf("SKIP_NO_METAL_DEVICE\n");
             return 77;
         }

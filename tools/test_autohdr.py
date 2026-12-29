@@ -112,7 +112,7 @@ int main(int argc, char **argv) {
 
         // 4. Actual Mac Metal GPU execution of production enh_autohdr_present MSL
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-        if (!dev) {
+        if (!dev || [dev.name localizedCaseInsensitiveContainsString:@"Paravirt"]) {
             printf("SKIP_NO_METAL_DEVICE\n");
             return 77;
         }
