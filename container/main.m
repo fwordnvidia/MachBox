@@ -901,6 +901,7 @@ static BOOL MCIsL1L2ModeString(NSString * _Nullable modeStr) {
     return ([low isEqualToString:@"l1_love2d"] ||
             [low isEqualToString:@"l1_godot4"] ||
             [low isEqualToString:@"l1_godot3"] ||
+            [low isEqualToString:@"l1_web_rpgm"] ||
             [low isEqualToString:@"l2_fna"]);
 }
 
@@ -916,6 +917,9 @@ static NSString * _Nullable MCResolveRunnerDylibForL1L2Kind(NSString * _Nullable
     if ([low isEqualToString:@"fna_interp"] || [low isEqualToString:@"l2_fna"]) {
         return [MCRunnerRegistry resolvedFnaRunnerDylibPath];
     }
+    if ([low isEqualToString:@"web_rpgm"] || [low isEqualToString:@"l1_web_rpgm"]) {
+        return [MCRunnerRegistry resolvedWebRunnerDylibPath];
+    }
     return nil;
 }
 
@@ -925,6 +929,7 @@ static NSString *MCL1L2ModeForRunnerKind(NSString * _Nullable kind) {
     if ([low isEqualToString:@"godot4"]) return @"l1_godot4";
     if ([low isEqualToString:@"godot3"]) return @"l1_godot3";
     if ([low isEqualToString:@"fna_interp"]) return @"l2_fna";
+    if ([low isEqualToString:@"web_rpgm"]) return @"l1_web_rpgm";
     return @"";
 }
 
@@ -991,6 +996,8 @@ static BOOL MCLaunchL1L2RunnerDylib(NSString *gameDir,
         sym = "machbox_godot_runner_launch";
     } else if ([modeStr isEqualToString:@"l2_fna"]) {
         sym = "machbox_fna_runner_launch";
+    } else if ([modeStr isEqualToString:@"l1_web_rpgm"]) {
+        sym = "machbox_web_runner_launch";
     }
     machbox_l1_runner_launch_fn fn = (machbox_l1_runner_launch_fn)dlsym(h, sym);
     if (!fn) {
@@ -1078,6 +1085,8 @@ static void MCPopulateL1L2InspectOnEntry(MCGameEntry *e) {
             e.l1l2EngineLabel = ver.length ? [NSString stringWithFormat:@"Godot %@ Metal", ver] : @"Godot 4.x Metal";
         } else if ([runner isEqualToString:@"fna_interp"]) {
             e.l1l2EngineLabel = @"FNA Mono INTERP";
+        } else if ([runner isEqualToString:@"web_rpgm"]) {
+            e.l1l2EngineLabel = [eng isEqualToString:@"nwjs_webgl"] ? @"NW.js WKWebView" : @"RPG Maker WKWebView";
         } else {
             e.l1l2EngineLabel = eng.length ? eng : runner;
         }
@@ -5365,7 +5374,33 @@ static void MCPopulateBootTicketInMemory(MCGameEntry *g,
             gMadeiraHandle = dlopen(madeiraPath, RTLD_NOW | RTLD_GLOBAL);
             if (!gMadeiraHandle) {
                 const char *dlerr = dlerror();
+                fprintf(stderr, "[DLOPEN-FULL] %s failed: %s\n", madeiraPath, dlerr ? dlerr : "unknown");
+                fflush(stderr);
                 machbox_diag_log(MB_DIAG_ERR, "DLOPEN", "dlopen %s failed: %s", madeiraPath, dlerr ? dlerr : "unknown");
+                // Fallback to app bundle Frameworks/libMadeiraEngine.dylib when sandbox copy fails AMFI/dyld.
+                char exePath[2048];
+                uint32_t sz = (uint32_t)sizeof(exePath);
+                if (_NSGetExecutablePath(exePath, &sz) == 0) {
+                    char *slash = strrchr(exePath, '/');
+                    if (slash) {
+                        *slash = '\0';
+                        char fwPath[2048];
+                        snprintf(fwPath, sizeof(fwPath), "%s/Frameworks/libMadeiraEngine.dylib", exePath);
+                        if (strcmp(fwPath, madeiraPath) != 0 && access(fwPath, R_OK) == 0) {
+                            gMadeiraHandle = dlopen(fwPath, RTLD_NOW | RTLD_GLOBAL);
+                            if (gMadeiraHandle) {
+                                fprintf(stderr, "[DLOPEN-FULL] fallback loaded %s\n", fwPath);
+                                fflush(stderr);
+                                machbox_diag_log(MB_DIAG_INFO, "DLOPEN", "fallback loaded %s", fwPath);
+                            } else {
+                                const char *dlerr2 = dlerror();
+                                fprintf(stderr, "[DLOPEN-FULL] fallback %s failed: %s\n", fwPath, dlerr2 ? dlerr2 : "unknown");
+                                fflush(stderr);
+                                machbox_diag_log(MB_DIAG_ERR, "DLOPEN", "fallback %s failed: %s", fwPath, dlerr2 ? dlerr2 : "unknown");
+                            }
+                        }
+                    }
+                }
             } else {
                 machbox_diag_log(MB_DIAG_INFO, "DLOPEN", "loaded Madeira runtime %s", madeiraPath);
             }
@@ -6660,6 +6695,7 @@ static int32_t MCExecuteMadeiraLaunchWithCurrentTicket(const MCPreflightMemorySt
 
     NSArray<NSDictionary *> *items = @[
         @{@"t": @"ESC",                              @"k": @(0x1B)},
+        @{@"t": MCLoc(@"中文输入", @"CJK"),          @"k": @(-3)},
         @{@"t": @"Tab",                              @"k": @(0x09)},
         @{@"t": MCLoc(@"回车 Enter", @"Enter"),      @"k": @(0x0D)},
         @{@"t": MCLoc(@"退格 Backspace", @"Backspace"), @"k": @(0x08)},
@@ -6679,9 +6715,11 @@ static int32_t MCExecuteMadeiraLaunchWithCurrentTicket(const MCPreflightMemorySt
         cfg.title = item[@"t"];
         cfg.contentInsets = NSDirectionalEdgeInsetsMake(4, 10, 4, 10);
         cfg.baseForegroundColor = UIColor.whiteColor;
-        cfg.background.backgroundColor = (code == -2)
-            ? [UIColor colorWithRed:0.12 green:0.55 blue:0.48 alpha:1.0]
-            : [UIColor colorWithWhite:1.0 alpha:0.12];
+        cfg.background.backgroundColor = (code == -3)
+            ? [UIColor colorWithRed:0.12 green:0.52 blue:0.46 alpha:0.96]
+            : (code == -2)
+                ? [UIColor colorWithRed:0.12 green:0.55 blue:0.48 alpha:1.0]
+                : [UIColor colorWithWhite:1.0 alpha:0.12];
         cfg.background.cornerRadius = 8;
         btn.configuration = cfg;
         [btn addTarget:self action:@selector(onAccessoryButtonTap:) forControlEvents:UIControlEventTouchUpInside];
@@ -6692,6 +6730,13 @@ static int32_t MCExecuteMadeiraLaunchWithCurrentTicket(const MCPreflightMemorySt
 
 - (void)onAccessoryButtonTap:(UIButton *)btn {
     NSInteger code = btn.tag;
+    if (code == -3) {
+        if (self.onDismissRequested) self.onDismissRequested();
+        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(0.15 * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+            [NSNotificationCenter.defaultCenter postNotificationName:MCGameKeyboardCJKPromptNotification object:nil];
+        });
+        return;
+    }
     if (code == -2) {
         if (self.onDismissRequested) self.onDismissRequested();
         return;
@@ -6964,14 +7009,47 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
     [nc addObserver:self selector:@selector(onKeyboardTextInjectNotification:) name:MCGameKeyboardTextInjectNotification object:nil];
     [nc addObserver:self selector:@selector(onKeyboardKeyVKNotification:) name:MCGameKeyboardKeyVKNotification object:nil];
     [nc addObserver:self selector:@selector(onKeyboardForceSystemNotification:) name:MCGameKeyboardForceSystemNotification object:nil];
+    [nc addObserver:self selector:@selector(onKeyboardCJKPromptNotification:) name:MCGameKeyboardCJKPromptNotification object:nil];
     [nc addObserver:self selector:@selector(onMadeiraDisplayModeChangedNotification:) name:@"MadeiraDisplayModeChanged" object:nil];
     [nc addObserver:self selector:@selector(onSystemKeyboardWillShow:) name:UIKeyboardWillShowNotification object:nil];
     [nc addObserver:self selector:@selector(onSystemKeyboardWillChangeFrame:) name:UIKeyboardWillChangeFrameNotification object:nil];
     [nc addObserver:self selector:@selector(onSystemKeyboardWillHide:) name:UIKeyboardWillHideNotification object:nil];
 }
 
+- (void)injectUnicodeTextIntoMadeira:(NSString *)text {
+    if (!text.length || !gMadeiraHandle) return;
+    typedef void (*unicode_fn_t)(const uint16_t *, size_t);
+    static void *cachedHandle = NULL;
+    static unicode_fn_t unicodeFn = NULL;
+    if (cachedHandle != gMadeiraHandle) {
+        cachedHandle = gMadeiraHandle;
+        unicodeFn = (unicode_fn_t)dlsym(gMadeiraHandle, "machbox_madeira_inject_unicode_text");
+    }
+    if (unicodeFn) {
+        NSUInteger len = text.length;
+        uint16_t stackBuf[128];
+        uint16_t *buf = (len <= 128) ? stackBuf : (uint16_t *)malloc(len * sizeof(uint16_t));
+        if (buf) {
+            [text getCharacters:buf range:NSMakeRange(0, len)];
+            unicodeFn(buf, (size_t)len);
+            if (buf != stackBuf) free(buf);
+            return;
+        }
+    }
+    typedef void (*text_fn_t)(const char *);
+    text_fn_t textFn = (text_fn_t)dlsym(gMadeiraHandle, "machbox_madeira_text_event");
+    if (textFn) textFn(text.UTF8String);
+}
+
 - (void)injectTextIntoMadeira:(NSString *)text {
     if (!text.length || !gMadeiraHandle) return;
+    NSUInteger len = text.length;
+    for (NSUInteger i = 0; i < len; i++) {
+        if ([text characterAtIndex:i] > 0x7E) {
+            [self injectUnicodeTextIntoMadeira:text];
+            return;
+        }
+    }
     typedef void (*text_fn_t)(const char *);
     static void *cachedHandle = NULL;
     static text_fn_t textFn = NULL;
@@ -7173,6 +7251,44 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
     (void)n;
     self.forceSystemKbdOnce = YES;
     [self showSoftKeyboardAuto:NO];
+}
+
+- (void)onKeyboardCJKPromptNotification:(NSNotification *)n {
+    (void)n;
+    dispatch_async(dispatch_get_main_queue(), ^{
+        if (self.keyboardField && [self.keyboardField isFirstResponder]) {
+            [self.keyboardField resignFirstResponder];
+        }
+        UIViewController *presenter = self;
+        while (presenter.presentedViewController && !presenter.presentedViewController.isBeingDismissed) {
+            presenter = presenter.presentedViewController;
+        }
+        if ([presenter isKindOfClass:UIAlertController.class]) return;
+        UIAlertController *ac = [UIAlertController alertControllerWithTitle:MCLoc(@"中文 / Unicode 输入", @"CJK / Unicode Input")
+                                                                    message:MCLoc(@"使用系统拼音、手写或语音输入后点发送，将直接注入当前游戏焦点窗口。",
+                                                                                  @"Compose text with the system IME and tap Send to inject Unicode characters directly into the active window.")
+                                                             preferredStyle:UIAlertControllerStyleAlert];
+        [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+            tf.placeholder = MCLoc(@"例如：雨宫莲", @"e.g. 雨宫莲");
+            tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+            tf.returnKeyType = UIReturnKeySend;
+            tf.autocorrectionType = UITextAutocorrectionTypeDefault;
+            tf.autocapitalizationType = UITextAutocapitalizationTypeNone;
+        }];
+        __weak typeof(self) weakSelf = self;
+        [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"取消", @"Cancel")
+                                               style:UIAlertActionStyleCancel
+                                             handler:nil]];
+        [ac addAction:[UIAlertAction actionWithTitle:MCLoc(@"发送", @"Send")
+                                               style:UIAlertActionStyleDefault
+                                             handler:^(__unused UIAlertAction *act) {
+            NSString *val = ac.textFields.firstObject.text ?: @"";
+            if (val.length > 0) {
+                [weakSelf injectUnicodeTextIntoMadeira:val];
+            }
+        }]];
+        [presenter presentViewController:ac animated:YES completion:nil];
+    });
 }
 
 - (void)onSystemKeyboardWillShow:(NSNotification *)n {
@@ -7429,6 +7545,29 @@ static void MCMadeiraTextInputStateCallback(bool active, const char *reason, voi
             if (!s) return;
             if (rc == MACHBOX_MADEIRA_OK) {
                 [s startExitMonitor];
+                const char *stTextEnv = getenv("MACHBOX_UNICODE_SELFTEST_TEXT");
+                if (stTextEnv && stTextEnv[0] != '\0') {
+                    NSString *stText = [NSString stringWithUTF8String:stTextEnv];
+                    if (stText.length > 0) {
+                        double delaySec = 16.0;
+                        const char *stDelayEnv = getenv("MACHBOX_UNICODE_SELFTEST_DELAY");
+                        if (stDelayEnv && stDelayEnv[0] != '\0') {
+                            double parsed = atof(stDelayEnv);
+                            if (parsed >= 2.0 && parsed <= 90.0) delaySec = parsed;
+                        }
+                        dispatch_after(dispatch_time(DISPATCH_TIME_NOW, (int64_t)(delaySec * NSEC_PER_SEC)), dispatch_get_main_queue(), ^{
+                            __strong typeof(weakSelf) s2 = weakSelf;
+                            if (!s2) return;
+                            [s2 injectUnicodeTextIntoMadeira:stText];
+                            const char *modeEnv = getenv("MADEIRA_UNICODE_INJECT_MODE");
+                            fprintf(stderr, "[unicode-selftest] injected len=%lu mode=%s text=%s\n",
+                                    (unsigned long)stText.length,
+                                    (modeEnv && modeEnv[0]) ? modeEnv : "wm_char",
+                                    stText.UTF8String ?: "");
+                            fflush(stderr);
+                        });
+                    }
+                }
             } else {
                 [[MCUnifiedHUDController shared] detachHUD];
                 s.statusPill.hidden = YES;
@@ -8391,9 +8530,18 @@ static void MCMainAtomicInstallRunners(const char *home) {
     if (!home || !home[0]) return;
     char logPath[PATH_MAX];
     snprintf(logPath, sizeof(logPath), "%s/Documents/runner_install.log", home);
-    static const char *const kSubdirs[] = {"Bloodborne", "Madeira", "Love", "Godot", "FNA"};
+    static const char *const kSubdirs[] = {"Bloodborne", "Madeira", "Love", "Godot", "FNA", "Web", "SteamShim"};
     for (size_t i = 0; i < sizeof(kSubdirs) / sizeof(kSubdirs[0]); i++) {
         MCMainAtomicInstallRunnersInSubdir(home, kSubdirs[i], logPath);
+    }
+    const char *traceEnv = getenv("MACHBOX_STEAM_BRIDGE_TRACE");
+    if (!(traceEnv && strcmp(traceEnv, "1") == 0)) {
+        char staleTrace[PATH_MAX];
+        snprintf(staleTrace, sizeof(staleTrace), "%s/Documents/machbox_steam_trace.flag", home);
+        if (unlink(staleTrace) == 0) {
+            fprintf(stderr, "[MC_CLEANUP] removed stale machbox_steam_trace.flag\n");
+            fflush(stderr);
+        }
     }
     const char *cleanupId = getenv("MC_CLEANUP_TEST_GAME_ID");
     if (cleanupId &&
@@ -8401,7 +8549,11 @@ static void MCMainAtomicInstallRunners(const char *home) {
         strstr(cleanupId, "..") == NULL &&
         (strcmp(cleanupId, "l1_love2d_demo") == 0 ||
          strcmp(cleanupId, "l1_godot4_demo") == 0 ||
-         strcmp(cleanupId, "DenuvoProbe") == 0)) {
+         strcmp(cleanupId, "DenuvoProbe") == 0 ||
+         strcmp(cleanupId, "CJKProbe") == 0 ||
+         strcmp(cleanupId, "_l1_love_steam_demo") == 0 ||
+         strcmp(cleanupId, "_l2_fna_steam_demo") == 0 ||
+         strcmp(cleanupId, "_l1_web_rpgm_demo") == 0)) {
         @autoreleasepool {
             NSFileManager *fm = NSFileManager.defaultManager;
             NSString *targetDir = [NSString stringWithFormat:@"%s/Documents/Games/%s", home, cleanupId];
@@ -8418,6 +8570,15 @@ static void MCMainAtomicInstallRunners(const char *home) {
                     NSError *pfxErr = nil;
                     BOOL pfxOk = [fm removeItemAtPath:prefixDir error:&pfxErr];
                     fprintf(stderr, "[MC_CLEANUP] removed wineprefix_DenuvoProbe ok=%d err=%s\n",
+                            pfxOk ? 1 : 0, pfxErr.localizedDescription.UTF8String ?: "none");
+                    fflush(stderr);
+                }
+            } else if (strcmp(cleanupId, "CJKProbe") == 0) {
+                NSString *prefixDir = [NSString stringWithFormat:@"%s/Library/Application Support/MacContainer/wineprefix_CJKProbe", home];
+                if ([fm fileExistsAtPath:prefixDir]) {
+                    NSError *pfxErr = nil;
+                    BOOL pfxOk = [fm removeItemAtPath:prefixDir error:&pfxErr];
+                    fprintf(stderr, "[MC_CLEANUP] removed wineprefix_CJKProbe ok=%d err=%s\n",
                             pfxOk ? 1 : 0, pfxErr.localizedDescription.UTF8String ?: "none");
                     fflush(stderr);
                 }
@@ -8795,11 +8956,45 @@ static void MCBBPopulateLaunchConfig(const char *home) {
 #else
     size_t availBytes = 0;
 #endif
-    gBBHighMemAvailable = (availBytes >= (4608ULL << 20));
+    gBBHighMemAvailable = (availBytes >= BB_MACHBOX_HIGH_MEM_AVAIL_BYTES);
     if (gBBHighMemAvailable) {
         gBBLaunchConfig.flags |= BB_MACHBOX_FLAG_HIGH_MEM_PROFILE;
     }
     BBMachBoxLoadProfile(@(gBBDataDirBuf), gBBHighMemAvailable, &gBBActiveProfile);
+    if (!gBBHighMemAvailable) {
+        uint64_t bbPhysBytes = 0;
+        int bbPerfCores = 0;
+        BOOL bbExplicit720pGranted = NO;
+        BOOL bbMemGuardClamped = NO;
+        BBMachBoxQueryHardwareMemoryContext(&bbPhysBytes, &bbPerfCores, NULL);
+        const BOOL bbIsPad = (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad);
+        const BOOL bbPolicyApplied = BBMachBoxApplyExplicit720pPolicy(@(gBBDataDirBuf),
+                                                                     bbPhysBytes,
+                                                                     bbPerfCores,
+                                                                     (uint64_t)availBytes,
+                                                                     bbIsPad,
+                                                                     &gBBActiveProfile,
+                                                                     &bbExplicit720pGranted,
+                                                                     &bbMemGuardClamped);
+        if (bbPolicyApplied && !bbMemGuardClamped &&
+            (bbExplicit720pGranted || gBBActiveProfile.output_height > 540u)) {
+            gBBLaunchConfig.flags |= BB_MACHBOX_FLAG_HIGH_MEM_PROFILE;
+        }
+        fprintf(stderr,
+                "[BOOT_MODE_BB] mem_policy phys_mb=%llu perf_cores=%d avail_mb=%llu is_pad=%d granted_720p=%d mem_guard_clamped=%d res=%ux%u->%ux%u flags=0x%x\n",
+                (unsigned long long)(bbPhysBytes >> 20),
+                bbPerfCores,
+                (unsigned long long)((uint64_t)availBytes >> 20),
+                bbIsPad ? 1 : 0,
+                bbExplicit720pGranted ? 1 : 0,
+                bbMemGuardClamped ? 1 : 0,
+                gBBActiveProfile.render_width,
+                gBBActiveProfile.render_height,
+                gBBActiveProfile.output_width,
+                gBBActiveProfile.output_height,
+                gBBLaunchConfig.flags);
+        fflush(stderr);
+    }
     {
         const char *envHdr = getenv("BB_HDR_MODE");
         if (envHdr && envHdr[0]) {
@@ -8889,6 +9084,9 @@ int main(int argc, char *argv[]) {
         MCReserveHostEarlyBBVA();
     }
 
+    // Install staged atomic runner updates (.machbox-new) BEFORE any dlopen().
+    MCMainAtomicInstallRunners(home);
+
     if (gBootMode == BOOT_MODE_X86) {
         // Branch C: Madeira x86_madeira cold boot — reserve early VA BEFORE Objective-C / UIKit allocations.
         // NEVER loads libMachBoxShim.dylib (strict isolation).
@@ -8921,6 +9119,28 @@ int main(int argc, char *argv[]) {
         char madeiraPath[2048];
         if (MCResolveMadeiraEnginePathC(home, madeiraPath, sizeof(madeiraPath))) {
             gMadeiraHandle = dlopen(madeiraPath, RTLD_NOW | RTLD_GLOBAL);
+            if (!gMadeiraHandle) {
+                const char *dlerr = dlerror();
+                fprintf(stderr, "[DLOPEN-BOOT] %s failed: %s\n", madeiraPath, dlerr ? dlerr : "unknown");
+                fflush(stderr);
+                char exePath[2048];
+                uint32_t sz = (uint32_t)sizeof(exePath);
+                if (_NSGetExecutablePath(exePath, &sz) == 0) {
+                    char *slash = strrchr(exePath, '/');
+                    if (slash) {
+                        *slash = '\0';
+                        char fwPath[2048];
+                        snprintf(fwPath, sizeof(fwPath), "%s/Frameworks/libMadeiraEngine.dylib", exePath);
+                        if (strcmp(fwPath, madeiraPath) != 0 && access(fwPath, R_OK) == 0) {
+                            gMadeiraHandle = dlopen(fwPath, RTLD_NOW | RTLD_GLOBAL);
+                            if (gMadeiraHandle) {
+                                fprintf(stderr, "[DLOPEN-BOOT] fallback loaded %s\n", fwPath);
+                                fflush(stderr);
+                            }
+                        }
+                    }
+                }
+            }
             if (gMadeiraHandle) {
                 typedef int32_t (*reserve_fn_t)(uint64_t *, char *, size_t);
                 reserve_fn_t reserveFn = (reserve_fn_t)dlsym(gMadeiraHandle, "machbox_madeira_reserve_early_va");
@@ -8943,8 +9163,6 @@ int main(int argc, char *argv[]) {
                      "libMadeiraEngine.dylib not found in Frameworks or Documents/Runners/Madeira");
         }
     }
-
-    MCMainAtomicInstallRunners(home);
 
     if (gBootMode == BOOT_MODE_BB) {
         // Strict isolation: NEVER calls MCReserveHostEarlyVA(), MCShimEnsureLoaded(), or libMadeiraEngine.

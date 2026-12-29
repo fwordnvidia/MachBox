@@ -1,35 +1,115 @@
 diff --git a/dxmt/src/d3d11/d3d11_context_imm.cpp b/dxmt/src/d3d11/d3d11_context_imm.cpp
-index 0635a0d..3063862 100644
+index 0635a0d..4bbc1ab 100644
 --- a/dxmt/src/d3d11/d3d11_context_imm.cpp
 +++ b/dxmt/src/d3d11/d3d11_context_imm.cpp
-@@ -270,6 +270,14 @@ public:
+@@ -52,10 +52,73 @@ ImmediateContextBase::AllocateStagingBuffer(size_t size, size_t alignment) {
+   return ctx_state.cmd_queue.AllocateStagingBuffer(size, alignment);
+ }
+ 
++class RollingReadbackCompletionTarget final : public GpuCompletionTarget {
++public:
++  RollingReadbackCompletionTarget(Rc<StagingResource> staging, uint64_t seq) :
++      staging_(std::move(staging)), seq_(seq) {}
++  void CompleteGpuWork(GpuCompletionStatus status) noexcept override {
++    if (status == GpuCompletionStatus::Complete && staging_) {
++      if (staging_->harvestCompletedReadbackSnapshots(seq_)) {
++        g_perf.map_readback_harvested.fetch_add(1, std::memory_order_relaxed);
++      }
++    }
++  }
++private:
++  Rc<StagingResource> staging_;
++  uint64_t seq_;
++};
++
++static void
++TrackCopyDestinationStaging(
++    ContextInternalState &ctx_state,
++    Rc<StagingResource> &staging,
++    bool allow_rotate,
++    bool from_cmdlist
++) {
++  const uint64_t current_seq_id = ctx_state.cmd_queue.CurrentSeqId();
++  const uint64_t coherent_seq_id = ctx_state.cmd_queue.CoherentSeqId();
++  const bool rolling = StagingResource::asyncReadbackRollingEnabled() &&
++                       staging->isReadbackTracked() &&
++                       staging->length > 0 &&
++                       staging->length <= StagingResource::asyncReadbackMaxBytes();
++  if (rolling) {
++    if (from_cmdlist) {
++      static std::atomic<bool> logged_cmdlist{false};
++      if (!logged_cmdlist.exchange(true, std::memory_order_relaxed)) {
++        ERR("[dxmt-rb] rolling hooked via ExecuteCommandList (len=", staging->length,
++            " allow_rotate=", allow_rotate ? 1 : 0, ")");
++      }
++    } else {
++      static std::atomic<bool> logged_imm{false};
++      if (!logged_imm.exchange(true, std::memory_order_relaxed)) {
++        ERR("[dxmt-rb] rolling hooked via UseCopyDestination (len=", staging->length,
++            " allow_rotate=", allow_rotate ? 1 : 0, ")");
++      }
++    }
++    if (staging->harvestCompletedReadbackSnapshots(coherent_seq_id)) {
++      g_perf.map_readback_harvested.fetch_add(1, std::memory_order_relaxed);
++    }
++    if (allow_rotate && staging->shouldRotateForRollingReadback(coherent_seq_id)) {
++      auto next_name = staging->allocate(coherent_seq_id);
++      staging->updateImmediateName(current_seq_id, next_name);
++      CommandChunk *chk = ctx_state.cmd_queue.CurrentChunk();
++      chk->emitcc([staging, next_name](ArgumentEncodingContext &enc) mutable {
++        auto _ = staging->buffer()->rename(staging->allocation(next_name));
++      });
++    }
++  }
++  staging->useCopyDestination(current_seq_id);
++  if (rolling) {
++    staging->recordPendingReadback(staging->immediateName(), staging->length, current_seq_id);
++    ctx_state.cmd_queue.CurrentChunk()->addCompletionTarget(
++        std::make_shared<RollingReadbackCompletionTarget>(staging, current_seq_id));
++  }
++}
++
+ template <>
+ void
+ ImmediateContextBase::UseCopyDestination(Rc<StagingResource> &staging) {
+-  staging->useCopyDestination(ctx_state.cmd_queue.CurrentSeqId());
++  TrackCopyDestinationStaging(ctx_state, staging, true, false);
+ }
+ 
+ template <>
+@@ -270,6 +333,18 @@ public:
          }
          if (result == StagingMapResult::Mappable) {
            TRACE("staging map ready");
-+          static const bool async_rb_on = [] {
-+            const char *e = std::getenv("DXMT_ASYNC_READBACK_OPT");
-+            return e && e[0] == '1';
-+          }();
-+          if (async_rb_on && (MapType & D3D11_MAP_READ) &&
++          if (StagingResource::asyncReadbackOptEnabled() && (MapType & D3D11_MAP_READ) &&
 +              staging->length <= StagingResource::asyncReadbackMaxBytes()) {
++            static bool logged_rb_cfg = false;
++            if (!logged_rb_cfg) {
++              logged_rb_cfg = true;
++              ERR("[dxmt-rb] v0.8.1-rolling active (opt=1 rolling=",
++                  StagingResource::asyncReadbackRollingEnabled() ? 1 : 0,
++                  " max_bytes=", StagingResource::asyncReadbackMaxBytes(),
++                  " max_lag=", StagingResource::asyncReadbackMaxSeqLag(), ")");
++            }
 +            staging->saveCompletedReadbackSnapshot(coherent_seq_id);
 +          }
            pMappedResource->pData = staging->mappedImmediateMemory();
            pMappedResource->RowPitch = staging->bytesPerRow;
            pMappedResource->DepthPitch = staging->bytesPerImage;
-@@ -291,6 +299,24 @@ public:
+@@ -291,6 +366,25 @@ public:
          // only the first flush will have effect
          // and the following calls are essentially no-op
          Flush();
-+        /* MachBox v0.8.2: DXMT_ASYNC_READBACK_OPT=1 returns the last GPU-completed
-+         * shadow snapshot for recurring read-only staging maps (<=4 MiB default, configurable
-+         * via DXMT_ASYNC_READBACK_MAX_BYTES) instead of stalling on WaitCPUFence. */
-+        static const bool async_rb_opt = [] {
-+          const char *e = std::getenv("DXMT_ASYNC_READBACK_OPT");
-+          return e && e[0] == '1';
-+        }();
-+        if (async_rb_opt && MapType == D3D11_MAP_READ &&
++        /* MachBox v0.8.1: DXMT_ASYNC_READBACK_OPT=1 (+ ROLLING=1 default) returns the
++         * latest GPU-completed shadow snapshot from the 3-slot fixed ring while harvesting
++         * completed in-flight buffers on GPU retirement and CopyResource rotation. */
++        if (StagingResource::asyncReadbackOptEnabled() && MapType == D3D11_MAP_READ &&
 +            staging->length <= StagingResource::asyncReadbackMaxBytes()) {
++          staging->markReadbackTracked();
++          if (StagingResource::asyncReadbackRollingEnabled() &&
++              staging->harvestCompletedReadbackSnapshots(coherent_seq_id)) {
++            g_perf.map_readback_harvested.fetch_add(1, std::memory_order_relaxed);
++          }
 +          void *shadow_ptr = nullptr;
 +          if (staging->tryGetShadowReadback(current_seq_id, coherent_seq_id, &shadow_ptr)) {
 +            g_perf.map_waits_avoided.fetch_add(1, std::memory_order_relaxed);
@@ -42,48 +122,78 @@ index 0635a0d..3063862 100644
          TRACE("staging map block");
          auto& statistics = cmd_queue.CurrentFrameStatistics();
          auto t0 = clock::now();
+@@ -550,8 +644,25 @@ public:
+       staging->useCopySource(seq_id);
+     }
+ 
+-    for (const auto &staging : cmdlist->written_staging_resources) {
+-      staging->useCopyDestination(seq_id);
++    for (size_t wi = 0; wi < cmdlist->written_staging_resources.size(); wi++) {
++      auto &staging = cmdlist->written_staging_resources[wi];
++      bool dup = false;
++      for (size_t prev = 0; prev < wi; prev++) {
++        if (cmdlist->written_staging_resources[prev].ptr() == staging.ptr()) {
++          dup = true;
++          break;
++        }
++      }
++      if (dup)
++        continue;
++      bool also_read = false;
++      for (const auto &r_staging : cmdlist->read_staging_resources) {
++        if (r_staging.ptr() == staging.ptr()) {
++          also_read = true;
++          break;
++        }
++      }
++      TrackCopyDestinationStaging(ctx_state, staging, !also_read, true);
+     }
+ 
+     for (const auto &used_dynamic : cmdlist->used_dynamic_buffers) {
 diff --git a/dxmt/src/dxmt/dxmt_command_queue.cpp b/dxmt/src/dxmt/dxmt_command_queue.cpp
-index 210ca6a..70ba230 100644
+index 210ca6a..69b983c 100644
 --- a/dxmt/src/dxmt/dxmt_command_queue.cpp
 +++ b/dxmt/src/dxmt/dxmt_command_queue.cpp
-@@ -241,22 +241,23 @@ CommandQueue::AccountGpuTime(obj_handle_t cmdbuf, uint64_t frame) {
+@@ -241,22 +241,24 @@ CommandQueue::AccountGpuTime(obj_handle_t cmdbuf, uint64_t frame) {
    const double busy_ms = perf_.busy * 1000.0;
    auto take = [](std::atomic<uint64_t> &c) { return double(c.exchange(0, std::memory_order_relaxed)); };
    const double waits = take(g_perf.map_waits), wait_ms = take(g_perf.map_wait_ns) / 1e6,
 -               unsubmitted = take(g_perf.map_waits_unsubmitted);
 +               unsubmitted = take(g_perf.map_waits_unsubmitted),
-+               avoided = take(g_perf.map_waits_avoided);
++               avoided = take(g_perf.map_waits_avoided),
++               harvested = take(g_perf.map_readback_harvested);
    const double pe = take(g_perf.polls_event), po = take(g_perf.polls_other);
    const double draws = take(g_perf.draws), tess = take(g_perf.draws_tess), gs = take(g_perf.draws_gs);
    const double dec_ms = take(g_perf.decode_ns) / 1e6, refill_ms = take(g_perf.refill_ns) / 1e6;
    const double rw_ms = take(g_perf.refill_worker_ns) / 1e6, rq = take(g_perf.refill_queued),
                 ra = take(g_perf.refill_applied), rs = take(g_perf.refill_stale), ro = take(g_perf.refill_overbudget);
 -  char line[800];
-+  char line[860];
++  char line[920];
    snprintf(line, sizeof(line),
             "[gpu-perf] ml1254 %.0f frames in %.0f ms (%.1f fps): GPU busy %.0f ms = %.0f%% (%.1f ms/frame), "
 -           "%.1f cmdbufs/frame | readback Map waits %.2f/frame, %.1f ms/frame (%.2f/frame on unsubmitted work) | "
-+           "%.1f cmdbufs/frame | readback Map waits %.2f/frame, %.1f ms/frame (%.2f/frame on unsubmitted work, %.2f/frame avoided) | "
++           "%.1f cmdbufs/frame | readback Map waits %.2f/frame, %.1f ms/frame (%.2f/frame on unsubmitted work, %.2f/frame avoided, %.2f/frame harvested) | "
             "not-ready polls/frame: event %.1f, other %.1f | draws/frame %.0f, tess %.0f, GS %.0f | "
             "game-thread BC decode %.2f ms/frame (%.0f ms per 64 frames), lost-level refill %.2f ms/frame | "
             "async refill: worker %.2f ms/frame, queued %.0f applied %.0f stale %.0f over-budget %.0f",
             frames, wall_ms, wall_ms > 0 ? frames * 1000.0 / wall_ms : 0.0, busy_ms,
             wall_ms > 0 ? busy_ms * 100.0 / wall_ms : 0.0, busy_ms / frames, perf_.cmdbufs / frames, waits / frames,
 -           wait_ms / frames, unsubmitted / frames, pe / frames, po / frames, draws / frames, tess / frames, gs / frames,
-+           wait_ms / frames, unsubmitted / frames, avoided / frames, pe / frames, po / frames, draws / frames, tess / frames, gs / frames,
++           wait_ms / frames, unsubmitted / frames, avoided / frames, harvested / frames, pe / frames, po / frames, draws / frames, tess / frames, gs / frames,
             dec_ms / frames, dec_ms, refill_ms / frames, rw_ms / frames, rq, ra, rs, ro);
    ERR(line);
    perf_.window_frame = frame;
 diff --git a/dxmt/src/dxmt/dxmt_command_queue.hpp b/dxmt/src/dxmt/dxmt_command_queue.hpp
-index 3a0a0bf..4426b3d 100644
+index 3a0a0bf..106c59e 100644
 --- a/dxmt/src/dxmt/dxmt_command_queue.hpp
 +++ b/dxmt/src/dxmt/dxmt_command_queue.hpp
-@@ -97,7 +97,7 @@ constexpr uint32_t kCommandChunkCount = 32;
+@@ -97,7 +97,8 @@ constexpr uint32_t kCommandChunkCount = 32;
   * side bumps these on the immediate context; the finish thread adds the GPU
   * time of every command buffer and prints one [gpu-perf] line per 64 frames. */
  struct PerfCounters {
 -  std::atomic<uint64_t> map_wait_ns{0}, map_waits{0}, map_waits_unsubmitted{0};
 +  std::atomic<uint64_t> map_wait_ns{0}, map_waits{0}, map_waits_unsubmitted{0}, map_waits_avoided{0};
++  std::atomic<uint64_t> map_readback_harvested{0};
    std::atomic<uint64_t> polls_event{0}, polls_other{0};
    std::atomic<uint64_t> draws{0}, draws_tess{0}, draws_gs{0};
    std::atomic<uint64_t> decode_ns{0}, refill_ns{0};   /* BC work on the game thread */
@@ -189,7 +299,7 @@ index 2ab0f09..d25e96f 100644
    WMT::InitializeRenderPassInfo(info);
    info.colors[0].load_action = WMTLoadActionDontCare;
 diff --git a/dxmt/src/dxmt/dxmt_staging.cpp b/dxmt/src/dxmt/dxmt_staging.cpp
-index 4bddb96..f2c9c5b 100644
+index 4bddb96..8be1925 100644
 --- a/dxmt/src/dxmt/dxmt_staging.cpp
 +++ b/dxmt/src/dxmt/dxmt_staging.cpp
 @@ -1,5 +1,8 @@
@@ -201,7 +311,34 @@ index 4bddb96..f2c9c5b 100644
  
  namespace dxmt {
  
-@@ -110,4 +113,78 @@ StagingResource::updateImmediateName(uint64_t current_seq_id, uint64_t allocatio
+@@ -69,11 +72,16 @@ StagingResource::tryMap(uint64_t coherent_seq_id, bool read, bool write) {
+ 
+ void
+ StagingResource::unmap() {
++  std::lock_guard<dxmt::mutex> lock(mutex_);
+   mapped = false;
++  shadow_mapped_slot_ = -1;
+ }
+ 
+ uint64_t
+ StagingResource::allocate(uint64_t coherent_seq_id) {
++  if (readback_tracked_.load(std::memory_order_acquire) && asyncReadbackRollingEnabled()) {
++    harvestCompletedReadbackSnapshots(coherent_seq_id);
++  }
+   std::lock_guard<dxmt::mutex> lock(mutex_);
+   uint64_t ret = ~0ull;
+   for (;;) {
+@@ -84,6 +92,9 @@ StagingResource::allocate(uint64_t coherent_seq_id) {
+     if (entry.will_free_at > coherent_seq_id) {
+       break;
+     }
++    if (entry.id == shadow_harvesting_buf_idx_) {
++      break;
++    }
+     ret = entry.id;
+     fifo.pop();
+     break;
+@@ -110,4 +121,278 @@ StagingResource::updateImmediateName(uint64_t current_seq_id, uint64_t allocatio
    gpu_occupied_until_finished_seq_id = 0;
  }
  
@@ -233,41 +370,240 @@ index 4bddb96..f2c9c5b 100644
 +  return cached;
 +}
 +
++bool
++StagingResource::asyncReadbackOptEnabled() {
++  static const bool cached = []() -> bool {
++    const char *e = std::getenv("DXMT_ASYNC_READBACK_OPT");
++    return e && e[0] == '1';
++  }();
++  return cached;
++}
++
++bool
++StagingResource::asyncReadbackRollingEnabled() {
++  static const bool cached = []() -> bool {
++    if (!asyncReadbackOptEnabled())
++      return false;
++    const char *e = std::getenv("DXMT_ASYNC_READBACK_ROLLING");
++    if (!e || !e[0])
++      return true;
++    return e[0] != '0';
++  }();
++  return cached;
++}
++
++void
++StagingResource::markReadbackTracked() {
++  readback_tracked_.store(true, std::memory_order_release);
++}
++
++bool
++StagingResource::shouldRotateForRollingReadback(uint64_t coherent_seq_id) {
++  if (!readback_tracked_.load(std::memory_order_acquire) || !asyncReadbackRollingEnabled())
++    return false;
++  if (length == 0 || length > asyncReadbackMaxBytes())
++    return false;
++  std::lock_guard<dxmt::mutex> lock(mutex_);
++  if (cpu_coherent_after_finished_seq_id <= coherent_seq_id)
++    return false;
++  if (buffer_pool.size() < kPendingHarvestCount)
++    return true;
++  return !fifo.empty() && fifo.front().will_free_at <= coherent_seq_id &&
++         fifo.front().id != shadow_harvesting_buf_idx_;
++}
++
++void
++StagingResource::ensureShadowSlotAllocatedLocked(uint32_t slot, uint64_t cap) {
++  if (slot >= kShadowSlotCount)
++    return;
++  if (!shadow_slots_[slot] || shadow_slot_cap_[slot] < cap) {
++    shadow_slots_[slot] = std::make_unique<uint8_t[]>(cap);
++    shadow_slot_cap_[slot] = cap;
++  }
++}
++
++void
++StagingResource::recordPendingReadback(uint64_t buf_idx, uint64_t byte_length, uint64_t ready_after_seq) {
++  if (byte_length == 0 || byte_length > asyncReadbackMaxBytes())
++    return;
++  std::lock_guard<dxmt::mutex> lock(mutex_);
++  if (buf_idx >= buffer_pool.size())
++    return;
++  uint32_t target = kPendingHarvestCount;
++  for (uint32_t i = 0; i < kPendingHarvestCount; i++) {
++    if (pending_harvest_[i].valid && pending_harvest_[i].buf_idx == buf_idx &&
++        pending_harvest_[i].ready_after_seq <= ready_after_seq) {
++      target = i;
++      break;
++    }
++    if (!pending_harvest_[i].valid && target == kPendingHarvestCount) {
++      target = i;
++    }
++  }
++  if (target == kPendingHarvestCount) {
++    target = pending_harvest_cursor_ % kPendingHarvestCount;
++    pending_harvest_cursor_ = (pending_harvest_cursor_ + 1u) % kPendingHarvestCount;
++  }
++  pending_harvest_[target].buf_idx = buf_idx;
++  pending_harvest_[target].alloc = buffer_pool[buf_idx];
++  pending_harvest_[target].byte_length = byte_length;
++  pending_harvest_[target].ready_after_seq = ready_after_seq;
++  pending_harvest_[target].valid = true;
++}
++
++bool
++StagingResource::harvestCompletedReadbackSnapshots(uint64_t coherent_seq_id) {
++  return harvestCompletedLockedOrUnlocked(coherent_seq_id, 0, false);
++}
++
++bool
++StagingResource::harvestCompletedLockedOrUnlocked(uint64_t coherent_seq_id, uint64_t only_buf_idx, bool filter_buf) {
++  const uint64_t max_bytes = asyncReadbackMaxBytes();
++  if (length == 0 || length > max_bytes)
++    return false;
++  Rc<BufferAllocation> src_alloc;
++  uint64_t copy_len = 0;
++  uint64_t copy_seq = 0;
++  int32_t write_slot = -1;
++  uint8_t *dst_ptr = nullptr;
++
++  {
++    std::lock_guard<dxmt::mutex> lock(mutex_);
++    if (shadow_writing_slot_ >= 0)
++      return false;
++    int32_t best_idx = -1;
++    uint64_t best_seq = shadow_latest_seq_;
++    for (uint32_t i = 0; i < kPendingHarvestCount; i++) {
++      auto &e = pending_harvest_[i];
++      if (!e.valid || e.ready_after_seq > coherent_seq_id)
++        continue;
++      if (filter_buf && e.buf_idx != only_buf_idx)
++        continue;
++      if (e.alloc.ptr() && e.byte_length == length && e.ready_after_seq > best_seq) {
++        best_seq = e.ready_after_seq;
++        best_idx = int32_t(i);
++      }
++    }
++    if (best_idx < 0) {
++      // Drop already-retired older entries so buffer allocations are released promptly.
++      for (uint32_t i = 0; i < kPendingHarvestCount; i++) {
++        auto &e = pending_harvest_[i];
++        if (e.valid && e.ready_after_seq <= coherent_seq_id && e.ready_after_seq <= shadow_latest_seq_) {
++          e.alloc = nullptr;
++          e.valid = false;
++        }
++      }
++      return false;
++    }
++
++    const int32_t active = shadow_valid_.load(std::memory_order_acquire)
++                               ? int32_t(shadow_active_slot_.load(std::memory_order_acquire))
++                               : -1;
++    for (uint32_t s = 0; s < kShadowSlotCount; s++) {
++      if (int32_t(s) != active && int32_t(s) != shadow_mapped_slot_ && int32_t(s) != shadow_writing_slot_) {
++        write_slot = int32_t(s);
++        break;
++      }
++    }
++    if (write_slot < 0)
++      return false;
++
++    ensureShadowSlotAllocatedLocked(uint32_t(write_slot), max_bytes);
++    if (!shadow_slots_[write_slot] || shadow_slot_cap_[write_slot] < length)
++      return false;
++
++    src_alloc = pending_harvest_[best_idx].alloc;
++    copy_len = pending_harvest_[best_idx].byte_length;
++    copy_seq = pending_harvest_[best_idx].ready_after_seq;
++    dst_ptr = shadow_slots_[write_slot].get();
++    shadow_writing_slot_ = write_slot;
++    shadow_harvesting_buf_idx_ = pending_harvest_[best_idx].buf_idx;
++
++    // Retire all pending entries up to copy_seq.
++    for (uint32_t i = 0; i < kPendingHarvestCount; i++) {
++      auto &e = pending_harvest_[i];
++      if (e.valid && e.ready_after_seq <= copy_seq) {
++        e.alloc = nullptr;
++        e.valid = false;
++      }
++    }
++  }
++
++  // Perform the 2 MiB unified-memory memcpy lock-free so game thread Map() never blocks on harvest.
++  std::memcpy(dst_ptr, src_alloc->mappedMemory(0), copy_len);
++
++  {
++    std::lock_guard<dxmt::mutex> lock(mutex_);
++    if (copy_seq > shadow_latest_seq_) {
++      shadow_slot_len_[write_slot] = copy_len;
++      shadow_slot_seq_[write_slot] = copy_seq;
++      shadow_latest_seq_ = copy_seq;
++      shadow_active_slot_.store(uint32_t(write_slot), std::memory_order_release);
++      shadow_valid_.store(true, std::memory_order_release);
++    }
++    shadow_harvesting_buf_idx_ = ~0ull;
++    shadow_writing_slot_ = -1;
++  }
++  return true;
++}
++
 +void
 +StagingResource::saveCompletedReadbackSnapshot(uint64_t completed_seq) {
 +  const uint64_t max_bytes = asyncReadbackMaxBytes();
 +  if (length == 0 || length > max_bytes)
 +    return;
-+  std::lock_guard<dxmt::mutex> lock(mutex_);
-+  if (!shadow_slots_[0]) {
-+    shadow_slots_[0] = std::make_unique<uint8_t[]>(max_bytes);
-+    shadow_slot_cap_[0] = max_bytes;
++  readback_tracked_.store(true, std::memory_order_release);
++  Rc<BufferAllocation> src_alloc;
++  uint8_t *dst_ptr = nullptr;
++  int32_t write_slot = -1;
++  {
++    std::lock_guard<dxmt::mutex> lock(mutex_);
++    if (shadow_writing_slot_ >= 0)
++      return;
++    const int32_t active = shadow_valid_.load(std::memory_order_acquire)
++                               ? int32_t(shadow_active_slot_.load(std::memory_order_acquire))
++                               : -1;
++    for (uint32_t s = 0; s < kShadowSlotCount; s++) {
++      if (int32_t(s) != active && int32_t(s) != shadow_mapped_slot_ && int32_t(s) != shadow_writing_slot_) {
++        write_slot = int32_t(s);
++        break;
++      }
++    }
++    if (write_slot < 0)
++      return;
++    ensureShadowSlotAllocatedLocked(uint32_t(write_slot), max_bytes);
++    if (!shadow_slots_[write_slot] || shadow_slot_cap_[write_slot] < length)
++      return;
++    src_alloc = buffer_pool[immediate_name_];
++    dst_ptr = shadow_slots_[write_slot].get();
++    shadow_writing_slot_ = write_slot;
 +  }
-+  if (!shadow_slots_[1]) {
-+    shadow_slots_[1] = std::make_unique<uint8_t[]>(max_bytes);
-+    shadow_slot_cap_[1] = max_bytes;
++  std::memcpy(dst_ptr, src_alloc->mappedMemory(0), length);
++  {
++    std::lock_guard<dxmt::mutex> lock(mutex_);
++    shadow_slot_len_[write_slot] = length;
++    shadow_slot_seq_[write_slot] = completed_seq;
++    if (completed_seq >= shadow_latest_seq_) {
++      shadow_latest_seq_ = completed_seq;
++    }
++    shadow_active_slot_.store(uint32_t(write_slot), std::memory_order_release);
++    shadow_valid_.store(true, std::memory_order_release);
++    shadow_writing_slot_ = -1;
 +  }
-+  const uint32_t next_slot = shadow_valid_.load(std::memory_order_relaxed)
-+                                 ? (1u - shadow_active_slot_.load(std::memory_order_relaxed))
-+                                 : 0u;
-+  if (!shadow_slots_[next_slot] || shadow_slot_cap_[next_slot] < length)
-+    return;
-+  std::memcpy(shadow_slots_[next_slot].get(), buffer_pool[immediate_name_]->mappedMemory(0), length);
-+  shadow_slot_len_[next_slot] = length;
-+  shadow_slot_seq_[next_slot] = completed_seq;
-+  shadow_active_slot_.store(next_slot, std::memory_order_release);
-+  shadow_valid_.store(true, std::memory_order_release);
 +}
 +
 +bool
 +StagingResource::tryGetShadowReadback(uint64_t current_seq_id, uint64_t coherent_seq_id, void **out_ptr) {
 +  if (!out_ptr || length == 0 || length > asyncReadbackMaxBytes())
 +    return false;
++  if (asyncReadbackRollingEnabled()) {
++    harvestCompletedReadbackSnapshots(coherent_seq_id);
++  }
 +  std::lock_guard<dxmt::mutex> lock(mutex_);
 +  if (!shadow_valid_.load(std::memory_order_acquire))
 +    return false;
 +  const uint32_t slot = shadow_active_slot_.load(std::memory_order_acquire);
-+  if (!shadow_slots_[slot] || shadow_slot_len_[slot] != length)
++  if (slot >= kShadowSlotCount || !shadow_slots_[slot] || shadow_slot_len_[slot] != length)
 +    return false;
 +  const uint64_t completed_seq = shadow_slot_seq_[slot];
 +  if (completed_seq > coherent_seq_id)
@@ -275,13 +611,14 @@ index 4bddb96..f2c9c5b 100644
 +  if (current_seq_id > completed_seq &&
 +      (current_seq_id - completed_seq) > asyncReadbackMaxSeqLag())
 +    return false;
++  shadow_mapped_slot_ = int32_t(slot);
 +  *out_ptr = shadow_slots_[slot].get();
 +  return true;
 +}
 +
  } // namespace dxmt
 diff --git a/dxmt/src/dxmt/dxmt_staging.hpp b/dxmt/src/dxmt/dxmt_staging.hpp
-index fc78022..0ce4333 100644
+index fc78022..f13573d 100644
 --- a/dxmt/src/dxmt/dxmt_staging.hpp
 +++ b/dxmt/src/dxmt/dxmt_staging.hpp
 @@ -4,6 +4,7 @@
@@ -292,33 +629,71 @@ index fc78022..0ce4333 100644
  #include <queue>
  
  namespace dxmt {
-@@ -44,6 +45,16 @@ public:
+@@ -44,6 +45,30 @@ public:
    }
    /* ml1254: the seq whose completion makes a GPU write visible to a read map */
    uint64_t readableAfterSeq() const { return cpu_coherent_after_finished_seq_id; }
-+  /* MachBox v0.8.2: fixed double-slot shadow readback cache for recurring MAP_READ
-+   * staging resources up to 4 MiB (covers P5R 960x540x4 = 2,073,600 B frame readbacks).
-+   * Env overrides: DXMT_ASYNC_READBACK_MAX_BYTES [64 KiB..16 MiB], DXMT_ASYNC_READBACK_MAX_SEQ_LAG [1..64].
++  uint64_t immediateName() const { return immediate_name_; }
++  /* MachBox v0.8.1: fixed 3-slot shadow readback ring + 3-slot pending harvest ring
++   * for recurring MAP_READ staging resources up to 4 MiB (covers P5R 960x540x4 = 2,073,600 B).
++   * Env overrides:
++   *   DXMT_ASYNC_READBACK_OPT=1 (master switch)
++   *   DXMT_ASYNC_READBACK_ROLLING=1 (default ON when OPT=1; 0 falls back to v0.8.0)
++   *   DXMT_ASYNC_READBACK_MAX_BYTES [64 KiB..16 MiB]
++   *   DXMT_ASYNC_READBACK_MAX_SEQ_LAG [1..64]
 +   * Strictly sync fallback on cold start or stale seq lag; zero vector::resize(). */
 +  static constexpr uint64_t kMaxAsyncReadbackBytes = 4194304u;
 +  static constexpr uint64_t kMaxAsyncReadbackSeqLag = 16u;
++  static constexpr uint32_t kShadowSlotCount = 3u;
++  static constexpr uint32_t kPendingHarvestCount = 3u;
 +  static uint64_t asyncReadbackMaxBytes();
 +  static uint64_t asyncReadbackMaxSeqLag();
++  static bool asyncReadbackOptEnabled();
++  static bool asyncReadbackRollingEnabled();
++  void markReadbackTracked();
++  bool isReadbackTracked() const { return readback_tracked_.load(std::memory_order_acquire); }
++  bool shouldRotateForRollingReadback(uint64_t coherent_seq_id);
++  void recordPendingReadback(uint64_t buf_idx, uint64_t byte_length, uint64_t ready_after_seq);
++  bool harvestCompletedReadbackSnapshots(uint64_t coherent_seq_id);
 +  void saveCompletedReadbackSnapshot(uint64_t completed_seq);
 +  bool tryGetShadowReadback(uint64_t current_seq_id, uint64_t coherent_seq_id, void **out_ptr);
    /* bytes held by buffers beyond each live resource's first one */
    static std::atomic<uint64_t> spare_bytes;
  
-@@ -101,6 +112,12 @@ private:
+@@ -89,6 +114,16 @@ private:
+     uint64_t id;
+     uint64_t will_free_at;
+   };
++  struct PendingHarvestEntry {
++    uint64_t buf_idx = 0;
++    Rc<BufferAllocation> alloc;
++    uint64_t byte_length = 0;
++    uint64_t ready_after_seq = 0;
++    bool valid = false;
++  };
++
++  void ensureShadowSlotAllocatedLocked(uint32_t slot, uint64_t cap);
++  bool harvestCompletedLockedOrUnlocked(uint64_t coherent_seq_id, uint64_t only_buf_idx, bool filter_buf);
+ 
+   Rc<Buffer> buffer_;
+   uint64_t immediate_name_;
+@@ -101,6 +136,19 @@ private:
    uint64_t cpu_coherent_after_finished_seq_id = 0;
    // prevent write to staging before
    uint64_t gpu_occupied_until_finished_seq_id = 0;
-+  std::unique_ptr<uint8_t[]> shadow_slots_[2];
-+  uint64_t shadow_slot_cap_[2] = {0, 0};
-+  uint64_t shadow_slot_len_[2] = {0, 0};
-+  uint64_t shadow_slot_seq_[2] = {0, 0};
++  std::unique_ptr<uint8_t[]> shadow_slots_[kShadowSlotCount];
++  uint64_t shadow_slot_cap_[kShadowSlotCount] = {0, 0, 0};
++  uint64_t shadow_slot_len_[kShadowSlotCount] = {0, 0, 0};
++  uint64_t shadow_slot_seq_[kShadowSlotCount] = {0, 0, 0};
 +  std::atomic<uint32_t> shadow_active_slot_{0};
 +  std::atomic<bool> shadow_valid_{false};
++  int32_t shadow_mapped_slot_ = -1;
++  int32_t shadow_writing_slot_ = -1;
++  uint64_t shadow_harvesting_buf_idx_ = ~0ull;
++  uint64_t shadow_latest_seq_ = 0;
++  PendingHarvestEntry pending_harvest_[kPendingHarvestCount];
++  uint32_t pending_harvest_cursor_ = 0;
++  std::atomic<bool> readback_tracked_{false};
    WMT::Device device_;
  };
  

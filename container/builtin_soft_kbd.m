@@ -10,6 +10,7 @@ NSString *const MCBuiltinKeyboardSetVisibleNotification = @"MCBuiltinKeyboardSet
 NSString *const MCGameKeyboardTextInjectNotification = @"MCGameKeyboardTextInjectNotification";
 NSString *const MCGameKeyboardKeyVKNotification = @"MCGameKeyboardKeyVKNotification";
 NSString *const MCGameKeyboardForceSystemNotification = @"MCGameKeyboardForceSystemNotification";
+NSString *const MCGameKeyboardCJKPromptNotification = @"MCGameKeyboardCJKPromptNotification";
 
 @interface MCSoftKeyButton : UIButton
 @property (nonatomic, copy) NSString *keyId;
@@ -167,6 +168,9 @@ NSString *const MCGameKeyboardForceSystemNotification = @"MCGameKeyboardForceSys
     [titleLbl setContentCompressionResistancePriority:UILayoutPriorityDefaultHigh forAxis:UILayoutConstraintAxisHorizontal];
     self.titleLabel = titleLbl;
 
+    UIButton *cjkBtn = [self makeHeaderActionButton:MCLoc(@"中文输入", @"CJK")
+                                            bgColor:[UIColor colorWithRed:0.12 green:0.52 blue:0.46 alpha:0.96]
+                                           selector:@selector(onTapCJKInput)];
     UIButton *pasteBtn = [self makeHeaderActionButton:MCLoc(@"粘贴剪贴板", @"Paste")
                                               bgColor:[UIColor colorWithRed:0.14 green:0.42 blue:0.56 alpha:0.95]
                                              selector:@selector(onTapPaste)];
@@ -179,6 +183,7 @@ NSString *const MCGameKeyboardForceSystemNotification = @"MCGameKeyboardForceSys
 
     [hdrRow addArrangedSubview:titleLbl];
     [hdrRow addArrangedSubview:[UIView new]];
+    [hdrRow addArrangedSubview:cjkBtn];
     [hdrRow addArrangedSubview:pasteBtn];
     [hdrRow addArrangedSubview:sysBtn];
     [hdrRow addArrangedSubview:hideBtn];
@@ -367,6 +372,16 @@ NSString *const MCGameKeyboardForceSystemNotification = @"MCGameKeyboardForceSys
             self.shiftActive = NO;
             [self refreshShiftAppearance];
         }
+    }
+}
+
+- (void)onTapCJKInput {
+    [self.haptic impactOccurred];
+    machbox_diag_log(MB_DIAG_INFO, "KBD", "builtin keyboard requested native CJK input prompt");
+    if (self.onRequestCJKInput) {
+        self.onRequestCJKInput();
+    } else {
+        [NSNotificationCenter.defaultCenter postNotificationName:MCGameKeyboardCJKPromptNotification object:nil];
     }
 }
 

@@ -2,6 +2,8 @@
 #import "include/madeira_bridge.h"
 
 #import <Foundation/Foundation.h>
+#import <UIKit/UIKit.h>
+#import <CoreText/CoreText.h>
 #import <AudioToolbox/AudioToolbox.h>
 #import <GameController/GameController.h>
 #import <QuartzCore/QuartzCore.h>
@@ -36,6 +38,7 @@ extern "C" {
 #import "WineProcessBridge.h"
 #import "WineServerBridge.h"
 #import "Winios/Winios.h"
+#import "madeira_font_reg.h"
 #import "madeira_text_input.h"
 #include "madeira_va_policy.h"
 
@@ -245,6 +248,124 @@ static void mc_madeira_handle_ticket_request_file(NSString *reqPath) {
     }
 }
 
+static _Atomic(int) g_gamepad_text_alert_active = 0;
+
+static void mc_madeira_write_gamepad_text_response(NSString *reqDir,
+                                                   uint32_t reqSeq,
+                                                   BOOL submitted,
+                                                   NSString *text) {
+    if (!reqDir.length) return;
+    const uint32_t magic = 0x4F54424Du; /* "MBTO" LE */
+    uint32_t sub = submitted ? 1u : 0u;
+    NSData *utf8 = (submitted && text.length)
+        ? [text dataUsingEncoding:NSUTF8StringEncoding]
+        : [NSData data];
+    if (utf8.length > 4096) {
+        utf8 = [utf8 subdataWithRange:NSMakeRange(0, 4096)];
+    }
+    uint32_t textLen = (uint32_t)utf8.length;
+    NSMutableData *pkt = [NSMutableData dataWithCapacity:16 + textLen];
+    [pkt appendBytes:&magic length:4];
+    [pkt appendBytes:&reqSeq length:4];
+    [pkt appendBytes:&sub length:4];
+    [pkt appendBytes:&textLen length:4];
+    if (textLen > 0) {
+        [pkt appendData:utf8];
+    }
+    NSString *respPath = [reqDir stringByAppendingPathComponent:@".machbox_gamepad_text_resp.bin"];
+    mc_madeira_write_atomic_file(respPath, pkt);
+}
+
+static UIViewController *mc_madeira_top_view_controller(void) {
+    UIWindow *win = nil;
+    for (UIScene *sc in UIApplication.sharedApplication.connectedScenes) {
+        if ([sc isKindOfClass:UIWindowScene.class]) {
+            UIWindowScene *ws = (UIWindowScene *)sc;
+            for (UIWindow *w in ws.windows) {
+                if (w.isKeyWindow) { win = w; break; }
+            }
+            if (!win && ws.windows.count) win = ws.windows.firstObject;
+        }
+        if (win) break;
+    }
+    if (!win) return nil;
+    UIViewController *vc = win.rootViewController;
+    while (vc.presentedViewController && !vc.presentedViewController.isBeingDismissed) {
+        vc = vc.presentedViewController;
+    }
+    return vc;
+}
+
+static void mc_madeira_handle_gamepad_text_request_file(NSString *reqPath) {
+    NSData *reqData = [NSData dataWithContentsOfFile:reqPath];
+    if (!reqData.length) return;
+    unlink(reqPath.fileSystemRepresentation);
+    NSString *reqDir = [reqPath stringByDeletingLastPathComponent];
+    if (reqData.length < 20) return;
+    const uint8_t *b = (const uint8_t *)reqData.bytes;
+    uint32_t magic = 0, reqSeq = 0, charMax = 0, descLen = 0, existingLen = 0;
+    memcpy(&magic, b, 4);
+    memcpy(&reqSeq, b + 4, 4);
+    memcpy(&charMax, b + 8, 4);
+    memcpy(&descLen, b + 12, 4);
+    memcpy(&existingLen, b + 16, 4);
+    if (magic != 0x4954424Du /* "MBTI" */) return;
+    if (20u + (size_t)descLen + (size_t)existingLen > reqData.length) return;
+    NSString *desc = (descLen > 0)
+        ? [[NSString alloc] initWithBytes:(b + 20) length:descLen encoding:NSUTF8StringEncoding]
+        : nil;
+    NSString *existing = (existingLen > 0)
+        ? [[NSString alloc] initWithBytes:(b + 20 + descLen) length:existingLen encoding:NSUTF8StringEncoding]
+        : @"";
+    if (atomic_exchange(&g_gamepad_text_alert_active, 1) != 0) {
+        mc_madeira_write_gamepad_text_response(reqDir, reqSeq, NO, nil);
+        return;
+    }
+    fprintf(stderr, "[SteamGamepadText] presenting reqSeq=%u max=%u desc=\"%s\"\n",
+            (unsigned)reqSeq, (unsigned)charMax, desc.UTF8String ?: "");
+    fflush(stderr);
+    dispatch_async(dispatch_get_main_queue(), ^{
+        UIViewController *vc = mc_madeira_top_view_controller();
+        if (!vc || [vc isKindOfClass:UIAlertController.class]) {
+            atomic_store(&g_gamepad_text_alert_active, 0);
+            mc_madeira_write_gamepad_text_response(reqDir, reqSeq, NO, nil);
+            return;
+        }
+        UIAlertController *ac = [UIAlertController alertControllerWithTitle:(desc.length ? desc : @"输入文本")
+                                                                    message:nil
+                                                             preferredStyle:UIAlertControllerStyleAlert];
+        [ac addTextFieldWithConfigurationHandler:^(UITextField *tf) {
+            tf.text = existing ?: @"";
+            tf.clearButtonMode = UITextFieldViewModeWhileEditing;
+            tf.returnKeyType = UIReturnKeyDone;
+            if (charMax > 0) {
+                [tf addAction:[UIAction actionWithHandler:^(__unused UIAction *a) {
+                    if (tf.markedTextRange == nil && tf.text.length > charMax) {
+                        tf.text = [tf.text substringToIndex:charMax];
+                    }
+                }] forControlEvents:UIControlEventEditingChanged];
+            }
+        }];
+        [ac addAction:[UIAlertAction actionWithTitle:@"取消"
+                                               style:UIAlertActionStyleCancel
+                                             handler:^(__unused UIAlertAction *act) {
+            atomic_store(&g_gamepad_text_alert_active, 0);
+            mc_madeira_write_gamepad_text_response(reqDir, reqSeq, NO, nil);
+        }]];
+        [ac addAction:[UIAlertAction actionWithTitle:@"确定"
+                                               style:UIAlertActionStyleDefault
+                                             handler:^(__unused UIAlertAction *act) {
+            NSString *val = ac.textFields.firstObject.text ?: @"";
+            if (charMax > 0 && val.length > charMax) {
+                val = [val substringToIndex:charMax];
+            }
+            atomic_store(&g_gamepad_text_alert_active, 0);
+            mc_madeira_write_gamepad_text_response(reqDir, reqSeq, YES, val);
+        }]];
+        [vc presentViewController:ac animated:YES completion:nil];
+    });
+}
+
 static void mc_madeira_start_ticket_bridge(void) {
     mc_madeira_stop_ticket_bridge();
     if (!g_ticket_bridge_queue) {
@@ -300,6 +421,18 @@ static void mc_madeira_start_ticket_bridge(void) {
         }
         if (exeReq.length && ![exeReq isEqualToString:workReq] && [fm fileExistsAtPath:exeReq]) {
             mc_madeira_handle_ticket_request_file(exeReq);
+        }
+        NSString *workGpt = g_active_work_dir[0]
+            ? [[NSString stringWithUTF8String:g_active_work_dir] stringByAppendingPathComponent:@".machbox_gamepad_text_req.bin"]
+            : nil;
+        NSString *exeGpt = g_active_exe_dir[0]
+            ? [[NSString stringWithUTF8String:g_active_exe_dir] stringByAppendingPathComponent:@".machbox_gamepad_text_req.bin"]
+            : nil;
+        if (workGpt.length && [fm fileExistsAtPath:workGpt]) {
+            mc_madeira_handle_gamepad_text_request_file(workGpt);
+        }
+        if (exeGpt.length && ![exeGpt isEqualToString:workGpt] && [fm fileExistsAtPath:exeGpt]) {
+            mc_madeira_handle_gamepad_text_request_file(exeGpt);
         }
 
         if (wine_process_is_running() != 0) {
@@ -624,6 +757,417 @@ void wine_ui_log(const char *message) {
     }
 }
 
+static uint16_t mc_be16(const uint8_t *p) {
+    return (uint16_t)(((uint16_t)p[0] << 8) | (uint16_t)p[1]);
+}
+
+static uint32_t mc_be32(const uint8_t *p) {
+    return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) |
+           ((uint32_t)p[2] << 8) | (uint32_t)p[3];
+}
+
+static BOOL mc_extract_ascii_family_from_name_table(int fd, uint32_t name_off, uint32_t name_len,
+                                                    char *out_family, size_t fam_cap) {
+    if (!out_family || fam_cap < 2 || name_len < 6 || name_len > 2 * 1024 * 1024) return NO;
+    uint8_t *buf = (uint8_t *)malloc(name_len);
+    if (!buf) return NO;
+    if (pread(fd, buf, name_len, (off_t)name_off) != (ssize_t)name_len) {
+        free(buf);
+        return NO;
+    }
+    uint16_t count = mc_be16(buf + 2);
+    uint16_t str_off = mc_be16(buf + 4);
+    if (6u + (uint32_t)count * 12u > name_len || str_off >= name_len) {
+        free(buf);
+        return NO;
+    }
+    char best_any[128] = {0};
+    char best_en[128] = {0};
+    for (uint16_t i = 0; i < count; i++) {
+        const uint8_t *rec = buf + 6u + (uint32_t)i * 12u;
+        uint16_t pid = mc_be16(rec + 0);
+        uint16_t lid = mc_be16(rec + 4);
+        uint16_t nid = mc_be16(rec + 6);
+        uint16_t slen = mc_be16(rec + 8);
+        uint16_t soff = mc_be16(rec + 10);
+        if (nid != 1) continue;
+        if ((uint32_t)str_off + (uint32_t)soff + (uint32_t)slen > name_len) continue;
+        const uint8_t *sptr = buf + str_off + soff;
+        char decoded[128] = {0};
+        size_t dn = 0;
+        BOOL ascii_ok = YES;
+        if (pid == 3 || pid == 0) {
+            if (slen < 2 || (slen & 1u) != 0) continue;
+            for (uint16_t k = 0; k < slen && dn + 1 < sizeof(decoded); k += 2) {
+                uint16_t ch = mc_be16(sptr + k);
+                if (ch < 0x20 || ch >= 0x7f) { ascii_ok = NO; break; }
+                decoded[dn++] = (char)ch;
+            }
+            decoded[dn] = '\0';
+        } else if (pid == 1) {
+            for (uint16_t k = 0; k < slen && dn + 1 < sizeof(decoded); k++) {
+                uint8_t ch = sptr[k];
+                if (ch < 0x20 || ch >= 0x7f) { ascii_ok = NO; break; }
+                decoded[dn++] = (char)ch;
+            }
+            decoded[dn] = '\0';
+        } else {
+            continue;
+        }
+        if (!ascii_ok || dn == 0 || decoded[0] == '.') continue;
+        if (pid == 3 && lid == 0x0409 && !best_en[0]) {
+            strlcpy(best_en, decoded, sizeof(best_en));
+        } else if (!best_any[0]) {
+            strlcpy(best_any, decoded, sizeof(best_any));
+        }
+    }
+    free(buf);
+    const char *pick = best_en[0] ? best_en : best_any;
+    if (!pick[0]) return NO;
+    strlcpy(out_family, pick, fam_cap);
+    return YES;
+}
+
+static BOOL mc_font_file_has_ft_outlines(const char *path, char *out_family, size_t fam_cap,
+                                         char *reason_buf, size_t reason_cap) {
+    if (out_family && fam_cap > 0) out_family[0] = '\0';
+    if (reason_buf && reason_cap > 0) reason_buf[0] = '\0';
+    int fd = open(path, O_RDONLY);
+    if (fd < 0) {
+        if (reason_buf && reason_cap > 0) strlcpy(reason_buf, "open_failed", reason_cap);
+        return NO;
+    }
+    struct stat st;
+    if (fstat(fd, &st) != 0 || st.st_size < 16) {
+        close(fd);
+        if (reason_buf && reason_cap > 0) strlcpy(reason_buf, "stat_too_small", reason_cap);
+        return NO;
+    }
+    uint8_t hdr[12];
+    if (pread(fd, hdr, sizeof(hdr), 0) != (ssize_t)sizeof(hdr)) {
+        close(fd);
+        if (reason_buf && reason_cap > 0) strlcpy(reason_buf, "read_hdr_failed", reason_cap);
+        return NO;
+    }
+    uint32_t num_faces = 1;
+    uint32_t offsets[64];
+    offsets[0] = 0;
+    if (memcmp(hdr, "ttcf", 4) == 0) {
+        num_faces = mc_be32(hdr + 8);
+        if (num_faces == 0) {
+            close(fd);
+            if (reason_buf && reason_cap > 0) strlcpy(reason_buf, "empty_ttc", reason_cap);
+            return NO;
+        }
+        if (num_faces > 64) num_faces = 64;
+        uint8_t obuf[64 * 4];
+        if (pread(fd, obuf, num_faces * 4u, 12) != (ssize_t)(num_faces * 4u)) {
+            close(fd);
+            if (reason_buf && reason_cap > 0) strlcpy(reason_buf, "read_ttc_offsets_failed", reason_cap);
+            return NO;
+        }
+        for (uint32_t i = 0; i < num_faces; i++) {
+            offsets[i] = mc_be32(obuf + i * 4u);
+        }
+    } else if (!((hdr[0] == 0x00 && hdr[1] == 0x01 && hdr[2] == 0x00 && hdr[3] == 0x00) ||
+                 memcmp(hdr, "OTTO", 4) == 0 || memcmp(hdr, "true", 4) == 0)) {
+        close(fd);
+        if (reason_buf && reason_cap > 0) strlcpy(reason_buf, "unsupported_sfnt_magic", reason_cap);
+        return NO;
+    }
+
+    BOOL saw_outline = NO;
+    BOOL saw_nondot_face = NO;
+    char fallback_fam[128] = {0};
+    for (uint32_t i = 0; i < num_faces; i++) {
+        uint8_t fh[12];
+        if ((off_t)offsets[i] + 12 > st.st_size) continue;
+        if (pread(fd, fh, 12, (off_t)offsets[i]) != 12) continue;
+        uint16_t num_tables = mc_be16(fh + 4);
+        if (num_tables == 0 || num_tables > 256) continue;
+        if ((off_t)offsets[i] + 12 + (off_t)num_tables * 16 > st.st_size) continue;
+        uint8_t tbuf[256 * 16];
+        if (pread(fd, tbuf, (size_t)num_tables * 16u, (off_t)offsets[i] + 12) != (ssize_t)((size_t)num_tables * 16u)) {
+            continue;
+        }
+        BOOL has_glyf_or_cff = NO;
+        uint32_t name_off = 0, name_len = 0;
+        for (uint16_t t = 0; t < num_tables; t++) {
+            const uint8_t *tr = tbuf + (size_t)t * 16u;
+            if (memcmp(tr, "glyf", 4) == 0 || memcmp(tr, "CFF ", 4) == 0 ||
+                memcmp(tr, "CFF2", 4) == 0 || memcmp(tr, "hvgl", 4) == 0) {
+                has_glyf_or_cff = YES;
+            } else if (memcmp(tr, "name", 4) == 0) {
+                name_off = mc_be32(tr + 8);
+                name_len = mc_be32(tr + 12);
+            }
+        }
+        if (!has_glyf_or_cff) continue;
+        saw_outline = YES;
+        char fam[128] = {0};
+        if (name_len > 0 && mc_extract_ascii_family_from_name_table(fd, name_off, name_len, fam, sizeof(fam))) {
+            saw_nondot_face = YES;
+            // Prefer Simplified Chinese family names if present in multi-face TTCs.
+            if (strstr(fam, "SC") || strstr(fam, "GB") || strstr(fam, "Hans") || strstr(fam, "Song")) {
+                if (out_family && fam_cap > 0) strlcpy(out_family, fam, fam_cap);
+                close(fd);
+                return YES;
+            }
+            if (!fallback_fam[0]) strlcpy(fallback_fam, fam, sizeof(fallback_fam));
+        }
+    }
+    close(fd);
+    if (!saw_outline) {
+        if (reason_buf && reason_cap > 0) strlcpy(reason_buf, "no_glyf_cff", reason_cap);
+        return NO;
+    }
+    if (!saw_nondot_face) {
+        if (reason_buf && reason_cap > 0) strlcpy(reason_buf, "dot_only_family", reason_cap);
+        return NO;
+    }
+    if (out_family && fam_cap > 0 && fallback_fam[0]) {
+        strlcpy(out_family, fallback_fam, fam_cap);
+    }
+    return YES;
+}
+
+static int mc_ctfont_sc_score(CTFontRef font) {
+    if (!font) return 0;
+    const UniChar sample[10] = {
+        0x5E94, 0x9519, 0x8BEF, 0x7F51, 0x7EDC,
+        0x8FDE, 0x96E8, 0x5BAB, 0x83B2, 0x786E,
+    }; /* 应错误网络连接雨宫莲确 */
+    CGGlyph glyphs[10] = {0};
+    CTFontGetGlyphsForCharacters(font, sample, glyphs, 10);
+    int hits = 0;
+    for (int i = 0; i < 10; i++) {
+        if (glyphs[i] != 0) hits++;
+    }
+    return hits;
+}
+
+static BOOL mc_ctfont_covers_cjk(CTFontRef font) {
+    return mc_ctfont_sc_score(font) == 10;
+}
+
+static void mc_log_cjk_font(NSString *msg) {
+    NSLog(@"%@", msg);
+    fprintf(stderr, "%s\n", msg.UTF8String ?: "");
+    fflush(stderr);
+}
+
+static void mc_append_cjk_probe(NSMutableString *report, NSString *line) {
+    if (report && line) {
+        [report appendString:line];
+        [report appendString:@"\n"];
+    }
+    mc_log_cjk_font(line);
+}
+
+static void MCMadeiraSetupSystemCJKFont(NSString *prefixDir) {
+    if (!prefixDir.length) return;
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *resolvedPath = nil;
+    NSString *resolvedFamily = nil;
+    NSMutableString *probeReport = [NSMutableString string];
+    NSMutableSet<NSString *> *seenPaths = [NSMutableSet set];
+    [probeReport appendFormat:@"prefix=%@\n", prefixDir];
+
+    NSArray<NSString *> *ctNames = @[
+        @"PingFangSC-Regular",
+        @"STHeitiSC-Light",
+        @"STHeitiSC-Medium",
+        @"HiraginoSansGB-W3",
+        @"STSongti-SC-Regular",
+        @"STSong",
+        @"STKaitiSC-Regular",
+        @"HiraginoSans-W3",
+        @"AppleSDGothicNeo-Regular",
+    ];
+    for (NSString *psName in ctNames) {
+        CTFontRef font = CTFontCreateWithName((__bridge CFStringRef)psName, 14.0, NULL);
+        if (!font) {
+            mc_append_cjk_probe(probeReport, [NSString stringWithFormat:@"[cjk-font] skip %@ reason=create_failed", psName]);
+            continue;
+        }
+        int scScore = mc_ctfont_sc_score(font);
+        CFURLRef url = (CFURLRef)CTFontCopyAttribute(font, kCTFontURLAttribute);
+        NSString *p = nil;
+        if (url) {
+            p = [(__bridge NSURL *)url path];
+            CFRelease(url);
+        }
+        if (p.length) [seenPaths addObject:p];
+        if (!p.length || access(p.fileSystemRepresentation, R_OK) != 0) {
+            mc_append_cjk_probe(probeReport, [NSString stringWithFormat:@"[cjk-font] skip %@ (%@) sc=%d/10 reason=unreadable", psName, p ?: @"(nil)", scScore]);
+            CFRelease(font);
+            continue;
+        }
+        char parsedFam[128] = {0};
+        char reason[64] = {0};
+        BOOL hasOutlines = mc_font_file_has_ft_outlines(p.fileSystemRepresentation, parsedFam, sizeof(parsedFam), reason, sizeof(reason));
+        mc_append_cjk_probe(probeReport, [NSString stringWithFormat:@"[cjk-font] cand %@ path=%@ sc=%d/10 ft=%d fam=\"%s\" reason=%s",
+                                          psName, p, scScore, hasOutlines ? 1 : 0, parsedFam, reason[0] ? reason : "ok"]);
+        if (scScore == 10 && hasOutlines && !resolvedPath.length) {
+            resolvedPath = p;
+            if (parsedFam[0]) {
+                resolvedFamily = [NSString stringWithUTF8String:parsedFam];
+            } else {
+                CFStringRef fam = CTFontCopyName(font, kCTFontFamilyNameKey);
+                if (fam) {
+                    NSString *fs = (__bridge NSString *)fam;
+                    if ([fs canBeConvertedToEncoding:NSASCIIStringEncoding] && fs.length > 0 && ![fs hasPrefix:@"."]) {
+                        resolvedFamily = fs;
+                    }
+                    CFRelease(fam);
+                }
+            }
+        }
+        CFRelease(font);
+    }
+
+    // Fallback 1: dynamically scan ALL available CoreText system fonts covering all 10 SC chars.
+    if (!resolvedPath.length) {
+        CTFontCollectionRef col = CTFontCollectionCreateFromAvailableFonts(NULL);
+        if (col) {
+            CFArrayRef descs = CTFontCollectionCreateMatchingFontDescriptors(col);
+            if (descs) {
+                CFIndex cnt = CFArrayGetCount(descs);
+                [probeReport appendFormat:@"collection_count=%ld\n", (long)cnt];
+                for (CFIndex i = 0; i < cnt; i++) {
+                    CTFontDescriptorRef desc = (CTFontDescriptorRef)CFArrayGetValueAtIndex(descs, i);
+                    CFURLRef url = (CFURLRef)CTFontDescriptorCopyAttribute(desc, kCTFontURLAttribute);
+                    if (!url) continue;
+                    NSString *p = [(__bridge NSURL *)url path];
+                    CFRelease(url);
+                    if (!p.length || [seenPaths containsObject:p]) continue;
+                    [seenPaths addObject:p];
+                    if (access(p.fileSystemRepresentation, R_OK) != 0) continue;
+                    CTFontRef font = CTFontCreateWithFontDescriptor(desc, 14.0, NULL);
+                    if (!font) continue;
+                    int scScore = mc_ctfont_sc_score(font);
+                    CFRelease(font);
+                    if (scScore < 6) continue;
+                    char parsedFam[128] = {0};
+                    char reason[64] = {0};
+                    BOOL hasOutlines = mc_font_file_has_ft_outlines(p.fileSystemRepresentation, parsedFam, sizeof(parsedFam), reason, sizeof(reason));
+                    mc_append_cjk_probe(probeReport, [NSString stringWithFormat:@"[cjk-font] col path=%@ sc=%d/10 ft=%d fam=\"%s\" reason=%s",
+                                                      p, scScore, hasOutlines ? 1 : 0, parsedFam, reason[0] ? reason : "ok"]);
+                    if (scScore == 10 && hasOutlines && !resolvedPath.length) {
+                        resolvedPath = p;
+                        if (parsedFam[0]) resolvedFamily = [NSString stringWithUTF8String:parsedFam];
+                    }
+                }
+                CFRelease(descs);
+            }
+            CFRelease(col);
+        }
+    }
+
+    // Fallback 2: enumerate standard iOS font directories directly.
+    if (!resolvedPath.length) {
+        NSArray<NSString *> *dirs = @[
+            @"/System/Library/Fonts/Core",
+            @"/System/Library/Fonts/CoreAddition",
+            @"/System/Library/Fonts/LanguageSupport",
+            @"/System/Library/Fonts",
+        ];
+        for (NSString *dir in dirs) {
+            NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:dir error:nil];
+            for (NSString *name in entries) {
+                NSString *low = name.lowercaseString;
+                if (!([low hasSuffix:@".ttc"] || [low hasSuffix:@".ttf"] || [low hasSuffix:@".otf"])) continue;
+                NSString *full = [dir stringByAppendingPathComponent:name];
+                if ([seenPaths containsObject:full]) continue;
+                if (access(full.fileSystemRepresentation, R_OK) != 0) continue;
+                struct stat fst;
+                if (stat(full.fileSystemRepresentation, &fst) != 0 || fst.st_size < 4 * 1024 * 1024) continue;
+                char parsedFam[128] = {0};
+                char reason[64] = {0};
+                BOOL hasOutlines = mc_font_file_has_ft_outlines(full.fileSystemRepresentation, parsedFam, sizeof(parsedFam), reason, sizeof(reason));
+                mc_append_cjk_probe(probeReport, [NSString stringWithFormat:@"[cjk-font] dir path=%@ size=%lld ft=%d fam=\"%s\" reason=%s",
+                                                  full, (long long)fst.st_size, hasOutlines ? 1 : 0, parsedFam, reason[0] ? reason : "ok"]);
+                if (hasOutlines && !resolvedPath.length &&
+                    ([low containsString:@"heiti"] || [low containsString:@"song"] ||
+                     [low containsString:@"kaiti"] || [low containsString:@"hans"] ||
+                     [low containsString:@"gb"] || [low containsString:@"sc"] ||
+                     [low containsString:@"cjk"])) {
+                    resolvedPath = full;
+                    if (parsedFam[0]) resolvedFamily = [NSString stringWithUTF8String:parsedFam];
+                }
+            }
+        }
+    }
+
+    if (!resolvedPath.length) {
+        mc_log_cjk_font(@"[cjk-font] WARN: no readable FreeType-compatible (glyf/CFF/CFF2/hvgl) full-SC font found in sandbox");
+        return;
+    }
+    if (!resolvedFamily.length) {
+        resolvedFamily = @"Heiti SC";
+    }
+
+    NSString *fontsDir = [prefixDir stringByAppendingPathComponent:@"drive_c/windows/Fonts"];
+    [fm createDirectoryAtPath:fontsDir withIntermediateDirectories:YES attributes:nil error:nil];
+
+    // Pick an ASCII-safe symlink filename without spaces so Wine FontLink & registry stay clean.
+    NSString *rawName = resolvedPath.lastPathComponent;
+    NSString *ext = rawName.pathExtension.lowercaseString;
+    if (!ext.length) ext = @"ttc";
+    NSString *fileName = rawName;
+    BOOL asciiClean = [rawName canBeConvertedToEncoding:NSASCIIStringEncoding] && rawName.length > 0 && ![rawName containsString:@"/"];
+    if (!asciiClean) {
+        fileName = [NSString stringWithFormat:@"MachBoxCJK.%@", ext];
+    } else if ([rawName containsString:@" "]) {
+        fileName = [rawName stringByReplacingOccurrencesOfString:@" " withString:@"_"];
+    }
+
+    // Remove stale CJK font symlinks if we switched to a different system font.
+    NSArray<NSString *> *staleNames = @[@"PingFangUI.ttc", @"HiraginoKakuGothic.ttc"];
+    for (NSString *sn in staleNames) {
+        if (![fileName isEqualToString:sn]) {
+            NSString *staleLink = [fontsDir stringByAppendingPathComponent:sn];
+            NSDictionary *attrs = [fm attributesOfItemAtPath:staleLink error:nil];
+            if ([attrs[NSFileType] isEqualToString:NSFileTypeSymbolicLink]) {
+                [fm removeItemAtPath:staleLink error:nil];
+                mc_log_cjk_font([NSString stringWithFormat:@"[cjk-font] removed stale %@ symlink", sn]);
+            }
+        }
+    }
+
+    NSString *linkPath = [fontsDir stringByAppendingPathComponent:fileName];
+    NSString *curDest = [fm destinationOfSymbolicLinkAtPath:linkPath error:nil];
+    if (![curDest isEqualToString:resolvedPath]) {
+        [fm removeItemAtPath:linkPath error:nil];
+        NSError *lnkErr = nil;
+        if (![fm createSymbolicLinkAtPath:linkPath withDestinationPath:resolvedPath error:&lnkErr]) {
+            mc_log_cjk_font([NSString stringWithFormat:@"[cjk-font] WARN: symlink %@ -> %@ failed: %@",
+                             linkPath, resolvedPath, lnkErr.localizedDescription ?: @"unknown"]);
+            return;
+        }
+    }
+
+    NSString *sysRegPath = [prefixDir stringByAppendingPathComponent:@"system.reg"];
+    NSString *regContent = [NSString stringWithContentsOfFile:sysRegPath encoding:NSUTF8StringEncoding error:nil];
+    BOOL regUpdated = NO;
+    if (regContent.length > 0) {
+        bool changed = false;
+        char *patched = mb_reg_patch_cjk_fonts(regContent.UTF8String,
+                                               fileName.UTF8String,
+                                               resolvedFamily.UTF8String,
+                                               &changed);
+        if (patched && changed) {
+            NSData *pd = [NSData dataWithBytes:patched length:strlen(patched)];
+            mc_madeira_write_atomic_file(sysRegPath, pd);
+            regUpdated = YES;
+        }
+        if (patched) free(patched);
+    }
+
+    mc_log_cjk_font([NSString stringWithFormat:@"[cjk-font] mounted %@ -> %@ (family=\"%@\", reg_updated=%d)",
+                     linkPath.lastPathComponent, resolvedPath, resolvedFamily, regUpdated ? 1 : 0]);
+}
+
 #ifdef __cplusplus
 }
 #endif
@@ -907,6 +1451,452 @@ static bool is_pe64_executable(const char *path) {
     }
     uint16_t machine = (uint16_t)pe_hdr[4] | ((uint16_t)pe_hdr[5] << 8);
     return machine == 0x8664;
+}
+
+static inline uint16_t mb_pe_rd_u16(const uint8_t *p) {
+    return (uint16_t)p[0] | ((uint16_t)p[1] << 8);
+}
+
+static inline uint32_t mb_pe_rd_u32(const uint8_t *p) {
+    return (uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16) | ((uint32_t)p[3] << 24);
+}
+
+struct MBPeSection {
+    uint32_t virtual_address;
+    uint32_t virtual_size;
+    uint32_t raw_offset;
+    uint32_t raw_size;
+};
+
+static bool mb_pe_rva_to_off(uint32_t rva, const struct MBPeSection *secs, uint16_t nsec, uint64_t fsize, uint64_t *out_off) {
+    for (uint16_t i = 0; i < nsec; i++) {
+        uint64_t va = secs[i].virtual_address;
+        uint64_t span = secs[i].virtual_size > secs[i].raw_size ? secs[i].virtual_size : secs[i].raw_size;
+        if (span == 0) continue;
+        if ((uint64_t)rva >= va && (uint64_t)rva < va + span) {
+            uint64_t delta = (uint64_t)rva - va;
+            if (delta >= secs[i].raw_size) return false;
+            uint64_t off = (uint64_t)secs[i].raw_offset + delta;
+            if (off >= fsize) return false;
+            *out_off = off;
+            return true;
+        }
+    }
+    return false;
+}
+
+static NSSet<NSString *> *MCMadeiraCollectPeImports(const char *path) {
+    NSMutableSet<NSString *> *imports = [NSMutableSet set];
+    if (!path || !path[0]) return imports;
+    FILE *fp = fopen(path, "rb");
+    if (!fp) return imports;
+    if (fseeko(fp, 0, SEEK_END) != 0) { fclose(fp); return imports; }
+    off_t endPos = ftello(fp);
+    if (endPos <= 0) { fclose(fp); return imports; }
+    uint64_t fsize = (uint64_t)endPos;
+    if (fsize < 0x40 || fseeko(fp, 0, SEEK_SET) != 0) { fclose(fp); return imports; }
+
+    uint8_t dos[0x40];
+    if (fread(dos, 1, sizeof(dos), fp) != sizeof(dos) || dos[0] != 'M' || dos[1] != 'Z') {
+        fclose(fp);
+        return imports;
+    }
+    uint64_t peOff = mb_pe_rd_u32(dos + 0x3c);
+    if (peOff < 0x40 || peOff + 24 > fsize || fseeko(fp, (off_t)peOff, SEEK_SET) != 0) {
+        fclose(fp);
+        return imports;
+    }
+    uint8_t peHdr[24];
+    if (fread(peHdr, 1, sizeof(peHdr), fp) != sizeof(peHdr) ||
+        peHdr[0] != 'P' || peHdr[1] != 'E' || peHdr[2] != 0 || peHdr[3] != 0) {
+        fclose(fp);
+        return imports;
+    }
+    uint16_t numSections = mb_pe_rd_u16(peHdr + 6);
+    uint16_t optSize = mb_pe_rd_u16(peHdr + 20);
+    if (numSections == 0 || numSections > 96 || optSize < 112 || peOff + 24 + optSize > fsize) {
+        fclose(fp);
+        return imports;
+    }
+    uint8_t optBuf[240];
+    size_t optRead = optSize < sizeof(optBuf) ? optSize : sizeof(optBuf);
+    if (fread(optBuf, 1, optRead, fp) != optRead) {
+        fclose(fp);
+        return imports;
+    }
+    uint16_t magic = mb_pe_rd_u16(optBuf);
+    size_t dirBase = 0;
+    size_t numRvaOff = 0;
+    if (magic == 0x20B) { numRvaOff = 108; dirBase = 112; }
+    else if (magic == 0x10B) { numRvaOff = 92; dirBase = 96; }
+    else { fclose(fp); return imports; }
+    if (optRead < dirBase + 16) { fclose(fp); return imports; }
+    uint32_t numRvas = mb_pe_rd_u32(optBuf + numRvaOff);
+    if (numRvas < 2) { fclose(fp); return imports; }
+    uint32_t importRva = mb_pe_rd_u32(optBuf + dirBase + 8);
+    uint32_t importSize = mb_pe_rd_u32(optBuf + dirBase + 12);
+    if (importRva == 0 || importSize == 0) { fclose(fp); return imports; }
+
+    uint64_t secOff = peOff + 24 + optSize;
+    uint64_t secBytes = (uint64_t)numSections * 40ULL;
+    if (secOff + secBytes > fsize || fseeko(fp, (off_t)secOff, SEEK_SET) != 0) {
+        fclose(fp);
+        return imports;
+    }
+    struct MBPeSection secs[96];
+    memset(secs, 0, sizeof(secs));
+    for (uint16_t i = 0; i < numSections; i++) {
+        uint8_t sbuf[40];
+        if (fread(sbuf, 1, sizeof(sbuf), fp) != sizeof(sbuf)) { fclose(fp); return imports; }
+        secs[i].virtual_size = mb_pe_rd_u32(sbuf + 8);
+        secs[i].virtual_address = mb_pe_rd_u32(sbuf + 12);
+        secs[i].raw_size = mb_pe_rd_u32(sbuf + 16);
+        secs[i].raw_offset = mb_pe_rd_u32(sbuf + 20);
+    }
+
+    uint64_t descOff = 0;
+    if (!mb_pe_rva_to_off(importRva, secs, numSections, fsize, &descOff)) {
+        fclose(fp);
+        return imports;
+    }
+    for (uint32_t i = 0; i < 256; i++) {
+        uint64_t cur = descOff + (uint64_t)i * 20ULL;
+        if (cur + 20 > fsize || fseeko(fp, (off_t)cur, SEEK_SET) != 0) break;
+        uint8_t desc[20];
+        if (fread(desc, 1, sizeof(desc), fp) != sizeof(desc)) break;
+        uint32_t origThunk = mb_pe_rd_u32(desc);
+        uint32_t nameRva = mb_pe_rd_u32(desc + 12);
+        uint32_t firstThunk = mb_pe_rd_u32(desc + 16);
+        if (origThunk == 0 && nameRva == 0 && firstThunk == 0) break;
+        if (nameRva == 0) continue;
+        uint64_t nameOff = 0;
+        if (!mb_pe_rva_to_off(nameRva, secs, numSections, fsize, &nameOff)) continue;
+        if (fseeko(fp, (off_t)nameOff, SEEK_SET) != 0) continue;
+        char nameBuf[64];
+        size_t maxRead = (fsize - nameOff < 63) ? (size_t)(fsize - nameOff) : 63;
+        size_t got = fread(nameBuf, 1, maxRead, fp);
+        nameBuf[got] = '\0';
+        for (size_t k = 0; k < got && nameBuf[k] != '\0'; k++) {
+            if (nameBuf[k] >= 'A' && nameBuf[k] <= 'Z') nameBuf[k] = (char)(nameBuf[k] + ('a' - 'A'));
+            else if ((unsigned char)nameBuf[k] < 0x20 || (unsigned char)nameBuf[k] > 0x7e) { nameBuf[k] = '\0'; break; }
+        }
+        if (nameBuf[0] != '\0') {
+            [imports addObject:@(nameBuf)];
+        }
+    }
+    fclose(fp);
+    return imports;
+}
+
+/* BEGIN_MC_REG_CLEAN_AUDIO_NAMES */
+static bool mc_ascii_ieq_n(const char *a, const char *b, size_t n) {
+    for (size_t i = 0; i < n; i++) {
+        unsigned char ca = (unsigned char)a[i];
+        unsigned char cb = (unsigned char)b[i];
+        if (ca >= 'A' && ca <= 'Z') ca = (unsigned char)(ca + ('a' - 'A'));
+        if (cb >= 'A' && cb <= 'Z') cb = (unsigned char)(cb + ('a' - 'A'));
+        if (ca != cb) return false;
+    }
+    return true;
+}
+
+static bool mc_ascii_icontains_n(const char *hay, size_t hay_len, const char *needle) {
+    size_t nlen = strlen(needle);
+    if (nlen == 0) return true;
+    if (hay_len < nlen) return false;
+    for (size_t i = 0; i + nlen <= hay_len; i++) {
+        if (mc_ascii_ieq_n(hay + i, needle, nlen)) return true;
+    }
+    return false;
+}
+
+static bool mc_unwrap_audio_prefix_once(const char *s, size_t len, const char *prefix,
+                                        const char **out_s, size_t *out_len) {
+    size_t plen = strlen(prefix);
+    if (len <= plen + 3) return false;
+    if (memcmp(s, prefix, plen) != 0 || s[plen] != ' ' || s[plen + 1] != '(' || s[len - 1] != ')') {
+        return false;
+    }
+    int depth = 1;
+    for (size_t i = plen + 2; i < len - 1; i++) {
+        if (s[i] == '(') depth++;
+        else if (s[i] == ')' && --depth == 0) return false;
+    }
+    *out_s = s + plen + 2;
+    *out_len = len - (plen + 3);
+    return true;
+}
+
+static char *mc_reg_clean_audio_names(const char *input, size_t input_len,
+                                      size_t *out_len, bool *out_changed,
+                                      unsigned *out_fixed) {
+    static const char kAudioRoot[] =
+        "[Software\\\\Microsoft\\\\Windows\\\\CurrentVersion\\\\MMDevices\\\\Audio\\\\";
+    static const char kIfaceFriendlyKey[] =
+        "\"{026E516E-B814-414B-83CD-856D6FEF4822},2\"=\"";
+    static const char kDeviceFriendlyKey[] =
+        "\"{A45C254E-DF1C-4EFD-8020-67D146A850E0},14\"=\"";
+    static const char kTargetBase[] = "iOS Null";
+
+    const size_t kAudioRootLen = sizeof(kAudioRoot) - 1;
+    const size_t kIfaceKeyLen = sizeof(kIfaceFriendlyKey) - 1;
+    const size_t kDeviceKeyLen = sizeof(kDeviceFriendlyKey) - 1;
+    const size_t kTargetBaseLen = sizeof(kTargetBase) - 1;
+
+    if (out_len) *out_len = 0;
+    if (out_changed) *out_changed = false;
+    if (out_fixed) *out_fixed = 0;
+    if (!input || input_len == 0) return NULL;
+
+    bool in_audio_section = false;
+    bool is_capture_section = false;
+    bool changed = false;
+    unsigned fixed = 0;
+
+    char *out = NULL;
+    size_t out_used = 0;
+    size_t out_cap = 0;
+
+    size_t pos = 0;
+    while (pos < input_len) {
+        const char *line = input + pos;
+        const char *nl = (const char *)memchr(line, '\n', input_len - pos);
+        size_t full_len = nl ? (size_t)((nl - line) + 1) : (input_len - pos);
+        size_t content_len = nl ? (size_t)(nl - line) : (input_len - pos);
+        bool has_cr = (content_len > 0 && line[content_len - 1] == '\r');
+        size_t text_len = has_cr ? (content_len - 1) : content_len;
+
+        const char *repl_val = NULL;
+        size_t repl_val_len = 0;
+        size_t key_prefix_len = 0;
+
+        if (text_len > 0 && line[0] == '[') {
+            in_audio_section = (text_len >= kAudioRootLen &&
+                                mc_ascii_ieq_n(line, kAudioRoot, kAudioRootLen));
+            is_capture_section = (in_audio_section &&
+                                  mc_ascii_icontains_n(line + kAudioRootLen,
+                                                       text_len - kAudioRootLen,
+                                                       "Capture\\\\"));
+        } else if (in_audio_section) {
+            bool is_iface = false;
+            if (text_len > kIfaceKeyLen && mc_ascii_ieq_n(line, kIfaceFriendlyKey, kIfaceKeyLen)) {
+                key_prefix_len = kIfaceKeyLen;
+                is_iface = true;
+            } else if (text_len > kDeviceKeyLen && mc_ascii_ieq_n(line, kDeviceFriendlyKey, kDeviceKeyLen)) {
+                key_prefix_len = kDeviceKeyLen;
+            }
+            if (key_prefix_len > 0 && line[text_len - 1] == '"') {
+                const char *val = line + key_prefix_len;
+                size_t val_len = text_len - key_prefix_len - 1;
+                const char *cur = val;
+                size_t cur_len = val_len;
+                unsigned layers = 0;
+                const char *inner_kind = NULL;
+                for (;;) {
+                    const char *next = NULL;
+                    size_t next_len = 0;
+                    if (mc_unwrap_audio_prefix_once(cur, cur_len, "Speakers", &next, &next_len)) {
+                        cur = next;
+                        cur_len = next_len;
+                        inner_kind = "Speakers";
+                        layers++;
+                        continue;
+                    }
+                    if (mc_unwrap_audio_prefix_once(cur, cur_len, "Microphone", &next, &next_len)) {
+                        cur = next;
+                        cur_len = next_len;
+                        inner_kind = "Microphone";
+                        layers++;
+                        continue;
+                    }
+                    break;
+                }
+                if (layers > 0 && cur_len == kTargetBaseLen && memcmp(cur, kTargetBase, kTargetBaseLen) == 0) {
+                    if (is_iface) {
+                        repl_val = "iOS Null";
+                        repl_val_len = sizeof("iOS Null") - 1;
+                    } else if (layers >= 2) {
+                        if (is_capture_section || (inner_kind && strcmp(inner_kind, "Microphone") == 0)) {
+                            repl_val = "Microphone (iOS Null)";
+                            repl_val_len = sizeof("Microphone (iOS Null)") - 1;
+                        } else {
+                            repl_val = "Speakers (iOS Null)";
+                            repl_val_len = sizeof("Speakers (iOS Null)") - 1;
+                        }
+                    }
+                    if (repl_val && (repl_val_len != val_len || memcmp(val, repl_val, val_len) != 0)) {
+                        changed = true;
+                        fixed++;
+                    } else {
+                        repl_val = NULL;
+                    }
+                }
+            }
+        }
+
+        if (repl_val) {
+            size_t tail_len = full_len - (text_len - 1); /* closing quote + optional \r + optional \n */
+            size_t new_line_len = key_prefix_len + repl_val_len + tail_len;
+            if (!out) {
+                out_cap = input_len + 64;
+                out = (char *)malloc(out_cap);
+                if (!out) return NULL;
+                if (pos > 0) {
+                    memcpy(out, input, pos);
+                    out_used = pos;
+                }
+            }
+            if (out_used + new_line_len + 1 > out_cap) {
+                size_t new_cap = (out_cap * 2 > out_used + new_line_len + 1)
+                    ? out_cap * 2 : (out_used + new_line_len + 65);
+                char *tmp = (char *)realloc(out, new_cap);
+                if (!tmp) {
+                    free(out);
+                    return NULL;
+                }
+                out = tmp;
+                out_cap = new_cap;
+            }
+            memcpy(out + out_used, line, key_prefix_len);
+            out_used += key_prefix_len;
+            memcpy(out + out_used, repl_val, repl_val_len);
+            out_used += repl_val_len;
+            memcpy(out + out_used, line + (text_len - 1), tail_len);
+            out_used += tail_len;
+        } else if (out) {
+            if (out_used + full_len + 1 > out_cap) {
+                size_t new_cap = (out_cap * 2 > out_used + full_len + 1)
+                    ? out_cap * 2 : (out_used + full_len + 65);
+                char *tmp = (char *)realloc(out, new_cap);
+                if (!tmp) {
+                    free(out);
+                    return NULL;
+                }
+                out = tmp;
+                out_cap = new_cap;
+            }
+            memcpy(out + out_used, line, full_len);
+            out_used += full_len;
+        }
+
+        pos += full_len;
+    }
+
+    if (!changed) {
+        free(out);
+        return NULL;
+    }
+    out[out_used] = '\0';
+    if (out_len) *out_len = out_used;
+    if (out_changed) *out_changed = true;
+    if (out_fixed) *out_fixed = fixed;
+    return out;
+}
+/* END_MC_REG_CLEAN_AUDIO_NAMES */
+
+static void MCMadeiraCleanAudioRegNames(NSString *prefixDir) {
+    if (!prefixDir.length) return;
+    NSString *sysRegPath = [prefixDir stringByAppendingPathComponent:@"system.reg"];
+    NSData *raw = [NSData dataWithContentsOfFile:sysRegPath options:NSDataReadingMappedIfSafe error:nil];
+    if (!raw || raw.length == 0) return;
+    size_t cleanedLen = 0;
+    bool changed = false;
+    unsigned fixed = 0;
+    char *cleaned = mc_reg_clean_audio_names((const char *)raw.bytes, (size_t)raw.length,
+                                             &cleanedLen, &changed, &fixed);
+    if (cleaned && changed && cleanedLen > 0) {
+        NSData *outData = [NSData dataWithBytes:cleaned length:cleanedLen];
+        mc_madeira_write_atomic_file(sysRegPath, outData);
+        fprintf(stderr, "[x86-preflight] cleaned %u nested MMDevices audio name(s) in system.reg (%lu -> %lu B)\n",
+                fixed, (unsigned long)raw.length, (unsigned long)cleanedLen);
+        fflush(stderr);
+    }
+    if (cleaned) free(cleaned);
+}
+
+static void MCMadeiraRunX86Preflight(NSFileManager *fm, NSString *prefixDir, NSString *exePath) {
+    if (!fm || !prefixDir.length) return;
+    MCMadeiraCleanAudioRegNames(prefixDir);
+    // Remove stale trace flag on x86 launch unless explicitly kept by env.
+    const char *traceEnv = getenv("MACHBOX_STEAM_BRIDGE_TRACE");
+    if (!(traceEnv && strcmp(traceEnv, "1") == 0)) {
+        const char *homeDir = getenv("HOME");
+        if (homeDir && homeDir[0]) {
+            NSString *staleFlag = [NSString stringWithFormat:@"%s/Documents/machbox_steam_trace.flag", homeDir];
+            if (unlink(staleFlag.fileSystemRepresentation) == 0) {
+                fprintf(stderr, "[x86-preflight] removed stale machbox_steam_trace.flag\n");
+                fflush(stderr);
+            }
+        }
+    }
+
+    static NSArray<NSString *> *kWatchedDlls = nil;
+    static NSDictionary<NSString *, NSString *> *kSiblingAliases = nil;
+    static dispatch_once_t once;
+    dispatch_once(&once, ^{
+        kWatchedDlls = @[
+            @"vcruntime140.dll",
+            @"vcruntime140_1.dll",
+            @"msvcp140.dll",
+            @"d3dcompiler_47.dll",
+            @"xinput1_3.dll",
+            @"xinput1_4.dll",
+            @"xaudio2_7.dll",
+            @"xaudio2_9.dll",
+            @"mfplat.dll",
+        ];
+        kSiblingAliases = @{
+            @"xinput1_4.dll": @"xinput1_3.dll",
+            @"xinput1_3.dll": @"xinput1_4.dll",
+            @"xaudio2_9.dll": @"xaudio2_7.dll",
+            @"xaudio2_7.dll": @"xaudio2_9.dll",
+        };
+    });
+
+    NSSet<NSString *> *peImports = MCMadeiraCollectPeImports(exePath.fileSystemRepresentation);
+    NSString *sys32Dir = [prefixDir stringByAppendingPathComponent:@"drive_c/windows/system32"];
+    NSMutableDictionary<NSString *, NSString *> *sys32LowerMap = [NSMutableDictionary dictionary];
+    NSArray<NSString *> *entries = [fm contentsOfDirectoryAtPath:sys32Dir error:nil];
+    for (NSString *entry in entries) {
+        sys32LowerMap[entry.lowercaseString] = entry;
+    }
+
+    NSUInteger presentCount = 0;
+    NSUInteger linkedCount = 0;
+    NSMutableArray<NSString *> *missing = [NSMutableArray array];
+
+    for (NSString *dll in kWatchedDlls) {
+        if (sys32LowerMap[dll]) {
+            presentCount++;
+            continue;
+        }
+        NSString *siblingKey = kSiblingAliases[dll];
+        NSString *siblingActual = siblingKey ? sys32LowerMap[siblingKey] : nil;
+        if (siblingActual.length) {
+            NSString *dstPath = [sys32Dir stringByAppendingPathComponent:dll];
+            struct stat st;
+            if (lstat(dstPath.fileSystemRepresentation, &st) != 0 &&
+                symlink(siblingActual.UTF8String, dstPath.fileSystemRepresentation) == 0) {
+                sys32LowerMap[dll] = dll;
+                linkedCount++;
+                presentCount++;
+                fprintf(stderr, "[x86-preflight] linked %s -> %s\n",
+                        dll.UTF8String, siblingActual.UTF8String);
+                fflush(stderr);
+                continue;
+            }
+        }
+        [missing addObject:dll];
+    }
+
+    NSString *missingStr = [missing componentsJoinedByString:@","];
+    fprintf(stderr, "[x86-preflight] checked=%lu present=%lu linked=%lu missing=[%s] pe_imports=%lu\n",
+            (unsigned long)kWatchedDlls.count,
+            (unsigned long)presentCount,
+            (unsigned long)linkedCount,
+            missingStr.UTF8String ?: "",
+            (unsigned long)peImports.count);
+    fflush(stderr);
 }
 
 
@@ -1485,13 +2475,18 @@ static void MCRefreshX86Settings(void) {
     id hdrObj = [ud objectForKey:@"MCX86AutoHdr"];
     int hdr = hdrObj ? ([ud boolForKey:@"MCX86AutoHdr"] ? 1 : 0) : 0;
     int fg = 0;
-    NSDictionary *fgMap = [ud dictionaryForKey:@"MCX86FrameGenPerGame"];
-    id fgObj = g_mc_x86_active_game_id[0] ? fgMap[@(g_mc_x86_active_game_id)] : nil;
-    if ([fgObj isKindOfClass:NSNumber.class]) {
-        fg = [fgObj boolValue] ? 1 : 0;
+    const char *forceFgEnv = getenv("MACHBOX_TEST_FORCE_FRAMEGEN");
+    if (forceFgEnv && (forceFgEnv[0] == '0' || forceFgEnv[0] == '1')) {
+        fg = (forceFgEnv[0] == '1') ? 1 : 0;
     } else {
-        const char *envFg = getenv("MADEIRA_FRAMEGEN");
-        fg = (envFg && envFg[0] && strcmp(envFg, "0") != 0) ? 1 : 0;
+        NSDictionary *fgMap = [ud dictionaryForKey:@"MCX86FrameGenPerGame"];
+        id fgObj = g_mc_x86_active_game_id[0] ? fgMap[@(g_mc_x86_active_game_id)] : nil;
+        if ([fgObj isKindOfClass:NSNumber.class]) {
+            fg = [fgObj boolValue] ? 1 : 0;
+        } else {
+            const char *envFg = getenv("MADEIRA_FRAMEGEN");
+            fg = (envFg && envFg[0] && strcmp(envFg, "0") != 0) ? 1 : 0;
+        }
     }
     NSString *capStr = nil;
     if (g_mc_x86_active_game_id[0]) {
@@ -1516,6 +2511,12 @@ static void MCRefreshX86Settings(void) {
 extern "C" int machbox_madeira_framegen_enabled(void) {
     MCRefreshX86Settings();
     return atomic_load_explicit(&g_mc_x86_framegen, memory_order_relaxed);
+}
+
+extern "C" int machbox_madeira_frame_cap_hz(void) {
+    MCRefreshX86Settings();
+    const int cap = atomic_load_explicit(&g_mc_x86_cap, memory_order_relaxed);
+    return (cap > 0) ? cap : 30;
 }
 
 extern "C" void machbox_madeira_note_framegen_status(int active, uint64_t generated) {
@@ -2161,6 +3162,11 @@ void machbox_madeira_text_event(const char *utf8_text) {
     }
 }
 
+void machbox_madeira_inject_unicode_text(const uint16_t *utf16_chars, size_t count) {
+    if (!utf16_chars || count == 0) return;
+    winios_post_unicode_utf16(utf16_chars, (unsigned long)count);
+}
+
 void machbox_madeira_set_text_input_callback(MachBoxMadeiraTextInputCallback cb, void *ctx) {
     pthread_mutex_lock(&g_text_cb_lock);
     g_text_input_cb = cb;
@@ -2178,6 +3184,8 @@ bool machbox_madeira_is_running(void) {
     }
     return running;
 }
+
+static void MCMadeiraSetupSystemCJKFont(NSString *prefixDir);
 
 int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
                                     char *err_buf,
@@ -2526,6 +3534,7 @@ int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
         setenv("MADEIRA_FRAMEGEN",
                atomic_load_explicit(&g_mc_x86_framegen, memory_order_relaxed) != 0 ? "1" : "0",
                1);
+        MCMadeiraRunX86Preflight(fm, prefixDir, exePath);
 
         NSString *resolvedAppId = nil;
         if (is_all_digits(cfg->game_id)) {
@@ -2578,6 +3587,18 @@ int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
         }
 
         if (resolvedAppId.length) {
+            NSString *d3d11Path = [prefixDir stringByAppendingPathComponent:@"drive_c/windows/system32/d3d11.dll"];
+            NSString *d3d11Target = [fm destinationOfSymbolicLinkAtPath:d3d11Path error:nil];
+            NSString *resolvedD3d11 = d3d11Target.length ? d3d11Target : d3d11Path;
+            NSDictionary *d3d11Attrs = [fm attributesOfItemAtPath:resolvedD3d11 error:nil];
+            unsigned long long d3d11Size = d3d11Attrs ? [d3d11Attrs fileSize] : 0;
+            fprintf(stderr, "[dxmt-dll] system32/d3d11.dll -> %s (size=%llu B, symlink=%d, rolling=%s, fi_pacer=%s)\n",
+                    resolvedD3d11.UTF8String ?: "<missing>",
+                    d3d11Size,
+                    d3d11Target.length ? 1 : 0,
+                    getenv("DXMT_ASYNC_READBACK_ROLLING") ?: "default(1)",
+                    getenv("MADEIRA_FI_ASYNC_PACER") ?: "default(1)");
+            fflush(stderr);
             atomic_store(&g_active_steam_appid, (uint32_t)strtoul(resolvedAppId.UTF8String, NULL, 10));
             setenv("MADEIRA_STEAM_APPID", resolvedAppId.UTF8String, 1);
             setenv("MADEIRA_STEAM_APPPATH", winExeDir.UTF8String, 1);
@@ -2784,6 +3805,9 @@ int32_t machbox_madeira_launch_game(const MachBoxMadeiraLaunchConfig *cfg,
         __atomic_store_n(&g_cursor_locked_for_3d, 0, __ATOMIC_RELEASE);
         winios_direct_cursor_enable(mc_madeira_cursor_notify);
         winios_direct_cursor_track(1);
+
+        // Mount native iOS CoreText CJK font (zero IPA bloat) without touching Denuvo fingerprint keys.
+        MCMadeiraSetupSystemCJKFont(prefixDir);
 
         if (wineserver_start(prefixDir.fileSystemRepresentation) != 0) {
             write_err(err_buf, err_buf_len, "wineserver_start failed");

@@ -10,10 +10,15 @@
 #import "gamepad_bus.h"
 #import "mc_i18n.h"
 
+#include <TargetConditionals.h>
 #include <math.h>
 #include <stdio.h>
 #include <stdlib.h>
+#include <sys/sysctl.h>
 #include <zlib.h>
+#if defined(__APPLE__) && TARGET_OS_IPHONE && __has_include(<os/proc.h>)
+#include <os/proc.h>
+#endif
 
 NSString *const MCAutoHideVirtualPadDefaultsKey = @"MCAutoHideVirtualPadOnController";
 static NSString *g_simulatedPhysicalPadName = nil;
@@ -505,15 +510,23 @@ void BBMachBoxLoadProfile(NSString *dataDir, BOOL highMemoryAvailable, BBMachBox
     NSData *raw = dataDir.length ? [NSData dataWithContentsOfFile:BBProfilePath(dataDir)] : nil;
     NSDictionary *dict = raw ? [NSJSONSerialization JSONObjectWithData:raw options:0 error:nil] : nil;
     BOOL isCustom = NO;
+    BOOL explicitDimsRequested = NO;
     if ([dict isKindOfClass:NSDictionary.class]) {
         NSInteger schemaVer = [dict[@"schema_version"] integerValue];
-        if ([dict[@"preset"] isKindOfClass:NSString.class]) {
-            NSString *ps = dict[@"preset"];
+        NSString *ps = [dict[@"preset"] isKindOfClass:NSString.class] ? dict[@"preset"] : nil;
+        if (ps) {
             if ([ps isEqualToString:@"custom"] && highMemoryAvailable) {
                 isCustom = YES;
             } else {
                 outProfile->preset = BBPresetFromString(ps, highMemoryAvailable);
             }
+        }
+        if ((!ps || [ps isEqualToString:@"auto"] || [ps isEqualToString:@"custom"]) &&
+            highMemoryAvailable &&
+            [dict[@"render_width"] isKindOfClass:NSNumber.class] &&
+            [dict[@"render_height"] isKindOfClass:NSNumber.class]) {
+            isCustom = YES;
+            explicitDimsRequested = YES;
         }
         if ([dict[@"cpu_mode"] isKindOfClass:NSString.class]) {
             NSString *cm = dict[@"cpu_mode"];
@@ -616,12 +629,207 @@ void BBMachBoxLoadProfile(NSString *dataDir, BOOL highMemoryAvailable, BBMachBox
         uint32_t rh = [dict[@"render_height"] unsignedIntValue];
         uint32_t ow = [dict[@"output_width"] unsignedIntValue];
         uint32_t oh = [dict[@"output_height"] unsignedIntValue];
+        if (explicitDimsRequested && (ow < 320 || oh < 180)) {
+            ow = outProfile->output_width ? outProfile->output_width : 1920u;
+            oh = outProfile->output_height ? outProfile->output_height : 1080u;
+        }
         if (rw >= 320 && rh >= 180 && ow >= 320 && oh >= 180) {
             outProfile->render_width = rw;
             outProfile->render_height = rh;
             outProfile->output_width = ow;
             outProfile->output_height = oh;
         }
+    }
+}
+
+BOOL BBMachBoxExplicit720pEligible(uint64_t physMemBytes,
+                                  int perfCoreCount,
+                                  uint64_t availBytes,
+                                  BOOL * _Nullable outMemGuardClamped) {
+    if (outMemGuardClamped) *outMemGuardClamped = NO;
+    if (availBytes >= BB_MACHBOX_HIGH_MEM_AVAIL_BYTES) {
+        return YES;
+    }
+    if (physMemBytes >= BB_MACHBOX_EXPLICIT_720P_PHYS_BYTES &&
+        perfCoreCount >= BB_MACHBOX_EXPLICIT_720P_PERF_CORES) {
+        if (availBytes >= BB_MACHBOX_EXPLICIT_720P_MIN_AVAIL) {
+            return YES;
+        }
+        if (outMemGuardClamped) *outMemGuardClamped = YES;
+        return NO;
+    }
+    return NO;
+}
+
+void BBMachBoxQueryHardwareMemoryContext(uint64_t * _Nullable outPhysMemBytes,
+                                         int * _Nullable outPerfCoreCount,
+                                         uint64_t * _Nullable outAvailBytes) {
+    uint64_t phys = (uint64_t)NSProcessInfo.processInfo.physicalMemory;
+    int perfCores = 0;
+    size_t sz = sizeof(perfCores);
+    if (sysctlbyname("hw.perflevel0.physicalcpu", &perfCores, &sz, NULL, 0) != 0 || perfCores <= 0) {
+        perfCores = 0;
+        sz = sizeof(perfCores);
+        if (sysctlbyname("hw.physicalcpu", &perfCores, &sz, NULL, 0) != 0 || perfCores < 0) {
+            perfCores = 0;
+        }
+    }
+    uint64_t avail = 0;
+#if defined(__APPLE__) && TARGET_OS_IPHONE && __has_include(<os/proc.h>)
+    avail = (uint64_t)os_proc_available_memory();
+#endif
+    if (outPhysMemBytes) *outPhysMemBytes = phys;
+    if (outPerfCoreCount) *outPerfCoreCount = perfCores;
+    if (outAvailBytes) *outAvailBytes = avail;
+}
+
+BOOL BBMachBoxApplyExplicit720pPolicy(NSString *dataDir,
+                                     uint64_t physMemBytes,
+                                     int perfCoreCount,
+                                     uint64_t availBytes,
+                                     BOOL isPad,
+                                     BBMachBoxProfile *inOutProfile,
+                                     BOOL * _Nullable outExplicit720pGranted,
+                                     BOOL * _Nullable outMemGuardClamped) {
+    if (outExplicit720pGranted) *outExplicit720pGranted = NO;
+    if (outMemGuardClamped) *outMemGuardClamped = NO;
+    if (!inOutProfile) return NO;
+
+    BOOL clampedByMemGuard = NO;
+    const BOOL eligible = BBMachBoxExplicit720pEligible(physMemBytes, perfCoreCount, availBytes, &clampedByMemGuard);
+
+    NSData *raw = dataDir.length ? [NSData dataWithContentsOfFile:BBProfilePath(dataDir)] : nil;
+    NSDictionary *dict = raw ? [NSJSONSerialization JSONObjectWithData:raw options:0 error:nil] : nil;
+    const BOOL hasDict = [dict isKindOfClass:NSDictionary.class];
+    NSString *ps = (hasDict && [dict[@"preset"] isKindOfClass:NSString.class]) ? dict[@"preset"] : nil;
+    const BOOL hasExplicitDims = hasDict &&
+        [dict[@"render_width"] isKindOfClass:NSNumber.class] &&
+        [dict[@"render_height"] isKindOfClass:NSNumber.class];
+    const uint32_t reqRW = hasExplicitDims ? [dict[@"render_width"] unsignedIntValue] : 0u;
+    const uint32_t reqRH = hasExplicitDims ? [dict[@"render_height"] unsignedIntValue] : 0u;
+    const uint32_t reqOW = (hasDict && [dict[@"output_width"] isKindOfClass:NSNumber.class])
+        ? [dict[@"output_width"] unsignedIntValue] : 0u;
+    const uint32_t reqOH = (hasDict && [dict[@"output_height"] isKindOfClass:NSNumber.class])
+        ? [dict[@"output_height"] unsignedIntValue] : 0u;
+
+    const BOOL wantsHigh1080 = [ps isEqualToString:@"high_1080"];
+    const BOOL wantsCustom = [ps isEqualToString:@"custom"] && hasExplicitDims && reqRW >= 320u && reqRH >= 180u;
+    const BOOL wantsAutoExplicitDims = (!ps || [ps isEqualToString:@"auto"]) && hasExplicitDims && reqRW >= 320u && reqRH >= 180u;
+    const BOOL wantsBal1080 = [ps isEqualToString:@"bal_1080"];
+    const BOOL wantsLow1080 = [ps isEqualToString:@"low_1080"];
+    const BOOL isAutoDefault = (!ps || [ps isEqualToString:@"auto"]) && !wantsAutoExplicitDims;
+
+    const BOOL explicit720pReq = wantsHigh1080 ||
+        ((wantsCustom || wantsAutoExplicitDims) && (reqRH > 540u || reqOH > 540u || reqRW > 960u));
+
+    if (!eligible) {
+        if (explicit720pReq && clampedByMemGuard) {
+            if (outMemGuardClamped) *outMemGuardClamped = YES;
+            fprintf(stderr,
+                    "[BB_MEM_GUARD] explicit 720p clamped to compat_540 avail_mb=%llu threshold_mb=%llu phys_mb=%llu perf_cores=%d preset=%s req=%ux%u->%ux%u\n",
+                    (unsigned long long)(availBytes >> 20),
+                    (unsigned long long)(BB_MACHBOX_EXPLICIT_720P_MIN_AVAIL >> 20),
+                    (unsigned long long)(physMemBytes >> 20),
+                    perfCoreCount,
+                    ps ? ps.UTF8String : "(auto)",
+                    reqRW, reqRH, reqOW, reqOH);
+            fflush(stderr);
+            inOutProfile->preset = BBProfilePresetCompat540;
+            BBMachBoxComputeDimensions(BBProfilePresetCompat540, inOutProfile->aspect_mode,
+                                       &inOutProfile->render_width, &inOutProfile->render_height,
+                                       &inOutProfile->output_width, &inOutProfile->output_height);
+            return YES;
+        }
+        return NO;
+    }
+
+    if (wantsHigh1080) {
+        inOutProfile->preset = BBProfilePresetHigh1080;
+        BBMachBoxComputeDimensions(BBProfilePresetHigh1080, inOutProfile->aspect_mode,
+                                   &inOutProfile->render_width, &inOutProfile->render_height,
+                                   &inOutProfile->output_width, &inOutProfile->output_height);
+        if (inOutProfile->output_width > 1920u || inOutProfile->output_height > 1080u) {
+            inOutProfile->render_width = 1280u;
+            inOutProfile->render_height = 720u;
+            inOutProfile->output_width = 1920u;
+            inOutProfile->output_height = 1080u;
+        }
+        if (outExplicit720pGranted) *outExplicit720pGranted = YES;
+        return YES;
+    }
+
+    if (wantsCustom || wantsAutoExplicitDims) {
+        uint32_t rw = reqRW;
+        uint32_t rh = reqRH;
+        uint32_t ow = (reqOW >= 320u && reqOH >= 180u) ? reqOW : 1920u;
+        uint32_t oh = (reqOW >= 320u && reqOH >= 180u) ? reqOH : 1080u;
+        if (rw > 1280u) rw = 1280u;
+        if (rh > 720u) rh = 720u;
+        if (ow > 1920u) ow = 1920u;
+        if (oh > 1080u) oh = 1080u;
+        inOutProfile->render_width = rw;
+        inOutProfile->render_height = rh;
+        inOutProfile->output_width = ow;
+        inOutProfile->output_height = oh;
+        if (outExplicit720pGranted && (rh > 540u || oh > 540u || rw > 960u)) {
+            *outExplicit720pGranted = YES;
+        }
+        return YES;
+    }
+
+    if (wantsBal1080 || (isAutoDefault && isPad)) {
+        inOutProfile->preset = BBProfilePresetBal1080;
+        BBMachBoxComputeDimensions(BBProfilePresetBal1080, inOutProfile->aspect_mode,
+                                   &inOutProfile->render_width, &inOutProfile->render_height,
+                                   &inOutProfile->output_width, &inOutProfile->output_height);
+        if (inOutProfile->output_width > 1920u || inOutProfile->output_height > 1080u) {
+            inOutProfile->render_width = 960u;
+            inOutProfile->render_height = 540u;
+            inOutProfile->output_width = 1920u;
+            inOutProfile->output_height = 1080u;
+        }
+        return YES;
+    }
+
+    if (wantsLow1080) {
+        inOutProfile->preset = BBProfilePresetLow1080;
+        BBMachBoxComputeDimensions(BBProfilePresetLow1080, inOutProfile->aspect_mode,
+                                   &inOutProfile->render_width, &inOutProfile->render_height,
+                                   &inOutProfile->output_width, &inOutProfile->output_height);
+        if (inOutProfile->output_width > 1920u || inOutProfile->output_height > 1080u) {
+            inOutProfile->render_width = 640u;
+            inOutProfile->render_height = 360u;
+            inOutProfile->output_width = 1920u;
+            inOutProfile->output_height = 1080u;
+        }
+        return YES;
+    }
+
+    return NO;
+}
+
+void BBMachBoxLoadProfileWithMemoryContext(NSString *dataDir,
+                                           BOOL highMemoryAvailable,
+                                           uint64_t physMemBytes,
+                                           int perfCoreCount,
+                                           uint64_t availBytes,
+                                           BBMachBoxProfile *outProfile,
+                                           BOOL * _Nullable outExplicit720pGranted,
+                                           BOOL * _Nullable outMemGuardClamped) {
+    if (outExplicit720pGranted) *outExplicit720pGranted = NO;
+    if (outMemGuardClamped) *outMemGuardClamped = NO;
+    if (!outProfile) return;
+    BBMachBoxLoadProfile(dataDir, highMemoryAvailable, outProfile);
+    if (!highMemoryAvailable) {
+        const BOOL isPad = (UIDevice.currentDevice.userInterfaceIdiom == UIUserInterfaceIdiomPad);
+        (void)BBMachBoxApplyExplicit720pPolicy(dataDir,
+                                               physMemBytes,
+                                               perfCoreCount,
+                                               availBytes,
+                                               isPad,
+                                               outProfile,
+                                               outExplicit720pGranted,
+                                               outMemGuardClamped);
     }
 }
 

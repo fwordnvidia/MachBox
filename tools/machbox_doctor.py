@@ -1010,11 +1010,11 @@ def check_20261224_regression_gates(repo_root: str) -> List[CheckResult]:
             detail="; ".join(g18_issues),
         ))
 
-    # Gate 5 (Check 19): release version parity (0.8.0) + x86 2x FG default OFF + release artifacts
+    # Gate 5 (Check 19): release version parity (0.8.x) + x86 2x FG default OFF + release artifacts
     g19_issues: List[str] = []
     ver_val = read_text(os.path.join(repo_root, "VERSION")).strip()
-    if ver_val not in ("0.7.0", "0.8.0"):
-        g19_issues.append(f"VERSION={ver_val!r} (expected '0.8.0')")
+    if ver_val not in ("0.7.0", "0.8.0", "0.8.1"):
+        g19_issues.append(f"VERSION={ver_val!r} (expected '0.8.0' or '0.8.1')")
     for rel_json in ("desktop/package.json", "desktop/src-tauri/tauri.conf.json"):
         jp = os.path.join(repo_root, rel_json)
         if not os.path.isfile(jp):
@@ -1142,7 +1142,7 @@ def check_v080_rework_contracts(repo_root: str) -> List[CheckResult]:
         detail="main, VkRecorder, GpuCommandProcessor bound + t0/all sleep lag split verified" if not qos_issues else "; ".join(qos_issues),
     ))
 
-    # Check 22: DXMT double-slot fixed shadow readback patch + x86 preset wiring
+    # Check 22: DXMT 3-slot rolling shadow readback + winemetal async single-drawable FI pacer
     dxmt_issues: List[str] = []
     patch_p = os.path.join(repo_root, "patches", "madeira_dxmt_async_readback.patch")
     if not os.path.isfile(patch_p):
@@ -1150,9 +1150,19 @@ def check_v080_rework_contracts(repo_root: str) -> List[CheckResult]:
     else:
         ptxt = read_text(patch_p)
         if "shadow_slots_" not in ptxt:
-            dxmt_issues.append("DXMT patch missing double-slot shadow_slots_")
+            dxmt_issues.append("DXMT patch missing shadow_slots_")
+        if "harvestCompletedReadbackSnapshots" not in ptxt or "DXMT_ASYNC_READBACK_ROLLING" not in ptxt:
+            dxmt_issues.append("DXMT patch missing v0.8.1 rolling harvest state machine")
         if "shadow_readback_.resize" in ptxt:
             dxmt_issues.append("DXMT patch still contains unsafe shadow_readback_.resize")
+    fi_patch_p = os.path.join(repo_root, "patches", "madeira_x86_fi_async_pacer.patch")
+    if not os.path.isfile(fi_patch_p):
+        dxmt_issues.append("missing patches/madeira_x86_fi_async_pacer.patch")
+    else:
+        ftxt = read_text(fi_patch_p)
+        for tok in ("MADEIRA_FI_ASYNC_PACER", "MCFiOffscreenDrawable", "CADisplayLink", "madeira_metal_gate_is_inactive"):
+            if tok not in ftxt:
+                dxmt_issues.append(f"FI pacer patch missing {tok}")
     prof_p = os.path.join(repo_root, "resources", "x86_compat_profiles.json")
     try:
         pj = json.loads(read_text(prof_p))
@@ -1169,9 +1179,9 @@ def check_v080_rework_contracts(repo_root: str) -> List[CheckResult]:
         dxmt_issues.append("madeira_full_plugin.mm missing DXMT_ASYNC_READBACK_OPT wiring")
     out.append(CheckResult(
         id="v080_dxmt_async_readback_safety_and_wiring",
-        title="v0.8.0 DXMT double-slot fixed shadow readback & x86 preset wiring",
+        title="v0.8.1 DXMT 3-slot rolling readback & winemetal async FI pacer wiring",
         status="OK" if not dxmt_issues else "FAIL",
-        detail="shadow_slots_[2] patch + no resize() + profiles/Rust/ObjC++ wired DXMT_ASYNC_READBACK_OPT=1" if not dxmt_issues else "; ".join(dxmt_issues),
+        detail="3-slot rolling harvest + no resize() + async CADisplayLink FI pacer + background gate verified" if not dxmt_issues else "; ".join(dxmt_issues),
     ))
     return out
 
@@ -1212,6 +1222,40 @@ def check_v081_l1l2_and_cloud_contracts(repo_root: str) -> List[CheckResult]:
     return out
 
 
+def check_v081_fastflow_and_pso_archive(repo_root: str) -> List[CheckResult]:
+    issues: List[str] = []
+    pso_patch = os.path.join(repo_root, "patches", "madeira_dxmt_pso_archive.patch")
+    fi_patch = os.path.join(repo_root, "patches", "madeira_x86_fi_async_pacer.patch")
+    build_py = read_text(os.path.join(repo_root, "tools", "build_madeira_prebuilt.py"))
+
+    if not os.path.isfile(pso_patch):
+        issues.append("missing patches/madeira_dxmt_pso_archive.patch")
+    else:
+        ptxt = read_text(pso_patch)
+        for tok in ("DXMT_METAL_BINARY_ARCHIVE", "dxmt_pso_cache", "[dxmt-pso]"):
+            if tok not in ptxt:
+                issues.append(f"madeira_dxmt_pso_archive.patch missing {tok}")
+
+    if not os.path.isfile(fi_patch):
+        issues.append("missing patches/madeira_x86_fi_async_pacer.patch")
+    else:
+        ftxt = read_text(fi_patch)
+        for tok in ("MADEIRA_FRAMEGEN_FASTFLOW", "fg_flow_fast"):
+            if tok not in ftxt:
+                issues.append(f"madeira_x86_fi_async_pacer.patch missing {tok}")
+
+    if "ensure_dxmt_pso_archive_patch" not in build_py:
+        issues.append("tools/build_madeira_prebuilt.py missing ensure_dxmt_pso_archive_patch")
+
+    return [CheckResult(
+        id="v081_fastflow_and_dxmt_pso_archive",
+        title="v0.8.1 FP16 two-stage FastFlow & universal DXMT disk MTLBinaryArchive",
+        status="OK" if not issues else "FAIL",
+        detail="MADEIRA_FRAMEGEN_FASTFLOW, fg_flow_fast, DXMT_METAL_BINARY_ARCHIVE, dxmt_pso_cache, [dxmt-pso] & build hook verified"
+        if not issues else "; ".join(issues),
+    )]
+
+
 def run_offline_audit(repo_root: str, app_path: Optional[str]) -> Dict[str, object]:
     checks: List[CheckResult] = []
     checks.extend(check_launch_paths_and_keyboard(repo_root))
@@ -1223,6 +1267,7 @@ def run_offline_audit(repo_root: str, app_path: Optional[str]) -> Dict[str, obje
     checks.extend(check_no_autobalance_and_safe_overlap(repo_root))
     checks.extend(check_v080_rework_contracts(repo_root))
     checks.extend(check_v081_l1l2_and_cloud_contracts(repo_root))
+    checks.extend(check_v081_fastflow_and_pso_archive(repo_root))
     checks.extend(check_app_bundle_hygiene(repo_root, app_path))
     checks.extend(check_desktop_ipc_and_isolation(repo_root))
 

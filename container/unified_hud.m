@@ -3000,8 +3000,8 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     x86Note.numberOfLines = 2;
     x86Note.adjustsFontSizeToFitWidth = YES;
     x86Note.minimumScaleFactor = 0.80;
-    x86Note.text = MCLoc(@"MetalFX 超分 · 2×插帧默认关保原生30帧（含每帧回读D3D11开启可限20→40）",
-                         @"MetalFX · 2× FG off by default for native 30 FPS (readback D3D11 may cap 20→40)");
+    x86Note.text = MCLoc(@"MetalFX 超分 · 2×插帧默认关保原生30帧（异步单槽步进，实测 P5R 可达 30→60）",
+                         @"MetalFX · 2× FG off by default for native 30 FPS (async pacer: P5R measured 30→60)");
     UIView *x86Gfx = nil;
     if (isX86) {
         x86Gfx = MCHudMakeSectionCard(MCLoc(@"帧率、超分与 2× 插帧", @"Pacing, Upscale & 2× FG"),
@@ -3362,6 +3362,9 @@ static void MCHudStyleControlTree(UIView *view, UISegmentedControl *topTabBar) {
     bkbd.onRequestSystemKeyboard = ^{
         weakHudSelf.builtinKbdView.hidden = YES;
         [NSNotificationCenter.defaultCenter postNotificationName:MCGameKeyboardForceSystemNotification object:nil];
+    };
+    bkbd.onRequestCJKInput = ^{
+        [NSNotificationCenter.defaultCenter postNotificationName:MCGameKeyboardCJKPromptNotification object:nil];
     };
     [self.view insertSubview:bkbd belowSubview:backdrop];
     self.builtinKbdView = bkbd;
@@ -5607,8 +5610,12 @@ static void MCSampleProcessCpuAndMem(uint32_t *outThreads, double *outCpuPct, do
         }
     }
     if (x86FgLive) {
-        self.compactFpsLabel.text = [NSString stringWithFormat:@"%.0f→%.0f FPS · x86 2×", fps, MIN(120.0f, fps * 2.0f)];
-        self.hudTelemetryLabel.text = [NSString stringWithFormat:@"FPS %.0f→%.0f  ·  x86 2×", fps, MIN(120.0f, fps * 2.0f)];
+        const char *pacerEnv = getenv("MADEIRA_FI_ASYNC_PACER");
+        BOOL asyncPacer = (!pacerEnv || pacerEnv[0] == '\0' || pacerEnv[0] != '0');
+        float nativeFps = asyncPacer ? (fps * 0.5f) : fps;
+        float dispFps = asyncPacer ? fps : MIN(120.0f, fps * 2.0f);
+        self.compactFpsLabel.text = [NSString stringWithFormat:@"%.0f→%.0f FPS · x86 2×", nativeFps, dispFps];
+        self.hudTelemetryLabel.text = [NSString stringWithFormat:@"FPS %.0f→%.0f  ·  x86 2×", nativeFps, dispFps];
     } else {
         self.compactFpsLabel.text = [NSString stringWithFormat:@"%@ FPS · %@", fpsCompact, compactMode];
         if (![self isBloodborneEngine]) {

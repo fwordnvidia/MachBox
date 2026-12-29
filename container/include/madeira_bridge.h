@@ -89,6 +89,7 @@ void machbox_madeira_get_guest_size(int32_t *w_out, int32_t *h_out);
 bool machbox_madeira_get_cursor_pos(int32_t *x_out, int32_t *y_out, int32_t *w_out, int32_t *h_out);
 void machbox_madeira_key_event(int32_t vk, bool down);
 void machbox_madeira_text_event(const char *utf8_text);
+void machbox_madeira_inject_unicode_text(const uint16_t *utf16_chars, size_t count);
 void machbox_madeira_set_text_input_callback(MachBoxMadeiraTextInputCallback cb, void *ctx);
 bool machbox_madeira_is_running(void);
 uint64_t machbox_madeira_frame_count(void);

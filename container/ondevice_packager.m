@@ -30,7 +30,8 @@
     NSString *fw = [self bundledFrameworksDir];
     NSString *sr = [self sandboxRunnersDir];
     NSArray *baseDirs = @[fw, sr];
-    BOOL rpgm = [self hasFile:@"libRpgMakerHost.dylib" inDirs:baseDirs];
+    BOOL rpgm = ([self resolvedWebRunnerDylibPath] != nil) || [self hasFile:@"libRpgMakerHost.dylib" inDirs:baseDirs];
+    BOOL web = ([self resolvedWebRunnerDylibPath] != nil);
     BOOL fnaHost = ([self resolvedFnaRunnerDylibPath] != nil) || [self hasFile:@"libFNAHost.dylib" inDirs:baseDirs];
     BOOL godot3 = [self hasFile:@"libGodot3Host.dylib" inDirs:@[fw, [sr stringByAppendingPathComponent:@"godot3"], sr]];
     BOOL godot4 = ([self resolvedGodotRunnerDylibPath] != nil)
@@ -40,7 +41,7 @@
              || [self hasFile:@"libLoveHost.dylib" inDirs:@[fw, [sr stringByAppendingPathComponent:@"love"], sr]];
     BOOL renpy = [self hasFile:@"libRenPyHost.dylib" inDirs:@[fw, [sr stringByAppendingPathComponent:@"renpy"], sr]];
     BOOL gm = [self hasFile:@"libGameMakerHost.dylib" inDirs:@[fw, [sr stringByAppendingPathComponent:@"gamemaker"], sr]];
-    BOOL steam = [self hasFile:@"libsteam_api.dylib" inDirs:baseDirs];
+    BOOL steam = ([self resolvedSteamShimDylibPath] != nil) || [self hasFile:@"libsteam_api.dylib" inDirs:baseDirs];
     BOOL madeira = ([self resolvedMadeiraEngineDylibPath] != nil);
     BOOL madeiraFull = [self isMadeiraFullRuntimeAvailable];
     BOOL monoAot = ([self resolvedMonoAotPluginPath] != nil);
@@ -48,6 +49,7 @@
 
     return @{
         @"RpgMaker": @(rpgm),
+        @"Web": @(web),
         @"FNA": @(fnaHost),
         @"Godot3": @(godot3),
         @"Godot4": @(godot4),
@@ -116,6 +118,24 @@
     return nil;
 }
 
++ (nullable NSString *)resolvedWebRunnerDylibPath {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *sandbox = [[self sandboxRunnersDir] stringByAppendingPathComponent:@"Web/libMachBoxWebRunner.dylib"];
+    if ([fm fileExistsAtPath:sandbox]) return sandbox;
+    NSString *bundled = [[self bundledFrameworksDir] stringByAppendingPathComponent:@"libMachBoxWebRunner.dylib"];
+    if ([fm fileExistsAtPath:bundled]) return bundled;
+    return nil;
+}
+
++ (nullable NSString *)resolvedSteamShimDylibPath {
+    NSFileManager *fm = NSFileManager.defaultManager;
+    NSString *sandbox = [[self sandboxRunnersDir] stringByAppendingPathComponent:@"SteamShim/libMachBoxSteamShim.dylib"];
+    if ([fm fileExistsAtPath:sandbox]) return sandbox;
+    NSString *bundled = [[self bundledFrameworksDir] stringByAppendingPathComponent:@"libMachBoxSteamShim.dylib"];
+    if ([fm fileExistsAtPath:bundled]) return bundled;
+    return nil;
+}
+
 + (BOOL)isMadeiraFullRuntimeAvailable {
     NSFileManager *fm = NSFileManager.defaultManager;
     NSString *hotSwap = [[self sandboxRunnersDir] stringByAppendingPathComponent:@"Madeira/libMadeiraEngine.dylib"];
@@ -132,7 +152,7 @@
 + (BOOL)isEngineReady:(NSString *)engine {
     NSString *low = engine.lowercaseString;
     NSDictionary *m = [self availabilityMap];
-    if ([low containsString:@"rpg"]) return [m[@"RpgMaker"] boolValue];
+    if ([low containsString:@"rpg"] || [low containsString:@"web"] || [low containsString:@"nwjs"]) return [m[@"RpgMaker"] boolValue] || [m[@"Web"] boolValue];
     if ([low containsString:@"fna"] || [low containsString:@"monogame"]) return [m[@"FNA"] boolValue];
     if ([low containsString:@"godot"]) return [m[@"Godot4"] boolValue] || [m[@"Godot3"] boolValue];
     if ([low containsString:@"love"]) return [m[@"Love"] boolValue];
@@ -145,7 +165,7 @@
 + (NSString *)runnerStatusSummary {
     NSDictionary *m = [self availabilityMap];
     NSMutableArray<NSString *> *ready = [NSMutableArray array];
-    for (NSString *k in @[@"RpgMaker", @"FNA", @"SteamAPI", @"Godot4", @"Godot3", @"Love", @"RenPy", @"GameMaker", @"MonoAOT", @"FMOD"]) {
+    for (NSString *k in @[@"RpgMaker", @"Web", @"FNA", @"SteamAPI", @"Godot4", @"Godot3", @"Love", @"RenPy", @"GameMaker", @"MonoAOT", @"FMOD"]) {
         if ([m[k] boolValue]) [ready addObject:k];
     }
     if ([m[@"MadeiraFull"] boolValue]) {

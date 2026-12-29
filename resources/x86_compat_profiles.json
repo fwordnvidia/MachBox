@@ -43,6 +43,58 @@
       }
     },
     {
+      "id": "vulkan_x64_general",
+      "description": "Vulkan x64 games (vulkan-1.dll / libvulkan markers).",
+      "priority": 15,
+      "match": {
+        "any_gfx": ["vulkan"],
+        "engine_hints": ["vulkan"],
+        "any_markers": ["vulkan-1.dll", "libvulkan"]
+      },
+      "jit_pool_mb": 256,
+      "prealloc_detach": true,
+      "recommended_res": "720p",
+      "recommended_fps_cap": 30,
+      "env": {
+        "MADEIRA_FASTSYNC": "1",
+        "MADEIRA_FASTSYNC_SEM": "1",
+        "FEX_TSOENABLED": "0",
+        "FEX_VECTORTSOENABLED": "0",
+        "FEX_MEMCPYSETTSOENABLED": "0",
+        "FEX_HALFBARRIERTSOENABLED": "1",
+        "FEX_MULTIBLOCK": "1",
+        "FEX_MAXINST": "5000",
+        "FEX_X87REDUCEDPRECISION": "1",
+        "MADEIRA_PCORE_QOS": "1",
+        "MADEIRA_JIT_PREALLOC_DETACH": "1",
+        "MADEIRA_JIT_DETACH_AFTER_SECS": "0",
+        "MADEIRA_FRAMEGEN": "0"
+      }
+    },
+    {
+      "id": "monogame_xna_x64",
+      "description": "MonoGame / XNA / FNA x64 fallback under translation (MonoGame.Framework.dll / FNA.dll).",
+      "priority": 18,
+      "match": {
+        "engine_hints": ["monogame", "fna", "xna", "fna_monogame"],
+        "any_markers": ["monogame.framework.dll", "fna.dll", "microsoft.xna.framework"]
+      },
+      "jit_pool_mb": 256,
+      "prealloc_detach": true,
+      "recommended_res": "720p",
+      "recommended_fps_cap": 60,
+      "env": {
+        "MADEIRA_CPU_COUNT": "4",
+        "MADEIRA_FASTSYNC": "1",
+        "FEX_MULTIBLOCK": "1",
+        "FEX_TSOENABLED": "0",
+        "FEX_HALFBARRIERTSOENABLED": "1",
+        "FEX_X87REDUCEDPRECISION": "1",
+        "MADEIRA_JIT_PREALLOC_DETACH": "1",
+        "MADEIRA_FRAMEGEN": "0"
+      }
+    },
+    {
       "id": "unity_x64_fallback",
       "description": "Unity x64 games (UnityPlayer.dll).",
       "priority": 20,
@@ -58,6 +110,31 @@
         "FEX_TSOENABLED": "0",
         "FEX_HALFBARRIERTSOENABLED": "1",
         "FEX_X87REDUCEDPRECISION": "1",
+        "MADEIRA_FRAMEGEN": "0"
+      }
+    },
+    {
+      "id": "source_engine_d3d9",
+      "description": "Source Engine D3D9 games (shaderapidx9.dll / engine.dll / hl2.exe).",
+      "priority": 22,
+      "match": {
+        "engine_hints": ["source", "source_engine"],
+        "any_markers": ["shaderapidx9.dll", "engine.dll", "hl2.exe"]
+      },
+      "jit_pool_mb": 256,
+      "prealloc_detach": true,
+      "recommended_res": "720p",
+      "recommended_fps_cap": 60,
+      "env": {
+        "MADEIRA_CPU_COUNT": "4",
+        "MADEIRA_FASTSYNC": "1",
+        "MADEIRA_FASTSYNC_SEM": "1",
+        "FEX_MULTIBLOCK": "1",
+        "FEX_MAXINST": "5000",
+        "FEX_TSOENABLED": "0",
+        "FEX_HALFBARRIERTSOENABLED": "1",
+        "FEX_X87REDUCEDPRECISION": "1",
+        "MADEIRA_PCORE_QOS": "1",
         "MADEIRA_FRAMEGEN": "0"
       }
     },
@@ -85,6 +162,65 @@
         "MADEIRA_PCORE_QOS": "1",
         "MADEIRA_JIT_POOL_MB": "512",
         "MADEIRA_JIT_PREALLOC_DETACH": "1",
+        "MADEIRA_FRAMEGEN": "0"
+      }
+    },
+    {
+      "id": "falcom_jrpg_d3d11",
+      "description": "Falcom / Phyre / Kiseki D3D11 JRPGs (ed8 / ed9 / ys / falcom / libxess markers).",
+      "priority": 28,
+      "match": {
+        "engine_hints": ["falcom", "phyre", "kiseki"],
+        "any_markers": ["ed8", "ed9", "ys8", "ys9", "ys10", "ysx", "falcom", "libxess"]
+      },
+      "jit_pool_mb": 256,
+      "prealloc_detach": true,
+      "recommended_res": "720p",
+      "recommended_fps_cap": 30,
+      "env": {
+        "MADEIRA_CPU_COUNT": "4",
+        "MADEIRA_FASTSYNC": "1",
+        "MADEIRA_FASTSYNC_SEM": "1",
+        "FEX_MULTIBLOCK": "1",
+        "FEX_MAXINST": "5000",
+        "FEX_TSOENABLED": "0",
+        "FEX_VECTORTSOENABLED": "0",
+        "FEX_MEMCPYSETTSOENABLED": "0",
+        "FEX_HALFBARRIERTSOENABLED": "1",
+        "FEX_X87REDUCEDPRECISION": "1",
+        "MADEIRA_PCORE_QOS": "1",
+        "DXMT_ASYNC_READBACK_OPT": "1",
+        "MADEIRA_FRAMEGEN": "0"
+      }
+    },
+    {
+      "id": "re_engine_d3d12",
+      "description": "Capcom RE Engine D3D12 titles (re_chunk_000.pak / AkSoundEngineDLL.dll).",
+      "priority": 30,
+      "match": {
+        "engine_hints": ["re_engine", "reengine"],
+        "any_markers": ["re_chunk_000.pak", "aksoundenginedll.dll"]
+      },
+      "jit_pool_mb": 512,
+      "prealloc_detach": true,
+      "recommended_res": "720p",
+      "recommended_fps_cap": 30,
+      "env": {
+        "MADEIRA_CPU_COUNT": "6",
+        "MADEIRA_FASTSYNC": "1",
+        "MADEIRA_FASTSYNC_SEM": "1",
+        "FEX_MULTIBLOCK": "1",
+        "FEX_MAXINST": "5000",
+        "FEX_TSOENABLED": "0",
+        "FEX_VECTORTSOENABLED": "0",
+        "FEX_MEMCPYSETTSOENABLED": "0",
+        "FEX_HALFBARRIERTSOENABLED": "1",
+        "FEX_SMCCHECKS": "mtrack",
+        "MADEIRA_PCORE_QOS": "1",
+        "MADEIRA_JIT_POOL_MB": "512",
+        "MADEIRA_JIT_PREALLOC_DETACH": "1",
+        "MADEIRA_JIT_DETACH_AFTER_SECS": "0",
+        "DXMT_ASYNC_READBACK_OPT": "1",
         "MADEIRA_FRAMEGEN": "0"
       }
     },

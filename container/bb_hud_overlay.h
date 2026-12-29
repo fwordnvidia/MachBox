@@ -46,6 +46,51 @@ typedef struct {
     float vpad_global_scale;       /* 0.60 .. 1.50 (default 1.0) */
 } BBMachBoxProfile;
 
+/* Hardware-aware explicit 720p eligibility thresholds:
+ * - Always allowed when os_proc_available_memory() >= 4608 MiB.
+ * - On >= 7500 MiB RAM + >= 4 P-core devices (e.g. 8 GB iPad Pro M2), explicit 720p
+ *   (high_1080 or custom up to 1280x720 -> 1920x1080) is allowed when live available
+ *   memory >= 3276 MiB; otherwise *outMemGuardClamped is set to YES. */
+#define BB_MACHBOX_HIGH_MEM_AVAIL_BYTES     (4608ULL << 20)
+#define BB_MACHBOX_EXPLICIT_720P_PHYS_BYTES (7500ULL << 20)
+#define BB_MACHBOX_EXPLICIT_720P_PERF_CORES 4
+#define BB_MACHBOX_EXPLICIT_720P_MIN_AVAIL  (3276ULL << 20)
+
+/* Pure decision helper for explicit 720p eligibility on high-RAM >=4P-core devices. */
+BOOL BBMachBoxExplicit720pEligible(uint64_t physMemBytes,
+                                  int perfCoreCount,
+                                  uint64_t availBytes,
+                                  BOOL * _Nullable outMemGuardClamped);
+
+/* Query physical RAM, performance core count (hw.perflevel0.physicalcpu fallback hw.physicalcpu),
+ * and live os_proc_available_memory(). */
+void BBMachBoxQueryHardwareMemoryContext(uint64_t * _Nullable outPhysMemBytes,
+                                         int * _Nullable outPerfCoreCount,
+                                         uint64_t * _Nullable outAvailBytes);
+
+/* Apply explicit 720p / 8 GB iPad Auto policy onto a profile loaded with highMemoryAvailable=NO.
+ * Preserves conservative Auto defaults (bal_1080 on eligible 8 GB iPad, compat_540 otherwise),
+ * honors explicit high_1080 / custom up to 1280x720 -> 1920x1080 when eligible, and clamps with
+ * a [BB_MEM_GUARD] log when live available memory falls below 3276 MiB on >=7.5 GiB >=4P devices. */
+BOOL BBMachBoxApplyExplicit720pPolicy(NSString *dataDir,
+                                     uint64_t physMemBytes,
+                                     int perfCoreCount,
+                                     uint64_t availBytes,
+                                     BOOL isPad,
+                                     BBMachBoxProfile *inOutProfile,
+                                     BOOL * _Nullable outExplicit720pGranted,
+                                     BOOL * _Nullable outMemGuardClamped);
+
+/* Convenience wrapper combining BBMachBoxLoadProfile + BBMachBoxApplyExplicit720pPolicy. */
+void BBMachBoxLoadProfileWithMemoryContext(NSString *dataDir,
+                                           BOOL highMemoryAvailable,
+                                           uint64_t physMemBytes,
+                                           int perfCoreCount,
+                                           uint64_t availBytes,
+                                           BBMachBoxProfile *outProfile,
+                                           BOOL * _Nullable outExplicit720pGranted,
+                                           BOOL * _Nullable outMemGuardClamped);
+
 /* Resolve active profile from <dataDir>/machbox_bb_profile.json (enforcing <4.5 GiB safe lock). */
 void BBMachBoxLoadProfile(NSString *dataDir, BOOL highMemoryAvailable, BBMachBoxProfile *outProfile);
 

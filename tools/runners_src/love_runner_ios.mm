@@ -4,6 +4,7 @@
 #import <Foundation/Foundation.h>
 #import <UIKit/UIKit.h>
 
+#include <dlfcn.h>
 #include <mach-o/dyld.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -35,6 +36,7 @@ int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 
 #include "common/version.h"
 #include "common/runtime.h"
+#include "common/Module.h"
 #include "common/Variant.h"
 #include "modules/love/love.h"
 
@@ -56,6 +58,65 @@ static int mc_love_preload(lua_State *L, lua_CFunction f, const char *name) {
     lua_setfield(L, -2, name);
     lua_pop(L, 2);
     return 0;
+}
+
+static void *mc_love_resolve_lua_sym(const char *name) {
+    if (!name) return NULL;
+    if (strcmp(name, "lua_createtable") == 0) return (void *)&lua_createtable;
+    if (strcmp(name, "lua_pushcclosure") == 0) return (void *)&lua_pushcclosure;
+    if (strcmp(name, "lua_pushboolean") == 0) return (void *)&lua_pushboolean;
+    if (strcmp(name, "lua_pushinteger") == 0) return (void *)&lua_pushinteger;
+    if (strcmp(name, "lua_pushnumber") == 0) return (void *)&lua_pushnumber;
+    if (strcmp(name, "lua_pushstring") == 0) return (void *)&lua_pushstring;
+    if (strcmp(name, "lua_pushlstring") == 0) return (void *)&lua_pushlstring;
+    if (strcmp(name, "lua_pushnil") == 0) return (void *)&lua_pushnil;
+    if (strcmp(name, "lua_setfield") == 0) return (void *)&lua_setfield;
+    if (strcmp(name, "lua_tolstring") == 0) return (void *)&lua_tolstring;
+    if (strcmp(name, "lua_toboolean") == 0) return (void *)&lua_toboolean;
+    if (strcmp(name, "lua_tointeger") == 0) return (void *)&lua_tointeger;
+    if (strcmp(name, "lua_tonumber") == 0) return (void *)&lua_tonumber;
+    if (strcmp(name, "lua_gettop") == 0) return (void *)&lua_gettop;
+    return NULL;
+}
+
+static void mc_love_register_steam_shim(lua_State *L) {
+    NSMutableArray<NSString *> *cands = [NSMutableArray array];
+    Dl_info info;
+    if (dladdr((const void *)&machbox_love_runner_launch, &info) && info.dli_fname) {
+        NSString *selfDir = [@(info.dli_fname) stringByDeletingLastPathComponent];
+        [cands addObject:[selfDir stringByAppendingPathComponent:@"libMachBoxSteamShim.dylib"]];
+        [cands addObject:[[selfDir stringByDeletingLastPathComponent] stringByAppendingPathComponent:@"SteamShim/libMachBoxSteamShim.dylib"]];
+    }
+    NSString *docs = NSSearchPathForDirectoriesInDomains(NSDocumentDirectory, NSUserDomainMask, YES).firstObject;
+    if (docs.length) {
+        [cands addObject:[docs stringByAppendingPathComponent:@"Runners/SteamShim/libMachBoxSteamShim.dylib"]];
+    }
+    NSString *fw = NSBundle.mainBundle.privateFrameworksPath;
+    if (fw.length) {
+        [cands addObject:[fw stringByAppendingPathComponent:@"libMachBoxSteamShim.dylib"]];
+    }
+
+    NSFileManager *fm = NSFileManager.defaultManager;
+    for (NSString *path in cands) {
+        if (![fm fileExistsAtPath:path]) continue;
+        void *h = dlopen(path.UTF8String, RTLD_NOW | RTLD_LOCAL);
+        if (!h) {
+            fprintf(stderr, "[MachBoxLoveRunner] warning dlopen(%s): %s\n", path.UTF8String, dlerror() ?: "unknown");
+            continue;
+        }
+        typedef void (*fn_set_resolver)(void *(*)(const char *));
+        fn_set_resolver setRes = (fn_set_resolver)dlsym(h, "machbox_steam_shim_set_lua_resolver");
+        if (setRes) {
+            setRes(&mc_love_resolve_lua_sym);
+        }
+        lua_CFunction openFn = (lua_CFunction)dlsym(h, "luaopen_luasteam");
+        if (openFn) {
+            mc_love_preload(L, openFn, "luasteam");
+            fprintf(stderr, "[MachBoxLoveRunner] preloaded package.preload['luasteam'] from %s\n", path.UTF8String);
+            fflush(stderr);
+            return;
+        }
+    }
 }
 
 static void mc_love_ensure_dir(const std::string &path) {
@@ -228,6 +289,76 @@ static int mc_love_lua_log(lua_State *L) {
 
 static bool g_mc_love_running = false;
 
+static void mc_love_restore_host_window(void) {
+    UIWindow *hw = g_mc_love_host_window;
+    if (hw) {
+        hw.hidden = NO;
+        if (hw.rootViewController && hw.rootViewController.view) {
+            hw.rootViewController.view.hidden = NO;
+        }
+        [hw makeKeyAndVisible];
+    }
+}
+
+static void mc_love_finish_session(lua_State *L) {
+    /* Retain Font (owns FT_Library), Audio (owns OpenAL Pool/context), and
+     * Filesystem across lua_close(L) so Window -> Graphics -> defaultFont ->
+     * HarfbuzzShaper/FT_Done_Face and any live audio Sources ALWAYS finalize
+     * before FT_Done_FreeType / Pool deletion. */
+    love::Module *keepFont = love::Module::getInstance<love::Module>(love::Module::M_FONT);
+    love::Module *keepAudio = love::Module::getInstance<love::Module>(love::Module::M_AUDIO);
+    love::Module *keepFs = love::Module::getInstance<love::Module>(love::Module::M_FILESYSTEM);
+    if (keepFont) keepFont->retain();
+    if (keepAudio) keepAudio->retain();
+    if (keepFs) keepFs->retain();
+
+    if (L) {
+        const char *shutdownLua =
+            "if love then\n"
+            "  if love.audio and love.audio.stop then pcall(love.audio.stop) end\n"
+            "  if love.event and love.event._setDefaultModalDrawCallback then\n"
+            "    pcall(love.event._setDefaultModalDrawCallback, nil)\n"
+            "  end\n"
+            "  if love.graphics then\n"
+            "    if love.graphics.flushBatch then pcall(love.graphics.flushBatch) end\n"
+            "    if love.graphics.setCanvas then pcall(love.graphics.setCanvas) end\n"
+            "  end\n"
+            "  if love.window and love.window.close then pcall(love.window.close) end\n"
+            "  if love.event and love.event.clear then pcall(love.event.clear) end\n"
+            "end\n"
+            "if debug and debug.getregistry then\n"
+            "  local reg = debug.getregistry()\n"
+            "  local objs = reg and reg._loveobjects\n"
+            "  if type(objs) == 'table' then\n"
+            "    local srcs = {}\n"
+            "    for _, obj in pairs(objs) do\n"
+            "      if obj and obj.typeOf then\n"
+            "        local ok, isSrc = pcall(obj.typeOf, obj, 'Source')\n"
+            "        if ok and isSrc and obj.release then srcs[#srcs + 1] = obj end\n"
+            "      end\n"
+            "    end\n"
+            "    for i = 1, #srcs do pcall(srcs[i].release, srcs[i]) end\n"
+            "  end\n"
+            "end\n"
+            "collectgarbage('collect')\n"
+            "collectgarbage('collect')\n";
+        if (luaL_dostring(L, shutdownLua) != 0) {
+            fprintf(stderr, "[MachBoxLoveRunner] warning shutdownLua: %s\n",
+                    lua_tostring(L, -1) ?: "(none)");
+            lua_pop(L, 1);
+        }
+        SDL_PumpEvents();
+        lua_close(L);
+    }
+    /* Release dependent owners last: every FT_Done_Face and OpenAL Source is now gone. */
+    if (keepFont) keepFont->release();
+    if (keepAudio) keepAudio->release();
+    if (keepFs) keepFs->release();
+    mc_love_restore_host_window();
+    g_mc_love_running = false;
+    [[NSNotificationCenter defaultCenter] postNotificationName:@"MCL1RunnerDidFinishNotification" object:nil];
+}
+
 static void mc_love_run_session(const std::string &payloadPath,
                                 const std::string &gameDir,
                                 const std::string &saveDir,
@@ -265,6 +396,7 @@ static void mc_love_run_session(const std::string &payloadPath,
     if (!L) {
         fprintf(stderr, "[MachBoxLoveRunner] ERROR: luaL_newstate() returned NULL\n");
         fflush(stderr);
+        mc_love_finish_session(NULL);
         return;
     }
     luaL_openlibs(L);
@@ -281,6 +413,7 @@ static void mc_love_run_session(const std::string &payloadPath,
     }
 
     mc_love_preload(L, luaopen_love, "love");
+    mc_love_register_steam_shim(L);
 
     /* Build standard argv table matching love.cpp so boot.lua mounts the payload in fused mode. */
     std::string argv0 = "machbox-love";
@@ -302,7 +435,7 @@ static void mc_love_run_session(const std::string &payloadPath,
     if (lua_pcall(L, 1, 1, 0) != 0) {
         fprintf(stderr, "[MachBoxLoveRunner] ERROR require love: %s\n", lua_tostring(L, -1));
         fflush(stderr);
-        lua_close(L);
+        mc_love_finish_session(L);
         return;
     }
 
@@ -395,31 +528,33 @@ static void mc_love_run_session(const std::string &payloadPath,
     if (lua_pcall(L, 1, 1, 0) != 0) {
         fprintf(stderr, "[MachBoxLoveRunner] ERROR require love.boot: %s\n", lua_tostring(L, -1));
         fflush(stderr);
-        lua_close(L);
+        mc_love_finish_session(L);
         return;
     }
 
     fprintf(stderr, "[MachBoxLoveRunner] entering love.boot coroutine loop (pure interpreter)\n");
     fflush(stderr);
 
-    lua_newthread(L);
+    /* Run love.boot on the newly created coroutine (keeping it anchored on L's stack)
+     * so L stays clean for deterministic shutdown and we never pass a negative lua_pop. */
+    lua_State *bootCo = lua_newthread(L);
     lua_pushvalue(L, -2);
-    int stackpos = lua_gettop(L);
+    lua_xmove(L, bootCo, 1);
     int nres = 0;
     int status = LUA_OK;
-    while ((status = love::luax_resume(L, 0, &nres)) == LUA_YIELD) {
-        lua_pop(L, lua_gettop(L) - stackpos);
+    while ((status = love::luax_resume(bootCo, 0, &nres)) == LUA_YIELD) {
+        lua_settop(bootCo, 0);
     }
     if (status != LUA_OK) {
         fprintf(stderr, "[MachBoxLoveRunner] Lua runtime exited with status=%d err=%s\n",
-                status, lua_tostring(L, -1) ?: "(none)");
+                status, lua_tostring(bootCo, -1) ?: "(none)");
     } else {
         fprintf(stderr, "[MachBoxLoveRunner] Lua runtime exited cleanly\n");
     }
     fflush(stderr);
-    lua_close(L);
-    g_mc_love_running = false;
-    [[NSNotificationCenter defaultCenter] postNotificationName:@"MCL1RunnerDidFinishNotification" object:nil];
+    lua_settop(bootCo, 0);
+    lua_pop(L, 2); /* pop bootCo and boot_fn */
+    mc_love_finish_session(L);
 }
 
 extern "C" __attribute__((visibility("default")))
