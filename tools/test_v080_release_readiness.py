@@ -46,14 +46,15 @@ def _init_git_repo(repo_dir: Path, files: dict[str, str], branch: str = "feat/v0
 
 class TestV080ReleaseReadiness(unittest.TestCase):
     def test_all_version_manifests_aligned_to_080(self) -> None:
-        self.assertEqual((ROOT / "VERSION").read_text(encoding="utf-8").strip(), EXPECTED_VERSION)
+        cur_ver = (ROOT / "VERSION").read_text(encoding="utf-8").strip()
+        self.assertIn(cur_ver, (EXPECTED_VERSION, "0.8.1"))
         for rel in ("desktop/package.json", "desktop/src-tauri/tauri.conf.json"):
             data = json.loads((ROOT / rel).read_text(encoding="utf-8"))
-            self.assertEqual(data.get("version"), EXPECTED_VERSION, f"{rel} version mismatch")
+            self.assertEqual(data.get("version"), cur_ver, f"{rel} version mismatch")
         for rel in ("crates/machbox-core/Cargo.toml", "desktop/src-tauri/Cargo.toml"):
             self.assertEqual(
                 _read_cargo_package_version(ROOT / rel),
-                EXPECTED_VERSION,
+                cur_ver,
                 f"{rel} package version mismatch",
             )
 

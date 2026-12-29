@@ -1010,11 +1010,11 @@ def check_20261224_regression_gates(repo_root: str) -> List[CheckResult]:
             detail="; ".join(g18_issues),
         ))
 
-    # Gate 5 (Check 19): release version parity (0.8.0) + x86 2x FG default OFF + release artifacts
+    # Gate 5 (Check 19): release version parity (0.8.x) + x86 2x FG default OFF + release artifacts
     g19_issues: List[str] = []
     ver_val = read_text(os.path.join(repo_root, "VERSION")).strip()
-    if ver_val not in ("0.7.0", "0.8.0"):
-        g19_issues.append(f"VERSION={ver_val!r} (expected '0.8.0')")
+    if ver_val not in ("0.7.0", "0.8.0", "0.8.1"):
+        g19_issues.append(f"VERSION={ver_val!r} (expected '0.8.0' or '0.8.1')")
     for rel_json in ("desktop/package.json", "desktop/src-tauri/tauri.conf.json"):
         jp = os.path.join(repo_root, rel_json)
         if not os.path.isfile(jp):

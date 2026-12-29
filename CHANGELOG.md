@@ -3,6 +3,28 @@
 All notable changes to **MachBox** are documented in this file.  
 Format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/) and the project uses [Semantic Versioning](https://semver.org/). 中文与 English 并列记录。
 
+## [0.8.1] - 2026-12-29
+
+Full release notes: [`docs/RELEASE_NOTES_v0.8.1.md`](docs/RELEASE_NOTES_v0.8.1.md).
+
+### Added & Fixed
+- **L1/L2 commercial indie zero-JIT expansion (`CS_DEBUGGED=0`)** — 中文：L1/L2 商业独立游戏免 JIT 破壁与两大 Runner 瑕疵根治：
+  - Added Steam/GOG glue DLL allowlist + dual-team AMFI pre-signed **`libMachBoxSteamShim.dylib`** (`luasteam` preload for Love2D + `CSteamworks` P/Invoke override for FNA/MonoGame) and owned Steam library compatibility scanner (`tools/scan_owned_steam_library_compat.py`).
+  - Added **`WKWebView` RPG Maker MV/MZ & NW.js Runner (`libMachBoxWebRunner.dylib`)**: custom CORS-free `machbox-game://` scheme handler, Gamepad bridge, top-left `Exit`/`Pad` safe-area layout (zero HUD pill overlap), `WKWebsiteDataStore.nonPersistentDataStore` (0 `sandbox_extension_issue_file` warnings), and synchronous `window.__mbFlushStorage` exit flush with `250 ms` fallback timeout. Verified on iPhone Air at **60 FPS**.
+  - **Love2D 12 exit `SIGSEGV` root-cause fix**: retained `love::Module::M_FONT` / `M_AUDIO` / `M_FILESYSTEM` across `lua_close(L)` (eliminating `FT_Done_Face` UAF after `FT_Done_FreeType`), fixed `bootCo` coroutine resumption, and restored host window cleanly. Verified on iPhone Air with **0 `signal 11` / 0 new `.ips`** and clean `MCL1RunnerDidFinishNotification` Steam Cloud auto-PUSH.
+- **x86 Steamworks SDK v1.53+, engine profiles & Wine `mmdevapi` idempotency** — 中文：现代 SteamSDK 补齐、x86 预设扩容与 Wine 注册表零膨胀：
+  - Added **`ManualDispatch`**, `ISteamInput`, `ISteamScreenshots`, and `ISteamNetworkingSockets` stubs to `steamclient64.dll`; added 5 new x86 engine family profiles (`MADEIRA_FRAMEGEN="0"` default preserved) and non-blocking `[x86-preflight]` runtime check.
+  - Fixed recursive `Speakers (... (iOS Null)...)` growth in `wine/dlls/mmdevapi/devenum.c` (`patches/madeira_mmdevapi_idempotent_name.patch`), rebuilt ARM64EC `mmdevapi.dll` (`786,432 B`), and added idempotent pre-launch `system.reg` audio-name cleaner in `container/madeira_full_plugin.mm` (verified on *Persona 5 Royal* across 2 consecutive boots: `3,731,269 B (nested=4) → 3,729,179 B (nested=0) → 3,729,179 B (+0 B)` with `MachineGuid`/`ProductId` and tokens intact).
+- **GPU optical-flow offload, universal DXMT `MTLBinaryArchive` & TSan deflake** — 中文：FP16 共享内存光流降负、通用 DXMT 磁盘 PSO 归档与 TSan 去抖：
+  - Added `MADEIRA_FRAMEGEN_FASTFLOW=1` (FP16 + `threadgroup` shared-memory two-stage coarse-to-fine optical flow): cut *P5R* steady `GPU busy` from `30.76 ms (92.5%)` → **`26.75 ms (80.4%)`** (`-4.01 ms`, FI drops `2 → 0`).
+  - Added universal DXMT disk `MTLBinaryArchive` (`DXMT_METAL_BINARY_ARCHIVE=1`) with atomic background persistence and corrupt-archive self-healing (warm PSO hits on reload).
+  - Deflaked `tools/tests_cpp/test_dxmt_rolling_readback_tsan.cpp` Scenario 2 via `q_cv` + `retired_seq` frame-retirement barrier (**30/30** 16-way stress + **10/10** Stage 3 direct TSan pass, 0 races).
+- ***Bloodborne* cross-frame dedup & iPad Pro M2 (8 GB) explicit `720p` unlock** — 中文：《血源》跨帧页桶去重与 iPad Pro M2 显式 `720p` 解锁：
+  - Added `BB_STREAM_DEDUP_CROSSFRAME_HEAL=1` in `bloodborne-runtime` (local branch/tag), raising VS+PS dual-bind dynamic drifting-heap skip rate from `0.0%` → **`95.92%`** (`static_hit=99.9987%`, `stale_epoch_hits=0`).
+  - Added `BBMachBoxExplicit720pEligible` (`>= 7.5 GiB`, `>= 4P` cores, `avail >= 3276 MiB`) with `[BB_MEM_GUARD]` clamping while keeping `Auto` 8 GB default conservative at `540p`. Verified on iPad Pro 11" M2 in Central Yharnam 3D: **`1280×720 → 1920×1080` `FI=0` at `30.0 FPS · AOT`** and **`2×FI` at `37.7 → 43.0 FPS · 2×FI`**, zero OOM.
+- **Auto-resign tooling hardening** — 中文：续签脚本收编与信号安全加固：
+  - Hardened `tools/make_profile.sh` (`EXIT/INT/TERM/HUP` idempotent restore trap + atomic `manifest.json`), added multi-`--target` parsing and opt-in `--allow-cached-profile-on-reauth` (default OFF) to `tools/machbox_auto_resign.py` (`test_auto_resign.py` **27/27 OK, 0 warnings**).
+
 ## [0.8.0] - 2026-12-27
 
 Full release notes: [`docs/RELEASE_NOTES_v0.8.0.md`](docs/RELEASE_NOTES_v0.8.0.md).

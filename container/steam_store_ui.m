@@ -530,7 +530,7 @@ static void mc_steam_progress_trampoline(uint64_t task_id,
     titleLbl.font = [UIFont systemFontOfSize:19 weight:UIFontWeightBold];
     titleLbl.textColor = UIColor.whiteColor;
     NSString *appVer = [NSBundle.mainBundle objectForInfoDictionaryKey:@"CFBundleShortVersionString"];
-    if (![appVer isKindOfClass:NSString.class] || !appVer.length) appVer = @"0.8.0";
+    if (![appVer isKindOfClass:NSString.class] || !appVer.length) appVer = @"0.8.1";
     titleLbl.text = [NSString stringWithFormat:MCLoc(@"Steam 端侧直装 (v%@)", @"On-Device Steam Installer (v%@)"), appVer];
     self.headerTitleLabel = titleLbl;
     [titleLbl setContentCompressionResistancePriority:UILayoutPriorityRequired forAxis:UILayoutConstraintAxisVertical];
