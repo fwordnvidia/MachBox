@@ -36,6 +36,7 @@ int csops(pid_t pid, unsigned int ops, void *useraddr, size_t usersize);
 
 #include "common/version.h"
 #include "common/runtime.h"
+#include "common/Module.h"
 #include "common/Variant.h"
 #include "modules/love/love.h"
 
@@ -300,6 +301,17 @@ static void mc_love_restore_host_window(void) {
 }
 
 static void mc_love_finish_session(lua_State *L) {
+    /* Retain Font (owns FT_Library), Audio (owns OpenAL Pool/context), and
+     * Filesystem across lua_close(L) so Window -> Graphics -> defaultFont ->
+     * HarfbuzzShaper/FT_Done_Face and any live audio Sources ALWAYS finalize
+     * before FT_Done_FreeType / Pool deletion. */
+    love::Module *keepFont = love::Module::getInstance<love::Module>(love::Module::M_FONT);
+    love::Module *keepAudio = love::Module::getInstance<love::Module>(love::Module::M_AUDIO);
+    love::Module *keepFs = love::Module::getInstance<love::Module>(love::Module::M_FILESYSTEM);
+    if (keepFont) keepFont->retain();
+    if (keepAudio) keepAudio->retain();
+    if (keepFs) keepFs->retain();
+
     if (L) {
         const char *shutdownLua =
             "if love then\n"
@@ -338,6 +350,10 @@ static void mc_love_finish_session(lua_State *L) {
         SDL_PumpEvents();
         lua_close(L);
     }
+    /* Release dependent owners last: every FT_Done_Face and OpenAL Source is now gone. */
+    if (keepFont) keepFont->release();
+    if (keepAudio) keepAudio->release();
+    if (keepFs) keepFs->release();
     mc_love_restore_host_window();
     g_mc_love_running = false;
     [[NSNotificationCenter defaultCenter] postNotificationName:@"MCL1RunnerDidFinishNotification" object:nil];
