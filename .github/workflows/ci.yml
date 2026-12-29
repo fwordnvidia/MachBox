@@ -8,17 +8,38 @@ on:
   workflow_dispatch:
 
 jobs:
+  build-steam-bridge:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install mingw-w64
+        run: sudo apt-get update && sudo apt-get install -y mingw-w64
+
+      - name: Build Win64 Steam bridge & run offline PE contract tests
+        run: |
+          python3 tools/build_steam_bridge.py --out-dir build/steam_bridge
+          python3 -m unittest tools/test_v050_steamclient_offline_bridge.py -v
+
+      - name: Upload Win64 Steam bridge artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: win64-steam-bridge
+          path: build/steam_bridge
+
   build-and-test:
+    needs: build-steam-bridge
     runs-on: macos-15-intel
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
 
-      - name: Install mingw-w64 for Win64 Steam bridge
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-          HOMEBREW_NO_INSTALL_CLEANUP: "1"
-        run: brew install mingw-w64
+      - name: Download Win64 Steam bridge artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: win64-steam-bridge
+          path: build/steam_bridge
 
       - name: Check Python syntax
         run: python3 -m py_compile companion/maccontainer_companion.py tools/*.py

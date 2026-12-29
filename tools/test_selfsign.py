@@ -4,6 +4,7 @@ if _os.path.dirname(_os.path.abspath(__file__)) not in _sys.path:
 from _host_clang import sanitize_host_clang_env as _sanitize_host_clang_env
 _sanitize_host_clang_env()
 
+import platform
 import subprocess
 import tempfile
 import unittest
@@ -77,7 +78,7 @@ class SelfSignTests(unittest.TestCase):
                 "}\n"
             )
             subprocess.run([
-                "clang", "-arch", "arm64", "-DMC_UNIT_TEST", "-Wall", "-Werror",
+                "clang", "-arch", platform.machine(), "-DMC_UNIT_TEST", "-Wall", "-Werror",
                 "-framework", "Security", "-framework", "CoreFoundation",
                 str(SELFSIGN_C), str(driver_c), "-o", str(driver_bin)
             ], check=True)
@@ -100,7 +101,7 @@ class SelfSignTests(unittest.TestCase):
             subprocess.run(["clang", "-arch", "arm64", "-dynamiclib", str(lib_c), "-o", str(lib2)], check=True)
             cli_bin = td / "mc_sign_mac"
             subprocess.run([
-                "clang", "-arch", "arm64", "-Wall", "-Werror",
+                "clang", "-arch", platform.machine(), "-Wall", "-Werror",
                 "-I", str(ROOT / "container"),
                 "-framework", "Security", "-framework", "CoreFoundation",
                 str(SELFSIGN_C), str(ROOT / "tools" / "mc_sign_mac.c"), "-o", str(cli_bin)
@@ -166,7 +167,7 @@ class SelfSignTests(unittest.TestCase):
                 "}\n"
             )
             subprocess.run([
-                "clang", "-arch", "arm64", "-DMC_UNIT_TEST", "-Wall", "-Werror",
+                "clang", "-arch", platform.machine(), "-DMC_UNIT_TEST", "-Wall", "-Werror",
                 "-framework", "Security", "-framework", "CoreFoundation",
                 str(SELFSIGN_C), str(driver_c), "-o", str(driver_bin)
             ], check=True)

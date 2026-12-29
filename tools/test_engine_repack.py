@@ -487,6 +487,7 @@ $highres
 
     def test_steam_api_stub_exports_and_runtime_values(self):
         import ctypes
+        import platform
         import subprocess
 
         stub_dylib = os.path.join(HERE, "runners", "libsteam_api.dylib")
@@ -499,6 +500,9 @@ $highres
             "_SteamAPI_ISteamApps_BIsSubscribedApp",
         ):
             self.assertIn(sym, nm_out)
+
+        if platform.machine() != "arm64":
+            self.skipTest(f"arm64 stub dylib runtime check requires arm64 host (got {platform.machine()})")
 
         lib = ctypes.CDLL(stub_dylib)
         lib.SteamAPI_Init.restype = ctypes.c_bool

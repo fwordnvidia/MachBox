@@ -21,7 +21,30 @@ permissions:
   contents: write
 
 jobs:
+  build-steam-bridge:
+    if: ${{ !inputs.desktop_only }}
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install mingw-w64
+        run: sudo apt-get update && sudo apt-get install -y mingw-w64
+
+      - name: Build Win64 Steam bridge & run offline PE contract tests
+        run: |
+          python3 tools/build_steam_bridge.py --out-dir build/steam_bridge
+          python3 -m unittest tools/test_v050_steamclient_offline_bridge.py -v
+
+      - name: Upload Win64 Steam bridge artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: win64-steam-bridge
+          path: build/steam_bridge
+
   release-artifacts:
+    needs: build-steam-bridge
+    if: ${{ !cancelled() && (needs.build-steam-bridge.result == 'success' || needs.build-steam-bridge.result == 'skipped') }}
     runs-on: macos-15-intel
     outputs:
       version: ${{ steps.meta.outputs.version }}
@@ -32,6 +55,13 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Download Win64 Steam bridge artifact
+        if: ${{ !inputs.desktop_only }}
+        uses: actions/download-artifact@v4
+        with:
+          name: win64-steam-bridge
+          path: build/steam_bridge
 
       - name: Determine release channel & version
         id: meta
@@ -55,13 +85,6 @@ jobs:
               out.write(f"channel={channel}\n")
               out.write(f"prerelease={'true' if is_beta else 'false'}\n")
               out.write(f"make_latest={'false' if is_beta else 'true'}\n")
-
-      - name: Install mingw-w64 for Win64 Steam bridge
-        if: ${{ !inputs.desktop_only }}
-        env:
-          HOMEBREW_NO_AUTO_UPDATE: "1"
-          HOMEBREW_NO_INSTALL_CLEANUP: "1"
-        run: brew install mingw-w64
 
       - name: Check Python syntax & tests
         if: ${{ !inputs.desktop_only }}
@@ -187,6 +210,13 @@ jobs:
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
+
+      - name: Download Win64 Steam bridge artifact
+        if: ${{ !inputs.desktop_only }}
+        uses: actions/download-artifact@v4
+        with:
+          name: win64-steam-bridge
+          path: build/steam_bridge
 
       - name: Download prebuilt L1 runners
         uses: actions/download-artifact@v4

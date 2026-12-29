@@ -112,7 +112,10 @@ int main(int argc, char **argv) {
 
         // 4. Actual Mac Metal GPU execution of production enh_autohdr_present MSL
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-        assert(dev != nil);
+        if (!dev) {
+            printf("SKIP_NO_METAL_DEVICE\n");
+            return 77;
+        }
         NSError *err = nil;
         NSString *src = [NSString stringWithUTF8String:ShimGetEnhancerMSLSource()];
         id<MTLLibrary> lib = [dev newLibraryWithSource:src options:nil error:&err];
@@ -520,7 +523,10 @@ class AutoHDRTests(unittest.TestCase):
                 ],
                 check=True,
             )
-            subprocess.run([bin_path, gpu_csv], check=True)
+            run = subprocess.run([bin_path, gpu_csv], capture_output=True, text=True)
+            if run.returncode == 77 and "SKIP_NO_METAL_DEVICE" in run.stdout:
+                self.skipTest("no Metal GPU available on headless runner")
+            self.assertEqual(run.returncode, 0, f"autohdr_test failed:\n{run.stdout}\n{run.stderr}")
 
             with open(gpu_csv, encoding="utf-8") as gf:
                 gpu_rows = [tuple(map(float, ln.strip().split(","))) for ln in gf]

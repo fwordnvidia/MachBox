@@ -5,6 +5,7 @@ from _host_clang import sanitize_host_clang_env as _sanitize_host_clang_env
 _sanitize_host_clang_env()
 
 import os
+import platform
 import re
 import shutil
 import struct
@@ -73,7 +74,7 @@ class Stage3StreamingSelfSignTests(unittest.TestCase):
                 )
                 subprocess.run(
                     [
-                        "clang", "-O2", "-arch", "arm64", "-Wall", "-Werror",
+                        "clang", "-O2", "-arch", platform.machine(), "-Wall", "-Werror",
                         "-I", str(ROOT / "container"),
                         "-framework", "Security", "-framework", "CoreFoundation",
                         str(SELFSIGN_C), str(MC_SIGN_MAC_C), "-o", str(cli_bin),
@@ -209,7 +210,7 @@ class Stage3StreamingSelfSignTests(unittest.TestCase):
             )
             subprocess.run(
                 [
-                    "clang", "-O2", "-arch", "arm64", "-Wall", "-Werror",
+                    "clang", "-O2", "-arch", platform.machine(), "-Wall", "-Werror",
                     "-I", str(ROOT / "container"),
                     "-framework", "Security", "-framework", "CoreFoundation",
                     str(SELFSIGN_C), str(MC_SIGN_MAC_C), "-o", str(cli_bin),

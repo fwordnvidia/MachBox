@@ -95,6 +95,7 @@ class StringPoolAlignmentTests(unittest.TestCase):
 
 
 class ExecuteToDylibTests(unittest.TestCase):
+    @unittest.skipUnless(platform.machine() == "arm64", "needs arm64 host for arm64 dlopen execution")
     def test_converts_execute_to_dylib_and_runs_entry_via_dlopen(self):
         with tempfile.TemporaryDirectory() as td:
             td = Path(td)

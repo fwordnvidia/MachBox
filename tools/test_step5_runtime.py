@@ -13,6 +13,7 @@ from _host_clang import sanitize_host_clang_env as _sanitize_host_clang_env
 _sanitize_host_clang_env()
 
 import os
+import platform
 import shutil
 import subprocess
 import tempfile
@@ -264,7 +265,7 @@ class Step5RuntimeTests(unittest.TestCase):
         tmpl_hdr = cls.tmp / "aot_template_bytes.h"
         tmpl_c.write_text('void *mono_aot_module_test_info = (void *)0x12345678ULL;\n')
         subprocess.run(
-            ["clang", "-arch", "arm64", "-dynamiclib", str(tmpl_c), "-o", str(tmpl_dylib)],
+            ["clang", "-arch", platform.machine(), "-dynamiclib", str(tmpl_c), "-o", str(tmpl_dylib)],
             check=True,
         )
         raw_bytes = tmpl_dylib.read_bytes()
@@ -277,7 +278,7 @@ class Step5RuntimeTests(unittest.TestCase):
         plugin_c.write_text(MOCK_AOT_PLUGIN_C)
         subprocess.run(
             [
-                "clang", "-arch", "arm64", "-dynamiclib", "-O2", "-Wall", "-Werror",
+                "clang", "-arch", platform.machine(), "-dynamiclib", "-O2", "-Wall", "-Werror",
                 "-I", str(CONTAINER),
                 "-I", str(cls.tmp),
                 str(plugin_c),
@@ -308,7 +309,7 @@ class Step5RuntimeTests(unittest.TestCase):
         cls.driver_bin = cls.tmp / "step5_driver"
         driver_c.write_text(HOST_DRIVER_C)
         subprocess.run([
-            "clang", "-arch", "arm64", "-DMC_UNIT_TEST", "-O2", "-Wall", "-Werror",
+            "clang", "-arch", platform.machine(), "-DMC_UNIT_TEST", "-O2", "-Wall", "-Werror",
             "-I", str(CONTAINER),
             "-framework", "Security", "-framework", "CoreFoundation",
             str(SELFSIGN_C), str(THERMAL_CORE_C), str(BLACKBOX_C), str(BOOT_C), str(driver_c),
@@ -372,7 +373,7 @@ class Step5RuntimeTests(unittest.TestCase):
                 '  return 0;\n'
                 '}\n'
             )
-            subprocess.run(["clang", "-arch", "arm64", str(probe_c), "-o", str(probe_bin)], check=True)
+            subprocess.run(["clang", "-arch", platform.machine(), str(probe_c), "-o", str(probe_bin)], check=True)
             pr = subprocess.run([str(probe_bin), str(adhoc_aot)], check=True, capture_output=True, text=True)
             self.assertEqual(pr.stdout.strip(), "0x12345678")
 

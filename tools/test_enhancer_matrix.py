@@ -157,7 +157,10 @@ int main(void) {
 
         // 3. Full Metal GPU End-to-End Shader Pipeline Permutation Matrix
         id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
-        assert(dev != nil);
+        if (!dev) {
+            printf("SKIP_NO_METAL_DEVICE\n");
+            return 77;
+        }
         id<MTLCommandQueue> q = [dev newCommandQueue];
         assert(q != nil);
 
@@ -423,7 +426,10 @@ class EnhancerMatrixTests(unittest.TestCase):
                 capture_output=True, text=True,
             )
             self.assertEqual(res.returncode, 0, res.stderr)
-            run = subprocess.run([binp], capture_output=True, text=True, check=True)
+            run = subprocess.run([binp], capture_output=True, text=True)
+            if run.returncode == 77 and "SKIP_NO_METAL_DEVICE" in run.stdout:
+                self.skipTest("no Metal GPU available on headless runner")
+            self.assertEqual(run.returncode, 0, f"enhancer_matrix failed:\n{run.stdout}\n{run.stderr}")
             self.assertIn("MATRIX OK:", run.stdout)
 
 

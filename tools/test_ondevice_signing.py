@@ -5,6 +5,7 @@ from _host_clang import sanitize_host_clang_env as _sanitize_host_clang_env
 _sanitize_host_clang_env()
 
 import os
+import platform
 import struct
 import subprocess
 import tempfile
@@ -86,7 +87,7 @@ class OnDeviceAtomicSigningTests(unittest.TestCase):
                 "}\n"
             )
             subprocess.run([
-                "clang", "-arch", "arm64", "-DMC_UNIT_TEST", "-Wall", "-Werror",
+                "clang", "-arch", platform.machine(), "-DMC_UNIT_TEST", "-Wall", "-Werror",
                 "-framework", "Security", "-framework", "CoreFoundation",
                 str(SELFSIGN_C), str(driver_c), "-o", str(driver_bin)
             ], check=True)
