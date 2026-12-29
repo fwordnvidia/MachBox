@@ -47,12 +47,48 @@ def build_and_run_policy_harness() -> subprocess.CompletedProcess[str]:
         "void BBMachBoxLoadProfileWithMemoryContext(",
     )
 
-    bridge_m = RT_BRIDGE_M.read_text(encoding="utf-8")
-    bridge_clamp = extract_between(
-        bridge_m,
-        "    if (!(cfg->flags & BB_MACHBOX_FLAG_HIGH_MEM_PROFILE) && oh > 540u) {",
-        "    g_cfg_rw = rw;",
-    )
+    has_bridge = RT_BRIDGE_M.is_file()
+    if has_bridge:
+        bridge_m = RT_BRIDGE_M.read_text(encoding="utf-8")
+        bridge_clamp = extract_between(
+            bridge_m,
+            "    if (!(cfg->flags & BB_MACHBOX_FLAG_HIGH_MEM_PROFILE) && oh > 540u) {",
+            "    g_cfg_rw = rw;",
+        )
+        bridge_fn_code = f"""
+struct fake_cfg {{
+    uint32_t flags;
+    uint32_t render_width;
+    uint32_t render_height;
+    uint32_t output_width;
+    uint32_t output_height;
+}};
+
+static void run_bridge_clamp_test(uint32_t flags, uint32_t rw_in, uint32_t rh_in,
+                                  uint32_t ow_in, uint32_t oh_in,
+                                  uint32_t *out_ow, uint32_t *out_oh) {{
+    struct fake_cfg c = {{ flags, rw_in, rh_in, ow_in, oh_in }};
+    struct fake_cfg *cfg = &c;
+    const uint32_t rw = cfg->render_width ? cfg->render_width : 640u;
+    const uint32_t rh = cfg->render_height ? cfg->render_height : 360u;
+    uint32_t ow = cfg->output_width ? cfg->output_width : 960u;
+    uint32_t oh = cfg->output_height ? cfg->output_height : 540u;
+{bridge_clamp}
+    if (out_ow) *out_ow = ow;
+    if (out_oh) *out_oh = oh;
+}}
+"""
+        bridge_test_calls = """
+        // Bridge clamp tests (verbatim code from bb_machbox_bridge.m)
+        uint32_t bow = 0, boh = 0;
+        run_bridge_clamp_test(BB_MACHBOX_FLAG_HIGH_MEM_PROFILE, 1280, 720, 1920, 1080, &bow, &boh);
+        assert_true(bow == 1920 && boh == 1080, "Bridge HIGH_MEM_PROFILE keeps 1920x1080");
+        run_bridge_clamp_test(0u, 1280, 720, 1920, 1080, &bow, &boh);
+        assert_true(bow == 960 && boh == 540, "Bridge missing HIGH_MEM_PROFILE clamps to 960x540");
+"""
+    else:
+        bridge_fn_code = ""
+        bridge_test_calls = ""
 
     harness_src = f"""
 #import <Foundation/Foundation.h>
@@ -110,27 +146,7 @@ static void BBMachBoxComputeDimensions(BBProfilePreset preset, uint32_t aspectMo
 
 {funcs}
 
-struct fake_cfg {{
-    uint32_t flags;
-    uint32_t render_width;
-    uint32_t render_height;
-    uint32_t output_width;
-    uint32_t output_height;
-}};
-
-static void run_bridge_clamp_test(uint32_t flags, uint32_t rw_in, uint32_t rh_in,
-                                  uint32_t ow_in, uint32_t oh_in,
-                                  uint32_t *out_ow, uint32_t *out_oh) {{
-    struct fake_cfg c = {{ flags, rw_in, rh_in, ow_in, oh_in }};
-    struct fake_cfg *cfg = &c;
-    const uint32_t rw = cfg->render_width ? cfg->render_width : 640u;
-    const uint32_t rh = cfg->render_height ? cfg->render_height : 360u;
-    uint32_t ow = cfg->output_width ? cfg->output_width : 960u;
-    uint32_t oh = cfg->output_height ? cfg->output_height : 540u;
-{bridge_clamp}
-    if (out_ow) *out_ow = ow;
-    if (out_oh) *out_oh = oh;
-}}
+{bridge_fn_code}
 
 static void assert_true(int cond, const char *msg) {{
     if (!cond) {{
@@ -257,12 +273,7 @@ int main(void) {{
         BOOL appH = BBMachBoxApplyExplicit720pPolicy(dA, 6144ULL * MiB, 2, 3600ULL * MiB, YES, &pH, &granted, &clamped);
         assert_true(!appH && !granted && !clamped && pH.preset == BBProfilePresetCompat540, "Case H 6GB/2P blocked");
 
-        // Bridge clamp tests (verbatim code from bb_machbox_bridge.m)
-        uint32_t bow = 0, boh = 0;
-        run_bridge_clamp_test(BB_MACHBOX_FLAG_HIGH_MEM_PROFILE, 1280, 720, 1920, 1080, &bow, &boh);
-        assert_true(bow == 1920 && boh == 1080, "Bridge HIGH_MEM_PROFILE keeps 1920x1080");
-        run_bridge_clamp_test(0u, 1280, 720, 1920, 1080, &bow, &boh);
-        assert_true(bow == 960 && boh == 540, "Bridge missing HIGH_MEM_PROFILE clamps to 960x540");
+{bridge_test_calls}
 
         [fm removeItemAtPath:base error:nil];
         printf("ALL_POLICY_CASES_PASSED\\n");
@@ -294,8 +305,9 @@ class TestV081BB720pPolicy(unittest.TestCase):
         self.assertIn("threshold_mb=3276", proc.stderr)
         self.assertIn("phys_mb=7680", proc.stderr)
         self.assertIn("perf_cores=4", proc.stderr)
-        # Verify bridge clamp log when HIGH_MEM_PROFILE missing
-        self.assertIn("[BB_MEM_GUARD] bridge clamped output 1920x1080 -> 960x540", proc.stderr)
+        # Verify bridge clamp log when HIGH_MEM_PROFILE missing (external checkout present)
+        if RT_BRIDGE_M.is_file():
+            self.assertIn("[BB_MEM_GUARD] bridge clamped output 1920x1080 -> 960x540", proc.stderr)
 
     def test_main_and_bridge_wiring_and_no_autobalance(self) -> None:
         main_m = MAIN_M.read_text(encoding="utf-8")
@@ -304,12 +316,13 @@ class TestV081BB720pPolicy(unittest.TestCase):
         self.assertIn("BBMachBoxApplyExplicit720pPolicy(", main_m)
         self.assertIn("gBBLaunchConfig.flags |= BB_MACHBOX_FLAG_HIGH_MEM_PROFILE;", main_m)
 
-        bridge_m = RT_BRIDGE_M.read_text(encoding="utf-8")
-        self.assertIn("[BB_MEM_GUARD] bridge clamped output", bridge_m)
-        self.assertIn('setenv("BB_RENDER_RES", buf, 0);', bridge_m)
-        self.assertIn('setenv("BB_OUTPUT_RES", buf, 0);', bridge_m)
-        # BB_METALFX_FI must pass straight through untouched in bridge.
-        self.assertNotIn('setenv("BB_METALFX_FI"', bridge_m)
+        if RT_BRIDGE_M.is_file():
+            bridge_m = RT_BRIDGE_M.read_text(encoding="utf-8")
+            self.assertIn("[BB_MEM_GUARD] bridge clamped output", bridge_m)
+            self.assertIn('setenv("BB_RENDER_RES", buf, 0);', bridge_m)
+            self.assertIn('setenv("BB_OUTPUT_RES", buf, 0);', bridge_m)
+            # BB_METALFX_FI must pass straight through untouched in bridge.
+            self.assertNotIn('setenv("BB_METALFX_FI"', bridge_m)
 
         for p in (ROOT / "container").rglob("*"):
             if p.suffix not in (".m", ".mm", ".h", ".c"):

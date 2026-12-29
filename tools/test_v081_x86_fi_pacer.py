@@ -80,6 +80,8 @@ class TestV081X86FiPacer(unittest.TestCase):
             )
             self.assertEqual(comp.returncode, 0, f"GPU test compile failed:\n{comp.stderr}")
             run = subprocess.run([str(bin_path)], capture_output=True, text=True, timeout=60)
+            if run.returncode == 77 and "SKIP_NO_METAL_DEVICE" in run.stdout:
+                self.skipTest("no Metal GPU available on headless runner")
             self.assertEqual(run.returncode, 0, f"GPU test failed:\n{run.stdout}\n{run.stderr}")
             self.assertIn("FI_FASTFLOW_AND_PSO_ARCHIVE_PASSED", run.stdout)
 

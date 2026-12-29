@@ -160,7 +160,7 @@ for r in "${REPOS[@]}"; do
   origin_url="$(git -C "$r" config --get remote.origin.url 2>/dev/null || true)"
   echo "--- Publishing $r (branch=${cur_branch}) ---"
   if [[ "$cur_branch" != "main" ]]; then
-    git -C "$r" checkout main && git -C "$r" merge --no-ff "$cur_branch"
+    git -C "$r" checkout main && git -C "$r" merge --no-ff --no-edit "$cur_branch"
   fi
   git -C "$r" tag -a "$TAG" -m "MachBox ${TAG}"
   if is_fwordnvidia_origin "$r"; then

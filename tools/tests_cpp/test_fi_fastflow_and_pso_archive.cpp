@@ -370,8 +370,8 @@ int main() {
   @autoreleasepool {
     id<MTLDevice> dev = MTLCreateSystemDefaultDevice();
     if (!dev) {
-      std::fprintf(stderr, "FAIL: no Metal device available on host\n");
-      return 1;
+      std::printf("SKIP_NO_METAL_DEVICE\n");
+      return 77;
     }
     id<MTLCommandQueue> q = [dev newCommandQueue];
     NSError *err = nil;

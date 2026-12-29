@@ -89,13 +89,19 @@ class TestV082L1L2Runners(unittest.TestCase):
                 self.assertNotIn("get-task-allow", ents)
                 self.assertNotIn("dynamic-codesigning", ents)
 
+    @unittest.skipUnless(os.path.isdir(IPAD_DIR), "local prebuilt iPad runners not present (clean clone / CI)")
     def test_01_ipad_runner_bundle_signed_and_clean(self):
         self.assertEqual(len(FNA_DYLIBS), 11)
         self._verify_team_bundle(IPAD_DIR, "KJQFM9Q4R2")
 
+    @unittest.skipUnless(os.path.isdir(IPHONE_DIR), "local prebuilt iPhone runners not present (clean clone / CI)")
     def test_02_iphone_runner_bundle_signed_and_clean(self):
         self._verify_team_bundle(IPHONE_DIR, "HKB7798C37")
 
+    @unittest.skipUnless(
+        os.path.isfile(GODOT_CUSTOM_LIB) and os.path.isdir(IPAD_DIR) and os.path.isdir(IPHONE_DIR),
+        "local prebuilt Godot/runner artifacts not present (clean clone / CI)",
+    )
     def test_03_godot_path_overrides_enabled(self):
         self.assertTrue(os.path.isfile(GODOT_CUSTOM_LIB), f"Missing custom Godot static lib: {GODOT_CUSTOM_LIB}")
         self.assertFalse(
@@ -110,6 +116,10 @@ class TestV082L1L2Runners(unittest.TestCase):
                 f"{gd} still contains 'without support for path overrides'",
             )
 
+    @unittest.skipUnless(
+        os.path.isdir(IPAD_DIR) and os.path.isdir(IPHONE_DIR),
+        "local prebuilt runners not present (clean clone / CI)",
+    )
     def test_04_mono_bcl_integrity(self):
         for label, d in (("ipad", IPAD_DIR), ("iphone", IPHONE_DIR)):
             bcl = os.path.join(d, "mono_bcl")
@@ -177,6 +187,10 @@ class TestV082L1L2Runners(unittest.TestCase):
         self.assertIn("libSDL3.dylib", bld)
 
 
+    @unittest.skipUnless(
+        os.path.isdir(IPAD_DIR) and os.path.isdir(IPHONE_DIR),
+        "local prebuilt runners not present (clean clone / CI)",
+    )
     def test_07_steam_shim_and_web_runner_signed_and_exports(self):
         expected = (
             (
